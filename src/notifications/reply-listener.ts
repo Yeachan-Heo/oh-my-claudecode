@@ -70,6 +70,24 @@ import { pollXMentions } from "./x-poll.js";
 import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 import { requestPairing } from "./platforms/pairing.js";
+import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
+import {
+  drainIngress,
+  openIngressQueue,
+  type IngressQueue,
+} from "./ingress-queue.js";
+import {
+  recordStartupFailure,
+  startupVerdict,
+  type StartupFailure,
+  type StartupPlatform,
+} from "./startup-failures.js";
+import {
+  lookupSlackUserName,
+  observeContact,
+  scheduleLabelLookup,
+  type ContactSighting,
+} from "./observed-contacts.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -164,6 +182,8 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
+  startupFailures?: StartupFailure[];
 }
 
 /** Daemon configuration (written to state file) */
@@ -277,6 +297,11 @@ function log(message: string): void {
   } catch {
     // Ignore log write errors
   }
+}
+
+/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
+export function logReplyListener(message: string): void {
+  log(message);
 }
 
 /**
@@ -1091,6 +1116,229 @@ async function injectReply(
 }
 
 // ============================================================================
+// Ingress Queue (OMC_CHANNELS_OPS=1)
+// ============================================================================
+
+/** A platform reply waiting for injection; `messageRef` is the platform message to acknowledge afterwards. */
+interface IngressPayload {
+  paneId: string;
+  text: string;
+  platform: "telegram" | "discord" | "slack";
+  mapping?: SessionMapping;
+  messageRef: string;
+}
+
+let ingressQueue: IngressQueue | null = null;
+
+function ingress(): IngressQueue {
+  if (!ingressQueue) {
+    ingressQueue = openIngressQueue(ingressQueuePath());
+  }
+  return ingressQueue;
+}
+
+/** Queues a reply after its platform offset is persisted, so the platform never returns it again. */
+function enqueueInjection(payload: IngressPayload): void {
+  ingress().enqueue(payload.platform, payload);
+  log(`Queued ${payload.platform} reply for pane ${payload.paneId}`);
+}
+
+/** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
+async function acknowledgeDiscordInjection(
+  config: ReplyListenerDaemonConfig,
+  messageId: string,
+): Promise<void> {
+  // Send confirmation reaction (non-critical)
+  try {
+    await fetch(
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${messageId}/reactions/%E2%9C%85/@me`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bot ${config.discordBotToken}` },
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+  } catch (e) {
+    log(`WARN: Failed to add confirmation reaction: ${e}`);
+  }
+
+  // Send injection notification to channel (non-critical)
+  try {
+    const mentionPrefix = config.discordMention ? `${config.discordMention} ` : "";
+    const feedbackAllowedMentions = config.discordMention
+      ? parseMentionAllowedMentions(config.discordMention)
+      : { parse: [] as string[] };
+    await fetch(
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bot ${config.discordBotToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          content: `${mentionPrefix}Injected into Claude Code session.`,
+          message_reference: { message_id: messageId },
+          allowed_mentions: feedbackAllowedMentions,
+        }),
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+  } catch (e) {
+    log(`WARN: Failed to send injection channel notification: ${e}`);
+  }
+}
+
+/** Confirmation reply to a Telegram message after its reply was injected (non-critical). */
+async function acknowledgeTelegramInjection(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+): Promise<void> {
+  try {
+    const replyBody = JSON.stringify({
+      chat_id: config.telegramChatId,
+      text: "Injected into Claude Code session.",
+      reply_to_message_id: messageId,
+    });
+
+    await new Promise<void>((resolve) => {
+      const replyReq = httpsRequest(
+        {
+          hostname: "api.telegram.org",
+          path: `/bot${config.telegramBotToken}/sendMessage`,
+          method: "POST",
+          family: 4,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(replyBody),
+          },
+          timeout: 5000,
+        },
+        (res) => {
+          res.resume(); // Drain response
+          resolve();
+        },
+      );
+
+      replyReq.on("error", () => resolve());
+      replyReq.on("timeout", () => {
+        replyReq.destroy();
+        resolve();
+      });
+
+      replyReq.write(replyBody);
+      replyReq.end();
+    });
+  } catch (e) {
+    log(`WARN: Failed to send confirmation reply: ${e}`);
+  }
+}
+
+/** Confirmation reaction on a Slack message after its reply was injected (non-critical). */
+async function acknowledgeSlackInjection(
+  botToken: string,
+  channelId: string,
+  ts: string,
+): Promise<void> {
+  try {
+    const { addSlackReaction } = await import("./slack-socket.js");
+    await addSlackReaction(botToken, channelId, ts);
+  } catch (e) {
+    log(`WARN: Failed to add Slack reaction: ${e}`);
+  }
+}
+
+async function acknowledgeIngress(
+  config: ReplyListenerDaemonConfig,
+  payload: IngressPayload,
+): Promise<void> {
+  if (payload.platform === "discord") {
+    await acknowledgeDiscordInjection(config, payload.messageRef);
+  } else if (payload.platform === "telegram") {
+    await acknowledgeTelegramInjection(config, Number(payload.messageRef));
+  } else if (config.slackBotToken && config.slackChannelId) {
+    await acknowledgeSlackInjection(
+      config.slackBotToken,
+      config.slackChannelId,
+      payload.messageRef,
+    );
+  }
+}
+
+/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
+async function drainIngressQueue(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+): Promise<void> {
+  const result = await drainIngress(ingress(), async (row) => {
+    const payload = row.payload as IngressPayload;
+    const success = await injectReply(
+      payload.paneId,
+      payload.text,
+      payload.platform,
+      config,
+      payload.mapping,
+    );
+    if (!success) return false;
+    state.messagesInjected++;
+    await acknowledgeIngress(config, payload);
+    return true;
+  });
+  state.errors += result.failed;
+}
+
+/** Failures are recorded only until the first poll cycle ends. */
+let startingUp = true;
+
+function noteStartupFailure(
+  state: ReplyListenerState,
+  platform: StartupPlatform,
+  reason: string,
+): void {
+  if (!channelOpsEnabled() || !startingUp) return;
+  state.startupFailures = recordStartupFailure(
+    state.startupFailures ?? [],
+    platform,
+    reason,
+  );
+}
+
+/** The platforms the poll cycle and the Slack listener act on, under the same conditions. */
+function configuredPlatforms(
+  config: ReplyListenerDaemonConfig,
+): StartupPlatform[] {
+  const platforms: StartupPlatform[] = [];
+  if (config.telegramBotToken && config.telegramChatId) platforms.push("telegram");
+  if (
+    config.discordBotToken &&
+    config.discordChannelId &&
+    config.authorizedDiscordUserIds.length > 0
+  ) {
+    platforms.push("discord");
+  }
+  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
+    platforms.push("slack");
+  }
+  return platforms;
+}
+
+/** Notes a chat or person the listener has seen (OMC_CHANNELS_OPS=1). Recording never stops a reply. */
+function noteObservedContact(
+  sighting: ContactSighting,
+  lookupName?: () => Promise<string | undefined>,
+): void {
+  if (!channelOpsEnabled()) return;
+  try {
+    const contact = observeContact(sighting);
+    if (lookupName && sighting.label === undefined) {
+      void scheduleLabelLookup(contact, lookupName);
+    }
+  } catch (e) {
+    log(`WARN: Failed to record observed contact: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+// ============================================================================
 // Discord Polling
 // ============================================================================
 
@@ -1146,6 +1394,9 @@ async function pollDiscord(
 
     if (!response.ok) {
       log(`Discord API error: HTTP ${response.status}`);
+      if (response.status === 401 || response.status === 403) {
+        noteStartupFailure(state, "discord", `HTTP ${response.status}`);
+      }
       return;
     }
 
@@ -1199,6 +1450,14 @@ async function pollDiscord(
         writeDaemonState(state);
         continue;
       }
+
+      noteObservedContact({
+        platform: "discord",
+        kind: "group",
+        chatId: config.discordChannelId ?? "",
+        userId: msg.author.id,
+        label: msg.author.username ?? msg.author.id,
+      });
 
       // Filter: referenced message exists in session registry
       const mapping = lookupByMessageId(
@@ -1257,6 +1516,17 @@ async function pollDiscord(
       state.discordLastMessageId = msg.id;
       writeDaemonState(state);
 
+      if (channelOpsEnabled()) {
+        enqueueInjection({
+          paneId: mapping.tmuxPaneId,
+          text: msg.content,
+          platform: "discord",
+          mapping,
+          messageRef: msg.id,
+        });
+        continue;
+      }
+
       // Inject reply
       const success = await injectReply(
         mapping.tmuxPaneId,
@@ -1267,48 +1537,7 @@ async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-
-        // Send confirmation reaction (non-critical)
-        try {
-          await fetch(
-            `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
-            {
-              method: "PUT",
-              headers: { Authorization: `Bot ${config.discordBotToken}` },
-              signal: AbortSignal.timeout(5000),
-            },
-          );
-        } catch (e) {
-          log(`WARN: Failed to add confirmation reaction: ${e}`);
-        }
-
-        // Send injection notification to channel (non-critical)
-        try {
-          const mentionPrefix = config.discordMention
-            ? `${config.discordMention} `
-            : "";
-          const feedbackAllowedMentions = config.discordMention
-            ? parseMentionAllowedMentions(config.discordMention)
-            : { parse: [] as string[] };
-          await fetch(
-            `https://discord.com/api/v10/channels/${config.discordChannelId}/messages`,
-            {
-              method: "POST",
-              headers: {
-                Authorization: `Bot ${config.discordBotToken}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                content: `${mentionPrefix}Injected into Claude Code session.`,
-                message_reference: { message_id: msg.id },
-                allowed_mentions: feedbackAllowedMentions,
-              }),
-              signal: AbortSignal.timeout(5000),
-            },
-          );
-        } catch (e) {
-          log(`WARN: Failed to send injection channel notification: ${e}`);
-        }
+        await acknowledgeDiscordInjection(config, msg.id);
       } else {
         state.errors++;
       }
@@ -1418,6 +1647,14 @@ export async function pollTelegram(
         continue;
       }
 
+      noteObservedContact({
+        platform: "telegram",
+        kind: Number(msg.chat.id) < 0 ? "group" : "peer",
+        chatId: String(msg.chat.id),
+        userId: msg.from?.id !== undefined ? String(msg.from.id) : undefined,
+        label: msg.from?.first_name ?? msg.from?.username,
+      });
+
       // Filter: referenced message exists in session registry
       const mapping = lookupByMessageId(
         "telegram",
@@ -1506,6 +1743,17 @@ export async function pollTelegram(
       state.telegramLastUpdateId = update.update_id;
       writeDaemonState(state);
 
+      if (channelOpsEnabled()) {
+        enqueueInjection({
+          paneId: mapping.tmuxPaneId,
+          text,
+          platform: "telegram",
+          mapping,
+          messageRef: String(msg.message_id),
+        });
+        continue;
+      }
+
       // Inject reply
       const success = await injectReply(
         mapping.tmuxPaneId,
@@ -1516,46 +1764,7 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
-
-        // Send confirmation reply (non-critical)
-        try {
-          const replyBody = JSON.stringify({
-            chat_id: config.telegramChatId,
-            text: "Injected into Claude Code session.",
-            reply_to_message_id: msg.message_id,
-          });
-
-          await new Promise<void>((resolve) => {
-            const replyReq = httpsRequest(
-              {
-                hostname: "api.telegram.org",
-                path: `/bot${config.telegramBotToken}/sendMessage`,
-                method: "POST",
-                family: 4,
-                headers: {
-                  "Content-Type": "application/json",
-                  "Content-Length": Buffer.byteLength(replyBody),
-                },
-                timeout: 5000,
-              },
-              (res) => {
-                res.resume(); // Drain response
-                resolve();
-              },
-            );
-
-            replyReq.on("error", () => resolve());
-            replyReq.on("timeout", () => {
-              replyReq.destroy();
-              resolve();
-            });
-
-            replyReq.write(replyBody);
-            replyReq.end();
-          });
-        } catch (e) {
-          log(`WARN: Failed to send confirmation reply: ${e}`);
-        }
+        await acknowledgeTelegramInjection(config, msg.message_id);
       } else {
         state.errors++;
       }
@@ -1566,6 +1775,10 @@ export async function pollTelegram(
       error instanceof Error ? error.message : String(error),
     );
     log(`Telegram polling error: ${state.lastError}`);
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === "HTTP 401" || message === "HTTP 403") {
+      noteStartupFailure(state, "telegram", message);
+    }
   }
 }
 
@@ -1645,6 +1858,16 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            noteObservedContact(
+              {
+                platform: "slack",
+                kind: "group",
+                chatId: slackChannelId,
+                userId: event.user,
+              },
+              () => lookupSlackUserName(slackBotToken, event.user),
+            );
+
             // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
             const threadRoot =
               event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
@@ -1721,6 +1944,17 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            if (channelOpsEnabled()) {
+              enqueueInjection({
+                paneId: targetPaneId,
+                text: event.text,
+                platform: "slack",
+                mapping: targetMapping,
+                messageRef: event.ts,
+              });
+              return;
+            }
+
             // Inject reply
             const success = await injectReply(
               targetPaneId,
@@ -1732,13 +1966,7 @@ async function pollLoop(): Promise<void> {
             if (success) {
               state.messagesInjected++;
               writeDaemonState(state);
-
-              // Send confirmation reaction (non-critical)
-              try {
-                await addSlackReaction(slackBotToken, slackChannelId, event.ts);
-              } catch (e) {
-                log(`WARN: Failed to add Slack reaction: ${e}`);
-              }
+              await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
             } else {
               state.errors++;
               writeDaemonState(state);
@@ -1750,9 +1978,9 @@ async function pollLoop(): Promise<void> {
         await slackSocket.start();
         log("Slack Socket Mode listener started");
       } catch (e) {
-        log(
-          `ERROR: Failed to start Slack Socket Mode: ${e instanceof Error ? e.message : String(e)}`,
-        );
+        const message = e instanceof Error ? e.message : String(e);
+        log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
+        noteStartupFailure(state, "slack", message);
         slackSocket = null;
       }
     }
@@ -1819,6 +2047,22 @@ async function pollLoop(): Promise<void> {
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
+      if (channelOpsEnabled()) await drainIngressQueue(config, state);
+
+      if (startingUp) {
+        startingUp = false;
+        const verdict = startupVerdict(
+          configuredPlatforms(config),
+          state.startupFailures ?? [],
+        );
+        if (channelOpsEnabled() && verdict === "all-failed") {
+          log("ERROR: Every configured platform refused its credentials, exiting");
+          state.isRunning = false;
+          writeDaemonState(state);
+          removePidFile();
+          process.exit(1);
+        }
+      }
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {
