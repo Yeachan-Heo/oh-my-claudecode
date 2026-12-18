@@ -51,7 +51,17 @@ interface HookResult {
 }
 
 function hookEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, OMC_HOME: join(home, 'omc-home'), ...extra };
+  // The turn commits use the git identity of the user; the runner may have none, so the test sets one.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    OMC_HOME: join(home, 'omc-home'),
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@t',
+    ...extra,
+  };
   for (const name of SWITCHES) if (!(name in extra)) delete env[name];
   delete env.DISABLE_OMC;
   delete env.OMC_TEAM_WORKER;

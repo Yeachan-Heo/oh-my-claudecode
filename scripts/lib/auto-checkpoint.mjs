@@ -1,14 +1,19 @@
-// Automatic checkpoints, driven by the UserPromptSubmit and PreToolUse hooks (OMC_AUTO_CHECKPOINT=1).
+// Automatic checkpoints and turn commits, driven by the UserPromptSubmit and PreToolUse hooks.
 //
-// The hook scripts read the switch before this module is loaded, so with the switch off the hooks start no extra work.
-// The per-turn state lives in <stateDir>/sessions/<session>/auto-checkpoint.json:
+// Both switches are read by the hook scripts before this module is loaded, so with neither switch set the hooks start no
+// extra work. The per-turn state lives in <stateDir>/sessions/<session>/auto-checkpoint.json:
 //   turn        number of the turn (the count of prompts in the session)
 //   prompt      the first 80 characters of the prompt, masked
 //   snapshots   "<turn>:<agent>" keys that already have a checkpoint
+//   startDirty  path -> hash of the files that were dirty when the turn began (for the turn commit)
+//   saved       the user's dirty tracked files were saved apart in this turn
+//   notified    the commit failure notice was already shown in this session
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
+import { commitTurnChanges, dirtySnapshot, saveDirtyTracked } from './auto-commit.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash']);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -42,22 +47,29 @@ function agentLabel(agentId) {
   return safe || 'main';
 }
 
-/** UserPromptSubmit: start a new turn of the session and record its prompt. */
-export async function onTurn({ sessionId, prompt, stateDir }) {
+/**
+ * UserPromptSubmit: start a new turn of the session. Records the prompt and, when turn commits are on, the dirty files
+ * at this point, so that the turn commit later leaves out what the user had changed before the turn.
+ */
+export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
   if (!SESSION_ID.test(sessionId) || typeof prompt !== 'string') return;
   const path = statePath(stateDir, sessionId);
   const previous = readState(path);
   const masked = maskSecrets(prompt).replace(/\s+/g, ' ').trim();
-  writeState(path, {
+  const state = {
     turn: (previous?.turn ?? 0) + 1,
     prompt: masked.slice(0, PROMPT_CHARS),
     snapshots: [],
-  });
+    startDirty: process.env.OMC_AUTO_COMMIT === '1' ? dirtySnapshot(cwd) : {},
+    saved: false,
+    notified: previous?.notified === true,
+  };
+  writeState(path, state);
 }
 
 /**
- * PreToolUse: before a write tool runs, take one checkpoint per turn and agent. Fail-open: the tool runs whatever
- * happens here.
+ * PreToolUse: before a write tool runs, (1) save the user's dirty tracked files apart (OMC_AUTO_COMMIT=1, once per turn),
+ * and (2) take one checkpoint per turn and agent (OMC_AUTO_CHECKPOINT=1). Fail-open: errors never block the tool.
  */
 export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir }) {
   if (!SESSION_ID.test(sessionId) || !WRITE_TOOLS.has(toolName)) return;
@@ -65,12 +77,20 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
   const state = readState(path);
   if (!state || !Number.isInteger(state.turn)) return;
 
+  if (process.env.OMC_AUTO_COMMIT === '1' && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
+    state.saved = true;
+    writeState(path, state);
+    const outcome = saveDirtyTracked(cwd);
+    if (outcome.failed) state.commitFailed = true;
+    writeState(path, state);
+  }
+
+  if (process.env.OMC_AUTO_CHECKPOINT !== '1') return;
   const agent = agentLabel(agentId);
   const key = `${state.turn}:${agent}`;
-  const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
-  if (snapshots.includes(key)) return;
+  if (Array.isArray(state.snapshots) && state.snapshots.includes(key)) return;
   // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
-  state.snapshots = [...snapshots, key];
+  state.snapshots = [...(state.snapshots ?? []), key];
   writeState(path, state);
 
   const checkpoint = await import(CHECKPOINT_MODULE.href);
@@ -78,3 +98,23 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
   checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
   checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
 }
+
+/**
+ * Stop: commit the files this turn changed. Returns whether a commit was made and whether the commit failed for the
+ * first time in the session (the caller then shows one notice).
+ */
+export async function onStop({ sessionId, cwd, stateDir }) {
+  if (!SESSION_ID.test(sessionId)) return { notice: false };
+  const path = statePath(stateDir, sessionId);
+  const state = readState(path);
+  if (!state || !Number.isInteger(state.turn)) return { notice: false };
+
+  const outcome = commitTurnChanges(cwd, { sessionId, turn: state.turn, prompt: state.prompt, startDirty: state.startDirty ?? {} });
+  const notice = outcome.failed && state.notified !== true;
+  if (notice) state.notified = true;
+  if (outcome.failed) state.commitFailed = true;
+  writeState(path, state);
+  return { notice };
+}
+
+export const AUTO_COMMIT_FAILED_NOTICE = 'OMC auto commit failed: the turn changes stay uncommitted. Git hooks refused the commit or git failed.';
