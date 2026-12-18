@@ -309,6 +309,22 @@ function validateOutgoingContracts(
       }
       continue;
     }
+    if (node.kind === "gate") {
+      const fixedEdges = edges.filter((edge) => edge.kind === "fixed");
+      const gateFailedEdges = edges.filter(
+        (edge) => edge.kind === "conditional" && edge.route === "gate_failed",
+      );
+      if (
+        fixedEdges.length !== 1 ||
+        gateFailedEdges.length > 1 ||
+        fixedEdges.length + gateFailedEdges.length !== edges.length
+      ) {
+        issues.push(
+          `gate node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route gate_failed`,
+        );
+      }
+      continue;
+    }
     if (node.kind === "join") {
       if (edges.length !== 1 || edges[0].kind !== "fixed") {
         issues.push(
@@ -633,6 +649,12 @@ export function validateGraphDescriptor(
     process.env.OMC_GRAPH_WAITS !== "1"
   ) {
     issues.push("human-ask nodes require OMC_GRAPH_WAITS=1");
+  }
+  if (
+    descriptor.nodes.some((node) => node.kind === "gate") &&
+    process.env.OMC_GRAPH_WAITS !== "1"
+  ) {
+    issues.push("gate nodes require OMC_GRAPH_WAITS=1");
   }
   for (const node of descriptor.nodes) {
     if (node.kind === "human-ask") validateHumanAskNode(node, issues);

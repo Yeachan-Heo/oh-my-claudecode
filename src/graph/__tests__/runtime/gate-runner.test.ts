@@ -7,13 +7,12 @@ import { sealGraphDescriptor } from "../../descriptor.js";
 import { runGraph } from "../../runtime/runner.js";
 import { EXIT_CODES } from "../../runtime/types.js";
 import type {
-  GateOutcome,
   GatePrompter,
   NodeExecutionContext,
   NodeExecutionOutput,
   NodeExecutor,
 } from "../../runtime/types.js";
-import type { GraphDescriptorInput } from "../../types.js";
+import type { GateOutcome, GraphDescriptorInput } from "../../types.js";
 import { executableNode } from "../fixtures.js";
 
 const tempDirs: string[] = [];

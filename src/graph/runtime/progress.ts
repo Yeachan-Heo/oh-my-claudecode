@@ -25,6 +25,7 @@ const OUTCOME_TAGS: Record<NodeResultOutcome, string> = {
   answered: "answered",
   expired: "expired",
   join_resolved: "join",
+  gated: "gate",
 };
 
 /** Renders one progress event as its exact ASCII line. Pure. */

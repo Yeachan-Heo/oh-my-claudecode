@@ -6,7 +6,7 @@ import {
   initializeGraphProjection,
   listReadyGateActivations,
 } from "../scheduler.js";
-import type { GraphDescriptorInput, GraphGateCondition, SealedGraphDescriptor } from "../types.js";
+import type { GraphDescriptorInput, SealedGraphDescriptor } from "../types.js";
 import { executableNode } from "./fixtures.js";
 
 /**
@@ -17,7 +17,7 @@ function gateDescriptor(
   options: { gate?: Record<string, unknown>; withRecover?: boolean; extra?: Record<string, unknown> } = {},
 ): GraphDescriptorInput {
   const withRecover = options.withRecover ?? true;
-  const gate: GraphGateCondition | Record<string, unknown> = options.gate ?? { type: "timer", wait_ms: 3_600_000 };
+  const gate: Record<string, unknown> = options.gate ?? { type: "timer", wait_ms: 3_600_000 };
   const waitNode = {
     id: "wait",
     kind: "gate" as const,
