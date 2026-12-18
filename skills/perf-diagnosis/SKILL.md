@@ -63,6 +63,10 @@ Kernel, disk, lock, or off-CPU waits need OS tooling (perf, BCC, samply, Instrum
 - Empty, malformed, or unsupported files exit with code 2 and a message on stderr. A successful run always prints a result.
 - The result is bounded by a work limit and by the `--top` count (1 to 50, default 15). An oversized request fails with an explicit message.
 
+## Heap leaks
+
+For a suspected leak, compare heap snapshots with `node "${CLAUDE_PLUGIN_ROOT}/scripts/perf-profile.mjs" heap <a> [<b>]` and follow [heap leak](references/heap-leak.md). Snapshots hold application data; keep them in the output directory too.
+
 ## Privacy
 
 Profiles contain file paths, function names, and sometimes command arguments. Keep them in the output directory. Do not paste raw profiles into issues, PRs, or telemetry.
