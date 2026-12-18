@@ -21,6 +21,8 @@ import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1046,6 +1048,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
+    /\[OBSERVATION INDEX\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
@@ -1702,14 +1705,33 @@ const indivisibleMessages = new Set();
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
-  const [wiki, summary, autoMemory] = await Promise.all([
+  const [wiki, summary, autoMemory, observations] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
+    observationIndexMessage(omcRoot),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
-  return [wikiMessage, summary, autoMemory, ...(await runs)].filter(Boolean);
+  const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
+  if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
+  return [wikiMessage, summary, autoMemory, observationMessage, ...(await runs)].filter(Boolean);
+}
+
+// The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
+async function observationIndexMessage(omcRoot) {
+  if (!observationsOn(process.env)) return null;
+  const db = openEvents(omcRoot, { create: false });
+  if (!db) return null;
+  try {
+    const rows = observationRows(db, INDEX_ROWS);
+    if (rows.length === 0) return null;
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+  } catch {
+    return null;
+  } finally {
+    closeEvents(db);
+  }
 }
 
 function settledStep(step) {

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { bridgeContext, isOmcTool } from '../../scripts/lib/memory-bridge.mjs';
 import { observationIndexLines } from '../../scripts/lib/observation-index.mjs';
+import { memRowId } from '../../scripts/lib/observation-store.mjs';
 
 const HOME = '/home/tester';
 const ON = { OMC_OBSERVATIONS: '1' };
+const REFERENCE = '/repo/.omc/state/observations/events.db';
 
 function row(id: number, title: string, type = 'decision') {
   return { id, session: 's1', ts: Date.UTC(2026, 11, 18, 10, id % 60), type, title, narrative: 'n', files: 'src/a.ts', concepts: 'auth' };
@@ -13,17 +15,19 @@ describe('observation index block', () => {
   it('lists the newest rows first and stays within the byte budget', () => {
     const rows = Array.from({ length: 30 }, (_, i) => row(100 - i, `Observation title number ${i} with some words to make it longer`));
 
-    const text = observationIndexLines(rows, 2000);
+    const text = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE });
 
     expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(2000);
-    expect(text.indexOf('100 |')).toBeGreaterThan(-1);
-    expect(text.indexOf('100 |')).toBeLessThan(text.indexOf('99 |'));
+    const newest = memRowId('observation', REFERENCE, 100);
+    const older = memRowId('observation', REFERENCE, 99);
+    expect(text.indexOf(newest)).toBeGreaterThan(-1);
+    expect(text.indexOf(newest)).toBeLessThan(text.indexOf(older));
   });
 
   it('keeps the header line and omits rows that do not fit', () => {
     const rows = Array.from({ length: 30 }, (_, i) => row(i + 1, 'x'.repeat(200)));
 
-    const text = observationIndexLines(rows, 1000);
+    const text = observationIndexLines(rows, { maxBytes: 1000, reference: REFERENCE });
 
     expect(text.split('\n')[0]).toContain('OBSERVATION INDEX');
     expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(1000);

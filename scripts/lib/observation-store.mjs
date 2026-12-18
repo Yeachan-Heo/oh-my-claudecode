@@ -4,6 +4,7 @@
  * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables.
  * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText).
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -95,6 +96,14 @@ export function observationsDir(omcRoot) {
 /** The events database of a project. */
 export function eventsDbPath(omcRoot) {
   return join(observationsDir(omcRoot), EVENTS_FILE);
+}
+
+/**
+ * The id of a row in the mem index: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. The same rule
+ * as the mem source rows (src/features/mem-search), so an id shown to the model is the id that mem_get reads.
+ */
+export function memRowId(kind, reference, position) {
+  return createHash('sha1').update(`${kind}:${reference}:${position}`).digest('hex').slice(0, 10);
 }
 
 /**

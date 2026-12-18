@@ -19,6 +19,7 @@ import {
   insertObservation,
   insertSummary,
   markEventsProcessed,
+  memRowId,
   observationRows,
   observationStoreUnavailableReason,
   observationsDir,
@@ -133,14 +134,14 @@ function logLine(dir, record) {
 // Full text of the stored rows, as the index reads them. The reference is the events database: a rewrite replaces its rows.
 function indexRows(store, db, reference) {
   upsert(store, 'observation', reference, observationRows(db, 100000).map((row) => ({
-    key: `o${row.id}`,
+    key: memRowId('observation', reference, row.id),
     pos: row.id,
     text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
     created: row.ts,
     session: row.session,
   })));
   upsert(store, 'summary', reference, summaryRows(db, 100000).map((row) => ({
-    key: `s${row.id}`,
+    key: memRowId('summary', reference, row.id),
     pos: row.id,
     text: SUMMARY_FIELDS.map((name) => `${name}: ${row[name]}`).join('\n'),
     created: row.ts,
