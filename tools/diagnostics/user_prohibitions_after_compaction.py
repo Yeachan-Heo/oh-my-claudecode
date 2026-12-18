@@ -192,6 +192,7 @@ MIN_TARGET_LENGTH = 3
 EXCLUDED_TEXT_PREFIXES = (
     "<system-reminder>", "<command-", "<local-command", "<task-notification",
     "<cross-session", "[Request interrupted", "Caveat:", "[OMC: work state from before the compaction",
+    "[compaction checkpoint, written by a model",
     "[OMC: instructions of the user from before the compaction",
 )
 REMINDER_FRAGMENT_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
