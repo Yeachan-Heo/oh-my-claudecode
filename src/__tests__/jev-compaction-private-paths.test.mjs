@@ -5,6 +5,7 @@
  * the whole body of every request to Jev and every file the module writes.
  */
 
+import { TextEncoder } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
 import { register, withheldWithCopies } from '../../hooks/jev-compaction.mjs';
@@ -510,6 +511,24 @@ describe('a user message that quotes a withheld result in the task of a request'
     const all = s.bodies.join('\n');
     expect(all, label).toContain(PLAIN);
     expect(all, label).not.toContain('leftprivatecharsXX');
+  }, 20000);
+
+  it('FULL_INPUT keeps every scoring request of a compaction within the window of Jev in bytes; the fixed lengths of the other runs overflow it', async () => {
+    const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    const requests = async (env) => {
+      const s = await host({ env, tokens: 190000 });
+      s.$.session.compact = async () => ({});
+      const { body } = await s.compact(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(big)]));
+      const parsed = body.split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((b) => b.state?.results);
+      const bytes = Math.max(0, ...parsed.map((b) => new TextEncoder().encode(JSON.stringify(b)).length));
+      return { count: parsed.length, bytes };
+    };
+    const control = await requests({});
+    const full = await requests({ OMC_JEV_COMPACT_FULL_INPUT: 'active' });
+    expect(control.count).toBeGreaterThan(0);
+    expect(full.count).toBeGreaterThan(0);
+    expect(control.bytes).toBeGreaterThan(40000); // fixed lengths of 40 results overflow the window
+    expect(full.bytes).toBeLessThanOrEqual(40000); // the window of Jev in bytes
   }, 20000);
 
   const DERIVED = 'KOVA-8815-zt';
