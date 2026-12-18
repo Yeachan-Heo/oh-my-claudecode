@@ -1,3 +1,4 @@
+/* global process */
 // PreCompact checkpoint restore helper (issue #3817).
 //
 // This helper is intentionally self-contained because SessionStart imports it
