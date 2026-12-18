@@ -51,6 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { presenceCommand } from './commands/presence.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1429,6 +1430,19 @@ Examples:
   $ omc jev status --json                       Output the state as JSON`)
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+program
+  .command('presence')
+  .description('Show the user presence (active, away or unknown) and the source it was read from')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc presence                                 Show the presence of this machine
+  $ omc presence --json                         Output the presence as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
