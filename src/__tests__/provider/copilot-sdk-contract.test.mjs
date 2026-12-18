@@ -1,5 +1,5 @@
 /* global process */
-// Contract with the pinned Copilot SDK (microsoft-copilot-sdk==2.0.6): the names that scripts/provider/copilot_bridge.py
+// Contract with the pinned Copilot SDK (microsoft-copilot-sdk==2.0.6): the names that scripts/provider/copilot/adapter.py
 // imports must exist. The device-code sign-in entry point is not part of the SDK's public interface, so a pin change must
 // run this file. It is skipped unless OMC_TEST_COPILOT_RUNTIME names a Python interpreter that has the pinned SDK.
 import { describe, expect, it } from 'vitest';

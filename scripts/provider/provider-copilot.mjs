@@ -3,7 +3,7 @@
 // Copilot provider gateway. A loopback server that speaks OpenAI Chat Completions, so that a provider profile with
 // wireApi "chat-completions" can be served by provider-proxy.mjs (which translates Claude Code's Anthropic requests,
 // scripts/provider/lib/wire.cjs). Each request runs one turn of the GitHub Copilot SDK through the adapter
-// scripts/provider/copilot_bridge.py. The adapter is ported from src/freehand/copilot_bridge.py of FreeHand (MIT).
+// scripts/provider/copilot/adapter.py. The adapter is ported from src/freehand/copilot_bridge.py of FreeHand (MIT).
 //
 //   provider-copilot.mjs login [--allow-plaintext] [--port N] [--opus M] [--sonnet M] [--haiku M]
 //   provider-copilot.mjs logout | status | models
@@ -29,7 +29,7 @@ const SWITCH = 'OMC_COPILOT_GATEWAY';
 const LOGIN_URL = 'https://github.com/login/device';
 const SELF = fileURLToPath(import.meta.url);
 const PROXY = fileURLToPath(new URL('./provider-proxy.mjs', import.meta.url));
-const BRIDGE = fileURLToPath(new URL('./copilot_bridge.py', import.meta.url));
+const BRIDGE = fileURLToPath(new URL('./copilot/adapter.py', import.meta.url));
 const PROFILE_NAME = 'copilot';
 export const DEFAULT_PORT = 33178;
 const START_WAIT_MS = 10 * 1000;
