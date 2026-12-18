@@ -120,7 +120,7 @@ describe.skipIf(!posix)('egress tunnel supervisor', () => {
       'ssh',
       `case "$*" in
   *" -N "*)
-    echo tunnel >> "${calls}"
+    echo "$*" >> "${calls}"
     if [ "$(wc -l < "${calls}" | tr -d ' ')" -lt 3 ]; then exit 255; fi
     exec sleep 30 ;;
   *)
@@ -137,13 +137,15 @@ esac`,
       return code;
     });
 
-    await waitFor(() => lines(calls).length >= 3);
-    expect(finished).toBe(false);
-    expect(logs.filter((line) => line === 'ssh_tunnel_exit:255')).toHaveLength(2);
-    expect(logs.filter((line) => line === 'stale_listener_cleanup:none')).toHaveLength(2);
-    expect(lines(calls)[0]).toContain('ExitOnForwardFailure=yes');
-
-    controller.abort();
+    try {
+      await waitFor(() => lines(calls).length >= 3);
+      expect(finished).toBe(false);
+      expect(logs.filter((line) => line === 'ssh_tunnel_exit:255')).toHaveLength(2);
+      expect(logs.filter((line) => line === 'stale_listener_cleanup:none')).toHaveLength(2);
+      expect(lines(calls)[0]).toContain('ExitOnForwardFailure=yes');
+    } finally {
+      controller.abort();
+    }
     await expect(run).resolves.toBe(0);
   });
 

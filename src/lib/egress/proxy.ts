@@ -86,7 +86,9 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
     socket.setTimeout(CLIENT_TIMEOUT_MS, () => socket.destroy());
     socket.once('close', () => sockets.delete(socket));
   });
-  server.on('connect', (request: IncomingMessage, client: Socket, head: Buffer) => {
+  server.on('connect', (request, socket, head) => {
+    // The socket of a CONNECT request is a net.Socket; the typings only promise a Duplex.
+    const client = socket as Socket;
     client.on('error', () => client.destroy());
     openTunnel(request.url ?? '', client, head).catch((error: unknown) => {
       log(`proxy_connection_error:${errorLabel(error)}`);
@@ -137,7 +139,8 @@ function parseConnectTarget(authority: string): ConnectTarget {
   if (raw === undefined) throw new Error('CONNECT target is not host:port');
   const host = raw.toLowerCase();
   if (isIP(host) === 0 && !HOST_PATTERN.test(host)) throw new Error('CONNECT target has an invalid host');
-  return { host, port: match?.[3] === undefined ? TUNNEL_PORT : Number(match[3]) };
+  const port = match?.[3];
+  return { host, port: port === undefined ? TUNNEL_PORT : Number(port) };
 }
 
 /** The addresses the host may be dialed at: IP literals are used as they are, names are resolved. IPv4 comes first. */
