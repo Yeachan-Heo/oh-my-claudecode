@@ -31,14 +31,18 @@ Turn vague “it should work” claims into concrete evidence.
 - Treat uncertainty as not verified. Passing tests, a green status, or a complete-looking manifest count only when they cover every stated requirement.
 - A result without an artifact is INCONCLUSIVE, not PASS. An artifact is a file, or command output together with its exit code, that a reader can open; a claim in prose is not one. INCONCLUSIVE does not count as verified.
 - Check both directions: nothing owed by the task is missing, and nothing beyond its scope was done.
+- In a follow-up round, rerun only the checks for files changed since the previous round and their `importers`.
+- A result from an earlier round may be cited only with its artifact and the commit it was produced on.
+- Evidence without a commit, or produced before a change to a file it covers, is INCONCLUSIVE.
+- A `full run` of every check is mandatory before the final gate.
 
 ## Evidence matrix
 Record one row per scenario:
 
-| Scenario | Exact command | Expected | Observed | Verdict | Artifact |
-|----------|---------------|----------|----------|---------|----------|
+| Scenario | Exact command | Expected | Observed | Verdict | Artifact | Commit |
+|----------|---------------|----------|----------|---------|----------|--------|
 
-A row without an artifact path is not PASS. Use PASS, FAIL, or INCONCLUSIVE as the verdict.
+A row without an artifact path is not PASS. A row reused without a commit is not PASS. Use PASS, FAIL, or INCONCLUSIVE as the verdict.
 
 ## Output
 - What was verified
