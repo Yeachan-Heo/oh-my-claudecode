@@ -179,7 +179,7 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       const secret = 'A'.repeat(48);
       const r = f.run(
         { hook_event_name: 'StopFailure', session_id: 's1', error: 'rate_limit', error_details: `quota ${secret}` },
-        { OMC_TEAM_WORKER: 'team/worker-1' },
+        { OMC_ACCOUNTS_WORKER_ID: 'worker-1' },
       );
       expect(r.status).toBe(0);
       const out = JSON.parse(r.out);
@@ -190,7 +190,7 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(out.terminalSequence).not.toContain('s1');
       const text = readFileSync(join(f.accounts, 'failures.jsonl'), 'utf8');
       expect(text.trim().split('\n')).toHaveLength(1);
-      expect(JSON.parse(text)).toMatchObject({ session_id: 's1', error: 'rate_limit', worker_id: 'team/worker-1' });
+      expect(JSON.parse(text)).toMatchObject({ session_id: 's1', error: 'rate_limit', worker_id: 'worker-1' });
       expect(text).not.toContain(secret);
     });
 
