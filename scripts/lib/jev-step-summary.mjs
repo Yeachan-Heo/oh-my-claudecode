@@ -65,9 +65,10 @@ export function parseStepSummaries(text, cells) {
   const texts = new Map();
   const lines = [];
   for (const line of String(text ?? '').split('\n').map((l) => l.trim()).filter(Boolean)) {
-    const note = NOTE_LINE.exec(line);
-    if (note && noteIds.has(note[1])) texts.set(note[1], note[2].trim());
-    else lines.push(line);
+    // Only a batch with note cells reads the note lines: a note line for an id that was not sent is no step line, and is dropped.
+    const note = noteIds.size ? NOTE_LINE.exec(line) : null;
+    if (!note) lines.push(line);
+    else if (noteIds.has(note[1])) texts.set(note[1], note[2].trim());
   }
   if (steps.length === 0) return { texts };
   if (lines.length !== steps.length) return { reason: 'line_count', texts };
