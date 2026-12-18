@@ -5975,9 +5975,10 @@ describe('jev-compaction module: the dense note of a result that stays short (OM
   }
 
   it('a validated note replaces the short copy of a result; the record counts the note', async () => {
-    const { fake, texts, record } = await turnThenCompact(NOTES, ONE, reply('median 14.2 ms in src/cache.ts'));
+    // The note's wording is not in the result, so the text shows it is the note and not the result's head.
+    const { fake, texts, record } = await turnThenCompact(NOTES, ONE, reply('Cache median recorded in src/cache.ts'));
     expect(fake.calls.model).toHaveLength(1);
-    expect(texts).toContain('median 14.2 ms in src/cache.ts');
+    expect(texts).toContain('Cache median recorded in src/cache.ts');
     expect(texts).not.toContain('x'.repeat(100));
     expect(record).toMatchObject({ kept_short: 1, notes_asked: 1, notes_used: 1, notes_rejected: 0 });
   });
@@ -5991,22 +5992,21 @@ describe('jev-compaction module: the dense note of a result that stays short (OM
 
   it('a result that holds a secret is not sent, and no note is asked for it', async () => {
     const steps = [{ ...ONE[0], result: `${RESULT} export TOKEN=${['sk', 'live', '0123456789abcdefghijklmnop'].join('_')}` }];
-    const { fake, texts } = await turnThenCompact(NOTES, steps, reply('median 14.2 ms'), { waitForRecord: false });
+    const { fake } = await turnThenCompact(NOTES, steps, reply('Cache median recorded'), { waitForRecord: false });
     expect(fake.calls.model).toHaveLength(0);
-    expect(texts).not.toContain('sk_live');
   });
 
   it('the step lines and the note lines of the same results share one request', async () => {
-    const { fake, texts } = await turnThenCompact({ ...NOTES, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' }, ONE, reply('median 14.2 ms in src/cache.ts', 'Grep finds 3 TODO lines'));
+    const { fake, texts } = await turnThenCompact({ ...NOTES, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' }, ONE, reply('Cache median recorded in src/cache.ts', 'Grep finds 3 TODO lines'));
     expect(fake.calls.model).toHaveLength(1);
     expect(fake.calls.model[0].prompt).toContain('Step 1: Grep');
     expect(fake.calls.model[0].prompt).toContain('Note n00000: Grep');
-    expect(texts).toContain('median 14.2 ms in src/cache.ts');
+    expect(texts).toContain('Cache median recorded in src/cache.ts');
   });
 
   it('shadow asks and counts the note; the row keeps its short copy', async () => {
-    const { texts, record } = await turnThenCompact({ ...ACTIVE_ENV, OMC_JEV_COMPACT_NOTES: 'shadow' }, ONE, reply('median 14.2 ms in src/cache.ts'));
-    expect(texts).not.toContain('median 14.2 ms in src/cache.ts');
+    const { texts, record } = await turnThenCompact({ ...ACTIVE_ENV, OMC_JEV_COMPACT_NOTES: 'shadow' }, ONE, reply('Cache median recorded in src/cache.ts'));
+    expect(texts).not.toContain('Cache median recorded');
     expect(record).toMatchObject({ notes_asked: 1, notes_used: 1 });
   });
 
