@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -29,8 +29,9 @@ function verdict(args, input, extraEnv) {
   return spawnSync(process.execPath, [VERDICT, ...args], { encoding: 'utf8', cwd: work, input, env: env(extraEnv), timeout: 60000 });
 }
 
-const auditDir = () => join(stateDir, 'audits', SID);
-const latestFile = () => join(stateDir, 'audits', 'latest.json');
+let auditRoot; // <state root>/audits, from the bundle path the script reported
+const auditDir = () => join(auditRoot, SID);
+const latestFile = () => join(auditRoot, 'latest.json');
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'audit-verdict-'));
@@ -45,7 +46,9 @@ beforeAll(() => {
   ].join('\n') + '\n');
   const made = spawnSync(process.execPath, [BUNDLE, '--session', SID, '--cwd', work], { encoding: 'utf8', env: env(), timeout: 60000 });
   expect(made.status, made.stderr).toBe(0);
-  token = JSON.parse(made.stdout).controlToken;
+  const summary = JSON.parse(made.stdout);
+  token = summary.controlToken;
+  auditRoot = dirname(dirname(summary.bundlePath));
 });
 
 afterAll(() => {
