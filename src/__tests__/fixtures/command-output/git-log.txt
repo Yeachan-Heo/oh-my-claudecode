@@ -18,7 +18,7 @@ Merge: 1cb3c11df b2cc68bca
 Author: Bo Sample <bo@example.com>
 Date:   Wed Dec 16 11:25:47 2026 +0100
 
-    Merge remote-tracking branch 'fork/r3/e01-05' into feature/compress
+    Merge remote-tracking branch 'origin/main' into feature/compress
 
 commit 1cb3c11df1d072a1a0326f04fc0782d5ede5cf82
 Author: Bo Sample <bo@example.com>

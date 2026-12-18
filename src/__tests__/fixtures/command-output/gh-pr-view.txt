@@ -1,6 +1,6 @@
 feat: add the command filter registry
 
-#5540  OPEN  feat: add the command filter registry  r3/e01-06 -> r3/e01-05
+#42  OPEN  feat: add the command filter registry  feature/filters -> main
 
 -----------------------------------------------------------------------
 -----------------------------------------------------------------------
@@ -16,4 +16,4 @@ unchanged. Each filter is pinned by fixtures and must cut at least 20%.
 =======================================================================
 =======================================================================
 
-View this pull request on GitHub: https://github.com/maciejdrazkowski/oh-my-claudecode/pull/5540
+View this pull request on GitHub: https://github.com/maciejdrazkowski/oh-my-claudecode/pull/42

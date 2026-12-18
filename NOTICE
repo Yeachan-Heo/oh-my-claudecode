@@ -5,4 +5,6 @@ module is written in JavaScript from that description.
 
 - headroom, licensed under the Apache License, Version 2.0: text and log compression, how compression works, its
   documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
-- rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result.
+- rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result, and the
+  list of commands and the output each one cuts (docs/guide/resources/what-rtk-covers.md) for scripts/lib/command-filters/.
+  The filters are written in JavaScript from that list; no rtk text or fixture is copied.
