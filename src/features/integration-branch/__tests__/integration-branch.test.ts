@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   configureIntegrationBranch,
   integrationBranchStatus,
@@ -51,10 +51,17 @@ function worktreeCount(repo: string): number {
 let root: string;
 
 beforeEach(() => {
+  // The feature runs git with the process environment: a merge commit needs an identity,
+  // and CI runners have no global git identity.
+  vi.stubEnv('GIT_AUTHOR_NAME', 'Test');
+  vi.stubEnv('GIT_AUTHOR_EMAIL', 'test@example.invalid');
+  vi.stubEnv('GIT_COMMITTER_NAME', 'Test');
+  vi.stubEnv('GIT_COMMITTER_EMAIL', 'test@example.invalid');
   root = mkdtempSync(join(tmpdir(), 'omc-integration-branch-test-'));
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 

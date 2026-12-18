@@ -160,6 +160,7 @@ describe('Builtin Skills', () => {
         'how',
         'hud',
         'in-your-own-words',
+        'integration-branch',
         'intent',
         'interrogate',
         'ketchup',

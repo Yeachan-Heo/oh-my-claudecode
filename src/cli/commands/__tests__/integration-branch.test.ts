@@ -27,6 +27,11 @@ let repo: string;
 let printed: string[];
 
 beforeEach(() => {
+  // The command runs git with the process environment; CI runners have no global git identity.
+  vi.stubEnv('GIT_AUTHOR_NAME', 'Test');
+  vi.stubEnv('GIT_AUTHOR_EMAIL', 'test@example.invalid');
+  vi.stubEnv('GIT_COMMITTER_NAME', 'Test');
+  vi.stubEnv('GIT_COMMITTER_EMAIL', 'test@example.invalid');
   root = mkdtempSync(join(tmpdir(), 'omc-integration-cli-test-'));
   repo = join(root, 'repo');
   mkdirSync(repo);
@@ -52,6 +57,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   process.exitCode = undefined;
   rmSync(root, { recursive: true, force: true });
 });
@@ -83,14 +89,14 @@ describe('integration-branch command', () => {
       { from: 'user' },
     );
     expect(lastPayload().status).toBe('configured');
-    expect(process.exitCode).toBeUndefined();
+    expect(process.exitCode).toBe(0);
 
     await command.parseAsync(['status', '--repo-path', repo], { from: 'user' });
     expect(lastPayload().status).toBe('drifted');
 
     await command.parseAsync(['sync', '--repo-path', repo, '--execute'], { from: 'user' });
     expect(lastPayload().status).toBe('synced');
-    expect(process.exitCode).toBeUndefined();
+    expect(process.exitCode).toBe(0);
   });
 
   it('exits 2 with an invalid_state payload when the plan is missing', async () => {
