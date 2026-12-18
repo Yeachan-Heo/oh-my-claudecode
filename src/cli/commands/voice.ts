@@ -6,6 +6,7 @@
 import type { Command } from "commander";
 import { readVoiceConfig, updateVoiceConfig } from "../../voice/config.js";
 import { listenOnce } from "../../voice/listen.js";
+import { normalizeTriggers, readWakeTriggers, runWakeDetector, writeWakeTriggers } from "../../voice/wake.js";
 import { describeEngine } from "../../voice/tts.js";
 import {
   DEFAULT_VOICE_LIST_LIMIT,
@@ -66,6 +67,42 @@ export function registerVoiceCommand(program: Command): void {
         const pane = options.pane ?? process.env.TMUX_PANE;
         if (!pane) throw new Error("no pane: run inside tmux or pass --pane <id>");
         console.log(`voice: ${await listenOnce(pane)}`);
+      }),
+    );
+
+  const wake = voice.command("wake").description("Wake words that start a voice turn");
+
+  wake
+    .command("get")
+    .description("Show the wake triggers")
+    .action(() =>
+      runAction(async () => {
+        for (const trigger of readWakeTriggers()) console.log(trigger);
+      }),
+    );
+
+  wake
+    .command("set <words...>")
+    .description("Set the wake triggers, one argument per trigger (up to 32, 64 characters each)")
+    .action((words: string[]) =>
+      runAction(async () => {
+        const triggers = normalizeTriggers(words);
+        writeWakeTriggers(triggers);
+        console.log(`wake: ${triggers.join(", ")}`);
+      }),
+    );
+
+  wake
+    .command("run")
+    .description("Run OMC_VOICE_WAKE_CMD; each wake line records one utterance into the pane")
+    .option("--pane <id>", "tmux pane id (default: TMUX_PANE)")
+    .action((options: { pane?: string }) =>
+      runAction(async () => {
+        const pane = options.pane ?? process.env.TMUX_PANE;
+        if (!pane) throw new Error("no pane: run inside tmux or pass --pane <id>");
+        await runWakeDetector(process.env, readWakeTriggers(), async () => {
+          console.log(`voice: ${await listenOnce(pane)}`);
+        });
       }),
     );
 

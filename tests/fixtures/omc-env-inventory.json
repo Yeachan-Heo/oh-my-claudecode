@@ -906,6 +906,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE_WAKE_CMD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
     },
