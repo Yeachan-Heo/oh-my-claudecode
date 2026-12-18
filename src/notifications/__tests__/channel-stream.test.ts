@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -310,5 +310,96 @@ describe('channel stream over Discord and Slack', () => {
   it('is created for a configured Discord or Slack chat with the progress flag', () => {
     expect(createDaemonChannelStream({ discordBotToken: 'D', discordChannelId: '42' }, { OMC_CHANNEL_STREAM: 'progress' })).not.toBeNull();
     expect(createDaemonChannelStream({ slackBotToken: 'xoxb-T', slackChannelId: 'C1' }, { OMC_CHANNEL_STREAM: 'progress' })).not.toBeNull();
+  });
+});
+
+describe('channel stream text blocks and the acceptance run over Telegram', () => {
+  const typingCalls = () => calls.filter((call) => call.method === 'sendChatAction');
+  const sentMessages = () => calls.filter((call) => call.method === 'sendMessage').map((call) => String(call.body.text));
+  const blockText = `${'a'.repeat(299)}.`;
+
+  /** Writes assistant entries of a transcript, as Claude Code writes them, timed after the turn started. */
+  const writeTranscript = (path: string, entries: Array<{ uuid: string; text: string }>) => {
+    const at = new Date(Date.now() + 60_000).toISOString();
+    writeFileSync(path, entries.map((entry) => JSON.stringify({
+      type: 'assistant',
+      uuid: entry.uuid,
+      timestamp: at,
+      isSidechain: false,
+      message: { role: 'assistant', content: [{ type: 'text', text: entry.text }] },
+    })).join('\n') + '\n');
+  };
+
+  /** One turn: a start, four tool calls within three seconds, a 300-character block, then the end event at 6 s. */
+  async function playTurn(sid: string, endEvent: 'Stop' | 'Interrupt' | 'StopFailure', endText?: string) {
+    const transcript = join(base, `${sid}.jsonl`);
+    const stream = new ChannelStream({
+      flags: new Set(['progress', 'typing', 'blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', sid, 0, { transcript_path: transcript });
+    const tools = new Map([[500, 'ls 1'], [1000, 'ls 2'], [2000, 'ls 3'], [3000, 'ls 4']]);
+    let typingBeforeEnd = 0;
+    for (let at = 500; at <= 6000; at += 500) {
+      if (at === 2500) writeTranscript(transcript, [{ uuid: `${sid}-a1`, text: blockText }]);
+      const tool = tools.get(at);
+      if (tool) recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command: tool } }, proj);
+      if (at === 6000) {
+        typingBeforeEnd = typingCalls().length;
+        recordChannelStreamRow(endEvent, { session_id: sid, cwd: proj, last_assistant_message: endText ?? blockText, error: 'rate_limit' }, proj);
+      }
+      await stream.tick(at);
+    }
+    return { typingBeforeEnd, typingAfterEnd: typingCalls().length };
+  }
+
+  it('sends the draft, edits it, sends the 300-character block once at end, and deletes the draft', async () => {
+    const { typingBeforeEnd, typingAfterEnd } = await playTurn('acc1', 'Stop');
+    expect(typingBeforeEnd).toBeGreaterThanOrEqual(1);
+    expect(typingAfterEnd).toBe(typingBeforeEnd);
+    expect(count('editMessageText')).toBeGreaterThanOrEqual(1);
+    expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
+    expect(sentMessages()).toHaveLength(2);
+    expect(count('deleteMessage')).toBe(1);
+  });
+
+  it('deletes the draft on an interrupt', async () => {
+    await playTurn('acc2', 'Interrupt');
+    expect(count('deleteMessage')).toBe(1);
+  });
+
+  it('keeps the draft on an error', async () => {
+    await playTurn('acc3', 'StopFailure');
+    expect(count('deleteMessage')).toBe(0);
+  });
+
+  it('writes nothing and sends nothing without the switch', async () => {
+    delete process.env.OMC_CHANNEL_STREAM;
+    const transcript = join(base, 'off.jsonl');
+    writeTranscript(transcript, [{ uuid: 'off-a1', text: blockText }]);
+    const stream = new ChannelStream({
+      flags: new Set([]),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 'off', 0, { transcript_path: transcript });
+    await feed(stream, 'Stop', 'off', 6000, { last_assistant_message: blockText });
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('off'))).toBe(false);
+  });
+
+  it('sends a fenced block longer than a Telegram message as two closed parts', async () => {
+    const body = Array.from({ length: 52 }, (_, i) => `row ${String(i).padStart(2, '0')} ${'x'.repeat(90)}`).join('\n');
+    const fenced = `\`\`\`\n${body}\n\`\`\``;
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 'fence', 0);
+    await feed(stream, 'Stop', 'fence', 1000, { last_assistant_message: fenced });
+    const parts = sentMessages();
+    expect(parts).toHaveLength(2);
+    for (const part of parts) {
+      expect(part.split('\n').filter((line) => line.startsWith('```'))).toHaveLength(2);
+    }
   });
 });
