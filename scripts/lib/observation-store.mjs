@@ -6,7 +6,7 @@
  */
 import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { stripPrivate } from './private-tags.mjs';
 
 const require = createRequire(import.meta.url);
@@ -98,20 +98,24 @@ export function eventsDbPath(omcRoot) {
 }
 
 /**
- * Opens the events database, creating it unless `create` is false. Returns null when better-sqlite3 cannot be loaded, or when
- * the file is missing and `create` is false. Throws when the directory cannot be created.
+ * Opens the events database file, creating it unless `create` is false. Returns null when better-sqlite3 cannot be loaded, or
+ * when the file is missing and `create` is false. Throws when the directory cannot be created.
  */
-export function openEvents(omcRoot, { create = true } = {}) {
+export function openEventsFile(file, { create = true } = {}) {
   const { Database } = loadEngine();
   if (!Database) return null;
-  const file = eventsDbPath(omcRoot);
   if (!create && !existsSync(file)) return null;
-  mkdirSync(observationsDir(omcRoot), { recursive: true });
+  mkdirSync(dirname(file), { recursive: true });
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 2000');
   db.exec(SCHEMA);
   return db;
+}
+
+/** The events database of an OMC state root; see openEventsFile. */
+export function openEvents(omcRoot, options = {}) {
+  return openEventsFile(eventsDbPath(omcRoot), options);
 }
 
 export function closeEvents(db) {

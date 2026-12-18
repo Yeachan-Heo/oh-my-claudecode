@@ -42,6 +42,9 @@ export function eventsDbPath(omcRoot: string): string;
 /** Opens the events database, or null when the store is off or (with create false) the file is missing. */
 export function openEvents(omcRoot: string, options?: { create?: boolean }): EventsDb | null;
 
+/** Opens an events database by its file path; see openEvents. */
+export function openEventsFile(file: string, options?: { create?: boolean }): EventsDb | null;
+
 export function closeEvents(db: EventsDb | null): void;
 
 /** Observations, newest first. */
