@@ -154,6 +154,7 @@ When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversat
     "current_ambiguity": 1.0,
     "threshold": <resolvedThreshold>,
     "threshold_source": "<resolvedThresholdSource>",
+    "frontier_mode": false,
     "codebase_context": null,
     "topology": {
       "status": "pending|confirmed|legacy_missing",

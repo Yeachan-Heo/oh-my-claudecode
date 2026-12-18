@@ -10,6 +10,7 @@ Opt-in mode, absorbed from mattpocock/skills grilling (`--frontier` flag or expl
 - **Ask the whole frontier in one round.** `AskUserQuestion` batches up to 4 numbered questions per call; each carries its recommended answer. If the frontier exceeds 4, queue the remainder for the next call in the same round. Then wait for the user's answers before the next round.
 - A question whose answer depends on another question still open in this round belongs to a **later** round, not this one. Settled answers push the frontier outward — recompute it each round and ask again until the frontier is empty.
 - **Facts are never frontier questions.** When a frontier question needs a fact from the environment, dispatch an `explore` subagent instead of asking the user. Don't block on it: a running exploration is an unsettled prerequisite — only questions downstream of it wait for the subagent to report; ask the rest of the frontier now.
+- Entering this mode sets `frontier_mode: true` in the next `state_write`; a state without the field counts as `frontier_mode: false`, which allows one question per round.
 - Ambiguity scoring still runs after each round (Step 2c), over all answers received. `weakest_dimension` is still computed and recorded but does not gate which questions are asked while the mode is active.
 - The interview is done when the frontier is empty: every branch of the design tree visited, nothing left silently assumed.
 
