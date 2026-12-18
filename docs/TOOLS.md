@@ -897,6 +897,28 @@ Asks the server to answer a question from the memories in the bank. The answer i
 
 A reply larger than 8 MiB is an error. Memories are only read and written when a tool is called: nothing is recalled or saved automatically.
 
+---
+
+## X
+
+Reads an X (Twitter) page through the hosted `x_search` tool of xAI. It is registered only when the `x` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs an xAI API key: without one, each call returns an error that names `OMC_X_API_KEY`. The tool sends the URL to xAI, so it is refused under `OMC_SECURITY=strict` and whenever `disableExternalLLM` is set.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_X_API_KEY` | none | xAI API key, sent as `Authorization: Bearer`. `XAI_API_KEY` is used when this is not set. Masked in error text. |
+| `OMC_X_MODEL` | `grok-4.5` | Model of the `x_search` call. |
+| `OMC_X_BASE_URL` | `https://api.x.ai/v1` | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+
+### Tools
+
+#### `x_read`
+
+Reads a post with its thread and replies (`https://x.com/<handle>/status/<id>`), a profile (`https://x.com/<handle>`, with `/with_replies` or `/media`), a search (`https://x.com/search?q=term`, with `f=live` for the latest posts, `f=user` for accounts and `f=media` for media), or a hashtag (`https://x.com/hashtag/<tag>`). The URL must be on `x.com`, `twitter.com` or their `www.` and `mobile.` hosts. The first line of the result names the model and the number of posts and profiles fetched. The answer is returned as untrusted text, cut to 24 KB.
+
+A reply larger than 4 MiB is an error. The request times out after 60 seconds.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -920,6 +942,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `x` | `x_read` |
 
 ## Disabling Tool Groups
 
