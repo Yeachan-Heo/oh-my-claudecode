@@ -903,6 +903,20 @@ ssh_read(host="prod", path="app/main.ts", start=1, lines=200)
 
 Paths are relative to the root. A `..` or a link that leaves the root is refused with `outside_root`. The output is untrusted data.
 
+#### `ssh_write`
+
+Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its mode.
+
+```
+ssh_write(host="prod", path="notes/todo.txt", content="...", expected_sha256="...")
+```
+
+With `expected_sha256` (the sha256 from the last read) the write is refused with `stale` when the file changed. The request is sent once: a failed connection is reported as `connection_failed` and is not retried.
+
+#### `ssh_edit`
+
+Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark and its line ending style (CRLF or LF); `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`.
+
 ### Registry commands
 
 `omc ssh` is the only writer of both registry files.

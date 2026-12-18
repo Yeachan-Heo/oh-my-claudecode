@@ -81,6 +81,58 @@ async function sshReadHandler(args: unknown): Promise<ToolResult> {
   return { content: [{ type: 'text', text: frameUntrusted(body, { tool: 'ssh_read', source: name }) }] };
 }
 
+const sshWriteShape = {
+  host: z.string().describe('host name from the registry'),
+  path: z.string().describe('file path relative to the host root; missing directories are created'),
+  content: z.string().describe('the whole new content of the file'),
+  expected_sha256: z.string().optional().describe('sha256 from the last read; the write is refused when the file changed'),
+};
+const sshWriteInput = z.object(sshWriteShape);
+
+async function sshWriteHandler(args: unknown): Promise<ToolResult> {
+  const parsed = sshWriteInput.safeParse(args);
+  if (!parsed.success) {
+    return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
+  }
+  const { host: name, path, content, expected_sha256 } = parsed.data;
+  const target = usableHost(name);
+  if ('error' in target) return target.error;
+  const sent = await sendOperation(target.host, { op: 'write', path, content, expected_sha256 });
+  if ('error' in sent) return sent.error;
+  return { content: [{ type: 'text', text: `${name}:${path} written, ${String(sent.reply.bytes)} bytes, sha256 ${String(sent.reply.sha256)}` }] };
+}
+
+const sshEditShape = {
+  host: z.string().describe('host name from the registry'),
+  path: z.string().describe('file path relative to the host root'),
+  old_text: z.string().describe('exact text to find; a line ending in the text matches the file line ending'),
+  new_text: z.string().describe('text that replaces old_text'),
+  replace_all: z.boolean().optional().describe('replace every occurrence; default false, which needs exactly one'),
+  expected_sha256: z.string().optional().describe('sha256 from the last read; the edit is refused when the file changed'),
+};
+const sshEditInput = z.object(sshEditShape);
+
+async function sshEditHandler(args: unknown): Promise<ToolResult> {
+  const parsed = sshEditInput.safeParse(args);
+  if (!parsed.success) {
+    return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
+  }
+  const { host: name, path, old_text, new_text, replace_all, expected_sha256 } = parsed.data;
+  const target = usableHost(name);
+  if ('error' in target) return target.error;
+  const sent = await sendOperation(target.host, {
+    op: 'edit',
+    path,
+    old: old_text,
+    new: new_text,
+    replace_all,
+    expected_sha256,
+  });
+  if ('error' in sent) return sent.error;
+  const count = String(sent.reply.replacements);
+  return { content: [{ type: 'text', text: `${name}:${path} edited, ${count} replacement(s), sha256 ${String(sent.reply.sha256)}` }] };
+}
+
 export const sshFileTools: ToolDefinition<z.ZodRawShape>[] = [
   {
     name: 'ssh_read',
@@ -93,5 +145,27 @@ export const sshFileTools: ToolDefinition<z.ZodRawShape>[] = [
     annotations: { readOnlyHint: true, openWorldHint: true },
     schema: sshReadShape,
     handler: sshReadHandler,
+  },
+  {
+    name: 'ssh_write',
+    description: [
+      'Writes a whole text file under the root of a registered host, creating missing directories.',
+      'With expected_sha256 the write is refused when the file changed since it was read (stale).',
+      'The request is sent once; a failed connection is reported, not retried.',
+    ].join('\n'),
+    annotations: { destructiveHint: true, openWorldHint: true },
+    schema: sshWriteShape,
+    handler: sshWriteHandler,
+  },
+  {
+    name: 'ssh_edit',
+    description: [
+      'Replaces exact text in a text file under the root of a registered host.',
+      'old_text must occur once unless replace_all is true. The byte order mark and the line ending style of the file are kept.',
+      'With expected_sha256 the edit is refused when the file changed since it was read (stale).',
+    ].join('\n'),
+    annotations: { destructiveHint: true, openWorldHint: true },
+    schema: sshEditShape,
+    handler: sshEditHandler,
   },
 ];
