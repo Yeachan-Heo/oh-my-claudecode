@@ -62,6 +62,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ARTIFACT_VERCEL_API",
+      "class": "public"
+    },
+    {
       "name": "OMC_ASK_ADVISOR_SCRIPT",
       "class": "public"
     },

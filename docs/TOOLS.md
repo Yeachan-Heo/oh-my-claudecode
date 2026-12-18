@@ -879,6 +879,8 @@ A provider is registered only when its settings are in the environment. The `pro
 
 **S3** (`provider="s3"`, static files only; also S3-compatible stores such as R2 and MinIO). Set `OMC_ARTIFACT_S3_BUCKET` and `OMC_ARTIFACT_S3_PUBLIC_BASE_URL`, the URL readers open the bucket at. Optional: `OMC_ARTIFACT_S3_ENDPOINT` (default `https://s3.<region>.amazonaws.com`; the path-style API origin), `OMC_ARTIFACT_S3_PREFIX` (folder for all artifacts), `OMC_ARTIFACT_S3_REGION` (default `AWS_REGION`, `AWS_DEFAULT_REGION` or `us-east-1`). Keys come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, or from the static keys of the `AWS_PROFILE` profile (default `default`) in `AWS_SHARED_CREDENTIALS_FILE` (default `~/.aws/credentials`). The keys need `s3:PutObject` and `s3:DeleteObject` on the prefix. Links are `<publicBaseUrl>/<prefix>/<id>/<file>`. Single-page apps and server code are refused.
 
+**Vercel** (`provider="vercel"`, static sites and single-page apps). Set `VERCEL_TOKEN`, a [Vercel access token](https://vercel.com/account/settings/tokens). Optional: `VERCEL_TEAM_ID` (the team the projects belong to) and `OMC_ARTIFACT_VERCEL_API` (default `https://api.vercel.com`). Each artifact is one project named `omc-<id>`, served at its production domain `<project>.vercel.app`, which stays the same across updates. Server code is refused.
+
 ### Tools
 
 #### `artifact_publish`
