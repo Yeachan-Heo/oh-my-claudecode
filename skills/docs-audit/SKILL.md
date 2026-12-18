@@ -3,6 +3,12 @@ name: docs-audit
 description: "Audit the OMC docs/ pages against the code, skill frontmatter, hooks and the env-var inventory, then refresh the stale, wrong or missing pages. Manual only; edits docs/ and never README."
 argument-hint: "[docs-page-or-surface]"
 disable-model-invocation: true
+metadata:
+  credits:
+    source: qwen-code
+    source-path: .qwen/skills/docs-audit-and-refresh
+    license: Apache-2.0
+    url: "https://github.com/QwenLM/qwen-code"
 ---
 
 <!-- Ported from qwen-code .qwen/skills/docs-audit-and-refresh/SKILL.md and references/audit-checklist.md (Apache-2.0). Upstream consumers replaced with OMC surfaces. -->
