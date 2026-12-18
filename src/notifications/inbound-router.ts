@@ -36,19 +36,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function idString(value: unknown, field: string): string {
+export function idString(value: unknown, field: string): string {
   if (typeof value === "string" && value.trim() !== "") return value;
   if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
   throw new Error(`${field} must be a non-empty id`);
 }
 
-function idList(value: unknown, field: string): string[] {
+export function idList(value: unknown, field: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
   return value.map((item, index) => idString(item, `${field}[${index}]`));
 }
 
-function positiveInt(value: unknown, fallback: number, field: string): number {
+export function positiveInt(value: unknown, fallback: number, field: string): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
     throw new Error(`${field} must be a positive integer`);

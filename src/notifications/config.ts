@@ -9,6 +9,7 @@ import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import { parseReplyRoutes } from "./inbound-router.js";
+import { parseXReplyConfig } from "./x-poll.js";
 import type {
   NotificationConfig,
   NotificationEvent,
@@ -930,5 +931,6 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
     routes,
+    x: parseXReplyConfig(replyRaw?.x),
   };
 }

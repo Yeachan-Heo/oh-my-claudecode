@@ -29,7 +29,7 @@ import {
   renameSync,
 } from "fs";
 import { join } from "path";
-import { hostname } from "os";
+import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
@@ -65,9 +65,10 @@ import {
   resolveRoute,
   type InboundMessage,
 } from "./inbound-router.js";
+import { pollXMentions } from "./x-poll.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
-import type { ReplyConfig } from "./types.js";
+import type { ReplyConfig, XReplyConfig } from "./types.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -607,6 +608,38 @@ export async function deliverRoutedMessages(
       }
     }
   }
+}
+
+/**
+ * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
+ * a failed poll is logged without the token and retried at the next interval.
+ */
+function startXPolling(x: XReplyConfig): void {
+  let polling = false;
+  const poll = async (): Promise<void> => {
+    if (polling) return;
+    polling = true;
+    try {
+      await pollXMentions({
+        apiBase: "https://api.x.com",
+        botUserId: x.botUserId,
+        accessToken: x.accessToken,
+        allowFrom: x.allowFrom,
+        dailyReadLimit: x.dailyReadLimit,
+        guests: x.guests,
+        stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
+        ownerCwd: homedir(),
+        claudeCommand: "claude",
+        now: () => new Date(),
+      });
+    } catch (error) {
+      log(`WARN: X poll failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    } finally {
+      polling = false;
+    }
+  };
+  void poll();
+  setInterval(() => void poll(), x.pollIntervalMs);
 }
 
 /** Panes whose title was set by a routed request: only the first request of a pane names it. */
@@ -1488,6 +1521,8 @@ async function pollLoop(): Promise<void> {
     log("ERROR: No notification config found for reply listener, exiting");
     process.exit(1);
   }
+
+  if (config.x) startXPolling(config.x);
 
   const state = readDaemonState() || {
     isRunning: true,

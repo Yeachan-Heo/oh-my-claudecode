@@ -271,6 +271,25 @@ export interface ReplyConfig {
   authorizedSlackUserIds: string[];
   /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
   routes?: ReplyRoute[];
+  /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
+  x?: XReplyConfig;
+}
+
+/** X (Twitter) mention adapter: answers mentions of the bot account from its allowFrom authors. */
+export interface XReplyConfig {
+  enabled: true;
+  /** Numeric id of the bot account whose mentions are read */
+  botUserId: string;
+  /** OAuth2 user access token (tweet.read, tweet.write, users.read, offline.access) */
+  accessToken: string;
+  /** Numeric author ids answered with the agent in the owner working directory */
+  allowFrom: string[];
+  /** Maximum reads of the mentions endpoint per day */
+  dailyReadLimit: number;
+  /** Guest mode: a read-only agent answers other authors, a few times a day per author */
+  guests: { enabled: boolean; perAuthorPerDay: number };
+  /** Time between two polls of the mentions */
+  pollIntervalMs: number;
 }
 
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
