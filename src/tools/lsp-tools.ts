@@ -25,6 +25,8 @@ import {
   formatWorkspaceEdit,
   countEdits
 } from './lsp/index.js';
+import type { LspClient, WorkspaceEdit } from './lsp/index.js';
+import { applyWorkspaceEdit, lspApplyEnabled } from './lsp/apply-edit.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
 import { ToolDefinition } from './types.js';
 
@@ -80,6 +82,22 @@ async function withLspClient<T>(
       }]
     };
   }
+}
+
+/**
+ * Write a WorkspaceEdit to disk, then close each changed document so the server
+ * reads the new content on its next request.
+ */
+async function applyEditToDisk(client: LspClient, edit: WorkspaceEdit): Promise<string> {
+  const applied = applyWorkspaceEdit(edit, {
+    workspaceRoot: client.rootDirectory,
+    openVersion: (filePath) => client.getOpenDocumentVersion(filePath),
+  });
+  for (const filePath of applied.files) {
+    await client.closeDocument(filePath);
+  }
+  const list = applied.files.map((filePath) => `  ${filePath}`).join('\n');
+  return `applied ${applied.files.length} file(s), ${applied.edits} edit(s)${list ? `:\n${list}` : ''}`;
 }
 
 /**
@@ -331,19 +349,23 @@ export const lspRenameTool: ToolDefinition<{
   newName: z.ZodString;
 }> = {
   name: 'lsp_rename',
-  description: 'Rename a symbol (variable, function, class, etc.) across all files in the project. Returns the list of edits that would be made. Does NOT apply the changes automatically.',
+  description: 'Rename a symbol (variable, function, class, etc.) across all files in the project. Returns the list of edits that would be made. Does NOT apply the changes unless apply is true and OMC_LSP_APPLY=1.',
   schema: {
     file: z.string().describe('Path to the source file'),
     line: z.number().int().min(1).describe('Line number (1-indexed)'),
     character: z.number().int().min(0).describe('Character position in the line (0-indexed)'),
-    newName: z.string().min(1).describe('New name for the symbol')
+    newName: z.string().min(1).describe('New name for the symbol'),
+    apply: z.boolean().optional().describe('Write the edits to disk. Takes effect only when OMC_LSP_APPLY=1')
   },
   handler: async (args) => {
-    const { file, line, character, newName } = args;
+    const { file, line, character, newName, apply } = args;
     return withLspClient(file, 'rename', async (client) => {
       const edit = await client!.rename(file, line - 1, character, newName);
       if (!edit) {
         return 'Rename failed or no edits returned';
+      }
+      if (apply && lspApplyEnabled()) {
+        return applyEditToDisk(client!, edit);
       }
 
       const { files, edits } = countEdits(edit);

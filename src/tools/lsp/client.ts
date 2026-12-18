@@ -83,6 +83,9 @@ export function getLspRequestTimeout(
   return baseTimeout;
 }
 
+/** Version the client sends with textDocument/didOpen. It never sends didChange. */
+const OPEN_DOCUMENT_VERSION = 1;
+
 /** Convert a file path to a valid file:// URI (cross-platform) */
 function fileUri(filePath: string): string {
   return pathToFileURL(resolve(filePath)).href;
@@ -828,6 +831,16 @@ export class LspClient {
     this.assertCurrentConnection(child, connectionGeneration);
   }
 
+  /** Host-side workspace root this client was started for. */
+  get rootDirectory(): string {
+    return this.workspaceRoot;
+  }
+
+  /** Version sent with didOpen, or undefined when the document is not open. */
+  getOpenDocumentVersion(filePath: string): number | undefined {
+    return this.openDocuments.has(fileUri(filePath)) ? OPEN_DOCUMENT_VERSION : undefined;
+  }
+
   /**
    * Open a document for editing
    */
@@ -877,7 +890,7 @@ export class LspClient {
       textDocument: {
         uri,
         languageId,
-        version: 1,
+        version: OPEN_DOCUMENT_VERSION,
         text: content
       }
     });
