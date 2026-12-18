@@ -38,7 +38,7 @@ export const mediaShape = {
   prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
   job_id: z.string().optional().describe('The job_id that generate returned (status)'),
   model: z
-    .enum(['fal', 'command', 'gateway'])
+    .enum(['fal', 'command', 'gateway', 'letta'])
     .optional()
     .describe('Provider to try first (generate); without it the configured order is used'),
   idempotency_key: z
@@ -47,6 +47,22 @@ export const mediaShape = {
     .max(200)
     .optional()
     .describe('A stable key for one request (generate): a repeat with the same key returns the same job_id'),
+  duration: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe('Video length in seconds (video_generate, letta provider): must be one of the model supported durations'),
+  resolution: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Video resolution (video_generate, letta provider): must be one of the model supported resolutions'),
+  aspect_ratio: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Video aspect ratio (video_generate, letta provider): must be one of the model supported aspect ratios'),
 };
 
 const mediaInput = z.object(mediaShape);
@@ -87,6 +103,9 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     return fail(`Invalid arguments: ${details}`);
   }
   const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
+  const { duration, resolution, aspect_ratio: aspectRatio } = input.data;
+  const videoParams = { duration, resolution, aspect_ratio: aspectRatio };
+  const hasVideoParams = Object.values(videoParams).some((value) => value !== undefined);
   const omcRoot = getOmcRoot(validateWorkingDirectory());
 
   if (action === 'list') {
@@ -105,24 +124,28 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     return fail(`${kind}_generate is refused: disableExternalLLM is set in the security configuration.`);
   }
   if (!prompt) return fail('generate needs a prompt.');
+  if (kind === 'music' && hasVideoParams) {
+    return fail('duration, resolution and aspect_ratio apply to video_generate only.');
+  }
+  const params = hasVideoParams ? Object.fromEntries(Object.entries(videoParams).filter(([, value]) => value !== undefined)) : undefined;
 
-  let config;
+  let candidates;
   try {
-    config = readMediaConfig();
+    candidates = providerChain(kind, readMediaConfig(), process.env, model);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
-  const candidates = providerChain(kind, config, process.env, model);
   if (candidates.length === 0) {
+    const letta = kind === 'video' ? ', or OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY' : '';
     return fail(
-      `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command.`,
+      `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command${letta}.`,
     );
   }
 
-  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), idempotencyKey);
+  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), idempotencyKey, params);
   if (existing) return ok({ job_id: existing.id, status: existing.status });
 
-  const job = createJob(omcRoot, { kind, prompt, candidates, idempotencyKey });
+  const job = createJob(omcRoot, { kind, prompt, candidates, idempotencyKey, params });
   startWorker(omcRoot, job.id);
   return ok({ job_id: job.id, status: job.status });
 }
@@ -152,14 +175,13 @@ export const musicGenerateTool = mediaTool(
  * A config file that does not parse keeps the tools, so their calls report the error.
  */
 export function mediaToolsFor(env: Record<string, string | undefined>): ToolDef[] {
-  let config;
   try {
-    config = readMediaConfig();
+    const config = readMediaConfig();
+    return [
+      ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
+      ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
+    ];
   } catch {
     return [videoGenerateTool, musicGenerateTool];
   }
-  return [
-    ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
-    ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
-  ];
 }

@@ -62,6 +62,7 @@ async function runAttempt(job, name, config, attempt) {
       kind: job.kind,
       prompt: job.prompt,
       idempotencyKey: job.idempotencyKey ?? job.id,
+      params: job.params ?? undefined,
       config,
       env,
     });
