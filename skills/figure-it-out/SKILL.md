@@ -36,6 +36,9 @@ artifact.
    known blockers, and a scope ceiling. Choose rigor by risk: irreversible
    decisions and wide impact need stronger checks than reversible local edits.
    Present the framing before a long run and state its checkpoint.
+   When the playbook enforces ordering or verification, read
+   `../skillify/references/enforcement-patterns.md` and use one Iron Law, a rationalization table built
+   from an observed failure, and a terminal state.
 2. **Capture a baseline.** Build or reuse the rerunnable check before changing
    the product. Record the pre-change value and observation method. Separate
    pre-existing failures from failures introduced by this work.
