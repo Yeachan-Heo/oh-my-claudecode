@@ -115,6 +115,11 @@ export function policyFromEnv(env: NodeJS.ProcessEnv, tools: readonly ToolDef[])
   return { tools, disableEnv: env.OMC_DISABLE_TOOLS, allow: parseAllowList(env.OMC_TOOLS_HTTP_ALLOW) };
 }
 
+/** The bearer token the server accepts: OMC_TOOLS_HTTP_TOKEN. */
+export function tokenFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  return env.OMC_TOOLS_HTTP_TOKEN;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

@@ -6,7 +6,7 @@
 import type { Server } from 'node:http';
 import { Command } from 'commander';
 import { buildAllTools, type ToolDef } from '../../mcp/tool-registry.js';
-import { invokeTool, policyFromEnv, startToolsHttpServer } from '../../tools/http-invoke.js';
+import { invokeTool, policyFromEnv, startToolsHttpServer, tokenFromEnv } from '../../tools/http-invoke.js';
 import { integerOption } from '../utils/integer-option.js';
 
 const DEFAULT_PORT = 8765;
@@ -53,7 +53,7 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
       try {
         server = await startToolsHttpServer({
           port: serveOptions.port,
-          token: env.OMC_TOOLS_HTTP_TOKEN,
+          token: tokenFromEnv(env),
           policy: policyFromEnv(env, tools),
         });
       } catch (error) {
