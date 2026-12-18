@@ -16,6 +16,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import process from 'node:process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
