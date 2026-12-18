@@ -15,6 +15,7 @@ import {
   DEFAULT_ACTIVE_WINDOW_SECONDS,
   gradeExitCode,
   gradeWithGraders,
+  readGradeRecord,
   recordExternalGrade,
   type ExternalVerdict,
   type SessionGradeResult,
@@ -168,5 +169,37 @@ export async function sessionGradeCommand(
       logger.log(results.length === 0 ? 'no sessions to grade' : results.map(formatResult).join('\n'));
     }
     return gradeExitCode(results);
+  });
+}
+
+export interface SessionGradesOptions {
+  json?: boolean;
+  workingDirectory?: string;
+}
+
+// Prints the grades stored for one session: the last graders run and the last external verdict.
+export async function sessionGradesCommand(
+  sessionId: string,
+  options: SessionGradesOptions,
+  logger: LoggerLike = console,
+): Promise<number> {
+  return runSessionCommand(logger, async () => {
+    const record = readGradeRecord(gradesDirOf(options.workingDirectory), sessionId);
+    if (options.json) {
+      logger.log(JSON.stringify(record, null, 2));
+      return 0;
+    }
+    const lines: string[] = [];
+    if (record.graders) {
+      const { passed, results, gradedAt } = record.graders;
+      lines.push(`graders: ${passed ? 'passed' : 'failed'} (${results.length} graders, graded ${gradedAt})`);
+    }
+    if (record.external) {
+      const { grade, source, ref, reason, gradedAt } = record.external;
+      const note = reason ? `, ${reason}` : '';
+      lines.push(`verdict: ${grade} (source ${source}, ref ${ref}${note}, graded ${gradedAt})`);
+    }
+    logger.log(lines.length > 0 ? lines.join('\n') : `no grades for ${sessionId}`);
+    return 0;
   });
 }

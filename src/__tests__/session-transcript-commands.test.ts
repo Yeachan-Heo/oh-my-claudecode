@@ -468,7 +468,7 @@ describe('session history command surface', () => {
     vi.unstubAllEnvs();
     const session = buildProgram().commands.find((command) => command.name() === 'session');
     expect(session?.commands.map((command) => command.name()).sort()).toEqual(
-      ['compare', 'export', 'friction', 'grade', 'search', 'timeline', 'turns', 'usage'],
+      ['compare', 'export', 'friction', 'grade', 'grades', 'search', 'timeline', 'turns', 'usage'],
     );
   });
 
