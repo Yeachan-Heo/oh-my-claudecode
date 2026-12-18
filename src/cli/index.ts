@@ -66,6 +66,7 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
+import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1357,6 +1358,51 @@ memoryDirectivesCmd
   .action(async (id: string) => {
     const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('rebuild')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
+  .action((options: { limit?: string }) => {
+    const args = ['--rebuild'];
+    if (options.limit) args.push('--limit', options.limit);
+    process.exit(runAutoMemoryCommand(args));
+  });
+
+memoryCmd
+  .command('view')
+  .description('Print the autonomous memory summary of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['view']));
+  });
+
+memoryCmd
+  .command('clear')
+  .description('Delete the autonomous memory of this project only')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['clear']));
+  });
+
+const memorySkillsCmd = memoryCmd
+  .command('skills')
+  .description('List and promote the skill drafts of the autonomous memory');
+
+memorySkillsCmd
+  .command('list')
+  .description('List the skill drafts of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['skills', 'list']));
+  });
+
+memorySkillsCmd
+  .command('promote <name>')
+  .description('Move a skill draft into .omc/skills of this project')
+  .option('--force', 'Replace an existing skill of the same name')
+  .action((name: string, options: { force?: boolean }) => {
+    const args = ['skills', 'promote', name];
+    if (options.force) args.push('--force');
+    process.exit(runAutoMemoryCommand(args));
   });
 
 /**

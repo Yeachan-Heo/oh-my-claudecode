@@ -751,6 +751,10 @@ export OMC_JEV_EXCERPT_CHARS=500
 
 Once the request budget is exhausted, all remaining points run heuristic twins.
 
+### Off-record sessions
+
+`OMC_OFF_RECORD=1` (default: unset, off) makes a session that the user switched with a prompt whose first line is `omc: off-record` send nothing out: no Jev request from the hooks, the script channel or the compaction module, no notification (`notify`, the session end callbacks), and no session summary in the HUD. `omc: on-record` switches the session back. Without the variable nothing changes for sending. The switch writes `<omc state>/sessions/<session id>/off-record-state.json` and an empty marker at `<Jev log directory>/off-record/<session id>`, where the Jev log directory is `OMC_JEV_LOG_DIR`, else `~/.omc/state/jev`. Memory writes are not covered by this switch.
+
 ### Example Configurations
 
 #### Shadow Mode (Collect Data)
