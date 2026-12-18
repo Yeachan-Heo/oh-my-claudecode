@@ -1,5 +1,7 @@
 import { readHostAgents, type HostAgent } from './agents.js';
 import { startSession, stopSession } from './start.js';
+import { readEvents, watchEvents } from './events.js';
+import { isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError, failResult, failureFrom, okResult, type CoordinatorResult } from './envelope.js';
 import { findEntry, readRegistry, type RegistryEntry } from './registry.js';
 
@@ -36,6 +38,21 @@ function requireString(args: Record<string, unknown>, name: string): string {
   const value = args[name];
   if (typeof value !== 'string' || value.trim() === '') throw new CoordinatorError(`${name}_required`, `${name} is required`);
   return value;
+}
+
+function numberArg(args: Record<string, unknown>, name: string, fallback: number, max: number): number {
+  const value = args[name];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new CoordinatorError(`${name}_invalid`, `${name} must be a number of 0 or more`);
+  return Math.min(Math.floor(value), max);
+}
+
+/** The event-log key of a session: its registry key, or a key the caller names that the registry does not hold (a hook's key). */
+function sessionKeyOf(session: string): string {
+  const entry = findEntry(readRegistry(), session);
+  if (entry) return entry.key;
+  if (isCoordinatorKey(session)) return session;
+  throw new CoordinatorError('session_not_found', `no registered session ${session}`);
 }
 
 function findHostRow(rows: HostAgent[], session: string): HostAgent | undefined {
@@ -107,6 +124,47 @@ const SPECS: Record<string, ToolSpec> = {
     },
     handler: (args, env) => stopSession(requireString(args, 'session'), env),
   },
+  read_events: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_read_events',
+      description: 'Read the event log of a session after a sequence number (seq is the row number).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session: SESSION_PROP,
+          after_seq: { type: 'number', description: 'Rows after this sequence number (default 0)' },
+          limit: { type: 'number', description: 'At most this many rows (default 100, max 500)' },
+        },
+        required: ['session'],
+      },
+    },
+    handler: (args) => {
+      const key = sessionKeyOf(requireString(args, 'session'));
+      return { events: readEvents(key, numberArg(args, 'after_seq', 0, Number.MAX_SAFE_INTEGER), numberArg(args, 'limit', 100, 500)) };
+    },
+  },
+  watch_events: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_watch_events',
+      description: 'Wait for the first event after a sequence number; returns at once with rows, or with timed_out after timeout_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session: SESSION_PROP,
+          after_seq: { type: 'number', description: 'Wait for rows after this sequence number (default 0)' },
+          timeout_ms: { type: 'number', description: 'Wait at most this long (default 30000, max 3600000)' },
+        },
+        required: ['session'],
+      },
+    },
+    handler: (args) => {
+      const key = sessionKeyOf(requireString(args, 'session'));
+      return watchEvents(key, numberArg(args, 'after_seq', 0, Number.MAX_SAFE_INTEGER), numberArg(args, 'timeout_ms', 30_000, 3_600_000));
+    },
+  },
+
 };
 
 /** Short names of the tools whose effect changes state; they need OMC_COORDINATOR_MCP_MUTATIONS=1. */
