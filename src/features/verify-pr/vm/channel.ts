@@ -9,12 +9,13 @@ import { closeSync, constants, createReadStream, createWriteStream, existsSync, 
 import { createServer, type Server, type Socket } from 'node:net';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { CHANNEL_IDLE_MS, MAX_BUNDLE_BYTES } from './plan.js';
+import { CHANNEL_IDLE_MS, MAX_BUNDLE_BYTES, MAX_OUTPUT_BYTES, OUTPUT_SCHEMA } from './plan.js';
 
 const BASE_REF = 'refs/omc/vm/base';
 const HEAD_REF = 'refs/omc/vm/head';
 const DIAGNOSTIC_BYTES = 64 * 1024;
 const READ_CHUNK = 256 * 1024;
+const HEADER_MAX = 32;
 
 export interface StagedBundle {
   path: string;
@@ -116,33 +117,40 @@ export async function stageBundle(options: {
   }
 }
 
-export const FRAME_HEADER = /^OK (\d{1,12})$/;
+const FRAME_HEADER = /^OK (\d{1,12})$/;
 
 /** One frame: the `OK <length>` line, then the payload. */
 export function frame(payload: Buffer): Buffer {
   return Buffer.concat([Buffer.from(`OK ${payload.length}\n`), payload]);
 }
 
-export interface ChannelServer {
+export type ChannelServer = Listener;
+
+interface Listener {
   close(): Promise<void>;
 }
 
-function listen(socketPath: string, onConnection: (socket: Socket) => void): Promise<Server> {
-  const server = createServer({ allowHalfOpen: true }, onConnection);
+/** Listens on a UDS path. `close` destroys every open connection, so a stuck peer cannot hold the round open. */
+function listen(socketPath: string, onConnection: (socket: Socket) => void): Promise<Listener> {
+  const sockets = new Set<Socket>();
+  const server: Server = createServer({ allowHalfOpen: true }, (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    onConnection(socket);
+  });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(socketPath, () => {
       server.off('error', reject);
-      resolve(server);
-    });
-  });
-}
-
-function closeServer(server: Server, socketPath: string): Promise<void> {
-  return new Promise((resolve) => {
-    server.close(() => {
-      rmSync(socketPath, { force: true });
-      resolve();
+      resolve({
+        close: () => new Promise<void>((done) => {
+          for (const socket of sockets) socket.destroy();
+          server.close(() => {
+            rmSync(socketPath, { force: true });
+            done();
+          });
+        }),
+      });
     });
   });
 }
@@ -159,8 +167,8 @@ export interface InputSource {
  * Serves the round inputs to each connecting guest: manifest, scenario, then the bundle, then a half-close.
  * A connection that makes no progress for `idleMs` is destroyed, so a peer that stops reading cannot hold it.
  */
-export async function serveInputs(socketPath: string, source: InputSource, idleMs: number = CHANNEL_IDLE_MS): Promise<ChannelServer> {
-  const server = await listen(socketPath, (socket) => {
+export function serveInputs(socketPath: string, source: InputSource, idleMs: number = CHANNEL_IDLE_MS): Promise<ChannelServer> {
+  return listen(socketPath, (socket) => {
     socket.setTimeout(idleMs, () => socket.destroy());
     socket.on('error', () => socket.destroy());
     socket.write(frame(source.manifest));
@@ -168,5 +176,122 @@ export async function serveInputs(socketPath: string, source: InputSource, idleM
     socket.write(`OK ${source.bundleBytes}\n`);
     pipeline(createReadStream(source.bundlePath), socket).catch(() => socket.destroy());
   });
-  return { close: () => closeServer(server, socketPath) };
+}
+
+export interface GuestLog {
+  exitCode: number;
+  log: string;
+}
+
+export interface GuestOutput {
+  schemaVersion: typeof OUTPUT_SCHEMA;
+  head: GuestLog;
+  base: GuestLog;
+}
+
+function parseOutput(payload: Buffer): GuestOutput {
+  let value: unknown;
+  try {
+    value = JSON.parse(payload.toString('utf8'));
+  } catch {
+    throw new Error('output frame is not valid JSON');
+  }
+  const fields = value as Partial<Record<keyof GuestOutput, unknown>> | null;
+  if (typeof fields !== 'object' || fields === null || fields.schemaVersion !== OUTPUT_SCHEMA) {
+    throw new Error(`output frame schema must be ${OUTPUT_SCHEMA}`);
+  }
+  const log = (name: 'head' | 'base'): GuestLog => {
+    const entry = fields[name] as { exitCode?: unknown; log?: unknown } | undefined;
+    if (!entry || typeof entry.exitCode !== 'number' || !Number.isSafeInteger(entry.exitCode) || typeof entry.log !== 'string') {
+      throw new Error(`output frame needs ${name} with an integer exitCode and a log`);
+    }
+    return { exitCode: entry.exitCode, log: entry.log };
+  };
+  return { schemaVersion: OUTPUT_SCHEMA, head: log('head'), base: log('base') };
+}
+
+/** Reads exactly one frame from a connection; bytes after it are refused. */
+function readFrame(socket: Socket, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let header = Buffer.alloc(0);
+    let length = -1;
+    const parts: Buffer[] = [];
+    let received = 0;
+    const cleanup = (): void => {
+      socket.off('data', onData);
+      socket.off('end', onEnd);
+      socket.off('error', onError);
+    };
+    const fail = (error: Error): void => {
+      cleanup();
+      reject(error);
+    };
+    const onEnd = (): void => fail(new Error('connection closed before the output frame ended'));
+    const onError = (error: Error): void => fail(error);
+    const onData = (chunk: Buffer): void => {
+      let rest = chunk;
+      if (length < 0) {
+        header = Buffer.concat([header, chunk]);
+        const newline = header.indexOf(0x0a);
+        if (newline < 0) {
+          if (header.length > HEADER_MAX) fail(new Error('frame header is too long'));
+          return;
+        }
+        const match = FRAME_HEADER.exec(header.subarray(0, newline).toString('latin1'));
+        if (!match) {
+          fail(new Error('bad frame header'));
+          return;
+        }
+        length = Number(match[1]);
+        if (length > maxBytes) {
+          fail(new Error(`frame of ${length} bytes exceeds the ${maxBytes}-byte limit`));
+          return;
+        }
+        rest = header.subarray(newline + 1);
+        header = Buffer.alloc(0);
+      }
+      if (rest.length > 0) {
+        parts.push(rest);
+        received += rest.length;
+      }
+      if (received > length) {
+        fail(new Error('trailing bytes after the frame'));
+      } else if (received === length) {
+        cleanup();
+        resolve(Buffer.concat(parts, length));
+      }
+    };
+    socket.on('data', onData);
+    socket.on('end', onEnd);
+    socket.on('error', onError);
+  });
+}
+
+export interface OutputChannel {
+  /** Resolves with the guest logs from the first output frame. */
+  result: Promise<GuestOutput>;
+  close(): Promise<void>;
+}
+
+/** Listens for the guest's single output frame. A connection idle for `idleMs` is destroyed. */
+export async function listenForOutput(socketPath: string, idleMs: number = CHANNEL_IDLE_MS): Promise<OutputChannel> {
+  let settle: (output: GuestOutput) => void = () => undefined;
+  let fail: (error: Error) => void = () => undefined;
+  const result = new Promise<GuestOutput>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  const listener = await listen(socketPath, (socket) => {
+    socket.setTimeout(idleMs, () => socket.destroy(new Error('output channel idle')));
+    readFrame(socket, MAX_OUTPUT_BYTES)
+      .then((payload) => {
+        settle(parseOutput(payload));
+        socket.end();
+      })
+      .catch((error: Error) => {
+        fail(error);
+        socket.destroy();
+      });
+  });
+  return { result, close: listener.close };
 }

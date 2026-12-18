@@ -15,13 +15,17 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 
 INPUT_SCHEMA = "verify-pr-input-v1"
+OUTPUT_SCHEMA = "verify-pr-output-v1"
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SCENARIO_BYTES = 1024 * 1024
+MAX_LOG_BYTES = 4 * 1024 * 1024
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 CHUNK = 256 * 1024
 HEADER_MAX = 32
 IDLE_TIMEOUT_S = 60
@@ -225,6 +229,89 @@ def fetch_inputs(endpoint, out_dir, max_bundle_bytes):
         raise
 
 
+def git(cwd, args):
+    done = subprocess.run(["git", *args], cwd=cwd, env=git_env(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if done.returncode != 0:
+        raise ProtocolError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()}")
+    return done.stdout.decode("utf-8", "replace").strip()
+
+
+def git_env(cwd):
+    home = os.path.join(os.path.dirname(os.path.abspath(cwd)), "home")
+    os.makedirs(home, exist_ok=True)
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": home,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def materialize(work, bundle, manifest):
+    """Checks out head and base in two sibling directories that share no device, inode or path prefix."""
+    head_dir = os.path.join(work, "head")
+    base_dir = os.path.join(work, "base")
+    for directory in (head_dir, base_dir):
+        os.mkdir(directory, 0o700)
+    head_stat, base_stat = os.stat(head_dir), os.stat(base_dir)
+    if (head_stat.st_dev, head_stat.st_ino) == (base_stat.st_dev, base_stat.st_ino):
+        raise ProtocolError("head and base checkouts resolve to the same directory")
+    for directory, oid in ((head_dir, manifest["headOid"]), (base_dir, manifest["baseOid"])):
+        git(directory, ["init", "-q"])
+        git(directory, ["fetch", "-q", bundle, "refs/omc/vm/base:refs/omc/vm/base", "refs/omc/vm/head:refs/omc/vm/head"])
+        git(directory, ["checkout", "-q", "--detach", oid])
+        if git(directory, ["rev-parse", "HEAD"]) != oid:
+            raise ProtocolError(f"checkout in {directory} is not {oid}")
+    return head_dir, base_dir
+
+
+def run_scenario(cwd, scenario, env, timeout):
+    """Runs the scenario with sh in cwd. Returns the exit code and the log text, capped at MAX_LOG_BYTES."""
+    try:
+        done = subprocess.run(
+            ["sh", scenario], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+        )
+        code, output = done.returncode, done.stdout or b""
+    except subprocess.TimeoutExpired as expired:
+        code = 124
+        output = (expired.stdout or b"") + f"\ntimed out after {timeout}s\n".encode("utf-8")
+    return code, output[:MAX_LOG_BYTES].decode("utf-8", "replace")
+
+
+def send_output(endpoint, output):
+    payload = json.dumps(output, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_OUTPUT_BYTES:
+        raise ProtocolError(f"output of {len(payload)} bytes is above the {MAX_OUTPUT_BYTES}-byte limit")
+    sock = connect(endpoint)
+    with sock:
+        sock.sendall(b"OK %d\n" % len(payload) + payload)
+        sock.shutdown(socket.SHUT_WR)
+        sock.recv(1)  # the host closes its side once it has read the frame
+
+
+def run_round(input_endpoint, output_endpoint, work, max_bundle_bytes, timeout):
+    work = os.path.abspath(work)
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    inputs = os.path.join(work, "input")
+    manifest = fetch_inputs(input_endpoint, inputs, max_bundle_bytes)
+    head_dir, base_dir = materialize(work, os.path.join(inputs, "round.bundle"), manifest)
+    scenario = os.path.join(inputs, "scenario.sh")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "CI": "1",
+        "HOME": os.path.join(work, "home"),
+    }
+    head_exit, head_log = run_scenario(head_dir, scenario, env, timeout)
+    base_exit, base_log = run_scenario(base_dir, scenario, env, timeout)
+    send_output(output_endpoint, {
+        "schemaVersion": OUTPUT_SCHEMA,
+        "head": {"exitCode": head_exit, "log": head_log},
+        "base": {"exitCode": base_exit, "log": base_log},
+    })
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="verify-pr VM guest client")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -232,6 +319,12 @@ def build_parser():
     fetch.add_argument("--input", required=True, help="unix:<path> or vsock:<cid>:<port>")
     fetch.add_argument("--out", required=True, help="directory for manifest.json, scenario.sh and round.bundle")
     fetch.add_argument("--max-bundle-bytes", type=int, default=MAX_BUNDLE_BYTES)
+    run = commands.add_parser("run", help="check the inputs, run the scenario in head and base, return the logs")
+    run.add_argument("--input", required=True, help="unix:<path> or vsock:<cid>:<port>")
+    run.add_argument("--output", required=True, help="unix:<path> or vsock:<cid>:<port>")
+    run.add_argument("--work", required=True, help="empty work directory for the round")
+    run.add_argument("--max-bundle-bytes", type=int, default=MAX_BUNDLE_BYTES)
+    run.add_argument("--timeout", type=int, default=600, help="seconds per scenario run")
     return parser
 
 
@@ -240,8 +333,11 @@ def main(argv=None):
     try:
         if args.command == "fetch-inputs":
             fetch_inputs(args.input, args.out, args.max_bundle_bytes)
+        elif args.command == "run":
+            check_budget(args.max_bundle_bytes)
+            run_round(args.input, args.output, args.work, args.max_bundle_bytes, args.timeout)
         return 0
-    except (ProtocolError, OSError) as error:
+    except (ProtocolError, OSError, subprocess.SubprocessError) as error:
         print(f"verify-pr-vm-guest: {error}", file=sys.stderr)
         return 1
 
