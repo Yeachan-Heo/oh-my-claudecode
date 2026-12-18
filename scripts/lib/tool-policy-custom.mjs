@@ -7,7 +7,7 @@
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, join } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { Worker } from 'worker_threads';
 
 export const DEFAULT_TIMEOUT_MS = 3000;
@@ -15,6 +15,8 @@ export const DEFAULT_TIMEOUT_MS = 3000;
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 export const trustFilePath = (home = homedir()) => join(home, '.omc', 'tool-policy-trust.json');
+
+export const packsRoot = (home = homedir()) => join(home, '.omc', 'tool-policy-packs');
 
 const customDirs = (cwd, home) => [join(cwd, '.omc', 'tool-policies'), join(home, '.omc', 'tool-policies')];
 
@@ -46,6 +48,29 @@ export function trustPolicyFile({ path, home = homedir() }) {
   writeFileSync(temp, `${JSON.stringify(trust, null, 2)}\n`);
   renameSync(temp, file);
   return { path: real, sha256: digest };
+}
+
+// The SHA256SUMS of a pack directory as a map from file to digest, or null when the file is missing.
+export function readSums(dir) {
+  let text;
+  try {
+    text = readFileSync(join(dir, 'SHA256SUMS'), 'utf8');
+  } catch {
+    return null;
+  }
+  const sums = new Map();
+  for (const line of text.split('\n')) {
+    const match = /^([0-9a-f]{64}) [ *](.+)$/.exec(line.trimEnd());
+    if (match) sums.set(match[2], match[1]);
+  }
+  return sums;
+}
+
+// The path of a file inside a pack directory, or null when the name would lie outside that directory.
+export function packFilePath(dir, file) {
+  const path = resolve(dir, file);
+  const rel = relative(dir, path);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? path : null;
 }
 
 // The policy files of the project directory, then of the user directory, each sorted by name. A broken link is not a policy.
@@ -115,6 +140,50 @@ export async function evaluateCustomPolicies({ call, cwd, home = homedir(), time
     }
     const run = await runPolicySource(bytes.toString('utf8'), call, timeoutMs);
     const outcome = outcomeOf(run, run.name ?? file);
+    if (outcome) outcomes.push(outcome);
+  }
+  return outcomes;
+}
+
+const unavailableReason = (name) =>
+  `policy ${name} is unavailable: its file does not load or does not match its checksum; run \`omc tool-policy list\``;
+
+// The enabled policies of installed packs (`pack/policy` names) for one call. A pack policy whose file is missing, does not load,
+// or does not match the SHA256SUMS of its pack is unavailable: it denies the tools its manifest declares, and the caller applies the
+// mode. A policy that runs past the timeout, or that throws inside fn, does not deny: its outcome is logged and the call goes on.
+export async function evaluatePackPolicies({ names, call, home = homedir(), timeoutMs }) {
+  const outcomes = [];
+  for (const name of names) {
+    const [pack, local] = name.split('/');
+    const dir = join(packsRoot(home), pack);
+    const manifest = readJsonObject(join(dir, 'manifest.json'));
+    const entry = Array.isArray(manifest?.policies) ? manifest.policies.find((item) => item?.name === local) : undefined;
+    const tools = Array.isArray(entry?.tools) ? entry.tools : [];
+    const unavailable = () => {
+      if (tools.includes(call.toolName)) outcomes.push({ policy: name, status: 'unavailable', decision: 'deny', reason: unavailableReason(name) });
+    };
+    const path = typeof entry?.file === 'string' ? packFilePath(dir, entry.file) : null;
+    if (path === null) {
+      unavailable();
+      continue;
+    }
+    let bytes;
+    try {
+      bytes = readFileSync(path);
+    } catch {
+      unavailable();
+      continue;
+    }
+    if (readSums(dir)?.get(entry.file) !== sha256(bytes)) {
+      unavailable();
+      continue;
+    }
+    const run = await runPolicySource(bytes.toString('utf8'), call, timeoutMs);
+    if (run.status === 'error' && !run.loaded) {
+      unavailable();
+      continue;
+    }
+    const outcome = outcomeOf(run, name);
     if (outcome) outcomes.push(outcome);
   }
   return outcomes;

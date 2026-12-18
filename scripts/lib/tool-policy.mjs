@@ -5,13 +5,17 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { POLICIES, bashPipelines, maskArgv } from './tool-policy-catalog.mjs';
-import { evaluateCustomPolicies, policyTimeoutMs } from './tool-policy-custom.mjs';
+import { evaluateCustomPolicies, evaluatePackPolicies, policyTimeoutMs } from './tool-policy-custom.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
 export const LOG_FILE = 'tool-policy-log.jsonl';
 
 // The switch files in precedence order: the project file, the local file (meant for git ignore), the user file.
 export const SCOPES = ['project', 'local', 'user'];
+
+// A policy of an installed pack is named pack/policy in the switch files.
+export const isPackPolicyName = (name) => /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(name);
+const isKnownName = (name) => POLICIES.some((policy) => policy.name === name) || isPackPolicyName(name);
 
 const BYPASS_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
@@ -50,7 +54,7 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
   for (const data of scopes) {
     if (!Array.isArray(data.enabledPolicies)) continue;
     for (const name of data.enabledPolicies) {
-      if (typeof name === 'string' && POLICIES.some((policy) => policy.name === name)) enabled.add(name);
+      if (typeof name === 'string' && isKnownName(name)) enabled.add(name);
     }
   }
   const first = (key, valid) => scopes.map((data) => data[key]).find(valid);
@@ -68,7 +72,7 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
 // Adds a policy to the enabled list of one switch file, or removes it from the list. The file is created when it is missing. A file
 // that exists but does not read as a JSON object is refused, so no other setting is overwritten.
 export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }) {
-  if (!POLICIES.some((policy) => policy.name === name)) throw new Error(`unknown policy: ${name}`);
+  if (!isKnownName(name)) throw new Error(`unknown policy: ${name}`);
   if (!SCOPES.includes(scope)) throw new Error(`unknown scope: ${scope}`);
   const path = scopePath(scope, cwd, home);
   let data = {};
@@ -128,9 +132,16 @@ export async function evaluateToolPolicies({
     hits.push({ policy: policy.name, category: policy.category, decision, reason: result.reason });
   }
   const call = { eventType: 'PreToolUse', toolName, toolInput: input, payload, sessionId };
-  const outcomes = await evaluateCustomPolicies({ call, cwd, home, timeoutMs: policyTimeoutMs(env) });
+  const timeoutMs = policyTimeoutMs(env);
+  const packNames = [...config.enabled].filter(isPackPolicyName);
+  const outcomes = [
+    ...(await evaluateCustomPolicies({ call, cwd, home, timeoutMs })),
+    ...(await evaluatePackPolicies({ names: packNames, call, home, timeoutMs })),
+  ];
   for (const outcome of outcomes) {
     if (outcome.status === 'ok' && outcome.decision !== 'allow') {
+      hits.push({ policy: outcome.policy, category: undefined, decision: outcome.decision, reason: outcome.reason });
+    } else if (outcome.status === 'unavailable') {
       hits.push({ policy: outcome.policy, category: undefined, decision: outcome.decision, reason: outcome.reason });
     }
   }
@@ -139,7 +150,9 @@ export async function evaluateToolPolicies({
   const argv = maskArgv(describeCall(input)).slice(0, 300);
   const rows = [
     ...hits.map((hit) => ({ policy: hit.policy, decision: observe ? `would-${hit.decision}` : hit.decision })),
-    ...outcomes.filter((outcome) => outcome.status !== 'ok').map((outcome) => ({ policy: outcome.policy, decision: outcome.status })),
+    ...outcomes
+      .filter((outcome) => outcome.status !== 'ok' && outcome.status !== 'unavailable')
+      .map((outcome) => ({ policy: outcome.policy, decision: outcome.status })),
   ];
   if (!dryRun) appendLog(stateDir, rows.map((row) => ({ at, ...row, tool: toolName, argv })));
   if (observe || hits.length === 0) return null;
