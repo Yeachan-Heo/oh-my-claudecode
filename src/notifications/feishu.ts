@@ -226,22 +226,95 @@ export async function listChatMemberOpenIds(options: {
 }
 
 /**
- * One message by id: the open IDs it mentions. Undefined when the answer holds no message.
+ * One message by id: the open IDs it mentions and the id of its sender (the app id for a bot message). Undefined when
+ * the answer holds no message.
  */
 export async function readMessage(options: {
   domain: FeishuDomain;
   messageId: string;
   token: string;
-}): Promise<{ messageId: string; mentionOpenIds: string[] } | undefined> {
+}): Promise<{ messageId: string; mentionOpenIds: string[]; senderId?: string } | undefined> {
   const { domain, messageId, token } = options;
   const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
     method: "GET",
     headers: { Authorization: `Bearer ${token}` },
   });
-  const item = ((body.data ?? {}) as { items?: Array<{ message_id?: unknown; mentions?: unknown }> }).items?.[0];
+  const item = ((body.data ?? {}) as { items?: Array<{ message_id?: unknown; mentions?: unknown; sender?: { id?: unknown } }> }).items?.[0];
   if (!item || typeof item.message_id !== "string") return undefined;
   const mentions = Array.isArray(item.mentions) ? item.mentions : [];
-  return { messageId: item.message_id, mentionOpenIds: mentions.map(mentionOpenId).filter((id): id is string => id !== undefined) };
+  const senderId = typeof item.sender?.id === "string" ? item.sender.id : undefined;
+  return {
+    messageId: item.message_id,
+    mentionOpenIds: mentions.map(mentionOpenId).filter((id): id is string => id !== undefined),
+    senderId,
+  };
+}
+
+/** Reply in the thread of one message. Returns the id of the reply. */
+export async function replyText(options: {
+  domain: FeishuDomain;
+  parentMessageId: string;
+  text: string;
+  token: string;
+}): Promise<string | undefined> {
+  const { domain, parentMessageId, text, token } = options;
+  const body = await callFeishu(
+    `${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(parentMessageId)}/reply`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ msg_type: "text", content: JSON.stringify({ text }) }),
+    },
+  );
+  const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
+  return typeof messageId === "string" ? messageId : undefined;
+}
+
+/** Add an emoji reaction to one message. */
+export async function addReaction(options: {
+  domain: FeishuDomain;
+  messageId: string;
+  emojiType: string;
+  token: string;
+}): Promise<void> {
+  const { domain, messageId, emojiType, token } = options;
+  await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ reaction_type: { emoji_type: emojiType } }),
+  });
+}
+
+/** Send an interactive card (a JSON object of the card schema) to the chat. Returns the id of the new message. */
+export async function sendCard(options: {
+  domain: FeishuDomain;
+  chatId: string;
+  card: Record<string, unknown>;
+  token: string;
+}): Promise<string | undefined> {
+  const { domain, chatId, card, token } = options;
+  const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ receive_id: chatId, msg_type: "interactive", content: JSON.stringify(card) }),
+  });
+  const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
+  return typeof messageId === "string" ? messageId : undefined;
+}
+
+/** Replace the content of one interactive card the bot sent. */
+export async function patchCard(options: {
+  domain: FeishuDomain;
+  messageId: string;
+  card: Record<string, unknown>;
+  token: string;
+}): Promise<void> {
+  const { domain, messageId, card, token } = options;
+  await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ content: JSON.stringify(card) }),
+  });
 }
 
 /**

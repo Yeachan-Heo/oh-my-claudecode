@@ -79,6 +79,7 @@ import {
 } from "../platform/index.js";
 import {
   FeishuApiError,
+  readMessage as readFeishuMessage,
   getTenantToken,
   invalidateTenantToken,
   listMessages,
@@ -596,6 +597,7 @@ const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
   telegram: "telegram",
   "discord-bot": "discord",
   "slack-bot": "slack",
+  feishu: "feishu",
 };
 
 /**
@@ -1668,6 +1670,40 @@ function parseFeishuText(content: string | undefined): string | null {
   return text.replace(/@_user_\d+/g, "").trim();
 }
 
+/**
+ * Hand a Lark message to the chat route of its app and chat. A reply to a message the bot sent counts as a mention only
+ * after the parent is read and its sender is the app itself. Replies to registered notifications are not routed.
+ */
+async function routeFeishuMessage(
+  msg: FeishuMessage,
+  config: ReplyListenerDaemonConfig,
+  target: FeishuTarget,
+): Promise<boolean> {
+  if (process.env.OMC_REPLY_ROUTES !== "1" || msg.msg_type !== "text") return false;
+  if (msg.parent_id && lookupByMessageId("feishu", msg.parent_id)) return false;
+  const text = parseFeishuText(msg.body?.content);
+  const senderId = msg.sender?.id;
+  if (!text || !senderId) return false;
+
+  const message: InboundMessage = {
+    platform: "feishu",
+    appId: target.appId,
+    chat: msg.chat_id,
+    senderId,
+    sender: senderId,
+    messageId: msg.message_id,
+    text,
+    mentionsBot: Array.isArray(msg.mentions) && msg.mentions.length > 0,
+  };
+  const candidates = (config.routes ?? []).filter((route) => route.platform === "feishu");
+  if (!msg.parent_id || !resolveRoute(message, candidates, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) {
+    return routeInbound(message, config);
+  }
+  const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+  const parent = await readFeishuMessage({ domain: target.domain, messageId: msg.parent_id, token });
+  return routeInbound({ ...message, replyToBot: parent?.senderId === target.appId }, config);
+}
+
 async function handleFeishuMessage(
   msg: FeishuMessage,
   config: ReplyListenerDaemonConfig,
@@ -1675,6 +1711,8 @@ async function handleFeishuMessage(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<void> {
+  if (await routeFeishuMessage(msg, config, target)) return;
+
   const senderId = msg.sender?.id;
   if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
     return;
