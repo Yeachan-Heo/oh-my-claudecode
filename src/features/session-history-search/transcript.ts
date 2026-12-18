@@ -160,6 +160,7 @@ export function dropRepeatedRows(records: TranscriptRecord[]): TranscriptRecord[
   for (const record of records) {
     if (record.entries[0].kind === 'compaction') {
       afterBoundary = true;
+      kept.push(record);
       continue;
     }
     const key = recordKey(record);
