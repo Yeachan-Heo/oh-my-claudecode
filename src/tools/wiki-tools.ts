@@ -43,7 +43,7 @@ import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
 import { resolveWikiRoot } from './wiki-root.js';
-import { wikiClaimTools } from './wiki-claims-tools.js';
+import { wikiClaimTools, wikiLintReportTool } from './wiki-claims-tools.js';
 
 const WIKI_CATEGORIES: [string, ...string[]] = [
   'architecture', 'decision', 'pattern', 'debugging',
@@ -1131,5 +1131,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
     wikiHistoryTool,
     wikiLifecycleTool,
   ];
-  return claims ? [...tools, ...wikiClaimTools] : tools;
+  return claims
+    ? [...tools.map(tool => (tool.name === 'wiki_lint' ? wikiLintReportTool : tool)), ...wikiClaimTools]
+    : tools;
 }

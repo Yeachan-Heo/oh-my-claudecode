@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { runClaimWrite, type ClaimWriteInput } from '../hooks/wiki/claims.js';
 import { claimView, searchClaims } from '../hooks/wiki/claims-query.js';
 import { listClaims } from '../hooks/wiki/claims.js';
+import { lintWiki } from '../hooks/wiki/lint.js';
+import { renderLintReport, writeLintReport } from '../hooks/wiki/lint-report.js';
 import {
   attachEvidence,
   evidenceState,
@@ -229,6 +231,34 @@ export const wikiStatusTool: ToolDefinition<typeof wikiStatusSchema> = {
       });
     } catch (error) {
       return errorResult('Error reading wiki status', error);
+    }
+  },
+};
+
+const wikiLintReportSchema = {
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  writeReports: z.boolean().optional().describe('Also write the report to .omc/wiki/reports/lint.md (default false)'),
+};
+
+/**
+ * wiki_lint of a server with OMC_WIKI_CLAIMS=1: the same checks, with the claim checks, and writeReports.
+ * wikiToolsFor puts it in place of the plain wiki_lint.
+ */
+export const wikiLintReportTool: ToolDefinition<typeof wikiLintReportSchema> = {
+  name: 'wiki_lint',
+  description: 'Run health checks on the wiki: orphan pages, stale content, broken cross-references, oversized pages, structural contradictions, and the claim checks claim-contradiction, claim-health and privacy-review. writeReports true also writes the report to .omc/wiki/reports/lint.md.',
+  schema: wikiLintReportSchema,
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) return errorResult('Error linting wiki', resolved.error);
+      const report = lintWiki(resolved.root);
+      const text = renderLintReport(report, new Date().toISOString());
+      if (args.writeReports !== true) return { content: [{ type: 'text' as const, text }] };
+      writeLintReport(resolved.root, report);
+      return { content: [{ type: 'text' as const, text: `${text}\nReport written to .omc/wiki/reports/lint.md` }] };
+    } catch (error) {
+      return errorResult('Error linting wiki', error);
     }
   },
 };

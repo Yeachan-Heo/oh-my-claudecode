@@ -59,6 +59,7 @@ import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import {
   memoryDiagnoseCommand,
   memoryHistoryCommand,
+  memoryReportCommand,
   memoryForgetCommand,
   memoryIndexCommand,
   memoryResetCommand,
@@ -1339,6 +1340,14 @@ memoryCmd
       slug,
       { asOf: options.asOf, knownAsOf: options.knownAsOf },
     );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('report')
+  .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
+  .action(async () => {
+    const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
     if (exitCode !== 0) process.exit(exitCode);
   });
 
