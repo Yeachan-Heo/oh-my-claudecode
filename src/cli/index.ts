@@ -51,6 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { kmCommand } from './commands/km.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1372,6 +1373,51 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+// Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
+const kmCmd = program
+  .command('km')
+  .description('Knowledge Work context mode of this project: dev, knowledge or auto');
+
+kmCmd
+  .command('on')
+  .description('Use the knowledge context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km on                                   Store the knowledge mode`)
+  .action(() => {
+    process.exit(kmCommand('on'));
+  });
+
+kmCmd
+  .command('off')
+  .description('Use the dev context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km off                                  Store the dev mode`)
+  .action(() => {
+    process.exit(kmCommand('off'));
+  });
+
+kmCmd
+  .command('auto')
+  .description('Decide the context from each prompt and the project files')
+  .addHelpText('after', `
+Examples:
+  $ omc km auto                                 Store the auto mode`)
+  .action(() => {
+    process.exit(kmCommand('auto'));
+  });
+
+kmCmd
+  .command('status')
+  .description('Show the stored mode and whether OMC_KNOWLEDGE_MODE is on')
+  .addHelpText('after', `
+Examples:
+  $ omc km status                               Show the mode and the switch`)
+  .action(() => {
+    process.exit(kmCommand('status'));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).

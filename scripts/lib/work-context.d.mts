@@ -46,3 +46,12 @@ export interface DetectWorkContextInput {
  * Confidence is high at a lead of 3 or more indicators, medium at 2, and low below.
  */
 export function detectWorkContext(input?: DetectWorkContextInput): WorkContextResult;
+
+/** The state file of the stored mode: <omcRoot>/state/work-context.json. */
+export function workContextStatePath(omcRoot: string): string;
+
+/** The stored mode. A missing, unreadable or unknown file reads as auto. */
+export function readWorkContextMode(omcRoot: string): WorkContextMode;
+
+/** Store the mode atomically. Throws when the mode is unknown or the file cannot be written. */
+export function writeWorkContextMode(omcRoot: string, mode: WorkContextMode): void;

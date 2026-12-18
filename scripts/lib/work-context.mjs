@@ -4,8 +4,14 @@
 // override first, then the terms in the prompt, then the project files, and dev when nothing points the other way.
 // The term lists are written here. detectWorkContext reads and writes nothing; it only decides from its arguments.
 //
-// Exports: detectWorkContext. Its types are in work-context.d.mts.
+// Exports: detectWorkContext (pure), and the stored mode: workContextStatePath, readWorkContextMode and
+// writeWorkContextMode. Their types are in work-context.d.mts.
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
+
+const MODES = new Set(['dev', 'knowledge', 'auto']);
 const EXPLICIT_MODES = new Set(['dev', 'knowledge']);
 
 // Word stems, matched at the start of a word (so 'api' matches 'api' but not 'capital').
@@ -52,6 +58,27 @@ function fileSignals(files) {
   // Document files count as one indicator per kind (.md, .docx, .pdf), and only when no package manager is present.
   const knowledgeKinds = manifests.length === 0 && docFiles > codeFiles ? docKinds.size : 0;
   return { manifests, docFiles, codeFiles, devKinds: manifests.length, knowledgeKinds };
+}
+
+/** The state file of the stored mode under an omc root: <omcRoot>/state/work-context.json. */
+export function workContextStatePath(omcRoot) {
+  return join(omcRoot, 'state', 'work-context.json');
+}
+
+/** The stored mode. A missing, unreadable or unknown file reads as auto. */
+export function readWorkContextMode(omcRoot) {
+  try {
+    const mode = JSON.parse(readFileSync(workContextStatePath(omcRoot), 'utf8')).mode;
+    return MODES.has(mode) ? mode : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+/** Store the mode atomically. Throws when the mode is unknown or the file cannot be written. */
+export function writeWorkContextMode(omcRoot, mode) {
+  if (!MODES.has(mode)) throw new TypeError(`unknown work context mode: ${mode}`);
+  atomicWriteFileSync(workContextStatePath(omcRoot), `${JSON.stringify({ mode }, null, 2)}\n`);
 }
 
 function confidenceFor(lead) {
