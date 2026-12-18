@@ -28,7 +28,7 @@ function optional(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-export function readGeoipConfig(env: GeoipEnv): GeoipConfig {
+export function readGeoipConfig(env: GeoipEnv = process.env): GeoipConfig {
   return {
     dbPath: optional(env.OMC_GEOIP_DB),
     download: env.OMC_GEOIP_DOWNLOAD?.trim() !== '0',
