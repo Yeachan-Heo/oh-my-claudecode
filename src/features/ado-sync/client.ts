@@ -43,6 +43,17 @@ export interface WorkItemRef {
   rev: number;
 }
 
+/** A work item as the pull reads it: the revision, the title, the state and the time of the last change. */
+export interface WorkItemData extends WorkItemRef {
+  title: string;
+  state: string;
+  changed: string;
+}
+
+/** The most ids one batch read asks for (beads/docs/integrations/azure-devops.md: 200 work items per GET). */
+export const BATCH_MAX = 200;
+const READ_FIELDS = 'System.Title,System.State,System.ChangedDate';
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Only reads are retried: a GET, and the WIQL query, which is a POST that changes nothing. */
@@ -68,6 +79,17 @@ function itemRef(body: unknown, where: string): WorkItemRef {
   const rev = (body as { rev?: unknown } | null)?.rev;
   if (typeof id !== 'number' || typeof rev !== 'number') throw new AdoError(`unreadable work item for ${where}`, 200);
   return { id, rev };
+}
+
+/** A work item of a batch read, with the fields the pull uses; a field the service left out is empty. */
+function workItemOf(raw: unknown): WorkItemData {
+  const item = raw as { id?: unknown; rev?: unknown; fields?: Record<string, unknown> } | null;
+  if (typeof item?.id !== 'number' || typeof item.rev !== 'number') throw new AdoError('unreadable work item', 200);
+  const field = (name: string): string => {
+    const value = item.fields?.[name];
+    return typeof value === 'string' ? value : '';
+  };
+  return { id: item.id, rev: item.rev, title: field('System.Title'), state: field('System.State'), changed: field('System.ChangedDate') };
 }
 
 export class AdoClient {
@@ -144,6 +166,39 @@ export class AdoClient {
       contentType: JSON_PATCH,
     });
     return itemRef(body, where);
+  }
+
+  /** The ids of the work items a WIQL query selects. */
+  async wiql(project: string, query: string): Promise<number[]> {
+    const body = await this.send({
+      method: 'POST',
+      path: `/${encodeURIComponent(project)}/_apis/wit/wiql`,
+      body: { query },
+    });
+    const workItems = (body as { workItems?: unknown } | null)?.workItems;
+    if (!Array.isArray(workItems)) throw new AdoError('unreadable WIQL result', 200);
+    return workItems.map((ref) => {
+      const id = (ref as { id?: unknown } | null)?.id;
+      if (typeof id !== 'number') throw new AdoError('unreadable WIQL result', 200);
+      return id;
+    });
+  }
+
+  /** The work items with these ids, read in batches of BATCH_MAX. Ids the service does not return are left out. */
+  async workItems(project: string, ids: number[]): Promise<WorkItemData[]> {
+    const found: WorkItemData[] = [];
+    for (let start = 0; start < ids.length; start += BATCH_MAX) {
+      const batch = ids.slice(start, start + BATCH_MAX);
+      const body = await this.send({
+        method: 'GET',
+        path: `/${encodeURIComponent(project)}/_apis/wit/workitems`,
+        query: { ids: batch.join(','), fields: READ_FIELDS },
+      });
+      const value = (body as { value?: unknown } | null)?.value;
+      if (!Array.isArray(value)) throw new AdoError('unreadable work item batch', 200);
+      for (const raw of value) found.push(workItemOf(raw));
+    }
+    return found;
   }
 
   /** Sets the state of a work item. */

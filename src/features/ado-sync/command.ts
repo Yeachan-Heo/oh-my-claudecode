@@ -4,7 +4,9 @@
  */
 import { AdoClient } from './client.js';
 import { type AdoConnection, resolveConnection, resolveProjects } from './config.js';
-import { pushList } from './sync.js';
+import { parseFilters, pullList, pushList, type Preference } from './sync.js';
+
+const PREFERENCES = ['newer', 'local', 'ado'];
 
 export interface AdoResult {
   code: number;
@@ -45,6 +47,7 @@ export async function adoCommand(words: string[], input: AdoCommandInput): Promi
   if (action === 'status') return status(input.env);
   if (action === 'projects') return listProjects(input.env);
   if (action === 'push') return push(input);
+  if (action === 'pull') return pull(input);
   return { code: 1, stdout: USAGE };
 }
 
@@ -77,7 +80,7 @@ async function listProjects(env: NodeJS.ProcessEnv): Promise<AdoResult> {
 
 interface SyncPreconditions {
   connection: AdoConnection;
-  project: string;
+  projects: string[];
   session: string;
 }
 
@@ -91,7 +94,7 @@ function syncPreconditions(input: AdoCommandInput): SyncPreconditions | AdoResul
   if (!projects.ok) return { code: 1, stdout: projects.reason };
   const session = input.session();
   if (typeof session !== 'string') return session;
-  return { connection: connection.value, project: projects.value[0], session };
+  return { connection: connection.value, projects: projects.value, session };
 }
 
 async function push(input: AdoCommandInput): Promise<AdoResult> {
@@ -101,5 +104,23 @@ async function push(input: AdoCommandInput): Promise<AdoResult> {
   }
   const pre = syncPreconditions(input);
   if ('code' in pre) return pre;
-  return pushList(pre.connection, pre.project, pre.session, input.env, { dryRun: flags.dryRun === true });
+  return pushList(pre.connection, pre.projects[0], pre.session, input.env, { dryRun: flags.dryRun === true });
+}
+
+async function pull(input: AdoCommandInput): Promise<AdoResult> {
+  const { flags } = input;
+  if (flags.pushOnly || flags.reconcile) {
+    return { code: 1, stdout: 'Not applied: --push-only and --reconcile do not apply to pull' };
+  }
+  const preference = flags.prefer?.[0] ?? 'newer';
+  if (!PREFERENCES.includes(preference)) return { code: 1, stdout: USAGE };
+  const filters = parseFilters(flags);
+  if (!filters.ok) return { code: 1, stdout: `Not applied: ${filters.reason}` };
+  const pre = syncPreconditions(input);
+  if ('code' in pre) return pre;
+  return pullList(pre.connection, pre.projects, pre.session, input.env, {
+    dryRun: flags.dryRun === true,
+    prefer: preference as Preference,
+    filters: filters.value,
+  });
 }
