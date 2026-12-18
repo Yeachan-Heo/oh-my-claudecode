@@ -38,6 +38,7 @@ import {
   approvalDescriptor,
   executableNode,
   forkJoinDescriptor,
+  humanAskDescriptor,
 } from "../fixtures.js";
 
 const tempDirs: string[] = [];
@@ -684,6 +685,7 @@ describe("runGraph human-ask waiting", () => {
     let unansweredPolls = 0;
     const askPrompter: HumanAskPrompter = {
       open: () => Date.now() + 600_000,
+      close: () => undefined,
       poll: () => {
         // The answer only arrives after b2 has run: branch A must not block B.
         if (!executor.calls.includes("b2")) {
@@ -713,5 +715,103 @@ describe("runGraph human-ask waiting", () => {
       .map((event) => event.node_id);
     expect(committed.indexOf("b2")).toBeGreaterThanOrEqual(0);
     expect(committed.indexOf("b2")).toBeLessThan(committed.indexOf("ask"));
+  });
+});
+
+describe("runGraph human-ask expiry and suspension", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  /** Answers never arrive; the clock jumps past the deadline on the first poll. */
+  function expiringPrompter(): { prompter: HumanAskPrompter; clock: { now: number } } {
+    const clock = { now: 0 };
+    const prompter: HumanAskPrompter = {
+      open: (_request, nowMs) => nowMs + 60_000,
+      close: () => undefined,
+      poll: () => {
+        clock.now = 61_000;
+        return null;
+      },
+    };
+    return { prompter, clock };
+  }
+
+  it("follows the timeout edge with outcome expired when no answer arrives in time", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor());
+    const executor = allSucceed();
+    const { prompter, clock } = expiringPrompter();
+    const { reporter, events } = makeReporter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+      reporter,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["notify_timeout", "term"]);
+    expect(events).toContainEqual({ type: "node_result", node_id: "ask", outcome: "expired" });
+  });
+
+  it("fails the run with exit 1 when the question expires and has no timeout edge", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const { prompter, clock } = expiringPrompter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(result.terminal).toBe("failed");
+    expect(result.exit_code).toBe(EXIT_CODES.FAILED_TERMINAL);
+  });
+
+  it("suspends with exit 22 while waiting and resumes from the journal once answered", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    let answer: { env: string } | null = null;
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => answer,
+    };
+
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+    expect(suspended.exit_code).toBe(EXIT_CODES.SUSPENDED);
+    expect(suspended.exit_code).toBe(22);
+
+    answer = { env: "staging" };
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(resumed.terminal).toBe("succeeded");
+    expect(resumed.exit_code).toBe(EXIT_CODES.OK);
+    expect(executor.calls).toEqual(["deploy", "term"]);
   });
 });

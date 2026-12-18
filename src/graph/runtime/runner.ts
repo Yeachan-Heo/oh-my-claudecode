@@ -20,6 +20,7 @@ import {
 } from "../descriptor.js";
 import {
   GraphSchedulerError,
+  applyHumanAnswer,
   applyHumanApproval,
   applyNodeResult,
   beginActivationAttempt,
@@ -27,6 +28,7 @@ import {
   isGraphSucceeded,
   listReadyApprovalActivations,
   listReadyExecutableActivations,
+  listReadyHumanAskActivations,
   listReadyJoinActivations,
   resolveJoin,
 } from "../scheduler.js";
@@ -45,6 +47,8 @@ import {
 import { EXIT_CODES, FenceError, JournalCorruptionError } from "./types.js";
 import type {
   ApprovalRequest,
+  HumanAskPrompter,
+  HumanAskRequest,
   JournalRecord,
   NodeExecutionContext,
   NodeExecutionOutput,
@@ -56,6 +60,7 @@ import type {
 import type {
   GraphCommittedTransition,
   GraphEdge,
+  GraphHumanAnswer,
   GraphNodeResult,
   GraphSchedulerProjection,
   SchedulerTransitionIdentities,
@@ -65,6 +70,31 @@ import type {
 const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
 const DESCRIPTOR_FILE_NAME = "descriptor.json";
 const REQUEST_FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/;
+const DEFAULT_ASK_POLL_INTERVAL_MS = 2_000;
+
+/** A human-ask question the runner is waiting on. */
+interface PendingAsk {
+  readonly request: HumanAskRequest;
+  readonly prompter: HumanAskPrompter;
+  readonly deadlineMs: number;
+}
+
+/** Resolves after `ms`; `cancel` clears the timer so a settled race leaves nothing behind. */
+function sleepCancelable(ms: number): {
+  readonly promise: Promise<void>;
+  readonly cancel: () => void;
+} {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return {
+    promise,
+    cancel: () => {
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic synthetic identity scheme
@@ -363,6 +393,22 @@ function buildReplayApprovalIdentities(
   return undefined;
 }
 
+/**
+ * Replay identities for human-ask transitions: answered carries the fixed-edge
+ * activation, expired the timeout-edge activation when one was created.
+ */
+function buildReplayAnswerIdentities(
+  transition: GraphCommittedTransition,
+): SchedulerTransitionIdentities | undefined {
+  if (transition.outcome !== "answered" && transition.outcome !== "expired") {
+    return undefined;
+  }
+  const edgeId = transition.selected_edge_ids[0];
+  const createdId = transition.created_activation_ids[0];
+  if (edgeId === undefined || createdId === undefined) return undefined;
+  return { next_activation_ids: { [edgeId]: createdId } };
+}
+
 /** Replay identities for join_resolved transitions. */
 function buildReplayJoinIdentities(
   transition: GraphCommittedTransition,
@@ -436,6 +482,16 @@ function foldOneRecord(
           }),
         },
         identities: buildReplayApprovalIdentities(transition),
+      });
+      break;
+    case "answered":
+    case "expired":
+      applied = applyHumanAnswer(descriptor, projection, {
+        activation_id: transition.activation_id,
+        transition_id: transition.transition_id,
+        answer:
+          transition.outcome === "answered" ? transition.answer : null,
+        identities: buildReplayAnswerIdentities(transition),
       });
       break;
     case "join_resolved":
@@ -566,6 +622,7 @@ export function idleOutcome(
       (activation) => !excluded(activation.activation_id),
     ) ||
     listReadyApprovalActivations(sealed, projection).length > 0 ||
+    listReadyHumanAskActivations(sealed, projection).length > 0 ||
     listReadyJoinActivations(sealed, projection).length > 0;
   return hasWork ? "open" : "failed";
 }
@@ -691,10 +748,21 @@ export async function runGraph(
     // first committed transition below.
     const records = await journal.readAll();
     if (!descriptorIsFresh && records.length === 0) {
-      throw new GraphSchedulerError(
-        "transition_fenced",
-        `persisted descriptor for run ${runId} has no committed journal history`,
-      );
+      // The only legitimate empty history is a run that suspended before its
+      // first commit: its snapshot is still the initial one (seq -1). A
+      // snapshot that records commits means the journal was removed.
+      const snapshot = await store.load();
+      const neverCommitted =
+        snapshot !== null &&
+        snapshot.saved_at_seq === -1 &&
+        canonicalJson(snapshot.projection) ===
+          canonicalJson(initialRunProjection(stored));
+      if (!neverCommitted) {
+        throw new GraphSchedulerError(
+          "transition_fenced",
+          `persisted descriptor for run ${runId} has no committed journal history`,
+        );
+      }
     }
     let projection = initialRunProjection(stored);
     if (descriptorIsFresh) {
@@ -1007,6 +1075,114 @@ export async function runGraph(
       await persistTransition(applied.transition);
     };
 
+    const now = options.now ?? (() => Date.now());
+    const askPollIntervalMs = options.askPollIntervalMs ?? DEFAULT_ASK_POLL_INTERVAL_MS;
+    /** Unanswered human-ask questions by activation id. */
+    const pendingAsks = new Map<string, PendingAsk>();
+
+    /** Commits an answer, or the expiry of a question (answer null), then retires the question. */
+    const commitAskResolution = async (
+      activationId: string,
+      pending: PendingAsk,
+      answer: GraphHumanAnswer | null,
+    ): Promise<void> => {
+      const outgoing = outgoingEdgesOf(sealed, pending.request.node_id);
+      const edge =
+        answer !== null
+          ? outgoing.find((candidate) => candidate.kind === "fixed")
+          : outgoing.find(
+              (candidate) =>
+                candidate.kind === "conditional" && candidate.route === "timeout",
+            );
+      const applied = applyHumanAnswer(sealed, projection, {
+        activation_id: activationId,
+        transition_id: transitionIdFor(activationId, 0),
+        answer,
+        identities:
+          edge === undefined
+            ? undefined
+            : {
+                next_activation_ids: {
+                  [edge.id]: nextActivationIdFor(projection, edge.to),
+                },
+              },
+      });
+      projection = applied.projection;
+      emit({
+        type: "node_result",
+        node_id: pending.request.node_id,
+        outcome: applied.transition.outcome,
+      });
+      await persistTransition(applied.transition);
+      pendingAsks.delete(activationId);
+      pending.prompter.close(pending.request);
+    };
+
+    /**
+     * Opens newly ready questions, then commits the first answer or expiry
+     * observed. Never waits: other branches keep dispatching meanwhile.
+     * Returns true when a transition was committed.
+     */
+    const serviceHumanAsks = async (): Promise<boolean> => {
+      const ready = listReadyHumanAskActivations(sealed, projection);
+      const readyIds = new Set(ready.map((activation) => activation.activation_id));
+      for (const activationId of [...pendingAsks.keys()]) {
+        if (!readyIds.has(activationId)) pendingAsks.delete(activationId);
+      }
+      for (const activation of ready) {
+        if (pendingAsks.has(activation.activation_id)) continue;
+        const node = sealed.nodes.find((candidate) => candidate.id === activation.node_id);
+        if (node === undefined || node.kind !== "human-ask") {
+          throw new Error(
+            `ready human-ask activation ${activation.activation_id} is not a human-ask node`,
+          );
+        }
+        const prompter = options.askPrompter;
+        if (prompter === undefined) {
+          throw new Error(`human-ask node ${node.id} requires an askPrompter`);
+        }
+        const request: HumanAskRequest = {
+          run_id: runId,
+          node_id: node.id,
+          activation_id: activation.activation_id,
+          prompt_text: node.prompt,
+          fields: node.fields,
+          publish: node.publish ?? [],
+          timeout_ms: node.timeout_ms,
+        };
+        pendingAsks.set(activation.activation_id, {
+          request,
+          prompter,
+          deadlineMs: prompter.open(request, now()),
+        });
+      }
+      for (const [activationId, pending] of pendingAsks) {
+        const answer = pending.prompter.poll(pending.request);
+        if (answer !== null) {
+          await commitAskResolution(activationId, pending, answer);
+          return true;
+        }
+        if (now() >= pending.deadlineMs) {
+          await commitAskResolution(activationId, pending, null);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    /** Sleeps until an inflight execution settles or the next human-ask poll tick. */
+    const waitForWork = async (): Promise<void> => {
+      const tick = pendingAsks.size > 0 ? sleepCancelable(askPollIntervalMs) : undefined;
+      try {
+        await Promise.race([
+          ...inflight.map((entry) => entry.promise),
+          ...(tick === undefined ? [] : [tick.promise]),
+        ]);
+      } finally {
+        tick?.cancel();
+      }
+    };
+
     while (terminalResult === null) {
       fence.assertEpoch(epoch);
       if (options.signal?.aborted === true) {
@@ -1030,11 +1206,25 @@ export async function runGraph(
         await commitJoin();
         continue;
       }
+      if (await serviceHumanAsks()) {
+        continue;
+      }
 
-      // Wait for at least one inflight execution to settle, then drain all
-      // settled entries (several may complete together).
-      if (inflight.length > 0) {
-        await Promise.race(inflight.map((entry) => entry.promise));
+      // Wait for an inflight execution to settle or a human-ask poll tick,
+      // then drain all settled entries (several may complete together).
+      if (inflight.length > 0 || pendingAsks.size > 0) {
+        if (inflight.length === 0 && options.suspendWhenBlocked === true) {
+          terminalResult = {
+            terminal: "suspended",
+            run_id: runId,
+            descriptor_hash: stored.descriptor_hash,
+            epoch,
+            exit_code: EXIT_CODES.SUSPENDED,
+          };
+          terminalSummary = "waiting for human answers";
+          break;
+        }
+        await waitForWork();
         await drainSettled();
         continue;
       }
