@@ -700,6 +700,24 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
 
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
