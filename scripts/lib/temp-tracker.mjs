@@ -61,28 +61,49 @@ function realpathOr(path) {
   }
 }
 
+const MNT_DRIVE = /^\/mnt\/[a-zA-Z](\/|$)/;
+
 /**
- * Classifies a file a tool call touched. Returns null unless it is a regular file (not a symlink) whose real path lies
- * under the temp root, outside any claude-* directory and outside the scratchpad, and whose name is a test or temp name.
+ * Checks a file for tracking. Accepts a regular file (not a symlink) whose real path lies under the temp root, outside
+ * any claude-* directory, outside the scratchpad and off a /mnt/<letter> drive, and whose name is a test or temp name.
+ * A given category (`test` or `temp`) replaces the name rule. A refusal names the rule that failed.
+ *
+ * @returns {{ ok: true, hit: { category: 'test' | 'temp', path: string, inode: number, size: number } } | { ok: false, rule: string }}
+ */
+export function checkTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, category: given } = {}) {
+  if (given !== undefined && given !== 'test' && given !== 'temp') return { ok: false, rule: 'bad-category' };
+  if (typeof filePath !== 'string' || filePath === '') return { ok: false, rule: 'bad-path' };
+  const category = given ?? categoryOf(basename(filePath));
+  if (!category) return { ok: false, rule: 'name-not-temp' };
+  let stat;
+  let path;
+  let root;
+  try {
+    stat = lstatSync(filePath);
+    if (stat.isSymbolicLink()) return { ok: false, rule: 'symlink' };
+    if (!stat.isFile()) return { ok: false, rule: 'not-regular-file' };
+    path = realpathSync(filePath);
+    root = realpathSync(tmpRoot);
+  } catch {
+    return { ok: false, rule: 'missing' };
+  }
+  if (MNT_DRIVE.test(path)) return { ok: false, rule: 'mnt-drive' };
+  if (!isInside(root, path)) return { ok: false, rule: 'outside-temp-root' };
+  if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) {
+    return { ok: false, rule: 'claude-dir' };
+  }
+  if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return { ok: false, rule: 'scratchpad' };
+  return { ok: true, hit: { category, path, inode: stat.ino, size: stat.size } };
+}
+
+/**
+ * Classifies a file a tool call touched. Returns null when checkTempFile refuses it.
  *
  * @returns {{ category: 'test' | 'temp', path: string, inode: number, size: number } | null}
  */
-export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir } = {}) {
-  if (typeof filePath !== 'string' || filePath === '') return null;
-  const category = categoryOf(basename(filePath));
-  if (!category) return null;
-  try {
-    const stat = lstatSync(filePath);
-    if (!stat.isFile()) return null;
-    const path = realpathSync(filePath);
-    const root = realpathSync(tmpRoot);
-    if (!isInside(root, path)) return null;
-    if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
-    if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
-    return { category, path, inode: stat.ino, size: stat.size };
-  } catch {
-    return null;
-  }
+export function classifyTempFile(filePath, options = {}) {
+  const check = checkTempFile(filePath, options);
+  return check.ok ? check.hit : null;
 }
 
 /**
@@ -150,16 +171,17 @@ export function writeTempTracked(file, data) {
 }
 
 /**
- * Tracks a file a tool call created. Returns true when a new row was written.
- * @returns {boolean}
+ * Writes the tracking row for a file a tool call created or `omc tmp track` named.
+ * @returns {{ ok: true, added: boolean, path: string } | { ok: false, rule: string }}
  */
-export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, now = new Date() }) {
-  if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
-  const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir });
-  if (!hit) return false;
+export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, category, now = new Date() }) {
+  if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return { ok: false, rule: 'bad-session' };
+  const check = checkTempFile(filePath, { tmpRoot, scratchpadDir, category });
+  if (!check.ok) return check;
+  const { hit } = check;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
-  if (data.entries.some((entry) => entry.path === hit.path)) return false;
+  if (data.entries.some((entry) => entry.path === hit.path)) return { ok: true, added: false, path: hit.path };
   data.entries.push({
     path: hit.path,
     inode: hit.inode,
@@ -169,7 +191,16 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
     sessionId,
   });
   writeTempTracked(file, data);
-  return true;
+  return { ok: true, added: true, path: hit.path };
+}
+
+/**
+ * Tracks a file a tool call created. Returns true when a new row was written.
+ * @returns {boolean}
+ */
+export function trackTempFile(options) {
+  const result = recordTempFile(options);
+  return result.ok && result.added;
 }
 
 function listSessionFiles(stateDir, first) {

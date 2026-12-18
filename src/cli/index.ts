@@ -51,7 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
-import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1294,13 +1294,18 @@ const tmpCmd = program
   .command('tmp')
   .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
 
+function printTmpResult(result: TmpResult): void {
+  console.log(result.output);
+  process.exitCode = result.exitCode;
+}
+
 const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
 for (const action of tmpActions) {
   tmpCmd
     .command(action)
     .description(`${action} tracked temp files`)
     .action(() => {
-      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+      printTmpResult(runTmpCommand(action, { cwd: process.cwd() }));
     });
 }
 
@@ -1308,7 +1313,14 @@ tmpCmd
   .command('forget <path>')
   .description('Stop tracking a file without deleting it')
   .action((filePath: string) => {
-    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+    printTmpResult(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+tmpCmd
+  .command('track <path> <category>')
+  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1)')
+  .action((filePath: string, category: string) => {
+    printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
   });
 
 /**

@@ -34,6 +34,16 @@ export declare function readTempTracked(file: string): TempTrackedFile;
 
 export declare function writeTempTracked(file: string, data: { endedAt?: string | null; entries: TempEntry[] }): void;
 
+export declare function recordTempFile(options: {
+  stateDir: string;
+  sessionId: string;
+  filePath: string;
+  tmpRoot?: string;
+  scratchpadDir?: string;
+  category?: string;
+  now?: Date;
+}): { ok: true; added: boolean; path: string } | { ok: false; rule: string };
+
 export declare function trackTempFile(options: {
   stateDir: string;
   sessionId: string;
