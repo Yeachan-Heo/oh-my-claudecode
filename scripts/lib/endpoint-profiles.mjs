@@ -194,8 +194,18 @@ export function registryProfile(text, name, { onWarning } = {}) {
   return resolveProfile(name, doc.profiles[name], warn);
 }
 
-/** A literal loopback address (127.0.0.1 or [::1]). `localhost` is not one: it is treated as a remote address. */
+/** A literal loopback address (127.0.0.1 or [::1]). `localhost` is not one: it is treated as a remote address for keys. */
 export const isLoopbackEndpoint = (baseUrl) => isLoopbackJevEndpoint(baseUrl);
+
+/** An address of this machine (127.0.0.1, localhost or [::1]): a request to it leaves no machine, so it needs no remoteOk. */
+export function isLocalEndpoint(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && LOOPBACK_NAMES.has(url.hostname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The keys a profile may send, as [{ slot, value }]. A literal loopback address takes none. A profile with keySlots takes

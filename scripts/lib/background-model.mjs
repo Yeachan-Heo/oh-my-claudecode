@@ -7,7 +7,7 @@
  */
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { EndpointProfileError, isLoopbackEndpoint, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
+import { EndpointProfileError, isLocalEndpoint, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
@@ -55,7 +55,7 @@ export function endpointPoolOf(env = process.env, onWarning) {
   if (!registry?.primary) throw new ProviderCallError('fatal', 'no endpoint profile: set OMC_ENDPOINT_PROFILES_FILE with a primary profile');
   const pool = poolOf(registry, onWarning);
   for (const profile of pool) {
-    if (!isLoopbackEndpoint(profile.baseUrl) && !profile.remoteOk) {
+    if (!isLocalEndpoint(profile.baseUrl) && !profile.remoteOk) {
       throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; set remoteOk to allow it`);
     }
   }
@@ -85,7 +85,7 @@ async function defaultHoldFile() {
 
 // The first call of a remote profile in this process prints what leaves the machine: the masked messages.
 function announceFirstUse(profile, messages, purpose) {
-  if (isLoopbackEndpoint(profile.baseUrl) || announced.has(profile.name)) return;
+  if (isLocalEndpoint(profile.baseUrl) || announced.has(profile.name)) return;
   announced.add(profile.name);
   const text = messages.map((message) => `[${message.role}]\n${message.content}`).join('\n');
   process.stderr.write(`[omc] ${purpose}: sending to endpoint profile "${profile.name}" (masked text follows)\n${text}\n`);

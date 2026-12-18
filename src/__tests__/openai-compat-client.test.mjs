@@ -191,7 +191,7 @@ describe('chat client: failover and holds', () => {
     const now = { t: 1 };
     try {
       const registry = parseEndpointRegistry(JSON.stringify({ primary: 'p', profiles: { p: { preset: 'openrouter', baseUrl: `http://localhost:${srv.port}/v1`, model: 'a' } } }));
-      await complete({ pool: poolOf(registry), messages: MESSAGES, env: KEYS, holdFile: b.hold, now: () => now.t, timeoutMs: 5000 });
+      await complete({ pool: poolOf(registry), messages: MESSAGES, env: {}, holdFile: b.hold, now: () => now.t, timeoutMs: 5000 });
       expect(srv.hits[0].headers['x-title']).toBeTruthy();
       expect(srv.hits[0].headers['http-referer']).toBeTruthy();
     } finally {
