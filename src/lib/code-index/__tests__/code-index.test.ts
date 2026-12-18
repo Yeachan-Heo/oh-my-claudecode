@@ -5,18 +5,8 @@ import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import { openCodeIndex, refreshCodeIndex } from '../refresh.js';
-import {
-  calleesOf,
-  callersOf,
-  diagramOf,
-  enclosingAt,
-  historyOf,
-  impactOf,
-  lexicalSearch,
-  searchCode,
-  testGate,
-  testsFor,
-} from '../graph.js';
+import { enclosingAt, lexicalSearch, searchCode } from '../graph.js';
+import { calleesOf, callersOf, diagramOf, historyOf, impactOf, testGate, testsFor } from '../edges.js';
 import { pointerBlock, POINTER_HEADER, promptQuery, codePointersEnabled, codePointersAgentsEnabled } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 
@@ -152,7 +142,7 @@ describe('graph', () => {
   });
 
   it('callees of retryUpload include put', () => {
-    expect(calleesOf(root, db, 'retryUpload').data.callees.map((node) => node.name)).toContain('put');
+    expect(calleesOf(db, 'retryUpload').data.callees.map((node) => node.name)).toContain('put');
   });
 
   it('impact to depth 2 reaches retryUpload and the test file', () => {
@@ -175,7 +165,7 @@ describe('graph', () => {
   });
 
   it('diagram is Mermaid source with the symbol as a node', () => {
-    const source = diagramOf(root, db, 'put', 1);
+    const source = diagramOf(db, 'put', 1);
     expect(source.startsWith('graph LR')).toBe(true);
     expect(source).toContain('retryUpload');
   });

@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { refreshCodeIndex, openCodeIndex } from '../lib/code-index/refresh.js';
 import { enclosingAt, searchCode, SEMANTIC_OFF_MESSAGE } from '../lib/code-index/graph.js';
+import { callersOf, calleesOf, impactOf, testGate, testsFor } from '../lib/code-index/edges.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -108,4 +109,62 @@ const codeEnclosingTool = defineCodeTool({
   },
 });
 
-export const codeIndexTools = [codeSearchTool, codeEnclosingTool];
+const symbolShape = {
+  symbol: z
+    .string()
+    .regex(/^[A-Za-z_$][\w$]*$/, 'a symbol name: letters, digits, _ and $')
+    .describe('Name of a definition in the project'),
+};
+
+const codeCallersTool = defineCodeTool({
+  name: 'code_callers',
+  description:
+    'Definitions and files that refer to a symbol by name (name-match), with the Markdown sections that name it in backticks (documented_in). ambiguous is true when several definitions share the name.',
+  shape: symbolShape,
+  run: (input, root, db) => callersOf(root, db, input.symbol),
+});
+
+const codeCalleesTool = defineCodeTool({
+  name: 'code_callees',
+  description: 'Definitions that the body of a symbol refers to by name (name-match).',
+  shape: symbolShape,
+  run: (input, _root, db) => calleesOf(db, input.symbol),
+});
+
+const codeImpactTool = defineCodeTool({
+  name: 'code_impact',
+  description:
+    'What a change to a symbol reaches: callers within depth steps, the files that refer to them, and the Markdown sections that name the symbol.',
+  shape: {
+    ...symbolShape,
+    depth: z.number().int().min(1).max(5).optional().describe('Steps of callers, 1 to 5, default 2'),
+  },
+  run: (input, root, db) => impactOf(root, db, input.symbol, input.depth ?? 2),
+});
+
+const codeTestsForTool = defineCodeTool({
+  name: 'code_tests_for',
+  description: 'Test files that refer to a symbol directly or reach it within two steps.',
+  shape: symbolShape,
+  run: (input, root, db) => testsFor(root, db, input.symbol),
+});
+
+const codeTestGateTool = defineCodeTool({
+  name: 'code_test_gate',
+  description:
+    'Tests to run for a change, with the evidence for each: changed_test (the test file changed), test_map (a test refers to a changed definition), static_call (a test reaches it through callers), coverage (covered lines from coverage/lcov.info). Without files, the files changed against HEAD and the untracked files are used.',
+  shape: {
+    files: z.array(z.string().min(1)).max(500).optional().describe('Paths relative to the repository root'),
+  },
+  run: (input, root, db) => testGate(root, db, input.files),
+});
+
+export const codeIndexTools = [
+  codeSearchTool,
+  codeEnclosingTool,
+  codeCallersTool,
+  codeCalleesTool,
+  codeImpactTool,
+  codeTestsForTool,
+  codeTestGateTool,
+];
