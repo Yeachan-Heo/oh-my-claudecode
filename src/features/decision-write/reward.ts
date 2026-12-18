@@ -9,7 +9,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { classifyPrivateText, PUBLIC_BOUNDARY_CATEGORIES } from '../../../scripts/lib/public-safe-text.mjs';
 import { ultragoalDecisionsPath, ultragoalLedgerPath } from '../../ultragoal/artifacts.js';
 
@@ -214,4 +215,49 @@ export async function previewHumanReward(cwd: string, input: RewardInput, option
   }
   const rows = (await readLines(ultragoalDecisionsPath(cwd, options.planId))).length;
   return { ...payload, preview_id: rewardPreviewId(payload, rows) };
+}
+
+export type RewardRecord = RewardPreview & { ts: string };
+
+/**
+ * Appends the reward as one row of decisions.jsonl, when the preview id recomputed from the same input still matches.
+ * This is the only write of the feature; goals.json and ledger.jsonl are not touched.
+ */
+export async function applyHumanReward(cwd: string, input: RewardInput, previewId: string, options: RewardOptions): Promise<RewardRecord> {
+  const preview = await previewHumanReward(cwd, input, options);
+  if (preview.preview_id !== previewId) {
+    throw new RewardError('stale_preview', 'The preview is stale: the reward or the decisions file changed since the preview. Run preview again.');
+  }
+  const record: RewardRecord = { ts: new Date().toISOString(), ...preview };
+  const path = ultragoalDecisionsPath(cwd, options.planId);
+  await mkdir(dirname(path), { recursive: true });
+  await appendFile(path, `${JSON.stringify(record)}\n`);
+  return record;
+}
+
+export type HumanRewardRow = RewardRecord;
+
+/** The human_reward rows of the plan, in file order. Other rows and unreadable lines are skipped. */
+export async function readHumanRewards(cwd: string, planId?: string): Promise<HumanRewardRow[]> {
+  const rows: HumanRewardRow[] = [];
+  for (const line of await readLines(ultragoalDecisionsPath(cwd, planId))) {
+    let row: Partial<HumanRewardRow>;
+    try {
+      row = JSON.parse(line) as Partial<HumanRewardRow>;
+    } catch {
+      continue;
+    }
+    if (row.decision_kind === REWARD_DECISION_KIND) rows.push(row as HumanRewardRow);
+  }
+  return rows;
+}
+
+/**
+ * Why `reward apply` is refused, or null. An agent cannot record a reward: a Claude Code child session is an agent process,
+ * and a stdin that is not a terminal is a pipe or a script. The user runs apply in a terminal.
+ */
+export function applyRefusal(env: NodeJS.ProcessEnv, stdinIsTTY: boolean): string | null {
+  if (env.CLAUDE_CODE_CHILD_SESSION) return 'CLAUDE_CODE_CHILD_SESSION is set (an agent process); run apply in a terminal yourself.';
+  if (!stdinIsTTY) return 'stdin is not a terminal; run apply in a terminal yourself.';
+  return null;
 }
