@@ -44,7 +44,7 @@ const writeRows = (rows: unknown[]) => {
   writeFileSync(file, rows.map((item) => JSON.stringify(item)).join('\n') + '\n');
 };
 
-const printed = (spy: ReturnType<typeof vi.spyOn>) => spy.mock.calls.map((args) => args.join(' ')).join('\n');
+const printed = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((args) => args.join(' ')).join('\n');
 
 // Two days of savings: 2026-12-16 has two calls, 2026-12-17 has one.
 const TWO_DAYS = [
