@@ -22,6 +22,14 @@ if (argv[0] === 'agents') {
 }
 `;
 
+interface HookEntry {
+  command: string;
+  args: string[];
+}
+interface SettingsBody {
+  hooks: Record<string, Array<{ hooks: HookEntry[] }>>;
+}
+
 let root: string;
 let project: string;
 let configHome: string;
@@ -97,6 +105,19 @@ describe('start_session, stop_session', () => {
     expect(argv).toContain('acceptEdits');
     expect(argv).not.toContain('--dangerously-skip-permissions');
     expect(argv.at(-1)).toBe('write the report');
+  });
+
+  it('the settings file of a coordinated session runs the register and stop-failure gates through node, not run.cjs', async () => {
+    await callCoordinatorTool('start_session', { cwd: project, prompt: 'hooks' }, CALL);
+    const [argv] = startRuns();
+    const body = JSON.parse(readFileSync(argv[argv.indexOf('--settings') + 1], 'utf8')) as SettingsBody;
+    const register = body.hooks.SessionStart[0].hooks[0];
+    expect(register.command).toBe(process.execPath);
+    expect(register.args.at(-1)).toBe('register');
+    expect(register.args[0]).toMatch(/coordinator-gate\.mjs$/);
+    const failure = body.hooks.StopFailure[0].hooks[0];
+    expect(failure.args.at(-1)).toBe('stop-failure');
+    expect(JSON.stringify(body)).not.toContain('run.cjs');
   });
 
   it('an optional worktree is passed to claude as --worktree with its name', async () => {
