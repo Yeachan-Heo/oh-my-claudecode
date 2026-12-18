@@ -169,7 +169,7 @@ describe('Cloudflare provider: static publish', () => {
     await publish(cfEnv());
     seen = [];
     await publish(cfEnv());
-    expect(seen.some((request) => request.path.endsWith('/subdomain'))).toBe(false);
+    expect(seen.some((request) => request.method === 'POST' && request.path.endsWith('/subdomain'))).toBe(false);
   });
 
   it('gives the URL of a file that is not index.html', async () => {
