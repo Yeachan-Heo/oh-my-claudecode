@@ -1,0 +1,195 @@
+/* global process */
+// Secrets store (OMC_ENABLE_TOOLS=secrets): one JSON file, mode 0600, in a 0700 directory under OMC_HOME (default ~/.omc).
+// Dependency-free, so the TypeScript CLI and tools and the hooks read the same rules. A value leaves this module only through
+// redeemNonce (the `omc secret get` path) and the output masking (secret-mask.mjs); listings never carry it.
+
+import { Buffer } from 'node:buffer';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+export const NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
+export const KINDS = ['protected', 'env'];
+// A nonce lets one `omc secret get` read one value, once, within this window.
+export const NONCE_TTL_MS = 60_000;
+const MAX_VALUE_BYTES = 64 * 1024;
+const MAX_REASON_CHARS = 500;
+const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+export class SecretError extends Error {}
+
+/** The secrets directory: OMC_HOME (when set) or ~/.omc, then secrets/. */
+export function secretsDir(env = process.env) {
+  const root = env.OMC_HOME?.trim() || join(homedir(), '.omc');
+  return join(root, 'secrets');
+}
+
+function storeFile(dir) {
+  return join(dir, 'store.json');
+}
+
+function emptyStore() {
+  return { version: 1, entries: [], requests: [], nonces: [] };
+}
+
+/** Reads the store. A missing file is an empty store; a file that does not parse or has the wrong shape is an error. */
+export function readStore(dir) {
+  const file = storeFile(dir);
+  if (!existsSync(file)) return emptyStore();
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new SecretError('secret store is not valid JSON');
+  }
+  if (!data || typeof data !== 'object' || !Array.isArray(data.entries) || !Array.isArray(data.requests) || !Array.isArray(data.nonces)) {
+    throw new SecretError('secret store has an unexpected shape');
+  }
+  return data;
+}
+
+// Atomic write: a temporary file in the same directory, flushed, then renamed over store.json. The directory and the file are
+// restricted to the owner whatever the umask says.
+function writeStore(dir, data) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const file = storeFile(dir);
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    writeSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, file);
+  chmodSync(file, 0o600);
+}
+
+export function validateName(name) {
+  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
+    throw new SecretError('invalid secret name: use ^[A-Z][A-Z0-9_]{1,63}$, for example STRIPE_KEY');
+  }
+  return name;
+}
+
+function validateKind(kind) {
+  if (!KINDS.includes(kind)) throw new SecretError(`invalid kind "${kind}": use protected or env`);
+  return kind;
+}
+
+/** Lowercased, de-duplicated host names. A host is a bare name: no scheme, port or path. */
+export function normalizeHosts(hosts) {
+  const out = [];
+  for (const raw of hosts ?? []) {
+    const host = String(raw).trim().toLowerCase();
+    if (!HOST_PATTERN.test(host)) throw new SecretError(`invalid host "${host}": give a bare host name such as api.example.com`);
+    if (!out.includes(host)) out.push(host);
+  }
+  return out;
+}
+
+function metadataOf(entry) {
+  return { name: entry.name, kind: entry.kind, allowedHosts: [...entry.allowedHosts], updatedAt: entry.updatedAt };
+}
+
+/**
+ * Stores or replaces the value of NAME. `kind` is `env` (plain value, readable by commands) or `protected` (the value
+ * reaches the outside only through the egress proxy). Returns the metadata, never the value.
+ */
+export function setSecret(dir, { name, kind = 'protected', value, allowedHosts = [] }, now = Date.now()) {
+  validateName(name);
+  validateKind(kind);
+  if (typeof value !== 'string' || value.length === 0) throw new SecretError('the secret value is empty');
+  if (Buffer.byteLength(value, 'utf8') > MAX_VALUE_BYTES) throw new SecretError('the secret value is larger than 64 KiB');
+  const hosts = normalizeHosts(allowedHosts);
+  const data = readStore(dir);
+  const entry = { name, kind, value, allowedHosts: hosts, updatedAt: new Date(now).toISOString() };
+  data.entries = [...data.entries.filter((e) => e.name !== name), entry];
+  data.requests = data.requests.filter((r) => r.name !== name);
+  writeStore(dir, data);
+  return metadataOf(entry);
+}
+
+/** Metadata of every stored secret, in the order they were stored. */
+export function listSecrets(dir) {
+  return readStore(dir).entries.map(metadataOf);
+}
+
+/** Removes NAME. Returns whether an entry existed. */
+export function deleteSecret(dir, name) {
+  validateName(name);
+  const data = readStore(dir);
+  const before = data.entries.length;
+  data.entries = data.entries.filter((e) => e.name !== name);
+  data.nonces = data.nonces.filter((n) => n.name !== name);
+  if (data.entries.length === before) return false;
+  writeStore(dir, data);
+  return true;
+}
+
+/**
+ * Records that the agent asks for NAME. Returns `stored` with the metadata when the value is already there, otherwise
+ * `pending` with the command that the person runs in a terminal. The value is never an input of this call.
+ */
+export function requestSecret(dir, { name, reason = '', allowedHosts = [] }, now = Date.now()) {
+  validateName(name);
+  if (typeof reason !== 'string' || reason.length > MAX_REASON_CHARS || /[\r\n]/.test(reason)) {
+    throw new SecretError(`reason must be one line of at most ${MAX_REASON_CHARS} characters`);
+  }
+  const hosts = normalizeHosts(allowedHosts);
+  const data = readStore(dir);
+  const entry = data.entries.find((e) => e.name === name);
+  if (entry) return { state: 'stored', ...metadataOf(entry) };
+  data.requests = [...data.requests.filter((r) => r.name !== name), { name, reason, allowedHosts: hosts, requestedAt: new Date(now).toISOString() }];
+  writeStore(dir, data);
+  return { state: 'pending', name, command: `omc secret set ${name}` };
+}
+
+/**
+ * Issues a one-use nonce for NAME, valid for NONCE_TTL_MS. Only its SHA-256 digest is stored. Expired nonces are pruned.
+ */
+export function issueNonce(dir, name, now = Date.now()) {
+  validateName(name);
+  const data = readStore(dir);
+  if (!data.entries.some((e) => e.name === name)) throw new SecretError(`no secret named ${name}`);
+  const nonce = randomBytes(32).toString('base64url');
+  data.nonces = data.nonces.filter((n) => n.expiresAt > now);
+  data.nonces.push({ name, digest: digestOf(nonce), expiresAt: now + NONCE_TTL_MS });
+  writeStore(dir, data);
+  return nonce;
+}
+
+function digestOf(nonce) {
+  return createHash('sha256').update(nonce).digest('hex');
+}
+
+/**
+ * Returns the value of NAME for a nonce issued for it. The nonce is spent by this call whatever the outcome, so a second use
+ * of the same nonce fails, and so does a nonce older than NONCE_TTL_MS.
+ */
+export function redeemNonce(dir, name, nonce, now = Date.now()) {
+  validateName(name);
+  if (typeof nonce !== 'string' || nonce.length === 0) throw new SecretError('a nonce is required');
+  const digest = digestOf(nonce);
+  const data = readStore(dir);
+  const index = data.nonces.findIndex((n) => n.name === name && n.digest === digest);
+  if (index === -1) throw new SecretError('the nonce is not valid for this secret or was already used');
+  const [spent] = data.nonces.splice(index, 1);
+  writeStore(dir, data);
+  if (spent.expiresAt <= now) throw new SecretError('the nonce has expired');
+  const entry = data.entries.find((e) => e.name === name);
+  if (!entry) throw new SecretError(`no secret named ${name}`);
+  return entry.value;
+}
+
+/** The stored values with their kind and hosts, for the hook and the proxy. Internal: never print the result. */
+export function loadEntries(dir) {
+  return readStore(dir).entries.map((e) => ({ ...e, allowedHosts: [...e.allowedHosts] }));
+}
+
+/** Pending requests, metadata only. */
+export function listRequests(dir) {
+  return readStore(dir).requests.map((r) => ({ name: r.name, reason: r.reason, allowedHosts: [...r.allowedHosts], requestedAt: r.requestedAt }));
+}
