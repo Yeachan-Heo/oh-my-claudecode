@@ -11,6 +11,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } f
 import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
+import { formatGroupedFiles, groupedOutputRoot, isGroupedOutputEnabled, } from "./grouped-file-output.js";
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync } from "../lib/atomic-write.js";
@@ -245,9 +246,9 @@ function getFilesForLanguage(dirPath, language, maxFiles = 1000) {
     return files;
 }
 /**
- * Format a match result for display
+ * Format the numbered source lines of a match, with context
  */
-function formatMatch(filePath, matchText, startLine, endLine, context, fileContent) {
+function formatMatchLines(startLine, endLine, context, fileContent) {
     const lines = fileContent.split("\n");
     const contextStart = Math.max(0, startLine - context - 1);
     const contextEnd = Math.min(lines.length, endLine + context);
@@ -258,7 +259,7 @@ function formatMatch(filePath, matchText, startLine, endLine, context, fileConte
         const prefix = isMatch ? ">" : " ";
         return `${prefix} ${lineNum.toString().padStart(4)}: ${line}`;
     });
-    return `${filePath}:${startLine}\n${numberedLines.join("\n")}`;
+    return numberedLines.join("\n");
 }
 /**
  * AST Grep Search Tool - Find code patterns using AST matching
@@ -330,30 +331,32 @@ Note: Patterns must be valid AST nodes for the language.`,
                 };
             }
             const lang = toLangEnum(sg, language);
-            const results = [];
-            let totalMatches = 0;
+            const hits = [];
             for (const filePath of files) {
-                if (totalMatches >= maxResults)
+                if (hits.length >= maxResults)
                     break;
                 try {
                     const content = readFileSync(filePath, "utf-8");
                     const root = sg.parse(lang, content).root();
                     const matches = root.findAll(pattern);
                     for (const match of matches) {
-                        if (totalMatches >= maxResults)
+                        if (hits.length >= maxResults)
                             break;
                         const range = match.range();
                         const startLine = range.start.line + 1;
                         const endLine = range.end.line + 1;
-                        results.push(formatMatch(filePath, match.text(), startLine, endLine, context, content));
-                        totalMatches++;
+                        hits.push({
+                            file: filePath,
+                            startLine,
+                            body: formatMatchLines(startLine, endLine, context, content),
+                        });
                     }
                 }
                 catch {
                     // Skip files that fail to parse
                 }
             }
-            if (results.length === 0) {
+            if (hits.length === 0) {
                 return {
                     content: [
                         {
@@ -363,12 +366,17 @@ Note: Patterns must be valid AST nodes for the language.`,
                     ],
                 };
             }
-            const header = `Found ${totalMatches} match(es) in ${files.length} file(s)\nPattern: ${pattern}\n\n`;
+            const header = `Found ${hits.length} match(es) in ${files.length} file(s)\nPattern: ${pattern}\n\n`;
+            const body = isGroupedOutputEnabled()
+                ? formatGroupedFiles(hits, { root: groupedOutputRoot() })
+                : hits
+                    .map((hit) => `${hit.file}:${hit.startLine}\n${hit.body}`)
+                    .join("\n\n---\n\n");
             return {
                 content: [
                     {
                         type: "text",
-                        text: header + results.join("\n\n---\n\n"),
+                        text: header + body,
                     },
                 ],
             };
@@ -575,10 +583,15 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
             }
             const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
             const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${files.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
-            const changeList = changes
-                .slice(0, 50)
-                .map((c) => `${c.file}:${c.line}\n  - ${c.before}\n  + ${c.after}`)
-                .join("\n\n");
+            const shownChanges = changes.slice(0, 50);
+            const changeList = isGroupedOutputEnabled()
+                ? formatGroupedFiles(shownChanges.map((c) => ({
+                    file: c.file,
+                    body: `${c.line}:\n  - ${c.before}\n  + ${c.after}`,
+                })), { root: groupedOutputRoot() })
+                : shownChanges
+                    .map((c) => `${c.file}:${c.line}\n  - ${c.before}\n  + ${c.after}`)
+                    .join("\n\n");
             const footer = changes.length > 50
                 ? `\n\n... and ${changes.length - 50} more changes`
                 : "";
