@@ -111,6 +111,7 @@ export async function sendNextcloudTalk(
 
 export const nextcloudTalkAdapter: PlatformAdapter = {
   id: "nextcloud-talk",
+  durableInbound: true,
   send: (payload) => sendNextcloudTalk(payload),
   async startInbound(onMessage, signal, log) {
     const settings = nextcloudTalkSettings();

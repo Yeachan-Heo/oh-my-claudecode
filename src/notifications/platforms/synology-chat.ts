@@ -89,6 +89,7 @@ export async function sendSynologyChat(
 
 export const synologyChatAdapter: PlatformAdapter = {
   id: "synology-chat",
+  durableInbound: true,
   send: (payload) => sendSynologyChat(payload),
   async startInbound(onMessage, signal, log) {
     const settings = synologyChatSettings();

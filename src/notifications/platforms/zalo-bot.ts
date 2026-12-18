@@ -106,6 +106,7 @@ export async function sendZaloBot(
 
 export const zaloBotAdapter: PlatformAdapter = {
   id: "zalo-bot",
+  durableInbound: true,
   send: (payload) => sendZaloBot(payload),
   async startInbound(onMessage, signal, log) {
     const settings = zaloBotSettings();

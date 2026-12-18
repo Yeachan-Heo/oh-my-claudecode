@@ -68,7 +68,8 @@ import {
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
 import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
-import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+import { isAdapterActivated, platformAdapter, platformAdapters, type InboundHandler } from "./platforms/registry.js";
+import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
@@ -615,7 +616,7 @@ async function handleAdapterMessage(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
-): Promise<void> {
+): Promise<boolean> {
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
@@ -634,31 +635,32 @@ async function handleAdapterMessage(
           });
         }
       }
-      return;
+      return false;
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
-      return;
-    case "route":
-      if (!routeInbound(message, config)) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
-      return;
+      return false;
+    case "route": {
+      const queued = routeInbound(message, config);
+      if (!queued) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+      return queued;
+    }
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {
-        if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
-          log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
-        }
-        return;
+        const decided = handleApprovalReply(mapping.approvalRef, message.text, message.platform) !== null;
+        if (!decided) log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        return decided;
       }
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
         state.errors++;
-        return;
+        return false;
       }
       const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
       if (success) state.messagesInjected++;
       else state.errors++;
       writeDaemonState(state);
-      return;
+      return success;
     }
   }
 }
@@ -1265,12 +1267,39 @@ async function acknowledgeIngress(
   }
 }
 
-/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
+/**
+ * Hands one durable inbound message to the reply path. The adapter's hooks run around it: beforePrompt may drop the
+ * message, onPromptSettled sees whether it was handled. A failing hook is logged; a failing reply path is retried.
+ */
+async function drainAdapterInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<boolean> {
+  const adapter = platformAdapter(message.platform);
+  if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return true;
+  const handled = await handleAdapterMessage(message, config, state, rateLimiter);
+  if (adapter?.onPromptSettled) {
+    try {
+      await adapter.onPromptSettled(message, handled);
+    } catch (error) {
+      log(`WARN: ${message.platform} prompt hook failed: ${String(error)}`);
+    }
+  }
+  return true;
+}
+
+/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1 or a webhook channel runs. */
 async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
+  rateLimiter: RateLimiter,
 ): Promise<void> {
   const result = await drainIngress(ingress(), async (row) => {
+    if (isAdapterInboundPayload(row.payload)) {
+      return drainAdapterInbound(row.payload.message, config, state, rateLimiter);
+    }
     const payload = row.payload as IngressPayload;
     const success = await injectReply(
       payload.paneId,
@@ -1988,15 +2017,19 @@ async function pollLoop(): Promise<void> {
 
   // Chat adapters that take input (platforms/): each runs until shutdown.
   const adapterAbort = new AbortController();
+  const storeInbound = durableInbound(ingress);
   for (const adapter of platformAdapters()) {
     if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
-    adapter
-      .startInbound(
-        (message) => {
+    const onMessage: InboundHandler = adapter.durableInbound
+      ? (message) => storeInbound(bindMessageToAdapter(message, adapter.id))
+      : (message) => {
           handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
             log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
           });
-        },
+        };
+    adapter
+      .startInbound(
+        onMessage,
         adapterAbort.signal,
         log,
       )
@@ -2039,6 +2072,9 @@ async function pollLoop(): Promise<void> {
     log(`WARN: Failed to prune stale entries: ${e}`);
   }
 
+  const durableInboundActive = platformAdapters().some(
+    (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
+  );
   while (state.isRunning) {
     try {
       state.lastPollAt = new Date().toISOString();
@@ -2047,7 +2083,7 @@ async function pollLoop(): Promise<void> {
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
-      if (channelOpsEnabled()) await drainIngressQueue(config, state);
+      if (channelOpsEnabled() || durableInboundActive) await drainIngressQueue(config, state, rateLimiter);
 
       if (startingUp) {
         startingUp = false;

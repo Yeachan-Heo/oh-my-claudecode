@@ -1,8 +1,9 @@
 /**
  * Shared server for chat platforms that push events to us over HTTP. One route per platform: the route verifies the
- * request before its body is parsed, parses the verified body into inbound messages, and the server passes each new
- * message to the handler once. A bad check gets 401 and nothing is parsed; a repeated message id is accepted with 200
- * but handled once.
+ * request before its body is parsed, parses the verified body into inbound messages, and the server hands each new
+ * message to the handler once. The answer is sent only after the handler has returned, so a handler that writes to the
+ * durable queue makes the 200 mean "stored". A bad check gets 401 and nothing is parsed; a failing handler gets 500 so
+ * the platform retries.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -19,9 +20,9 @@ const DEDUP_LIMIT = 5000;
 export interface WebhookRoute {
   readonly path: string;
   /** Authenticity check on the raw request. Runs before the body is parsed. */
-  verify(headers: IncomingHttpHeaders, body: string): boolean;
+  verify(headers: IncomingHttpHeaders, body: string): boolean | Promise<boolean>;
   /** Inbound messages carried by a verified body. Throws on a malformed body. */
-  parse(body: string): InboundMessage[];
+  parse(body: string): InboundMessage[] | Promise<InboundMessage[]>;
 }
 
 export interface WebhookChannelOptions {
@@ -88,19 +89,24 @@ function respond(response: ServerResponse, status: number): void {
   response.end();
 }
 
-async function handle(request: IncomingMessage, response: ServerResponse, options: WebhookChannelOptions, seen: SeenKeys): Promise<void> {
+async function handle(
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: WebhookChannelOptions,
+  seen: SeenKeys,
+): Promise<void> {
   const { route, allowed, onMessage, log } = options;
   if (new URL(request.url ?? "/", "http://localhost").pathname !== route.path) return respond(response, 404);
   if (request.method !== "POST") return respond(response, 405);
   const body = await readBody(request);
   if (body === undefined) return respond(response, 413);
-  if (!route.verify(request.headers, body)) {
+  if (!(await route.verify(request.headers, body))) {
     log(`WARN: ${route.path} webhook rejected: authentication failed`);
     return respond(response, 401);
   }
   let messages: InboundMessage[];
   try {
-    messages = route.parse(body);
+    messages = await route.parse(body);
   } catch {
     return respond(response, 400);
   }
@@ -111,7 +117,12 @@ async function handle(request: IncomingMessage, response: ServerResponse, option
       continue;
     }
     if (!seen.firstSeen(`${message.platform}:${message.messageId}`, now)) continue;
-    onMessage(message);
+    try {
+      await onMessage(message);
+    } catch (error) {
+      log(`ERROR: ${route.path} message could not be stored: ${String(error)}`);
+      return respond(response, 500);
+    }
   }
   return respond(response, 200);
 }
