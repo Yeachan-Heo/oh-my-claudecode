@@ -8,7 +8,8 @@
  */
 import { Buffer } from 'node:buffer';
 import { performance } from 'node:perf_hooks';
-import { realpathSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { closeEvents, eventsDbPath, memRowId, observationRowsForFile, observationsOn, openEvents } from './observation-store.mjs';
 
 export const HISTORY_ROWS = 15;
@@ -20,6 +21,8 @@ export const HISTORY_BLOCK_BYTES = 2000;
 export const HISTORY_CONTEXT_BYTES = 1400;
 const TITLE_CHARS = 120;
 const HEADING = 'Observations of this file (newest first):';
+const SHOWN_FILE = 'read-history-shown.json';
+const SHOWN_RETENTION_MS = 7 * 24 * 3600 * 1000;
 // Room kept for the mem_get line, which lists up to POINTER_IDS ids of 12 bytes each.
 const POINTER_RESERVE_BYTES = 200;
 
@@ -86,4 +89,43 @@ export function timelineText(rows, maxBytes) {
   if (lines.length === 0) return null;
   const ids = rows.slice(0, lines.length).map((row) => `"${row.id}"`);
   return [HEADING, ...lines, `Read them whole with mem_get ids=[${ids.join(', ')}].`].join('\n');
+}
+
+function shownKey(sessionId, file) {
+  return `${sessionId}\n${file}`;
+}
+
+function loadShown(stateDir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(stateDir, SHOWN_FILE), 'utf-8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Whether the timeline of a file was already added to this session's context (the marker lives in the state directory). */
+export function shownInSession(stateDir, sessionId, file) {
+  if (!stateDir) return false;
+  return Object.hasOwn(loadShown(stateDir), shownKey(sessionId, file));
+}
+
+/**
+ * Records that the timeline of a file was added to a session. Markers older than a week are dropped. A failed write fails open:
+ * the next read of the file may add the timeline again.
+ */
+export function markShownInSession(stateDir, sessionId, file) {
+  if (!stateDir) return;
+  const now = Date.now();
+  const next = {};
+  for (const [key, ts] of Object.entries(loadShown(stateDir))) {
+    if (typeof ts === 'number' && now - ts < SHOWN_RETENTION_MS) next[key] = ts;
+  }
+  next[shownKey(sessionId, file)] = now;
+  try {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, SHOWN_FILE), JSON.stringify(next));
+  } catch {
+    // Fail open by design: see above.
+  }
 }

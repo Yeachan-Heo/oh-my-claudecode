@@ -18,7 +18,7 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
-import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { evaluateReadBudget, evaluateReadHistoryContext } from './lib/read-budget-preflight.mjs';
 import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -3605,6 +3605,28 @@ async function main() {
         },
       }, data);
       return;
+    }
+    // OMC_READ_GATE_HISTORY=1: a smaller file gets its observation timeline once per session as context (main agent only).
+    if (!readBudget) {
+      const historyContext = evaluateReadHistoryContext({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        agentId: data.agent_id || data.agentId || '',
+        sessionId: data.session_id || data.sessionId || '',
+        stateDir,
+        cwd: directory,
+        historyLookup,
+      });
+      if (historyContext) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            additionalContext: historyContext,
+          },
+        }, data);
+        return;
+      }
     }
 
     if (toolName === 'Task' || toolName === 'Agent') {
