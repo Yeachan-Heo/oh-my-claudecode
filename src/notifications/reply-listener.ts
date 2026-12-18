@@ -94,6 +94,11 @@ import {
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 import { transcribe } from "../voice/stt.js";
 import {
+  locationFromTelegram,
+  locationPart,
+  type TelegramLocationParts,
+} from "./inbound-location.js";
+import {
   channelMediaEnabled,
   discordInboundFiles,
   mediaLimitBytes,
@@ -1767,9 +1772,9 @@ export async function pollTelegram(
         continue;
       }
 
-      if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg))) {
+      if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg) || locationFromTelegram(msg) !== null)) {
         const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
-        await handleTelegramFiles(config, state, rateLimiter, mapping, members);
+        await handleTelegramMedia(config, state, rateLimiter, mapping, members);
         continue;
       }
 
@@ -1907,7 +1912,7 @@ export async function slackMessageText(
 }
 
 /** The parts of a Telegram message this module reads. */
-interface TelegramMessageParts {
+interface TelegramMessageParts extends TelegramLocationParts {
   message_id: number;
   text?: string;
   caption?: string;
@@ -1946,11 +1951,11 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
 }
 
 /**
- * Saves the photos and documents of one Telegram message, or of an album, into the project inbox and injects them
- * with the caption: "<caption> [attachment: <path>] ...". The offset is persisted before the first download
- * (AT-MOST-ONCE). Without a project path nothing is saved and nothing is injected.
+ * Injects one Telegram message (or an album) with its caption, its files and its location. The files are saved in the
+ * project inbox: "<caption> [attachment: <path>] ... [location] <lat>,<lon>". The offset is persisted before the first
+ * download (AT-MOST-ONCE). Files without a project path are not saved, and that is logged.
  */
-async function handleTelegramFiles(
+async function handleTelegramMedia(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1960,7 +1965,7 @@ async function handleTelegramFiles(
   const lastUpdateId = Math.max(...updates.map((update) => update.update_id));
   const messageId = updates[0].message.message_id;
   if (!rateLimiter.canProceed()) {
-    log(`WARN: Rate limit exceeded, dropping Telegram files of message ${messageId}`);
+    log(`WARN: Rate limit exceeded, dropping Telegram media of message ${messageId}`);
     state.telegramLastUpdateId = lastUpdateId;
     writeDaemonState(state);
     state.errors++;
@@ -1973,15 +1978,20 @@ async function handleTelegramFiles(
 
   const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
   const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
-  if (!mapping.projectPath) {
-    log(`Telegram files of message ${messageId} dropped: the session has no project path`);
-    return;
+  let parts: string[] = [];
+  if (files.length > 0) {
+    if (!mapping.projectPath) {
+      log(`Telegram files of message ${messageId} dropped: the session has no project path`);
+    } else {
+      parts = await renderInboundParts(files, {
+        inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+        maxBytes: mediaLimitBytes(config.mediaMaxMb),
+        transcribe: transcribeChannelAudio,
+      });
+    }
   }
-  const parts = await renderInboundParts(files, {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
-    maxBytes: mediaLimitBytes(config.mediaMaxMb),
-    transcribe: transcribeChannelAudio,
-  });
+  const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
+  if (location) parts.push(await locationPart(location));
   const text = [caption, ...parts].filter((part) => part !== "").join(" ");
   if (text === "") return;
 

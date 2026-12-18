@@ -28,7 +28,7 @@ describe("locationFromTelegram", () => {
   });
 
   it("returns null for a message without a location", () => {
-    expect(locationFromTelegram({ text: "hello" })).toBeNull();
+    expect(locationFromTelegram({})).toBeNull();
   });
 });
 
