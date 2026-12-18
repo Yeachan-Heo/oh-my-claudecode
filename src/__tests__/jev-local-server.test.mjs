@@ -1,3 +1,4 @@
+/* global fetch */
 /**
  * The local Jev server (scripts/jev-local-server.mjs) against a fake OpenAI-compatible engine: a real HTTP server
  * on 127.0.0.1 that answers chat completions with scripted logprobs. No model, no network beyond loopback.
