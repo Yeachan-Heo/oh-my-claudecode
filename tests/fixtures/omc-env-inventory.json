@@ -34,6 +34,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ANNOTATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ANTIGRAVITY_DEFAULT_MODEL",
       "class": "public"
     },
