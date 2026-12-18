@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import { credentialParts, resolveTarget } from './gitlab/glab.js';
 import { SYSTEM_CLOCK, viewText, type Clock, type ViewOp } from './gitlab/view.js';
+import { WRITE_OPS, writeText } from './gitlab/write.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 import { credentialFingerprint, formatFreshnessNote, getView } from '../lib/view-cache.js';
 
@@ -56,6 +57,28 @@ const viewInput = z.object({
   refresh: z.boolean().optional().describe('skip the stored view and fetch it again'),
 });
 
+const WRITE_FRAME_META = { tool: 'gitlab_write', source: 'gitlab' };
+const WRITE_MAX_BYTES = RESULT_MAX_BYTES - NOTE_RESERVE_BYTES - Buffer.byteLength(frameUntrusted('', WRITE_FRAME_META));
+
+const writeInput = z.object({
+  op: z.enum(WRITE_OPS).describe('write operation'),
+  project: z.string().optional().describe('group/project; default: the origin remote'),
+  host: z.string().optional().describe('GitLab host'),
+  iid: z.number().int().positive().optional().describe('merge request number'),
+  title: z.string().optional().describe('merge request title'),
+  body: z.string().optional().describe('description, note or CI config; sent on stdin'),
+  source_branch: z.string().optional().describe('merge request source branch'),
+  target_branch: z.string().optional().describe('merge request target branch'),
+  draft: z.boolean().optional().describe('draft merge request'),
+  discussion_id: z.string().optional().describe('discussion id, at least 8 characters'),
+  path: z.string().optional().describe('file of a diff comment'),
+  line: z.number().int().positive().optional().describe('new line of a diff comment'),
+  old_line: z.number().int().positive().optional().describe('old line of a diff comment'),
+  internal: z.boolean().optional().describe('internal note'),
+  resolved: z.boolean().optional().describe('resolve (true) or reopen (false) a discussion'),
+  job_id: z.number().int().positive().optional().describe('job id'),
+});
+
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
@@ -92,6 +115,21 @@ export async function gitlabView(args: unknown, clock: Clock = SYSTEM_CLOCK): Pr
   }
 }
 
+export async function gitlabWrite(args: unknown): Promise<ToolResult> {
+  const parsed = writeInput.safeParse(args ?? {});
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return fail(`gitlab_write: ${issue.path.join('.')}: ${issue.message}`);
+  }
+  try {
+    const target = await resolveTarget(parsed.data);
+    const text = await writeText(parsed.data.op, target, parsed.data);
+    return { content: [{ type: 'text', text: frameUntrusted(capToolText(text, WRITE_MAX_BYTES), WRITE_FRAME_META) }] };
+  } catch (error) {
+    return fail(`gitlab_write: ${message(error)}`);
+  }
+}
+
 export const gitlabTools = [
   {
     name: 'gitlab_view',
@@ -100,5 +138,13 @@ export const gitlabTools = [
     schema: viewInput.shape,
     annotations: { readOnlyHint: true, openWorldHint: true },
     handler: (args: unknown) => gitlabView(args),
+  },
+  {
+    name: 'gitlab_write',
+    description:
+      'Changes GitLab through glab: creates and updates merge requests, writes notes, resolves discussions, retries jobs, lints CI, and checks out and pushes a merge request worktree. Each call changes GitLab or that worktree.',
+    schema: writeInput.shape,
+    annotations: { destructiveHint: true, openWorldHint: true },
+    handler: (args: unknown) => gitlabWrite(args),
   },
 ];

@@ -14,7 +14,7 @@ import { GitLabProvider } from '../../providers/gitlab.js';
 export const GLAB_TIMEOUT_MS = 30_000;
 const PROCESS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const PROJECT_PATTERN = /^[\w.-]+(\/[\w.-]+)+$/;
-const HOST_PATTERN = /^[\w.-]+$/;
+const HOST_PATTERN = /^\w[\w.-]*$/;
 const TOKEN_VARIABLES = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN'] as const;
 const HOST_VARIABLES = ['GITLAB_HOST', 'GITLAB_URI', 'GITLAB_URL', 'GL_HOST'] as const;
 
@@ -72,6 +72,11 @@ export async function glabJson<T = unknown>(
   }
 }
 
+/** A project path: group segments and a name, none of them `.` or `..` (a worktree path is built from it). */
+export function isProjectPath(value: string): boolean {
+  return PROJECT_PATTERN.test(value) && value.split('/').every((segment) => !/^\.+$/.test(segment));
+}
+
 /** The endpoint path of a project: the path with every slash encoded, as the GitLab API wants it. */
 export function projectEndpoint(project: string): string {
   return `projects/${encodeURIComponent(project)}`;
@@ -85,7 +90,7 @@ export function parseRemote(url: string): { host: string; project: string } | un
     /^(?:[^@/]+@)?([^:/]+):(?!\/)(.+?)\/?$/.exec(text);
   if (!match) return undefined;
   const project = match[2].replace(/\.git$/, '');
-  if (!PROJECT_PATTERN.test(project)) return undefined;
+  if (!isProjectPath(project)) return undefined;
   return { host: match[1].toLowerCase(), project };
 }
 
@@ -193,7 +198,7 @@ export async function resolveTarget(
   input: { project?: string; host?: string },
   options: { needProject?: boolean } = {},
 ): Promise<GitlabTarget> {
-  if (input.project !== undefined && !PROJECT_PATTERN.test(input.project)) {
+  if (input.project !== undefined && !isProjectPath(input.project)) {
     throw new Error('project must be a group path with at least one slash, for example group/project');
   }
   if (input.host !== undefined && !HOST_PATTERN.test(input.host)) {
