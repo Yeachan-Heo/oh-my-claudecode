@@ -41,10 +41,13 @@ export function isUtilityObservation(value: unknown): value is UtilityObservatio
   if (typeof row.created_at !== 'string') return false;
   if (!(UTILITY_LABELS as readonly unknown[]).includes(row.label)) return false;
   if (!(UTILITY_EVIDENCE as readonly unknown[]).includes(row.evidence)) return false;
-  if (!Array.isArray(row.memory_ids) || !row.memory_ids.every(id => typeof id === 'string' && id !== '')) return false;
-  if (row.scope === 'item') return row.memory_ids.length === 1;
-  if (row.scope === 'set') return row.memory_ids.length > 0;
-  if (row.scope === 'none') return row.memory_ids.length === 0;
+  const memoryIds: unknown = row.memory_ids;
+  if (!Array.isArray(memoryIds)) return false;
+  const ids: unknown[] = memoryIds;
+  if (!ids.every(id => typeof id === 'string' && id !== '')) return false;
+  if (row.scope === 'item') return ids.length === 1;
+  if (row.scope === 'set') return ids.length > 0;
+  if (row.scope === 'none') return ids.length === 0;
   return false;
 }
 

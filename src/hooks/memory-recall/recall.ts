@@ -7,6 +7,8 @@
 
 import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
+import { utilityEnabled } from '../../lib/memory-utility/observations.js';
+import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { isActivePage, readPage } from '../wiki/storage.js';
 import { changesBlock, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
@@ -155,8 +157,13 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
-  const candidates = await loadApprovedCandidates(input.root, now);
-  const byId = new Map(candidates.map(candidate => [candidate.id, candidate]));
+  // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
+  const attenuated = new Set(
+    utilityEnabled(env) ? [...utilityEffects(input.root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+  );
+  const allCandidates = await loadApprovedCandidates(input.root, now);
+  const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));
+  const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const changes = reminders(state, byId);
   const pastOK = recallGate(env) === 'always' || isPastQuestion(input.prompt);
@@ -179,7 +186,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   let verdicts: Array<{ id: string; verdict: string }> = [];
   let pointers: PointerItem[] = [];
   if (pastOK && !strong) {
-    const freeFound = await freeHits(input.root, query);
+    const freeFound = (await freeHits(input.root, query)).filter(hit => !attenuated.has(hit.id));
     if (judge || !rerank) {
       const judged = await judgeFreeHits(state, judge, judgeOpen, query, freeFound, now);
       freeItems = judged.items;

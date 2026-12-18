@@ -856,6 +856,12 @@ With the guard on, `memory_conflicts {action: list}` lists the open conflicts, a
 
 With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write and restore whose text contains the pattern (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
 
+### Memory utility (`OMC_MEMORY_UTILITY=1`)
+
+Set `OMC_MEMORY_UTILITY=1` when the MCP server starts and the hooks run with it too. Each recorded observation is one row in `.omc/memory/utility/observations.jsonl` (ids, label and evidence tier only), and the reducer rebuilds `.omc/memory/utility/projection.json` from them after every row. `memory_feedback {id, verdict: helpful|harmful|outdated, note?}` records the owner's verdict on one item (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `claim:<id>`); `outdated` counts as harmful, and `note` is not stored.
+
+With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each page's score by `clamp(1 + 0.5 x utility x confidence, 0.5, 1.5)`. Only the item's own evidence counts; set observations never change an item. An item whose utility is -0.5 or lower with confidence 0.6 or more is attenuated: automatic recall leaves it out, `wiki_lint` reports it as `low-utility`, and nothing is deleted. `omc memory utility [--json]` lists the conclusions.
+
 ### History (`OMC_WIKI_HISTORY=1`)
 
 Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.

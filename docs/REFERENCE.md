@@ -734,6 +734,14 @@ omc memory reset
 - `diagnose` says whether `better-sqlite3` and FTS5 load, and the vector state; it never prints an embedding key
 - `reset` deletes the index file; wiki pages and notes are kept
 
+### `omc memory utility`
+
+```bash
+omc memory utility [--json]
+```
+
+Lists the memory utility conclusions (`OMC_MEMORY_UTILITY=1`): per item or set, the label, utility, confidence, evidence tier, support, and whether it is `attenuated` or needs `review`. It prints ids and numbers only, never memory text.
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
