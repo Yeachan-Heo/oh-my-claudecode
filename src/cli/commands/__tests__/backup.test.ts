@@ -1,0 +1,143 @@
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PART_BYTES } from '../../../features/backup/constants.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { type BackupExportOptions, backupExportCommand } from '../backup.js';
+
+/** The file records of an archive by path; the parts of a file are joined in archive order. */
+function decodeFiles(text: string): Map<string, Buffer> {
+  const files = new Map<string, Buffer>();
+  for (const line of text.trimEnd().split('\n').slice(1)) {
+    const record = JSON.parse(line) as { kind: string; path?: string; data_b64?: string };
+    if (record.kind !== 'file' || record.path === undefined || record.data_b64 === undefined) continue;
+    const previous = files.get(record.path) ?? Buffer.alloc(0);
+    files.set(record.path, Buffer.concat([previous, Buffer.from(record.data_b64, 'base64')]));
+  }
+  return files;
+}
+
+function write(path: string, content: string | Buffer): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+describe('omc backup export', () => {
+  let root: string;
+  let cwd: string;
+  let env: NodeJS.ProcessEnv;
+  let omcRoot: string;
+  let claudeDir: string;
+  let logged: string[];
+  let errored: string[];
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-backup-'));
+    cwd = join(root, 'work');
+    mkdirSync(cwd);
+    env = { OMC_STATE_DIR: join(root, 'central') };
+    claudeDir = join(root, 'claude');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
+    vi.stubEnv('XDG_CONFIG_HOME', join(root, 'xdg'));
+    omcRoot = getOmcRoot(cwd, env);
+
+    write(join(omcRoot, 'state', 'sessions', 's1', 'ralph-state.json'), '{"active":true}');
+    write(join(omcRoot, 'plans', 'p.md'), '# plan\n');
+    write(join(omcRoot, 'notepad.md'), 'note\n');
+    write(join(omcRoot, 'state', 'x.lock'), 'lock');
+    write(join(omcRoot, 'state', 'y.rollback.1'), 'old');
+    write(join(omcRoot, 'logs', 'run.log'), 'log line\n');
+    write(join(claudeDir, '.omc-config.json'), '{"notifications":{"telegram":{"botToken":"123:abc","chatId":"1"}}}');
+
+    logged = [];
+    errored = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errored.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function exportTo(name: string, extra: Partial<BackupExportOptions> = {}): Promise<{ code: number; file: string }> {
+    const file = join(root, name);
+    const code = await backupExportCommand({ out: file, cwd, env, ...extra });
+    return { code, file };
+  }
+
+  it('writes a 0600 archive of the state and the masked config, without locks or rollback leftovers', async () => {
+    const { code, file } = await exportTo('backup.ndjson');
+
+    expect(code).toBe(0);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const files = decodeFiles(readFileSync(file, 'utf8'));
+    expect([...files.keys()].sort()).toEqual([
+      'notepad.md',
+      'omc-config/omc-config.json',
+      'plans/p.md',
+      'state/sessions/s1/ralph-state.json',
+    ]);
+    expect(files.get('plans/p.md')?.toString('utf8')).toBe('# plan\n');
+    const config = files.get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+    expect(config).toContain('"botToken": "[redacted]"');
+    expect(config).not.toContain('123:abc');
+    expect(logged.some((line) => line.startsWith('archive_sha256 '))).toBe(true);
+  });
+
+  it('keeps the tokens only with --include-secrets', async () => {
+    const { code, file } = await exportTo('secrets.ndjson', { includeSecrets: true });
+
+    expect(code).toBe(0);
+    const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+    expect(config).toContain('123:abc');
+  });
+
+  it('adds the logs directory only with --include-logs', async () => {
+    const plain = await exportTo('plain.ndjson');
+    const withLogs = await exportTo('logs.ndjson', { includeLogs: true });
+
+    expect(decodeFiles(readFileSync(plain.file, 'utf8')).has('logs/run.log')).toBe(false);
+    expect(decodeFiles(readFileSync(withLogs.file, 'utf8')).get('logs/run.log')?.toString('utf8')).toBe('log line\n');
+  });
+
+  it('does not follow symbolic links', async () => {
+    symlinkSync(join(omcRoot, 'notepad.md'), join(omcRoot, 'link.md'));
+
+    const { code, file } = await exportTo('links.ndjson');
+
+    expect(code).toBe(0);
+    expect(decodeFiles(readFileSync(file, 'utf8')).has('link.md')).toBe(false);
+  });
+
+  it('refuses to overwrite an existing archive', async () => {
+    expect((await exportTo('once.ndjson')).code).toBe(0);
+
+    const second = await exportTo('once.ndjson');
+
+    expect(second.code).toBe(1);
+    expect(errored.join('\n')).toMatch(/backup export failed/);
+  });
+
+  it('refuses to export a config file that is not JSON unless secrets are included', async () => {
+    write(join(claudeDir, '.omc-config.json'), '{"notifications": botToken=123:abc');
+
+    const masked = await exportTo('invalid.ndjson');
+
+    expect(masked.code).toBe(1);
+    expect(errored.join('\n')).toMatch(/--include-secrets/);
+  });
+
+  it('splits a file larger than one part into parts that restore to the same bytes', async () => {
+    const big = randomBytes(PART_BYTES + 10);
+    write(join(omcRoot, 'big.bin'), big);
+
+    const { code, file } = await exportTo('big.ndjson');
+
+    expect(code).toBe(0);
+    expect(decodeFiles(readFileSync(file, 'utf8')).get('big.bin')?.equals(big)).toBe(true);
+  });
+});
