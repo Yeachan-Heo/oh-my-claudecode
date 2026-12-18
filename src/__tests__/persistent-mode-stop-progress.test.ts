@@ -492,6 +492,45 @@ describe("persistent-mode Stop with a blocker classification", () => {
     expect(o.decision).toBe("block");
     expect(journalRows(sid)).toEqual([]);
   });
+
+  describe("with a final review round refused at the blocker ceiling", () => {
+    const refused = { event: "final_review_failed", goalId: "G001-first", status: "in_progress", capped: true, evidence: "two blockers remain after the fourth review" };
+
+    it("releases Stop without the progress switch when the last review round was refused at the ceiling", async () => {
+      const sid = "capped-review";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused]);
+      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBeUndefined();
+      expect(o.continue).toBe(true);
+      expect(String(o.systemMessage ?? "")).toMatch(/blocker ceiling/);
+    });
+
+    it("keeps the release after the goal is checkpointed as failed, the command the refusal names", async () => {
+      const sid = "capped-review-failed";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused, { event: "goal_failed", goalId: "G001-first", status: "failed" }]);
+      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBeUndefined();
+      expect(o.continue).toBe(true);
+    });
+
+    it("blocks again once a later row resumes the goal", async () => {
+      const sid = "capped-review-resumed";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused, { event: "goal_started", goalId: "G001-first", status: "in_progress" }]);
+      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+    });
+
+    it("blocks when the last review round was not refused at the ceiling", async () => {
+      const sid = "capped-review-not-capped";
+      await writeState(sid);
+      await writePlanWithLedger([started, { event: "final_review_failed", goalId: "G001-first", status: "review_blocked", evidence: "one blocker" }]);
+      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+    });
+  });
 });
 
 describe("persistent-mode Stop progress with tool errors", () => {

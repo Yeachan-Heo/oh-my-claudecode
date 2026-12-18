@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -74,6 +74,7 @@ describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     if (originalCeiling === undefined) delete process.env[CEILING_ENV];
     else process.env[CEILING_ENV] = originalCeiling;
   });
@@ -114,6 +115,21 @@ describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
 
       await expect(split(6)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
     });
+  });
+
+  it('treats a negative ceiling as invalid, warns once and keeps the default of 10', async () => {
+    process.env[CEILING_ENV] = '-1';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
+      for (let index = 1; index <= 10; index += 1) {
+        expect((await addSubgoal(cwd, index)).accepted).toBe(true);
+      }
+
+      await expect(addSubgoal(cwd, 11)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
+    });
+    expect(warn).toHaveBeenCalled();
+    expect(String(warn.mock.calls[0]?.[0])).toContain(CEILING_ENV);
   });
 
   it('honours an explicit ceiling and 0 as no ceiling', async () => {
