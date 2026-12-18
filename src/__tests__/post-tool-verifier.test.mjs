@@ -191,6 +191,13 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
+  it('records the project root (cwd of the hook payload) with the statistics of each session', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-in-project', ['Read']);
+      expect(saved.sessions['session-in-project']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
   it('starts a session whose entry in the file is not an object afresh, and keeps the other entries as they are', () => {
     withTempDir((tempDir) => {
       const configDir = join(tempDir, '.claude');
