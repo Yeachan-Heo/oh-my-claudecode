@@ -68,6 +68,18 @@ export function outboxRoot(): string {
   return getGlobalOmcStatePath("notify-outbox");
 }
 
+/** Counts of queued, corrupt and expired deliveries. Contains no delivery content. */
+export function outboxStatus(): { queued: number; corrupt: number; expired: number } {
+  const count = (dir: string): number =>
+    existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")).length : 0;
+  const root = outboxRoot();
+  return {
+    queued: count(root),
+    corrupt: count(join(root, "corrupt")),
+    expired: count(join(root, "expired")),
+  };
+}
+
 /** Writes one delivery to the queue under its id. */
 export function enqueueDelivery(id: string, input: OutboxInput, now: number = Date.now()): void {
   const entry: OutboxEntry = { v: 1, id, queuedAt: new Date(now).toISOString(), ...input };

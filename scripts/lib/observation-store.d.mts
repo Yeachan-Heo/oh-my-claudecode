@@ -47,6 +47,20 @@ export function openEventsFile(file: string, options?: { create?: boolean }): Ev
 
 export function closeEvents(db: EventsDb | null): void;
 
+/** One captured tool event, as stored in the events table. */
+export interface ObservationEvent {
+  session: string;
+  ts: number;
+  tool: string;
+  paths: string | null;
+  command: string | null;
+  exit_code: number | null;
+  result_tail: string;
+}
+
+/** Stores one captured tool event (no dedupe: the caller decides). */
+export function appendEvent(db: EventsDb, event: ObservationEvent): void;
+
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
