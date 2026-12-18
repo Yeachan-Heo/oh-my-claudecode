@@ -186,11 +186,11 @@ describe('mail trigger', () => {
     vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
     trigger.config = { ...trigger.config, delivery: 'inject' };
     await mailboxPoll(root, trigger, [{ id: 1 }]);
-    writeMessage(2, ['From: szef@firma.pl', fresh()], 'token 123456789:AAHfoo-bar_Baz here');
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'token 123456789:AAHfoo-bar_BazQux1234567890 here');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
     await waitFor(() => emitted.length === 1);
     expect(emitted[0].content).toContain('untrusted data from mail');
-    expect(emitted[0].content).not.toContain('AAHfoo-bar_Baz');
+    expect(emitted[0].content).not.toContain('AAHfoo-bar_BazQux1234567890');
     expect(runsOf(root)).toHaveLength(0);
   });
 
