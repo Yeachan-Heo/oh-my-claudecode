@@ -1,4 +1,4 @@
-/* global process, URL */
+/* global process, Buffer, URL */
 // Batch engine, OpenAI-compatible wire: the CLI runs as a child against a loopback fake of the Files and Batches API.
 // The fake keeps every request; the engine uploads one JSONL file and creates one batch per attempt.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -77,8 +77,9 @@ function serve(state) {
         return;
       }
       const file = path.match(/^\/v1\/files\/([^/]+)$/);
-      if (req.method === 'DELETE' && file && state.files[file[1]] !== undefined) {
+      if (req.method === 'DELETE' && file && (state.files[file[1]] !== undefined || state.outputs[file[1]] !== undefined)) {
         delete state.files[file[1]];
+        delete state.outputs[file[1]];
         send(200, { id: file[1], object: 'file', deleted: true });
         return;
       }
@@ -103,6 +104,22 @@ function run(args, { cwd, env }) {
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('close', (status) => done({ status, stdout, stderr }));
+  });
+}
+
+const SESSION_START = fileURLToPath(new URL('../../../scripts/session-start.mjs', import.meta.url));
+
+// Runs the SessionStart script with a hook payload on stdin and returns the parsed JSON output (null when there is none).
+function sessionStart(payload, { cwd, env }) {
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [SESSION_START], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.on('close', () => {
+      const line = stdout.trim().split('\n').filter(Boolean).at(-1);
+      try { done(line ? JSON.parse(line) : null); } catch { done(null); }
+    });
+    child.stdin.end(JSON.stringify(payload));
   });
 }
 
@@ -156,7 +173,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     for (const name of ['a', 'b', 'c']) writeFileSync(join(project, `${name}.md`), `source ${name}\n`);
     state = { upload: 'accept', create: 'accept', nextId: 1, files: {}, batches: {}, outputs: {}, hits: [], origin: null };
     closeServer = await serve(state);
-    const { file } = writeProfile(tmp.dir, { batch: { baseUrl: state.origin, wireApi: 'openai-compatible', apiKeyEnv: KEY_ENV } });
+    // batch.baseUrl is the API root, as OpenAI-compatible endpoints are configured: the wire appends /files and /batches.
+    const { file } = writeProfile(tmp.dir, { batch: { baseUrl: `${state.origin}/v1`, wireApi: 'openai-compatible', apiKeyEnv: KEY_ENV } });
     env = {
       PATH: process.env.PATH,
       HOME: tmp.home,
@@ -210,7 +228,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(out.stdout).toContain('adopted batch');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
     expect(hitsOf(state, 'POST', '/v1/files').length).toBe(beforeUploads + 1);
-    complete(lastBatch(), [outputLine('u#1', { content: 'U-OUT' })]);
+    ctx.unknownBatch = lastBatch();
+    complete(ctx.unknownBatch, [outputLine('u#1', { content: 'U-OUT' })]);
     const settled = await run(['collect', task], { cwd: project, env });
     expect(settled.stdout).toContain('1 delivered');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
@@ -265,6 +284,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const out = await run(['clean', task], { cwd: project, env });
     expect(out.status).toBe(0);
     expect(Object.keys(state.files).length).toBeLessThan(before);
+    expect(state.outputs[`file-out-${ctx.unknownBatch}`]).toBeUndefined();
   });
 
   it('the advisory line on session start: one line for a ready task, nothing without tasks, nothing with AUTOCOLLECT=0', async () => {
@@ -294,5 +314,27 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH_AUTOCOLLECT: '0' } })).toBeNull();
     expect(state.hits.length).toBe(mark);
     expect(state.hits.length).toBeGreaterThan(before);
+  });
+
+  it('SessionStart shows the collect line as systemMessage with the switch on, and sends nothing with it off', async () => {
+    const fresh = await submit('plan-session.json', plan([{ id: 's', source: 'a.md', target: 'session/s.md' }]));
+    expect(fresh.status).toBe(0);
+    complete(lastBatch(), [outputLine('s#1', { content: 'S-OUT' })]);
+    // SessionStart advisories run only in a workspace: the project carries the .omc-workspace marker.
+    writeFileSync(join(project, '.omc-workspace'), '');
+    const payload = { hook_event_name: 'SessionStart', session_id: 'batch-session', source: 'startup', cwd: project };
+    const sessionEnv = { ...env, HOME: join(tmp.dir, 'session-home') };
+    delete sessionEnv.OMC_BATCH_AUTOCOLLECT;
+
+    const off = { ...sessionEnv };
+    delete off.OMC_BATCH;
+    const mark = state.hits.length;
+    const quiet = await sessionStart(payload, { cwd: project, env: off });
+    expect(state.hits.length).toBe(mark);
+    expect(String(quiet?.systemMessage ?? '')).not.toContain('delivered');
+
+    const on = await sessionStart(payload, { cwd: project, env: sessionEnv });
+    expect(on?.systemMessage).toMatch(/task [0-9a-f]{16}: 1 delivered/);
+    expect(readFileSync(join(project, 'session/s.md'), 'utf8')).toBe('S-OUT');
   });
 });
