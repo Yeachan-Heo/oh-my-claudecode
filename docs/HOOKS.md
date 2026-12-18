@@ -387,9 +387,9 @@ A PreToolUse hook, so the limit applies while the model works, not only at Stop.
 - **Subagent step limit**: `OMC_AGENT_MAX_STEPS=N` denies the (N+1)th tool call of one subagent (`agent_id`); the main session is not limited.
 - **Repeated call**: `OMC_LOOP_ACTION=ask|deny` answers a call that repeats the last one when the repeat counter of the PostToolUse warning hook reached its threshold. The PostToolUse warning hook must be registered for it to have state.
 
-#### budget-alert (`budget-alert.mjs`)
+#### Spend alert (`scripts/lib/spend-alert.mjs`, run by `session-start.mjs`)
 
-A SessionStart hook. `OMC_SPEND_ALERT_TOKENS_24H`, `_7D` and `_30D` set token limits over rolling windows of the project's usage ledger; one `systemMessage` lists the windows over their limit.
+`OMC_SPEND_ALERT_TOKENS_24H`, `_7D` and `_30D` set token limits over rolling windows of the project's usage ledger; at session start one `systemMessage` lists the windows over their limit.
 
 #### Ultragoal Stop progress release (`scripts/lib/jev-progress.mjs`)
 
