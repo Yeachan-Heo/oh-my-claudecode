@@ -121,6 +121,27 @@ For in-session reviewers, remove only their owned scratch after retaining
 repro evidence. Preserve the source checkout and unrelated teams. Verify
 product files remain unchanged before handing back.
 
+## Phase 6 — Publish (opt-in)
+
+Run this phase only when the user asks to publish the findings and the current
+branch has an open pull request. Otherwise the report from Phase 4 is the
+end of the work.
+
+1. Write the verified findings to a findings file in the scratch directory:
+   `{"verdict": "block|revise|pass", "findings": [{severity, claim, location, command, actualOutput, expectedOutput, intendedBehavior, reviewers}]}`.
+   `location` is `path:line` or `path:start-end`; `reviewers` names the reviewers whose run produced the finding.
+2. Show the trial payload. The script writes nothing without `--post`:
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/interrogate" "${OMC_PLUGIN_ROOT:-}/skills/interrogate"; do [ -f "$H/scripts/pr-inline-review.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
+node "$H/scripts/pr-inline-review.mjs" <findings.json> --pr <number>
+```
+
+3. Publish only after the user says yes to that payload: run the same command with `--post` and `OMC_PR_INLINE_PUBLISH=1` in the environment.
+4. Report the printed counts (`new`, `persistent`, `omitted`, `posted`). Exit code 1 with `write state unknown` means the write may have happened: tell the user to check the pull request comments and do not run the publication again.
+
+Comment content, placement and the gate: `references/publish.md`.
+
 ## Rules
 
 - Never count your own review as one of the three.
