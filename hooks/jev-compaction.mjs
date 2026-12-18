@@ -54,6 +54,8 @@
  * hold. The answer, masked and at most 1 200 characters, goes to <state dir>/memory-flush/<session>.md, and SessionStart after the compaction adds
  * it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file.
  *
+ * prompt.section. The memory section of the system prompt (OMC_COMPACT_MEMORY_PROMPT=probe|1; off when unset): see promptSection.
+ *
  * turn.step. After a compaction of the main loop that this module installed, the first model request
  * that carries usage writes an `after` record: the input tokens the API counted for it
  * (tokens_after_real) next to chars_after of the compaction record (compact_ts). Every record carries
@@ -277,7 +279,7 @@ import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
+import { compactMemorySection, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, PROMPT_SECTION_PINS, promptSectionModeOf, sha256Hex, utf8Length } from '../scripts/lib/omc-compaction-extras.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -856,6 +858,8 @@ function freshState() {
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     // The facts before a compaction (memoryFlush): saved once per compaction cycle (a compaction of the main loop and a session start end the cycle), and the run in progress.
     memoryFlushed: false, memoryFlushRun: undefined,
+    // The rows of the prompt sections written in this process, by session id, event and section name (promptSection): once each.
+    promptSectionRows: new Set(),
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -892,6 +896,7 @@ export async function readConfig($) {
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_MEMORY_FLUSH: await $.env.get('OMC_MEMORY_FLUSH'),
+    OMC_COMPACT_MEMORY_PROMPT: await $.env.get('OMC_COMPACT_MEMORY_PROMPT'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1025,6 +1030,9 @@ export async function readConfig($) {
     // OMC_MEMORY_FLUSH=active or shadow (off otherwise, and off while the point is off): the facts saved before a compaction (memoryFlush).
     memoryFlush: mode === 'off' ? 'off' : memoryFlushModeOf(env.OMC_MEMORY_FLUSH),
     memoryDir: stateDir ? `${stateDir}/memory-flush` : undefined,
+    // OMC_COMPACT_MEMORY_PROMPT=probe|1 (off otherwise, whatever the point): the memory section of the system prompt (promptSection).
+    promptSection: promptSectionModeOf(env.OMC_COMPACT_MEMORY_PROMPT),
+    promptSectionDir: stateDir ? `${stateDir}/prompt-sections` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -8524,7 +8532,7 @@ async function ownThreshold($, e, next) {
     session.turnCount++;
     // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
     if (session.cachedConfig && session.cachedConfig.blocks !== 'off') void backgroundBlockVerdicts($, session.cachedConfig);
-    if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+    await cachedConfigOf($);
     // The facts before a compaction are checked every turn until they are saved, not only every MIN_TURNS_BETWEEN turns.
     if (session.cachedConfig.memoryFlush !== 'off' && !session.memoryFlushed && !session.memoryFlushRun) session.memoryFlushRun = memoryFlush($, session.cachedConfig).finally(() => { session.memoryFlushRun = undefined; });
     // While the growth gate is armed every turn reads the usage, not only every MIN_TURNS_BETWEEN turns.
@@ -8672,6 +8680,59 @@ async function ownThreshold($, e, next) {
   return result;
 }
 
+// The configuration, read again after CONFIG_TTL_MS: the same cache the turn hook uses.
+async function cachedConfigOf($) {
+  if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+  return session.cachedConfig;
+}
+
+// The pinned memory sections (PROMPT_SECTION_PINS); the tests replace them through promptSectionForTests.
+let memorySectionPins = PROMPT_SECTION_PINS;
+export const promptSectionForTests = { pins: (pins) => { memorySectionPins = pins; } };
+
+// The memory section of the system prompt (OMC_COMPACT_MEMORY_PROMPT: `probe` or `1`; off otherwise). `probe` writes one row per section name
+// of the session to <state dir>/prompt-sections/<session>.jsonl: the name, the size and the SHA-256 of the text, never the text, so the owner
+// can pin the host text. `1` returns the short text of a pinned section whose name and SHA-256 match (compactMemorySection). A changed text of
+// a pinned section is sent as the host has it, and writes one `section_changed` row per session. Every other section is left as it is. The hook
+// never breaks the prompt: a failure leaves the host's text.
+async function promptSection($, e, next) {
+  try {
+    const cfg = await cachedConfigOf($);
+    if (cfg.promptSection !== 'off' && typeof e?.text === 'string') {
+      const answer = await promptSectionAnswer($, cfg, e);
+      if (answer) return answer;
+    }
+  } catch { /* the section is advisory */ }
+  return next(e);
+}
+
+async function promptSectionAnswer($, cfg, e) {
+  if (cfg.promptSection === 'probe') {
+    await promptSectionRow($, cfg, 'probe', e.name, { keys: Object.keys(e), bytes: utf8Length(e.text), sha256: await sha256Hex(e.text) });
+    return undefined;
+  }
+  if (!memorySectionPins.some((pin) => pin.name === e.name)) return undefined;
+  const sha256 = await sha256Hex(e.text);
+  const text = compactMemorySection(e.name, sha256, memorySectionPins);
+  if (text !== null) return { text };
+  await promptSectionRow($, cfg, 'section_changed', e.name, { bytes: utf8Length(e.text), sha256 });
+  return undefined;
+}
+
+// Appends one row to the session's file, once per session, event and section name.
+async function promptSectionRow($, cfg, event, id, fields) {
+  if (!cfg.promptSectionDir) return;
+  const sessionId = await $.session.id();
+  if (typeof sessionId !== 'string' || sessionId === '') return;
+  const key = `${sessionId}\n${event}\n${id}`;
+  if (session.promptSectionRows.has(key)) return;
+  session.promptSectionRows.add(key);
+  const path = `${cfg.promptSectionDir}/${safeName(sessionId)}.jsonl`;
+  let held = '';
+  try { const read = await $.fs.read(path); if (typeof read === 'string') held = read; } catch { held = ''; }
+  await $.fs.write(path, `${held}${JSON.stringify({ event, id, ...fields })}\n`);
+}
+
 /** Registers the handlers; the session state starts fresh. */
 export function register(on) {
   session = freshState();
@@ -8680,6 +8741,8 @@ export function register(on) {
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
+  // A host without the event keeps every section as it is.
+  try { on('prompt.section', promptSection); } catch { /* no prompt.section */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }
