@@ -1217,7 +1217,12 @@ function startServer(opts, auth, clientToken, onReady) {
     const sessionKey = session ?? '';
     if (!onFallback.has(sessionKey)) {
       onFallback.add(sessionKey);
-      accountsLib.recordFallback(pool.view(), env, { session, now: Date.now() });
+      // The journal row is an audit record: a failure to write it is logged and the request goes on.
+      try {
+        accountsLib.recordFallback(pool.view(), env, { session, now: Date.now() });
+      } catch (error) {
+        logger.line(`fallback journal row not written: ${error.code ?? 'error'}`);
+      }
       logger.line(`requests go to the fallback profile ${fallbackRoute.name}`);
     }
     return {
