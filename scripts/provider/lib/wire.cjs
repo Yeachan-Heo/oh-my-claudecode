@@ -7,7 +7,7 @@
 
 const { createHash, randomBytes } = require('node:crypto');
 
-const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses']);
+const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses', 'kiro']);
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 const PATHS = Object.freeze({ 'chat-completions': '/chat/completions', responses: '/responses' });
 const CHAT_STOP = Object.freeze({ stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use' });
@@ -15,7 +15,7 @@ const ERROR_TYPES = Object.freeze({
   400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error',
   413: 'request_too_large', 429: 'rate_limit_error',
 });
-const OVERFLOW = /context_length_exceeded|maximum context length/i;
+const OVERFLOW = /context_length_exceeded|maximum context length|input is too long/i;
 const TOOL_ID_LIMIT = 10000;
 // One server-sent ping frame; the caller sends it after a second without output.
 const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
@@ -623,5 +623,6 @@ module.exports = {
   toAnthropicResponse,
   createStreamTranslator,
   classifyUpstreamError,
+  AnthropicEvents,
   SseParser,
 };
