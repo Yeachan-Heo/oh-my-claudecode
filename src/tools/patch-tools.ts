@@ -48,7 +48,13 @@ function formatApplied(applied: AppliedPatch, root: string): string {
   return lines.join('\n');
 }
 
-function failure(error: unknown): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+/** What a tool returns: one text part, and isError for a failed call. */
+interface ToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
+
+function failure(error: unknown): ToolResult {
   return {
     content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
     isError: true,
@@ -62,7 +68,7 @@ export const applyPatchTool = {
     input: z.string().describe('The patch text, from *** Begin Patch to *** End Patch'),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  handler: async ({ input }: { input: string }) => {
+  handler: async ({ input }: { input: string }): Promise<ToolResult> => {
     try {
       const { root, undoDir } = patchLocation();
       const applied = applyPatch(input, { root, undoDir, resolve: resolvePatchTarget });
@@ -80,7 +86,7 @@ export const applyPatchUndoTool = {
     id: z.string().describe('Id returned by apply_patch'),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  handler: async ({ id }: { id: string }) => {
+  handler: async ({ id }: { id: string }): Promise<ToolResult> => {
     try {
       const { undoDir } = patchLocation();
       const restored = undoPatch(undoDir, id, resolvePatchTarget);
