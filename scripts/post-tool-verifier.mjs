@@ -1199,6 +1199,7 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', data), () => {});
     contextText = await loadContextText();
     await setJevHookContext(data);
 

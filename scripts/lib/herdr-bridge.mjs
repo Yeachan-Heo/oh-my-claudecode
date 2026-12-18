@@ -19,6 +19,8 @@ export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
 export const HERDR_BRIDGE_AGENT = 'claude';
 
 const CLI_TIMEOUT_MS = 5000;
+// Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
+const HOOK_BUDGET_MS = 250;
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
@@ -110,10 +112,10 @@ function reportArgs({ paneId, state, seq }) {
   ];
 }
 
-function runCli(bin, args) {
+function runCli(bin, args, timeoutMs) {
   return new Promise((resolve) => {
     try {
-      execFile(bin, args, { timeout: CLI_TIMEOUT_MS, windowsHide: true }, (error) => {
+      execFile(bin, args, { timeout: timeoutMs, windowsHide: true }, (error) => {
         resolve(error
           ? { ok: false, detail: 'herdr report-agent failed', error: error.message }
           : { ok: true, detail: 'herdr report-agent ok' });
@@ -135,7 +137,8 @@ function skipped(reason) {
  * @param {string} event Claude Code hook event name
  * @param {object} input hook payload (cwd, notification_type, blocking, ...)
  * @param {NodeJS.ProcessEnv} env environment carrying HERDR_* and OMC_HERDR_BRIDGE
- * @param {{stateRoot?: string}} [options] state root override (default: resolved from input.cwd)
+ * @param {{stateRoot?: string, timeoutMs?: number}} [options] state root override (default: resolved from
+ *   input.cwd) and the per-call time limit
  */
 export async function reportHerdrLifecycle(event, input = {}, env = process.env, options = {}) {
   if (!herdrBridgeEnabled(env)) return skipped('herdr-not-detected');
@@ -147,9 +150,31 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
     const { state } = mapLifecycleState(event, payload);
     const seq = nextSeq(stateRoot);
-    const transport = await runCli(bin, reportArgs({ paneId: env.HERDR_PANE_ID, state, seq }));
+    const transport = await runCli(bin, reportArgs({ paneId: env.HERDR_PANE_ID, state, seq }), options.timeoutMs ?? CLI_TIMEOUT_MS);
     return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
     return { attempted: true, ok: false, skipped: false, reason: `report threw: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/**
+ * Hook entry point: reports within the hook budget (250 ms by default). When the
+ * budget runs out the hook continues; the report is given the same time limit, so
+ * it does not hold the hook process open either.
+ */
+export async function reportHerdrHook(event, input, options = {}) {
+  if (!herdrBridgeEnabled(process.env)) return null;
+  const budgetMs = options.budgetMs ?? HOOK_BUDGET_MS;
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs);
+  });
+  try {
+    return await Promise.race([
+      reportHerdrLifecycle(event, input, process.env, { ...options, timeoutMs: budgetMs }),
+      deadline,
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
