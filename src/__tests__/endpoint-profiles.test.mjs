@@ -1,5 +1,5 @@
 // Endpoint profile registry (scripts/lib/endpoint-profiles.mjs): file rules, limits, credential rules and presets.
-import { mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';

@@ -660,7 +660,7 @@ async function writeShadowLog(entry, logDir, maxBytes = resolveJevLogMaxBytes())
 }
 
 /**
- * The environment with the Jev endpoint profile of OMC_JEV_ENDPOINT_PROFILE applied (E08-01 c). The fallback profile of
+ * The environment with the Jev endpoint profile of OMC_JEV_ENDPOINT_PROFILE applied. The fallback profile of
  * OMC_JEV_FALLBACK_PROFILE is taken while the shared breaker of the primary endpoint is open. Without either variable the
  * environment is returned as it is.
  */

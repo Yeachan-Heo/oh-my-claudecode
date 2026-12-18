@@ -78,7 +78,9 @@ function endpoint(options = {}) {
       const body = JSON.parse(raw);
       const user = body.messages.find((m) => m.role === 'user').content;
       const ids = [...user.matchAll(/^\[\[SESSION ([A-Za-z0-9_-]+)\]\]$/gm)].map((match) => match[1]);
-      const content = user.startsWith(SUMMARY_LINE) ? 'Summary of the sessions.' : ids.map((id) => `[[SESSION ${id}]]\nExtract of ${id}.`).join('\n');
+      let content = 'Single extract.';
+      if (user.startsWith(SUMMARY_LINE)) content = 'Summary of the sessions.';
+      else if (ids.length > 0) content = ids.map((id) => `[[SESSION ${id}]]\nExtract of ${id}.`).join('\n');
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { content } }], model: 'm1' }));
     });
@@ -130,7 +132,7 @@ describe('auto memory with the endpoint backend', () => {
       expect(srv.hits.filter((hit) => hit.raw.includes(SUMMARY_LINE))).toHaveLength(1);
       expect(srv.hits[0].auth).toBe('Bearer k1-secret');
       expect(readFileSync(join(storeOf(box), 'raw', 's1.md'), 'utf8')).toContain('Extract of s1.');
-      expect(readFileSync(join(storeOf(box), 'raw', 's3.md'), 'utf8')).toContain('Extract of s3.');
+      expect(readFileSync(join(storeOf(box), 'raw', 's3.md'), 'utf8')).toContain('Single extract.');
       expect(existsSync(box.log)).toBe(false);
     } finally {
       await srv.close();

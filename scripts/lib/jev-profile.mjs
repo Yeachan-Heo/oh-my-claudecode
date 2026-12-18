@@ -1,5 +1,5 @@
 /**
- * Endpoint profile of the Jev point (E08-01 c). OMC_JEV_ENDPOINT_PROFILE names a kind "jev" profile of the endpoint registry
+ * Endpoint profile of the Jev point. OMC_JEV_ENDPOINT_PROFILE names a kind "jev" profile of the endpoint registry
  * (scripts/lib/endpoint-profiles.mjs) and gives its address, model and key slot. OMC_JEV_FALLBACK_PROFILE names the profile
  * taken while the shared breaker of the primary endpoint is open. Without these variables the answer is the environment
  * as before. (OMC_JEV_PROFILE is not used here: it already selects a set of judgment points.)

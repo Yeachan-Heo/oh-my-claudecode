@@ -842,7 +842,7 @@ const takesSettingsValue = (name, value) => value === undefined || (value === ''
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
 // nothing is written.
-// E08-01 c: the endpoint profile of OMC_JEV_ENDPOINT_PROFILE, and the fallback of OMC_JEV_FALLBACK_PROFILE while the shared breaker
+// The endpoint profile of OMC_JEV_ENDPOINT_PROFILE, and the fallback of OMC_JEV_FALLBACK_PROFILE while the shared breaker
 // of the primary endpoint is open. Mirror of scripts/lib/jev-profile.mjs: this module imports no other file, so the selection is
 // copied here, and src/__tests__/jev-endpoint-profile.test.mjs pins both to the same answers.
 const JEV_PROFILE_PRESETS = { openrouter: 'https://openrouter.ai/api/v1', gemini: 'https://generativelanguage.googleapis.com/v1beta/openai', ollama: 'http://127.0.0.1:11434/v1', lmstudio: 'http://127.0.0.1:1234/v1', vllm: 'http://127.0.0.1:8000/v1' };

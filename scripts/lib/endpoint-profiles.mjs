@@ -1,5 +1,5 @@
 /**
- * Registry of named endpoint profiles for background model calls and for the Jev point (E08-01 a).
+ * Registry of named endpoint profiles for background model calls and for the Jev point.
  *
  * The file is JSONC: { "primary": name, "fallback": name, "profiles": { name: profile } }. A profile carries an
  * address, a model and the slots of the keys it may use. It never carries a key: keys live in the environment as

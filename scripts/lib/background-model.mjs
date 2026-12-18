@@ -1,5 +1,5 @@
 /**
- * One model call for the background work (E08-01 d): the autonomous memory pipeline and, later, the observer and the tuners.
+ * One model call for the background work: the autonomous memory pipeline and, later, the observer and the tuners.
  *
  * OMC_BACKGROUND_BACKEND=endpoint sends the call to the primary profile of the endpoint registry, through the chat client
  * of scripts/lib/openai-compat-client.mjs. Without it (or with `claude`) the call goes to the claude child of

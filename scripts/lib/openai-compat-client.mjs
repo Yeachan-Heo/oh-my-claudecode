@@ -1,5 +1,5 @@
 /**
- * Chat client for OpenAI-compatible endpoints (E08-01 b): one POST to <baseUrl>/chat/completions, classified failures,
+ * Chat client for OpenAI-compatible endpoints: one POST to <baseUrl>/chat/completions, classified failures,
  * holds after a 429 and rotation of keys and profiles.
  *
  * Kinds of failure (ProviderCallError.kind): retriable (network error, timeout, 5xx, a redirect that is refused), fatal (other
