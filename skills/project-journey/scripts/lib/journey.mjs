@@ -66,8 +66,9 @@ export function createRootOf() {
   };
 }
 
-// The sessions of every Claude transcript modified since `since` (epoch ms), oldest first. A session has its root, its owner prompts
-// (the prompts the owner typed), the last assistant text of the main thread and its usage rows.
+// The sessions of every Claude transcript modified since `since` (epoch ms), oldest first. A session has its root (the project root of
+// its working directory, or the directory itself outside git, or '' without a working directory), its owner prompts (the prompts the
+// owner typed), the last assistant text of the main thread and its usage rows.
 export async function readSessions({ since = 0 } = {}) {
   const rootOf = createRootOf();
   const sessions = [];
@@ -87,7 +88,7 @@ export async function readSessions({ since = 0 } = {}) {
     sessions.push({
       file,
       cwd,
-      root: rootOf(cwd) ?? cwd,
+      root: rootOf(cwd) ?? cwd ?? '',
       prompts,
       lastText: last ? { ms: Date.parse(last.ts), text: last.text ?? '' } : null,
       usage,

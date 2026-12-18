@@ -56,7 +56,7 @@ export async function summarizeYear(year, { sessions }) {
       for (const key of Object.keys(usage)) if (typeof row.usage[key] === 'number') usage[key] += row.usage[key];
     }
   }
-  const roots = [...new Set(counted.map(({ session }) => session.root))];
+  const roots = [...new Set(counted.map(({ session }) => session.root).filter(Boolean))];
   const hashes = new Set();
   for (const root of roots) {
     try {
