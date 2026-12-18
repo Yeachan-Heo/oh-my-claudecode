@@ -266,6 +266,18 @@ describe("computed variables", () => {
   });
 });
 
+describe("lastAssistantMessage template variable", () => {
+  it("renders the last assistant reply", () => {
+    const payload = makePayload({ event: "session-idle", lastAssistantMessage: "Gotowe: 3 pliki" });
+    expect(interpolateTemplate("Reply: {{lastAssistantMessage}}", payload)).toBe("Reply: Gotowe: 3 pliki");
+  });
+
+  it("is a known variable and is empty when there is no reply", () => {
+    expect(validateTemplate("{{lastAssistantMessage}}").unknownVars).toEqual([]);
+    expect(computeTemplateVariables(makePayload()).lastAssistantMessage).toBe("");
+  });
+});
+
 describe("validateTemplate", () => {
   it("valid template has no unknown vars", () => {
     const result = validateTemplate("Hello {{projectName}} at {{time}}");

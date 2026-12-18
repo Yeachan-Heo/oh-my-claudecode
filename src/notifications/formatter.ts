@@ -135,6 +135,10 @@ export function formatSessionIdle(payload: NotificationPayload): string {
     lines.push(`**Modes:** ${payload.modesUsed.join(", ")}`);
   }
 
+  if (payload.lastAssistantMessage) {
+    lines.push("", "**Last reply:**", "", payload.lastAssistantMessage);
+  }
+
   appendTmuxTail(lines, payload);
 
   lines.push("");
