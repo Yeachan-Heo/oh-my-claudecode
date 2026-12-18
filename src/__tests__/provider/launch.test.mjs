@@ -505,4 +505,23 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
   });
+
+  it('(N4) a failing provider catalog refresh does not delay or fail the start; its one line goes to the refresh log', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json', OMC_PROVIDER_CATALOG_AUTO_UPDATE: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    const log = join(f.dir, 'state', 'catalog', 'refresh.log');
+    for (let i = 0; i < 200 && !existsSync(log); i += 1) await wait(50);
+    expect(existsSync(log)).toBe(true);
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('(N5) without the auto switch the start starts no catalog refresh', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json' });
+    expect(r.status, r.stderr).toBe(0);
+    await wait(1000);
+    expect(existsSync(join(f.dir, 'state', 'catalog'))).toBe(false);
+  });
 });
