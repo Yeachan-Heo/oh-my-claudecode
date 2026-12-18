@@ -63,6 +63,8 @@ describe('report_findings', () => {
   const saved = () => JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as {
     schemaVersion: number;
     reviewId: string;
+    verdict: string;
+    openQuestions: Array<{ file: string; line?: number }>;
     findings: Array<{ id?: string; severity: string; shortSummary: string; summary: string }>;
   };
 
@@ -139,6 +141,54 @@ describe('report_findings', () => {
 
     expect(reply.isError).toBe(true);
     expect(existsSync(reviewsDir)).toBe(false);
+  });
+
+  it('gives REQUEST CHANGES for a CRITICAL at HIGH confidence and lists a LOW-confidence HIGH as an open question', async () => {
+    await call({ findings: [lib, high, critical] });
+
+    const review = saved();
+    expect(review.verdict).toBe('REQUEST CHANGES');
+    expect(review.openQuestions.map((f) => `${f.file}:${f.line}`)).toEqual(['b.ts:2']);
+  });
+
+  it('gives COMMENT when the findings are only MEDIUM and LOW', async () => {
+    await call({ findings: [lib, { ...lib, id: 'R4', severity: 'MEDIUM' }] });
+
+    expect(saved().verdict).toBe('COMMENT');
+  });
+
+  it('gives APPROVE for an empty list', async () => {
+    await call({ findings: [] });
+
+    expect(saved().verdict).toBe('APPROVE');
+  });
+
+  it('does not gate CRITICAL or HIGH findings whose outcome is fixed', async () => {
+    await call({
+      findings: [
+        { ...critical, outcome: 'fixed' },
+        { ...high, confidence: 'HIGH', outcome: 'fixed' },
+      ],
+    });
+
+    expect(saved().verdict).toBe('APPROVE');
+  });
+
+  it('gates a HIGH finding at HIGH confidence whose outcome is skipped', async () => {
+    await call({
+      findings: [{ ...high, confidence: 'HIGH', outcome: 'skipped', outcomeNote: 'Out of scope for this change.' }],
+    });
+
+    expect(saved().verdict).toBe('REQUEST CHANGES');
+  });
+
+  it('states the same verdict rule in the reviewer prompt', () => {
+    const prompt = readFileSync(new URL('../../../agents/code-reviewer.md', import.meta.url), 'utf8');
+
+    expect(prompt).toContain('- **REQUEST CHANGES**: a CRITICAL or HIGH issue at HIGH confidence with no `outcome: fixed`');
+    expect(prompt).toContain('- **COMMENT**: no such issue, and at least one MEDIUM or LOW issue');
+    expect(prompt).toContain('- **APPROVE**: no such issue, and no MEDIUM or LOW issue');
+    expect(prompt).toContain('CRITICAL and HIGH issues at LOW confidence go under "Open Questions" and do not gate the verdict');
   });
 
   it('is registered only when OMC_ENABLE_TOOLS names the review group', () => {

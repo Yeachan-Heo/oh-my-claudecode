@@ -71,11 +71,15 @@ export interface StoredFinding {
   outcomeNote?: string;
 }
 
+export type ReviewVerdict = 'APPROVE' | 'REQUEST CHANGES' | 'COMMENT';
+
 export interface StoredReview {
   schemaVersion: typeof REVIEW_SCHEMA_VERSION;
   reviewId: string;
   level?: (typeof REVIEW_LEVELS)[number];
   updatedAt: string;
+  verdict: ReviewVerdict;
+  openQuestions: StoredFinding[];
   findings: StoredFinding[];
 }
 
@@ -176,6 +180,23 @@ function storeFinding(finding: FindingInput): StoredFinding {
   };
 }
 
+const isSevere = (finding: StoredFinding): boolean => finding.severity === 'CRITICAL' || finding.severity === 'HIGH';
+
+/**
+ * The verdict of a review. REQUEST CHANGES: a CRITICAL or HIGH finding at HIGH confidence that is not fixed. COMMENT: no such
+ * finding, but at least one MEDIUM or LOW finding. APPROVE: neither. A CRITICAL or HIGH finding at LOW confidence does not gate.
+ */
+export function reviewVerdict(findings: readonly StoredFinding[]): ReviewVerdict {
+  if (findings.some((f) => isSevere(f) && f.confidence === 'HIGH' && f.outcome !== 'fixed')) return 'REQUEST CHANGES';
+  if (findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW')) return 'COMMENT';
+  return 'APPROVE';
+}
+
+/** The CRITICAL and HIGH findings at LOW confidence: surfaced to the reader, never gating. */
+export function openQuestionsOf(findings: readonly StoredFinding[]): StoredFinding[] {
+  return findings.filter((f) => isSevere(f) && f.confidence === 'LOW');
+}
+
 const SEVERITY_RANK: Record<ReviewSeverity, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
 const confidenceRank = (confidence: ReviewConfidence | undefined): number =>
   confidence === 'HIGH' ? 0 : confidence === undefined ? 1 : 2;
@@ -208,15 +229,18 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   const problem = checkFindings(parsed.data.findings);
   if (problem !== undefined) return fail(problem);
 
+  const findings = sortFindings(parsed.data.findings.map(storeFinding));
   const review: StoredReview = {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     reviewId,
     ...(parsed.data.level ? { level: parsed.data.level } : {}),
     updatedAt: new Date().toISOString(),
-    findings: sortFindings(parsed.data.findings.map(storeFinding)),
+    verdict: reviewVerdict(findings),
+    openQuestions: openQuestionsOf(findings),
+    findings,
   };
   atomicWriteJsonSync(reviewFilePath(reviewId), review);
-  return ok(`Saved ${review.findings.length} finding(s) for review ${reviewId}. Nothing else changed.`);
+  return ok(`Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`);
 }
 
 export const reportFindingsTool = {

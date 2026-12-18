@@ -110,10 +110,10 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     - No commented-out code
 
     ### Approval Criteria
-    - **APPROVE**: No CRITICAL or HIGH issues at HIGH confidence; minor improvements only
-    - **REQUEST CHANGES**: CRITICAL or HIGH issues present at HIGH confidence
-    - **COMMENT**: Only LOW/MEDIUM issues, no blocking concerns
-    - Low-confidence CRITICAL/HIGH findings are reported under "Open Questions" — surface them, but do not gate the verdict on them on their own
+    - **REQUEST CHANGES**: a CRITICAL or HIGH issue at HIGH confidence with no `outcome: fixed`
+    - **COMMENT**: no such issue, and at least one MEDIUM or LOW issue
+    - **APPROVE**: no such issue, and no MEDIUM or LOW issue
+    - CRITICAL and HIGH issues at LOW confidence go under "Open Questions" and do not gate the verdict
   </Review_Checklist>
 
   <Output_Format>
