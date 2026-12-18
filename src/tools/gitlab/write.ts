@@ -1,10 +1,11 @@
 /**
- * The write operations of gitlab_write: merge requests, their notes and discussions, jobs and the CI lint. Bodies go to
- * glab on stdin, never into an argument list. Merge request creation passes --push=false
+ * The write operations of gitlab_write: merge requests, their notes and discussions, jobs, the CI lint, and the worktrees
+ * of merge requests. Bodies go to glab on stdin, never into an argument list. Merge request creation passes --push=false
  * and --yes, as the GitLab tool documented in oh-my-pi does (docs/tools/gitlab.md, MIT); the code is written here.
  */
 
 import { glabJson, projectEndpoint, runProcess, type GitlabTarget } from './glab.js';
+import { checkoutMergeRequest, pushMergeRequest } from './worktree.js';
 
 export const WRITE_OPS = [
   'mr_create',
@@ -13,6 +14,8 @@ export const WRITE_OPS = [
   'mr_discussion_resolve',
   'job_retry',
   'ci_lint',
+  'mr_checkout',
+  'mr_push',
 ] as const;
 
 export type WriteOp = (typeof WRITE_OPS)[number];
@@ -171,5 +174,9 @@ export async function writeText(op: WriteOp, target: GitlabTarget, input: WriteI
       return retryJob(target, input);
     case 'ci_lint':
       return lintCi(target, input);
+    case 'mr_checkout':
+      return checkoutMergeRequest(target, required(input.iid, 'iid', op));
+    case 'mr_push':
+      return pushMergeRequest(target, required(input.iid, 'iid', op));
   }
 }
