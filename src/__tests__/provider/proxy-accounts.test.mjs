@@ -444,4 +444,21 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(response.status).toBe(200);
     expect(fake.seen[0].headers['x-omc-accounts-token']).toBeUndefined();
   });
+
+  it('(16) a strict pin never moves: with its account benched, 13 parallel requests get the local answer and no provider call; auto unpins and the next request goes to the other account', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'strict');
+    expect((await start(c)).code).toBe(0);
+    const profile = loadProfile(c.env).profile;
+    accounts.pin(profile, c.env, { session: 'strict-1', account: 'alpha', strict: true });
+    accounts.markFailure(profile, c.env, { session: 'strict-1', account: 'alpha', reason: 'quota', resetAt: Date.now() + HOUR });
+    const results = await Promise.all(Array.from({ length: 13 }, () => call(c, { session: 'strict-1' })));
+    expect(results.map((r) => r.status)).toEqual(Array(13).fill(429));
+    expect(fake.seen).toHaveLength(0);
+    expect(journal(c).filter((row) => row.reason === 'pinned_exhausted')).toHaveLength(1);
+
+    expect(accountsCli(c, ['auto', '--session', 'strict-1']).code).toBe(0);
+    expect((await call(c, { session: 'strict-1' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+  });
 });
