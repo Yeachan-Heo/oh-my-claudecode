@@ -127,6 +127,8 @@ export interface TeamTask {
   metadata?: Record<string, unknown>;
   blocked_by?: string[];
   depends_on?: string[];
+  /** Named worktree mode only: a task in depends_on whose worker commit this task's worktree starts from. */
+  base_task_id?: string;
   version?: number;
   claim?: TeamTaskClaim;
   created_at: string;
