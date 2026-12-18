@@ -1,0 +1,208 @@
+/**
+ * Evidence descriptors (OMC_WIKI_CLAIMS=1): what a claim rests on, one JSON file each under .omc/wiki/evidence/.
+ *
+ * A file descriptor stores the sha256 of the file. A read compares it with the file as it is now, so a changed
+ * file shows as drift. A file of up to 1 MiB is also copied to evidence/files/<id>/, so the bytes that were
+ * checked stay on disk. Only file evidence is hashed: no text is extracted from it, and no OCR is run.
+ */
+
+import { randomUUID } from 'crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { CLAIM_ID_PATTERN, type ClaimConfidence } from './claims.js';
+import { sha256Hex } from './history.js';
+import { getWikiDir, withWikiLock } from './storage.js';
+
+const EVIDENCE_DIR = 'evidence';
+const FILES_DIR = 'files';
+/** Files up to this size are copied next to their descriptor; larger ones keep only the descriptor. */
+export const MAX_COPY_BYTES = 1024 * 1024;
+
+export const EVIDENCE_KINDS = ['file', 'url', 'session', 'command', 'page'] as const;
+export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
+export const PRIVACY_TIERS = ['public', 'internal', 'private'] as const;
+export type PrivacyTier = (typeof PRIVACY_TIERS)[number];
+
+export interface EvidenceLines {
+  from: number;
+  to: number;
+}
+
+export interface EvidenceDescriptor {
+  id: string;
+  kind: EvidenceKind;
+  /** file: the path relative to the project root */
+  path?: string;
+  /** url, session, command, page: what the evidence refers to */
+  ref?: string;
+  /** file: sha256 of the file bytes when the evidence was attached or last reconciled */
+  sha256?: string;
+  attribution?: string;
+  lines?: EvidenceLines;
+  /** Quote from the source that the claim relies on */
+  quote?: string;
+  weight?: number;
+  confidence?: ClaimConfidence;
+  privacyTier: PrivacyTier;
+  /** Copy of the file, relative to the evidence directory: files/<id>/<name> */
+  copied?: string;
+  attachedAt: string;
+  reconciledAt?: string;
+}
+
+export interface EvidenceAttachInput {
+  kind: EvidenceKind;
+  path?: string;
+  ref?: string;
+  attribution?: string;
+  lines?: EvidenceLines;
+  quote?: string;
+  weight?: number;
+  confidence?: ClaimConfidence;
+  privacyTier?: PrivacyTier;
+}
+
+/** The check of one descriptor against the file it names. not-hashed: the kind has no file to compare. */
+export interface EvidenceState {
+  state: 'ok' | 'drift' | 'missing' | 'not-hashed';
+}
+
+export interface EvidenceReconcileEntry {
+  id: string;
+  path: string;
+  state: 'drift' | 'missing';
+  /** True when the stored hash was replaced by the current one (never on a dry run) */
+  updated: boolean;
+}
+
+function evidenceDir(root: string): string {
+  return join(getWikiDir(root), EVIDENCE_DIR);
+}
+
+function descriptorPath(root: string, id: string): string {
+  return join(evidenceDir(root), `${id}.json`);
+}
+
+/** The absolute path of a project file. Throws unless the path is relative, inside the project and an existing file. */
+function projectFile(root: string, rel: string | undefined): string {
+  const invalid = `evidence path must be a project file, relative and inside the project: ${rel ?? ''}`;
+  if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new Error(invalid);
+  const abs = resolve(root, rel);
+  if (!abs.startsWith(resolve(root) + sep) || !existsSync(abs) || !statSync(abs).isFile()) throw new Error(invalid);
+  return abs;
+}
+
+function writeDescriptorUnsafe(root: string, descriptor: EvidenceDescriptor): void {
+  mkdirSync(evidenceDir(root), { recursive: true });
+  atomicWriteFileSync(descriptorPath(root, descriptor.id), `${JSON.stringify(descriptor, null, 2)}\n`);
+}
+
+/** Attach a piece of evidence. A file is hashed and, up to MAX_COPY_BYTES, copied. */
+export function attachEvidence(root: string, input: EvidenceAttachInput): EvidenceDescriptor {
+  return withWikiLock(root, () => {
+    const id = `ev-${randomUUID()}`;
+    const descriptor: EvidenceDescriptor = {
+      id,
+      kind: input.kind,
+      privacyTier: input.privacyTier ?? 'internal',
+      attachedAt: new Date().toISOString(),
+    };
+    if (input.attribution !== undefined) descriptor.attribution = input.attribution;
+    if (input.lines !== undefined) descriptor.lines = input.lines;
+    if (input.quote !== undefined) descriptor.quote = input.quote;
+    if (input.weight !== undefined) descriptor.weight = input.weight;
+    if (input.confidence !== undefined) descriptor.confidence = input.confidence;
+
+    if (input.kind === 'file') {
+      const abs = projectFile(root, input.path);
+      const bytes = readFileSync(abs);
+      descriptor.path = input.path;
+      descriptor.sha256 = sha256Hex(bytes);
+      if (bytes.length <= MAX_COPY_BYTES) {
+        const name = basename(abs);
+        atomicWriteFileSync(join(evidenceDir(root), FILES_DIR, id, name), bytes);
+        descriptor.copied = `${FILES_DIR}/${id}/${name}`;
+      }
+    } else {
+      if (!input.ref) throw new Error(`${input.kind} evidence needs ref`);
+      descriptor.ref = input.ref;
+    }
+
+    writeDescriptorUnsafe(root, descriptor);
+    return descriptor;
+  });
+}
+
+/** Read one descriptor by id. Null when it does not exist or cannot be parsed. */
+export function readEvidence(root: string, id: string): EvidenceDescriptor | null {
+  if (!CLAIM_ID_PATTERN.test(id)) return null;
+  const path = descriptorPath(root, id);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf-8')) as EvidenceDescriptor;
+    return parsed.id === id ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Every readable descriptor of a wiki root, sorted by id. */
+export function listEvidence(root: string): EvidenceDescriptor[] {
+  const dir = evidenceDir(root);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter(name => name.endsWith('.json'))
+    .sort()
+    .flatMap(name => {
+      const descriptor = readEvidence(root, name.slice(0, -'.json'.length));
+      return descriptor ? [descriptor] : [];
+    });
+}
+
+/** Compare a descriptor with the file it names as it is now. */
+export function evidenceState(root: string, descriptor: EvidenceDescriptor): EvidenceState {
+  if (descriptor.kind !== 'file' || descriptor.path === undefined || descriptor.sha256 === undefined) {
+    return { state: 'not-hashed' };
+  }
+  let abs: string;
+  try {
+    abs = projectFile(root, descriptor.path);
+  } catch {
+    return { state: 'missing' };
+  }
+  return { state: sha256Hex(readFileSync(abs)) === descriptor.sha256 ? 'ok' : 'drift' };
+}
+
+/**
+ * List the file evidence that drifted or went missing. Without dryRun the stored hash of a drifted file is
+ * replaced by the current one, and its copy is refreshed (or removed when the file is now over MAX_COPY_BYTES).
+ */
+export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconcileEntry[] {
+  return withWikiLock(root, () => {
+    const entries: EvidenceReconcileEntry[] = [];
+    for (const descriptor of listEvidence(root)) {
+      const { state } = evidenceState(root, descriptor);
+      if ((state !== 'drift' && state !== 'missing') || descriptor.path === undefined) continue;
+      if (dryRun || state === 'missing') {
+        entries.push({ id: descriptor.id, path: descriptor.path, state, updated: false });
+        continue;
+      }
+      const bytes = readFileSync(projectFile(root, descriptor.path));
+      const next: EvidenceDescriptor = { ...descriptor, sha256: sha256Hex(bytes), reconciledAt: new Date().toISOString() };
+      if (descriptor.copied !== undefined) {
+        const copyPath = join(evidenceDir(root), descriptor.copied);
+        if (bytes.length <= MAX_COPY_BYTES) {
+          mkdirSync(dirname(copyPath), { recursive: true });
+          atomicWriteFileSync(copyPath, bytes);
+        } else {
+          rmSync(copyPath, { force: true });
+          delete next.copied;
+        }
+      }
+      writeDescriptorUnsafe(root, next);
+      entries.push({ id: descriptor.id, path: descriptor.path, state, updated: true });
+    }
+    return entries;
+  });
+}

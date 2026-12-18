@@ -116,6 +116,7 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
 /**
  * Sends the reply as a Telegram voice note when the last incoming voice message is within the reply window.
@@ -161,6 +162,11 @@ export async function notify(
   }
 
   try {
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
+    if (await isOffRecordEgress({ directory: data.projectPath ?? process.cwd(), sessionId: data.sessionId })) {
+      return null;
+    }
+
     const config = getNotificationConfig(data.profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;

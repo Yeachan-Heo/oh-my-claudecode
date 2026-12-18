@@ -48,6 +48,7 @@ const BASELINE_REGISTRY_NAMES: string[] = [
   'project_memory_write',
   'project_memory_add_note',
   'project_memory_add_directive',
+  'project_memory_remove_directive',
   'trace_timeline',
   'trace_summary',
   'session_search',
@@ -82,6 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  mem: 2400,
 };
 
 let savedHome: string | undefined;
@@ -162,6 +164,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  });
+});
+
+describe('hindsight group', () => {
+  it('registers its three tools only when the group is enabled', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
+    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 

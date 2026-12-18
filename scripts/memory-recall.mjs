@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+
+/**
+ * Memory recall hook (OMC_MEMORY_RECALL=on|shadow, default off).
+ *   UserPromptSubmit  injects the approved memory that answers a question about the past, framed as untrusted data.
+ *   PreCompact        prints the list of items injected in this session, as instructions for the summary.
+ *   PostCompact       clears the dedupe state, so the next turn may inject the items again.
+ *
+ * Runs the bridge bundle dist/hooks/memory-recall-bridge.cjs. Without it, or on any error, a prompt turn answers
+ * continue without injection and reports on stderr. The bridge is built by scripts/build-memory-recall-bridge.mjs.
+ */
+
+import { fileURLToPath } from 'url';
+import { readStdin } from './lib/stdin.mjs';
+import { isOffRecordEgress } from './lib/off-record-gate.mjs';
+import { loadEnvelope } from './lib/context-text-loader.mjs';
+import { loadRecallBridge } from './lib/recall-bridge.mjs';
+
+const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
+const isDisabled = process.env.DISABLE_OMC === '1' ||
+  process.env.DISABLE_OMC === 'true' ||
+  skipHooks.includes('memory-recall') ||
+  Boolean(process.env.OMC_TEAM_WORKER);
+
+const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
+
+const WORKER_SCRIPT = fileURLToPath(new URL('./lib/memory-recall-worker.mjs', import.meta.url));
+
+async function readPayload() {
+  const input = await readStdin();
+  try {
+    return input.trim() ? JSON.parse(input) : {};
+  } catch {
+    return {}; // A payload that is not JSON is treated as empty.
+  }
+}
+
+function targetOf(data) {
+  const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+  const payloadId = typeof data.session_id === 'string' ? data.session_id.trim() : '';
+  const sessionId = payloadId || process.env.OMC_SESSION_ID?.trim() || 'unknown';
+  return { cwd, sessionId };
+}
+
+// The text as the model reads it: framed as untrusted data.
+async function frame(text) {
+  const envelope = await loadEnvelope();
+  return envelope ? envelope.untrustedEnvelopeAround(text, 'file-content') : text;
+}
+
+// Async delivery (OMC_MEMORY_RECALL_DELIVERY=async): the worker of this prompt answers if it settles within the wait; otherwise
+// the fast answer of the hook is injected now, and the worker's answer comes at the next PostToolUse.
+async function promptContext(bridge, target) {
+  if (!bridge.recallAsyncOn(process.env)) {
+    const text = await bridge.recallForPrompt(target);
+    return text ? frame(text) : null;
+  }
+  const runId = bridge.recallAsyncStart({ ...target, workerScript: WORKER_SCRIPT, env: process.env });
+  const answer = await bridge.recallAsyncWait({ ...target, runId, waitMs: bridge.recallWaitMs(process.env) });
+  if (answer.ready) return answer.context;
+  const text = await bridge.recallDeterministic(target);
+  return text ? frame(text) : null;
+}
+
+async function promptTurn(bridge, data) {
+  const prompt = typeof data.prompt === 'string' ? data.prompt : '';
+  const { cwd, sessionId } = targetOf(data);
+  if (!prompt.trim()) return console.log(SILENT);
+  // The worker of async delivery answers nothing: no recursion.
+  if (bridge.recallWorkerGuard(process.env)) return console.log(SILENT);
+  // Off-record: nothing of this turn leaves the process, the search and the judge included.
+  if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
+
+  const additionalContext = await promptContext(bridge, { prompt, cwd, sessionId });
+  if (!additionalContext) return console.log(SILENT);
+  console.log(JSON.stringify({
+    continue: true,
+    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext },
+  }));
+}
+
+// The hook event of the payload; a compaction event never prints the silent answer, only its own output.
+let event;
+
+async function main() {
+  const data = await readPayload();
+  event = data.hook_event_name;
+  const isCompactEvent = event === 'PreCompact' || event === 'PostCompact';
+  if (isDisabled) return isCompactEvent ? undefined : console.log(SILENT);
+
+  const bridge = loadRecallBridge();
+  if (!bridge) return isCompactEvent ? undefined : console.log(SILENT);
+
+  const target = targetOf(data);
+  if (event === 'PreCompact') {
+    const list = bridge.recallPreCompact(target);
+    if (list) process.stdout.write(`${list}\n`);
+    return undefined;
+  }
+  if (event === 'PostCompact') {
+    bridge.recallPostCompact(target);
+    return undefined;
+  }
+  return promptTurn(bridge, data);
+}
+
+try {
+  await main();
+} catch {
+  if (event !== 'PreCompact' && event !== 'PostCompact') console.log(SILENT);
+}

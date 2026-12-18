@@ -23,9 +23,17 @@ import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescape
 import {
   type WikiPage,
   type WikiPageFrontmatter,
+  type WikiLifecycle,
   type WikiLogEntry,
+  type WikiRelation,
   WIKI_SCHEMA_VERSION,
 } from './types.js';
+import {
+  appendSnapshotUnsafe,
+  historyEnabled,
+  readHistoryRows,
+  removeHistoryUnsafe,
+} from './history.js';
 
 // ============================================================================
 // Constants
@@ -35,7 +43,14 @@ const WIKI_DIR = 'wiki';
 const INDEX_FILE = 'index.md';
 const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
+/** Graph schema. Page slugs are lowercase, so this name never collides with a page. */
+export const SCHEMA_FILE = 'SCHEMA.md';
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
+
+/** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
+export function isPageFilename(filename: string): boolean {
+  return filename.endsWith('.md') && !RESERVED_FILES.has(filename);
+}
 
 // ============================================================================
 // Path helpers
@@ -116,6 +131,16 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
 
   try {
     const fm = parseSimpleYaml(yamlBlock);
+    const relations = parseRelations(fm.relations);
+    const aliases = parseYamlArray(fm.aliases);
+    const mergedFrom = parseYamlArray(fm.merged_from);
+    const supersedes = parseYamlArray(fm.supersedes);
+    const conflictWith = parseYamlArray(fm.conflict_with);
+    const revision = Number(fm.revision);
+    const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
+    const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
+    if (relations === null) claimed.delete('relations');
+    const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
       tags: parseYamlArray(fm.tags),
@@ -126,11 +151,69 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(relations && relations.length > 0 ? { relations } : {}),
+      ...(mergedFrom.length > 0 ? { merged_from: mergedFrom } : {}),
+      ...(Number.isInteger(revision) && revision > 0 ? { revision } : {}),
+      ...(lifecycle ? { lifecycle } : {}),
+      ...(fm.superseded_by ? { superseded_by: fm.superseded_by } : {}),
+      ...(supersedes.length > 0 ? { supersedes } : {}),
+      ...(fm.valid_from ? { valid_from: fm.valid_from } : {}),
+      ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
+      ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
+      ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
+      ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
+      ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
+      ...(fm.recall === 'true' ? { recall: true } : {}),
+      ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
+      ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
   } catch {
     return null;
   }
+}
+
+/** Frontmatter keys this version reads and writes; any other key is kept as a raw line in `extra`. */
+const KNOWN_FRONTMATTER_KEYS = new Set([
+  'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
+  'aliases', 'relations', 'merged_from',
+  'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary',
+]);
+
+const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
+
+/**
+ * Parse the relations line: one JSON array, which is also valid YAML flow style.
+ * Returns null when the value is not a list of relations, so the line is kept as raw text.
+ */
+function parseRelations(value: string | undefined): WikiRelation[] | null {
+  if (value === undefined) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every(isWikiRelation) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isWikiRelation(value: unknown): value is WikiRelation {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return ['rel', 'to', 'source', 'evidence'].every(key => typeof record[key] === 'string');
+}
+
+/** Raw lines of the frontmatter keys that are not in `claimed`, in file order. */
+function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): string[] {
+  const lines: string[] = [];
+  let inUnknownKey = false;
+  for (const line of yamlBlock.split('\n')) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) inUnknownKey = !claimed.has(key);
+    if (inUnknownKey && line.trim() !== '') lines.push(line);
+  }
+  return lines;
 }
 
 /** Simple YAML parser for frontmatter (key: value pairs, no nesting). */
@@ -185,6 +268,22 @@ export function serializePage(page: WikiPage): string {
     `category: ${fm.category}`,
     `confidence: ${fm.confidence}`,
     `schemaVersion: ${fm.schemaVersion}`,
+    ...(fm.revision !== undefined ? [`revision: ${fm.revision}`] : []),
+    ...(fm.lifecycle !== undefined ? [`lifecycle: ${fm.lifecycle}`] : []),
+    ...(fm.superseded_by ? [`superseded_by: "${escapeYamlString(fm.superseded_by)}"`] : []),
+    ...(fm.supersedes?.length ? [`supersedes: [${fm.supersedes.map(s => `"${escapeYamlString(s)}"`).join(', ')}]`] : []),
+    ...(fm.valid_from ? [`valid_from: "${escapeYamlString(fm.valid_from)}"`] : []),
+    ...(fm.valid_until ? [`valid_until: "${escapeYamlString(fm.valid_until)}"`] : []),
+    ...(fm.lifecycle_at ? [`lifecycle_at: "${escapeYamlString(fm.lifecycle_at)}"`] : []),
+    ...(fm.lifecycle_reason ? [`lifecycle_reason: "${escapeYamlString(fm.lifecycle_reason)}"`] : []),
+    ...(fm.conflicted ? ['conflicted: true'] : []),
+    ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
+    ...(fm.recall ? ['recall: true'] : []),
+    ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
+    ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
+    ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
+    ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
+    ...(fm.extra ?? []),
   ].join('\n');
 
   return `---\n${yaml}\n---\n${page.content}`;
@@ -244,7 +343,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => f.endsWith('.md') && !RESERVED_FILES.has(f))
+    .filter(isPageFilename)
     .sort();
 }
 
@@ -273,24 +372,60 @@ export function readLog(root: string): string | null {
 // Write Operations (MUST be called inside withWikiLock)
 // ============================================================================
 
-/** Write a wiki page to disk. MUST be called inside withWikiLock. */
-export function writePageUnsafe(root: string, page: WikiPage): void {
+/** Who writes a page, recorded in the history row of the version that write replaces. */
+export interface WikiWriteMeta {
+  op: string;
+  requestId?: string;
+}
+
+/**
+ * Write a wiki page to disk. MUST be called inside withWikiLock.
+ * With OMC_WIKI_HISTORY=1 the replaced version is kept and the page gets its next revision.
+ */
+export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }): void {
   if (RESERVED_FILES.has(page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
   }
   const wikiDir = ensureWikiDir(root);
   const filePath = safeWikiPath(wikiDir, page.filename);
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
+  if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
 }
 
-/** Delete a wiki page. MUST be called inside withWikiLock. */
+/** Keep the bytes of the version being replaced and set the revision of the new one. */
+function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string, meta: WikiWriteMeta): void {
+  if (!existsSync(filePath)) {
+    page.frontmatter.revision = 1;
+    return;
+  }
+  const now = new Date().toISOString();
+  const bytes = readFileSync(filePath);
+  const previous = parseFrontmatter(bytes.toString('utf-8'));
+  const revision = previous?.frontmatter.revision ?? 1;
+  // The replaced version was recorded when the write before it replaced its predecessor,
+  // or when the page was created if no version was replaced yet.
+  const rows = readHistoryRows(wikiDir, page.filename);
+  const recordedAt = rows.length > 0 ? rows[rows.length - 1].supersededAt : (previous?.frontmatter.created ?? now);
+  appendSnapshotUnsafe(wikiDir, page.filename, {
+    revision,
+    recordedAt,
+    supersededAt: now,
+    op: meta.op,
+    requestId: meta.requestId,
+    bytes,
+  });
+  page.frontmatter.revision = revision + 1;
+}
+
+/** Delete a wiki page and its history. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
   const wikiDir = getWikiDir(root);
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return false;
   if (!existsSync(filePath)) return false;
   unlinkSync(filePath);
+  removeHistoryUnsafe(wikiDir, filename);
   return true;
 }
 
@@ -303,7 +438,18 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
  * - [Title](filename) — first line of content
  */
 export function updateIndexUnsafe(root: string): void {
-  const pages = readAllPages(root);
+  const wikiDir = ensureWikiDir(root);
+  const active = readAllPages(root).filter(isActivePage);
+  atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(active, new Date().toISOString()));
+}
+
+/** True for a page that is served by default: not superseded and not withdrawn. */
+export function isActivePage(page: WikiPage): boolean {
+  return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
+}
+
+/** The index.md text for these pages, grouped by category. */
+export function renderIndex(pages: WikiPage[], generatedAt: string): string {
   const byCategory = new Map<string, WikiPage[]>();
 
   for (const page of pages) {
@@ -315,7 +461,7 @@ export function updateIndexUnsafe(root: string): void {
   const lines: string[] = [
     '# Wiki Index',
     '',
-    `> ${pages.length} pages | Last updated: ${new Date().toISOString()}`,
+    `> ${pages.length} pages | Last updated: ${generatedAt}`,
     '',
   ];
 
@@ -331,8 +477,7 @@ export function updateIndexUnsafe(root: string): void {
     lines.push('');
   }
 
-  const wikiDir = ensureWikiDir(root);
-  atomicWriteFileSync(join(wikiDir, INDEX_FILE), lines.join('\n'));
+  return lines.join('\n');
 }
 
 /** Append a log entry to log.md. MUST be called inside withWikiLock. */
@@ -371,9 +516,9 @@ export function writeEnvironmentUnsafe(root: string, page: WikiPage): void {
 // ============================================================================
 
 /** Write a page with automatic locking and index/log update. */
-export function writePage(root: string, page: WikiPage): void {
+export function writePage(root: string, page: WikiPage, meta?: WikiWriteMeta): void {
   withWikiLock(root, () => {
-    writePageUnsafe(root, page);
+    writePageUnsafe(root, page, meta);
     updateIndexUnsafe(root);
   });
 }

@@ -33,6 +33,8 @@ Replace assumptions with evidence, and say plainly what remains uncertain.
 - For a claim that depends on freshness or version (project activity, vulnerabilities, compatibility, SDK or API behavior), state the version and the date the source was retrieved, label third-party summaries as supplemental, and flag stale, conflicting, or version-mismatched evidence.
 - Do not implement as a side effect of researching.
 
+When the `research_ledger` tool is available, record each claim of the report with `op: claim`, its evidence with `op: evidence`, and run `op: evaluate`. Every claim in the report needs a ledger entry and an `accepted` verdict; report a claim with any other verdict as unverified.
+
 ## Output
 - The question
 - Findings, each with its source
