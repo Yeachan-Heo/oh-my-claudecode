@@ -10,6 +10,7 @@
 
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
@@ -126,6 +127,102 @@ function runCli(bin, args, timeoutMs) {
   });
 }
 
+const SOCKET_MAX_FRAME_BYTES = 256 * 1024;
+let socketRequestCounter = 0;
+
+/** The HERDR_SOCKET_PATH transport, when it names an absolute path. */
+function socketPathFrom(env) {
+  const candidate = typeof env.HERDR_SOCKET_PATH === 'string' ? env.HERDR_SOCKET_PATH.trim() : '';
+  return candidate.length > 0 && isAbsolute(candidate) ? candidate : null;
+}
+
+/**
+ * One NDJSON request on the Herdr socket. Resolves with the reply whose id matches
+ * the request (or the first object without an id); rejects on a socket error, a
+ * close before the reply, a timeout, or a reply larger than the frame limit.
+ */
+function socketExchange(socketPath, request, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(socketPath);
+    let settled = false;
+    let buffer = '';
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    socket.setTimeout(timeoutMs, () => finish(new Error('herdr socket timeout')));
+    socket.on('error', (error) => finish(error));
+    socket.on('close', () => finish(new Error('herdr socket closed before reply')));
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify(request)}\n`, (error) => {
+        if (error) finish(error);
+      });
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      if (Buffer.byteLength(buffer, 'utf8') > SOCKET_MAX_FRAME_BYTES) {
+        finish(new Error('herdr response exceeded max frame bytes'));
+        return;
+      }
+      let newline = buffer.indexOf('\n');
+      while (newline !== -1) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line.length > 0) {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            parsed = null;
+          }
+          if (parsed && (parsed.id === undefined || parsed.id === request.id)) {
+            finish(null, parsed);
+            return;
+          }
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+  });
+}
+
+/** Send one method on the socket. Success only on Herdr's matching reply, never on bytes flushed. */
+async function sendSocket(socketPath, method, params, timeoutMs) {
+  socketRequestCounter += 1;
+  const request = { id: `omc-${method}-${process.pid}-${socketRequestCounter}`, method, params };
+  try {
+    const response = await socketExchange(socketPath, request, timeoutMs);
+    if (response.error !== undefined) {
+      const message = typeof response.error === 'string'
+        ? response.error
+        : (response.error.message ?? response.error.code ?? 'herdr error');
+      return { ok: false, detail: `${method} rejected`, error: message };
+    }
+    return { ok: true, detail: `${method} accepted` };
+  } catch (error) {
+    return { ok: false, detail: `${method} failed`, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Deliver one request: the socket first, then the trust-pinned CLI when the
+ * socket is absent or refuses the request.
+ */
+async function deliver(env, { method, params, cliArgs }, timeoutMs) {
+  const socketPath = socketPathFrom(env);
+  let socketResult = null;
+  if (socketPath) {
+    socketResult = await sendSocket(socketPath, method, params, timeoutMs);
+    if (socketResult.ok) return socketResult;
+  }
+  const bin = resolveTrustedHerdrBin(env.HERDR_BIN_PATH);
+  if (bin) return runCli(bin, cliArgs, timeoutMs);
+  return socketResult ?? { ok: false, detail: 'no herdr transport', error: 'no socket or trust-pinned binary' };
+}
+
 function skipped(reason) {
   return { attempted: false, ok: false, skipped: true, reason };
 }
@@ -142,15 +239,21 @@ function skipped(reason) {
  */
 export async function reportHerdrLifecycle(event, input = {}, env = process.env, options = {}) {
   if (!herdrBridgeEnabled(env)) return skipped('herdr-not-detected');
-  const bin = resolveTrustedHerdrBin(env.HERDR_BIN_PATH);
-  if (!bin) return skipped('no trust-pinned herdr binary (HERDR_BIN_PATH must be an absolute existing file)');
+  if (!socketPathFrom(env) && !resolveTrustedHerdrBin(env.HERDR_BIN_PATH)) {
+    return skipped('no herdr transport (HERDR_SOCKET_PATH or an absolute HERDR_BIN_PATH)');
+  }
   try {
     const payload = input && typeof input === 'object' ? input : {};
     const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
     const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
     const { state } = mapLifecycleState(event, payload);
     const seq = nextSeq(stateRoot);
-    const transport = await runCli(bin, reportArgs({ paneId: env.HERDR_PANE_ID, state, seq }), options.timeoutMs ?? CLI_TIMEOUT_MS);
+    const paneId = env.HERDR_PANE_ID;
+    const transport = await deliver(env, {
+      method: 'pane.report_agent',
+      params: { pane_id: paneId, source: HERDR_BRIDGE_SOURCE, agent: HERDR_BRIDGE_AGENT, state, seq },
+      cliArgs: reportArgs({ paneId, state, seq }),
+    }, options.timeoutMs ?? CLI_TIMEOUT_MS);
     return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
     return { attempted: true, ok: false, skipped: false, reason: `report threw: ${error instanceof Error ? error.message : String(error)}` };
