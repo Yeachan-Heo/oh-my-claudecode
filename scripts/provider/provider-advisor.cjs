@@ -196,9 +196,12 @@ const ownSessionAddress = () => {
 if (isForeignProvider(env) && !ownSessionAddress()) finish(2, S.REFUSED_ENV, 'the incoming env has a foreign ANTHROPIC_BASE_URL; start aborted (the advisor goes to the Claude login; the login token must not go to a foreign address)', question.length, 0);
 
 // Env without the provider: the helpers of env.cjs plus every ANTHROPIC_*; PATH without the shim directories.
-// The kill switches (the native advisor tool on its own transcript, the OMC hooks) are set by childEnv.
 const clean = childEnv(env);
 clean.PATH = pathEntries.join(':');
+// Kill switches in the env of the advisor process: the advisor does not call the native advisor on its own transcript (double cost) and the OMC hooks do not load.
+// childEnv sets the same two switches for the other callers of the launcher; they stay here so the advisor's own guarantee reads in this file.
+clean.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '1';
+clean.DISABLE_OMC = '1';
 // The stderr of claude goes through the redaction of secrets (computed above, before writeRow: the journal redacts the advice field too).
 const redactSecrets = (t) => secrets.reduce((s, w) => s.split(w).join('[REDACTED]'), String(t || ''));
 
