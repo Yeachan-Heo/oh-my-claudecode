@@ -141,6 +141,9 @@ const RULES_BY_LANG: Record<string, LangRules> = {
   rust: RUST_RULES,
 };
 
+/** Languages that extractSymbols indexes. */
+export const SYMBOL_LANGUAGES: readonly string[] = Object.keys(RULES_BY_LANG);
+
 /** `(s *Store)` and `(s *Store[T])` name the type Store. */
 function goReceiverType(node: SgNode): string | undefined {
   const receiver = node.field("receiver")?.text();

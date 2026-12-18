@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { z } from 'zod';
@@ -124,11 +124,21 @@ describe('repo_map', () => {
     expect(sgState.parses - parsesAfterFirst).toBe(1);
   });
 
-  it('keeps the cache in the state directory of the scanned folder', async () => {
+  it('keeps one cache file for the scanned folder in the state directory', async () => {
+    const cacheDir = join(getOmcRoot(dir), 'state', 'repo-map');
+    const cacheFiles = () => {
+      try {
+        return readdirSync(cacheDir).filter((name) => name.endsWith('.json')).length;
+      } catch {
+        return 0;
+      }
+    };
+    const before = cacheFiles();
+
+    await run({ path: dir, budget_tokens: 1024 });
     await run({ path: dir, budget_tokens: 1024 });
 
-    const cacheDir = join(getOmcRoot(dir), 'state', 'repo-map');
-    expect(readdirSync(cacheDir).filter((name) => name.endsWith('.json'))).toHaveLength(1);
+    expect(cacheFiles() - before).toBe(1);
   });
 
   it('answers with the recovery guidance, not an error, when the ast-grep runtime is missing', async () => {
@@ -137,7 +147,7 @@ describe('repo_map', () => {
     const result = await repoMapTool.handler({ path: dir } as never);
 
     expect(result.content[0].text).toContain(AST_GREP_RECOVERY_GUIDANCE);
-    expect(result.isError).toBeUndefined();
+    expect('isError' in result).toBe(false);
   });
 
   it('rejects a budget above 4096 tokens in its schema', () => {
