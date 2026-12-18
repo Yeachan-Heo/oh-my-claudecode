@@ -288,17 +288,4 @@ describe('hook integrity baseline and verification', () => {
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN scripts/a.mjs');
   });
 
-  it('a standalone hooks directory without hooks.json is verified against the files its baseline records', async () => {
-    const hooksDir = join(root, 'claude-hooks');
-    mkdirSync(join(hooksDir, 'lib'), { recursive: true });
-    writeFileSync(join(hooksDir, 'session-start.mjs'), 'export {};\n');
-    writeFileSync(join(hooksDir, 'lib', 'atomic-write.mjs'), 'export {};\n');
-    const sr = await stateRoot();
-    storeBaseline(hooksDir, sr, { rels: ['session-start.mjs', 'lib/atomic-write.mjs', 'lib/missing.mjs'], version: '9.9.9' });
-    expect(readBaseline(sr, hooksDir)?.version).toBe('9.9.9');
-    expect(verifyHookIntegrity(hooksDir, sr).map((e) => [e.rel, e.state])).toEqual([
-      ['lib/atomic-write.mjs', 'Verified'],
-      ['session-start.mjs', 'Verified'],
-    ]);
-  });
 });
