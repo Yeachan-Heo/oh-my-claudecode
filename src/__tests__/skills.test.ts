@@ -209,6 +209,7 @@ describe('Builtin Skills', () => {
         'ultragoal',
         'verify',
         'visual-verdict',
+        'webchat',
         'what-did-i-get-done',
         'why',
         'wiki',
