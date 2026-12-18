@@ -71,17 +71,18 @@ describe('omc tool-policy test', () => {
 
 describe('omc tool-policy backtest', () => {
   const now = new Date().toISOString();
+  // The search reads the transcripts of the git top level of the working directory, which is this repository under test.
   const bashEntry = (command: string) =>
     JSON.stringify({
       type: 'assistant',
       sessionId: 'ses-bt',
-      cwd: project,
+      cwd: process.cwd(),
       timestamp: now,
       message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu', name: 'Bash', input: { command } }] },
     });
 
   beforeAll(() => {
-    const dir = join(tmp, 'claude', 'projects', encodeProjectPath(project));
+    const dir = join(tmp, 'claude', 'projects', encodeProjectPath(process.cwd()));
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'ses-bt.jsonl'), [bashEntry('ls -la'), bashEntry('sudo rm /tmp/x'), bashEntry('echo hi')].join('\n') + '\n');
   });
