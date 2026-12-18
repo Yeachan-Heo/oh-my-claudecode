@@ -189,6 +189,38 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
+/** A location or venue message as a reply to the registered notification. */
+function locationUpdate(updateId: number, parts: Record<string, unknown>): Record<string, unknown> {
+  return {
+    update_id: updateId,
+    message: { message_id: 700 + updateId, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, ...parts },
+  };
+}
+
+describe("Telegram locations with OMC_CHANNEL_MEDIA=1", () => {
+  it("injects a venue with its name and the place source in the untrusted envelope", async () => {
+    telegram.batches.push([
+      locationUpdate(6, { venue: { location: { latitude: 50.06, longitude: 19.94 }, title: "Cafe", address: "Main 1" } }),
+    ]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    const text = mockSendToPane.mock.calls[0][1];
+    expect(text).toContain("[location] 50.06,19.94");
+    expect(text).toContain('"name":"Cafe"');
+    expect(text).toContain('"source":"place"');
+  });
+
+  it("injects a location without live_period as a pin", async () => {
+    telegram.batches.push([locationUpdate(7, { location: { latitude: 50.06, longitude: 19.94 } })]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(mockSendToPane.mock.calls[0][1]).toContain('"source":"pin"');
+  });
+});
+
 describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
   it("saves the three photos of one album into the project inbox and injects them in one message", async () => {
     telegram.batches.push([photoUpdate(1, "p1"), photoUpdate(2, "p2"), photoUpdate(3, "p3")]);
