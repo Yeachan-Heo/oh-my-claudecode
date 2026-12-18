@@ -358,6 +358,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_CAPTURE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CAPTURE_EVERY_N",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_GUARD",
       "class": "public"
     },

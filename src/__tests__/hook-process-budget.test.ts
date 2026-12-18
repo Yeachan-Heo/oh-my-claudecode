@@ -49,7 +49,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 4,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 7,
+  Stop: 9,
   SessionEnd: 1,
 };
 
@@ -64,7 +64,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 6,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 9,
+  Stop: 12,
   SessionEnd: 1,
 };
 
