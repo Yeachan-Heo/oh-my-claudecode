@@ -9,6 +9,7 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { codegraphTool } from './codegraph-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
+import { codeIndexTools } from './code-index-tools.js';
 import { githubTools } from './github-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
@@ -27,6 +28,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+  [TOOL_CATEGORIES.CODE]: 'code: code_* tools find definitions and follow callers, tests and history in the project code.',
 };
 
 /**
@@ -45,6 +47,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(githubTools, TOOL_CATEGORIES.GITHUB)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CODE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(codeIndexTools as unknown as ToolDef[], TOOL_CATEGORIES.CODE)
       : []),
   ] as ToolDef[];
 }

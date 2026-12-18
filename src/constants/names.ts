@@ -29,6 +29,7 @@ export const TOOL_CATEGORIES = {
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
   SEMANTIC: 'semantic',
+  CODE: 'code',
   HINDSIGHT: 'hindsight',
   RESEARCH: 'research',
   SSH: 'ssh',

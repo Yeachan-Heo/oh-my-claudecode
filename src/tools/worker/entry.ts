@@ -26,6 +26,12 @@ const TASKS: Record<string, Task> = {
     const { renderMermaidASCII } = await import('beautiful-mermaid');
     return renderMermaidASCII(mermaid, options);
   },
+  // Parses a batch of code index files (src/lib/code-index/parse.ts). Imported on the first batch, so the bundle loads it lazily.
+  'code-index-parse': async (payload) => {
+    const { root, paths } = payload as { root: string; paths: string[] };
+    const { parseFileBatch } = await import('../../lib/code-index/parse.js');
+    return parseFileBatch(root, paths);
+  },
 };
 
 const { task, payload } = workerData as { task: string; payload: unknown };
