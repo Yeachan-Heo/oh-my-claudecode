@@ -20,6 +20,7 @@ let configDir = '';
 let stateDir = '';
 let logDir = '';
 let repo = '';
+let branch = '';
 
 function git(args: string[]): string {
   return execFileSync('git', args, {
@@ -76,7 +77,7 @@ function reasonOf(result: ReturnType<typeof runHook>): string | null {
   expect(result.status, result.stderr).toBe(0);
   const text = result.stdout.trim();
   if (!text) return null;
-  const output = JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  const output = JSON.parse(text);
   return output?.hookSpecificOutput?.permissionDecision === 'deny' ? output.hookSpecificOutput.permissionDecisionReason : null;
 }
 
@@ -96,9 +97,11 @@ beforeAll(() => {
   writeFileSync(join(repo, 'notes.md'), 'clean\n');
   git(['add', 'notes.md']);
   git(['commit', '-q', '-m', 'base']);
-  git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+  // The upstream has the name of the local branch: with push.default=simple, @{push} is the same-named remote branch.
+  branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+  git(['update-ref', `refs/remotes/origin/${branch}`, 'HEAD']);
   git(['remote', 'add', 'origin', 'git@example.org:priv/x']);
-  git(['branch', '--set-upstream-to=origin/main']);
+  git(['branch', `--set-upstream-to=origin/${branch}`]);
 });
 
 afterAll(() => {
@@ -137,18 +140,18 @@ describe('public boundary guard: git push', () => {
   it('denies a push to a remote that the public list does not restrict, when the outgoing diff holds a local path', () => {
     writeFileSync(join(repo, 'notes.md'), 'clean\n/home/ala/x\n');
     git(['commit', '-q', '-am', 'notes']);
-    expect(reasonOf(bash('git push origin main'))).toContain('local_path');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
   });
 
   it('allows the same push when publicRemotes lists other remotes only', () => {
     writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
-    expect(reasonOf(bash('git push origin main'))).toBeNull();
+    expect(reasonOf(bash(`git push origin ${branch}`))).toBeNull();
   });
 
   it('denies the same push when the remote matches publicRemotes', () => {
     writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
     git(['remote', 'set-url', 'origin', 'https://github.com/pub/r']);
-    expect(reasonOf(bash('git push origin main'))).toContain('local_path');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
     git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
   });
 });
