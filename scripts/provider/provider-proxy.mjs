@@ -28,6 +28,8 @@
 //   --response-header-timeout-ms N, --stop-grace-ms N, --log-max-bytes N
 //   --client-token auto|none|TOKEN   see "Client token" below (default auto)
 //   --non-retryable-pattern REGEX    repeatable; a 429/5xx body that matches is not retried
+//   --record-headers-file PATH       one JSON row per provider answer to POST /v1/messages, with the
+//                                    retry and rate-limit headers only (off by default)
 //   --no-host-check           accept any Host header
 //
 // Client token: with "auto" the control command creates <state dir>/client-token (mode 0600)
@@ -55,7 +57,7 @@ import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
@@ -108,6 +110,7 @@ const STRING_FLAGS = {
   '--state-dir': 'stateDir',
   '--client-token': 'clientToken',
   '--client-token-file': 'clientTokenFile',
+  '--record-headers-file': 'recordHeadersFile',
 };
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
 const ENV_PREFIX = 'OMC_PROVIDER_PROXY_';
@@ -362,7 +365,8 @@ function resolveOptions(parsed, env) {
   opts.upstream = upstream;
 
   // Key sources, resolved independently. The server tries command, file, environment variable.
-  const fromProfile = profile ? profile.apiKey : {};
+  // The key of the first account stands for the pool until the gateway takes accounts per request.
+  const fromProfile = profile ? accountsOf(profile)[0].key : {};
   opts.keySources = {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
     file: nonEmpty(parsed.flags.apiKeyFile) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_FILE`]) ?? fromProfile.file ?? null,
@@ -394,6 +398,8 @@ function resolveOptions(parsed, env) {
     throw new OptionError('the client token must be auto, none or at least 8 characters of A-Z a-z 0-9 . _ ~ + / = -');
   }
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
+  const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
+  opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   return opts;
 }
 
@@ -473,6 +479,33 @@ function removeStateFiles(dir) {
     try {
       unlinkSync(join(dir, name));
     } catch { /* already gone */ }
+  }
+}
+
+// Response headers that describe retries and rate limits; no other response header is recorded.
+const RECORDED_ANSWER_HEADER = /^(?:retry-after|x-should-retry)$|^anthropic-ratelimit-/;
+
+// One JSON row per provider answer to POST /v1/messages (--record-headers-file): the agent id of
+// the request, whether it carried a session id, the status and the recorded answer headers. Every
+// value goes through redactText, so a known secret never reaches the file, even when the provider
+// echoes it. A write failure is logged and never changes the answer to the client.
+function recordAnswer(file, secrets, logger, requestHeaders, status, answerHeaders) {
+  const headers = {};
+  for (const [name, value] of Object.entries(answerHeaders)) {
+    if (RECORDED_ANSWER_HEADER.test(name)) headers[name] = redactText(String(value), secrets);
+  }
+  const agentId = requestHeaders['x-claude-code-agent-id'];
+  const row = {
+    ts: new Date().toISOString(),
+    status,
+    agentId: typeof agentId === 'string' ? redactText(agentId, secrets) : null,
+    sessionIdPresent: requestHeaders['x-claude-code-session-id'] !== undefined,
+    responseHeaders: headers,
+  };
+  try {
+    appendFileSync(file, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+  } catch (error) {
+    logger.line(`answer record write failed: ${error.code ?? 'error'}`);
   }
 }
 
@@ -846,6 +879,9 @@ function startServer(opts, key, clientToken, onReady) {
         if (result.res) {
           const upstreamRes = result.res;
           const code = upstreamRes.statusCode;
+          if (opts.recordHeadersFile && req.method === 'POST' && requestPath === '/v1/messages') {
+            recordAnswer(opts.recordHeadersFile, secrets, logger, req.headers, code, upstreamRes.headers);
+          }
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
@@ -1136,6 +1172,7 @@ function serverArguments(opts, tokenFile) {
   for (const pattern of opts.patternSources) args.push('--non-retryable-pattern', pattern);
   if (!opts.hostCheck) args.push('--no-host-check');
   if (tokenFile) args.push('--client-token-file', tokenFile);
+  if (opts.recordHeadersFile) args.push('--record-headers-file', opts.recordHeadersFile);
   return args;
 }
 
