@@ -530,6 +530,9 @@ Variables read by the server process:
 | `OMC_EMAIL`                   | off     | `1` registers the `email` channel source, which reads the agent's mailbox through the `himalaya` CLI. Start it with `email` in `OMC_CHANNEL_SOURCES`. See the `agent-mailbox` skill. |
 | `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
 | `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |
+| `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass`, or for `spf` or `dkim` passing for the From domain. |
+| `OMC_EMAIL_TRUST_FROM`        | off     | `1` skips the sender authentication check. Use it only when nothing but the owner can write to the mailbox. |
+| `OMC_EMAIL_SKIP_ATTACHMENTS`  | off     | `1` does not save attachments to `.omc/email/<id>/`. |
 
 A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
 

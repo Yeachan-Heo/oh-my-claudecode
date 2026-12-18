@@ -174,7 +174,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_EMAIL_AUTHSERV_ID",
+      "class": "public"
+    },
+    {
       "name": "OMC_EMAIL_POLL_SECONDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_SKIP_ATTACHMENTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_TRUST_FROM",
       "class": "public"
     },
     {

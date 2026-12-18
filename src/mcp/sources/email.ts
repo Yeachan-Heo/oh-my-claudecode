@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { redactTokens } from '../../notifications/redact.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
+  authenticationResult,
   bodyText,
   dropReason,
   headerValue,
@@ -24,13 +25,23 @@ const ENVELOPE_PAGE_SIZE = 100;
 const HIMALAYA_TIMEOUT_MS = 120_000;
 const HIMALAYA_MAX_BYTES = 64 * 1024 * 1024;
 
+let warnedNoAuthserv = false;
+
 export interface EmailConfig {
   /** The agent's own address, lowercase. Mail from it is never sent to the session. */
   address: string;
   pollMs: number;
+  /** Authserv-id whose Authentication-Results header is trusted. Required unless trustFrom is set. */
+  authservId: string | undefined;
+  /** Skips the sender authentication check. */
+  trustFrom: boolean;
+  skipAttachments: boolean;
 }
 
-/** Reads the source settings. OMC_EMAIL_ADDRESS is required; the poll interval is a whole number of seconds. */
+/**
+ * Reads the source settings. OMC_EMAIL_ADDRESS is required; the poll interval is a whole number of seconds.
+ * Without OMC_EMAIL_AUTHSERV_ID every mail is dropped, unless OMC_EMAIL_TRUST_FROM=1 turns the check off.
+ */
 export function readEmailConfig(env: NodeJS.ProcessEnv): EmailConfig {
   const address = env.OMC_EMAIL_ADDRESS?.trim().toLowerCase() ?? '';
   if (!/^[^\s@<>,]+@[^\s@<>,]+$/.test(address)) {
@@ -40,7 +51,13 @@ export function readEmailConfig(env: NodeJS.ProcessEnv): EmailConfig {
   if (!Number.isInteger(pollSeconds) || pollSeconds < 1) {
     throw new Error('OMC_EMAIL_POLL_SECONDS must be a whole number of seconds, at least 1');
   }
-  return { address, pollMs: pollSeconds * 1000 };
+  return {
+    address,
+    pollMs: pollSeconds * 1000,
+    authservId: env.OMC_EMAIL_AUTHSERV_ID?.trim().toLowerCase() || undefined,
+    trustFrom: env.OMC_EMAIL_TRUST_FROM === '1',
+    skipAttachments: env.OMC_EMAIL_SKIP_ATTACHMENTS === '1',
+  };
 }
 
 /** Runs himalaya with the arguments as a list, without a shell, and writes `stdin` to it when given. */
@@ -108,26 +125,60 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
 }
 
 async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promise<void> {
-  if (envelope.from === poll.config.address) {
-    poll.log(`email ${envelope.id} dropped: sent by the agent itself`);
+  const { config, log } = poll;
+  if (envelope.from === config.address) {
+    log(`email ${envelope.id} dropped: sent by the agent itself`);
     return;
   }
   const raw = await poll.run(['message', 'export', String(envelope.id), '--full']);
   const message = parseMessage(raw);
   const sender = senderAddress(message.headers);
-  const reason = dropReason(message.headers, poll.config.address);
+  const reason = dropReason(message.headers, config.address);
   if (sender === undefined || reason !== undefined) {
-    poll.log(`email ${envelope.id} dropped: ${reason ?? 'no sender address'}`);
+    log(`email ${envelope.id} dropped: ${reason ?? 'no sender address'}`);
     return;
   }
+  if (!config.trustFrom) {
+    if (config.authservId === undefined) {
+      if (!warnedNoAuthserv) {
+        warnedNoAuthserv = true;
+        log('OMC_EMAIL_AUTHSERV_ID is not set: every mail is dropped until it is set or OMC_EMAIL_TRUST_FROM=1');
+      }
+      log(`email ${envelope.id} dropped: no authserv-id pinned`);
+      return;
+    }
+    const check = authenticationResult(message.headers, config.authservId, sender);
+    if (!check.ok) {
+      log(`email ${envelope.id} dropped: ${check.reason}`);
+      return;
+    }
+  }
+  let attachments: string | undefined;
+  if (envelope.hasAttachment && !config.skipAttachments) {
+    try {
+      attachments = await saveAttachments(envelope, poll);
+    } catch (error) {
+      log(`email ${envelope.id} attachments not saved: ${errorMessage(error)}`);
+    }
+  }
   const subject = headerValue(message.headers, 'subject') ?? '';
+  const lines = [`From: ${sender}`, `Subject: ${subject}`];
+  if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
   const event: ChannelEvent = {
-    content: `From: ${sender}\nSubject: ${subject}\n\n${bodyText(raw)}`,
+    content: `${lines.join('\n')}\n\n${bodyText(raw)}`,
     sender,
     eventId: `email-${envelope.id}`,
     meta: { chat_id: headerValue(message.headers, 'message-id') ?? `email-${envelope.id}`, email_id: envelope.id },
   };
   await poll.emit(event);
+}
+
+/** Saves the attachments of one message under the state directory and returns that directory. */
+async function saveAttachments(envelope: EmailEnvelope, poll: MailboxPoll): Promise<string> {
+  const dir = join(poll.omcRoot, 'email', String(envelope.id));
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  await poll.run(['attachment', 'download', String(envelope.id), '--downloads-dir', dir]);
+  return dir;
 }
 
 /** The source factory: polls at once and then every pollMs until the server stops. */

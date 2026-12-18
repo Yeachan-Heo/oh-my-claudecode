@@ -93,14 +93,34 @@ export function parseEnvelopeList(text: string): EmailEnvelope[] {
   });
 }
 
-/** The plain text of a message: the first text/plain part, decoded from its transfer encoding and charset. */
+/**
+ * The text of a message: its text/plain part, or when there is none its text/html part with the tags removed.
+ * Parts are decoded from their transfer encoding and charset. Attachments are not text.
+ */
 export function bodyText(raw: string): string {
   const parts = textParts(parseMessage(raw));
-  return parts.find((part) => part.type === 'plain')?.text.trim() ?? '';
+  return (parts.find((part) => part.type === 'plain') ?? parts[0])?.text.trim() ?? '';
+}
+
+/** Removes markup from HTML and decodes the common entities. Block tags become line breaks. */
+export function stripHtml(html: string): string {
+  return html
+    .replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<br\s*\/?>|<\/(p|div|li|tr|h[1-6])\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n\n')
+    .trim();
 }
 
 interface TextPart {
-  type: 'plain';
+  type: 'plain' | 'html';
   text: string;
 }
 
@@ -113,8 +133,9 @@ function textParts(message: EmailMessage): TextPart[] {
     return splitParts(message.body, boundary).flatMap((part) => textParts(parseMessage(part)));
   }
   const disposition = headerValue(message.headers, 'content-disposition')?.toLowerCase() ?? '';
-  if (type !== 'text/plain' || disposition.startsWith('attachment')) return [];
-  return [{ type: 'plain', text: decodeBody(message, parameter(contentType, 'charset') ?? 'utf-8') }];
+  if (disposition.startsWith('attachment') || (type !== 'text/plain' && type !== 'text/html')) return [];
+  const text = decodeBody(message, parameter(contentType, 'charset') ?? 'utf-8');
+  return type === 'text/html' ? [{ type: 'html', text: stripHtml(text) }] : [{ type: 'plain', text }];
 }
 
 /** The parts between the boundary lines of a multipart body. Text after the closing boundary is dropped. */
@@ -156,6 +177,52 @@ function decodeCharset(bytes: Buffer, charset: string): string {
   } catch {
     return new TextDecoder('utf-8').decode(bytes);
   }
+}
+
+export interface AuthenticationCheck {
+  ok: boolean;
+  reason: string;
+}
+
+/**
+ * Checks the sender with the topmost Authentication-Results header of the pinned authserv-id. The header passes when it
+ * shows dmarc=pass, or spf=pass or dkim=pass for the domain of the From address. A header written by the sender does
+ * not carry the pinned id, so it does not count.
+ */
+export function authenticationResult(
+  headers: readonly EmailHeader[],
+  authservId: string,
+  sender: string,
+): AuthenticationCheck {
+  const pinned = authservId.toLowerCase();
+  const header = headers.find((candidate) => candidate.name === 'authentication-results' && authservOf(candidate.value) === pinned);
+  if (header === undefined) return { ok: false, reason: `no Authentication-Results header from ${authservId}` };
+  const domain = domainOf(sender);
+  for (const clause of header.value.split(';').slice(1)) {
+    const tokens = clause.trim().split(/\s+/);
+    const [method, result] = (tokens[0] ?? '').toLowerCase().split('=');
+    if (result !== 'pass') continue;
+    if (method === 'dmarc') return { ok: true, reason: 'dmarc pass' };
+    if (method === 'dkim' && property(tokens, 'header.d') === domain) return { ok: true, reason: 'dkim pass for the From domain' };
+    if (method === 'spf' && domainOf(property(tokens, 'smtp.mailfrom') ?? '') === domain) {
+      return { ok: true, reason: 'spf pass for the From domain' };
+    }
+  }
+  return { ok: false, reason: `no pass for the From domain ${domain}` };
+}
+
+function authservOf(value: string): string {
+  return (value.split(';')[0].trim().split(/\s+/)[0] ?? '').toLowerCase();
+}
+
+function property(tokens: readonly string[], key: string): string | undefined {
+  const token = tokens.find((candidate) => candidate.toLowerCase().startsWith(`${key}=`));
+  return token?.slice(key.length + 1).toLowerCase();
+}
+
+function domainOf(address: string): string {
+  const clean = address.replace(/[<>]/g, '').toLowerCase();
+  return clean.slice(clean.lastIndexOf('@') + 1);
 }
 
 /** The value of a parameter in a header value, such as boundary in `multipart/mixed; boundary="x"`. */
