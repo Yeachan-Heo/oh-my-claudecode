@@ -28,6 +28,7 @@ import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { referenceMentionNotes } from './lib/references.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -2698,9 +2699,12 @@ async function main() {
     // Keep this after approved follow-up handling so short post-ralplan
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
+    // @alias mentions of project references (OMC_REFERENCES=1); they are added to the context on every path below.
+    const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      const passNotes = taskSizeNotes.join('') + referenceNotes;
+      console.log(JSON.stringify(passNotes.length > 0
+        ? createHookOutput(passNotes)
         : { continue: true, suppressOutput: true }));
       return;
     }
@@ -2755,7 +2759,7 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes];
+    const additionalContextParts = [...taskSizeNotes, ...(referenceNotes ? [referenceNotes] : [])];
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

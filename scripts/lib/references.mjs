@@ -141,7 +141,7 @@ export function referenceMentionNotes(prompt, cwd) {
     const location = byAlias.get(alias);
     if (location) lines.add(`@${alias} = ${location}`);
   }
-  return lines.size === 0 ? '' : `[OMC REFERENCE MENTIONS]\n${[...lines].join('\n')}`;
+  return lines.size === 0 ? '' : `[OMC REFERENCE MENTIONS]\n${[...lines].map((line) => `${line}\n`).join('')}`;
 }
 
 function realPathOrNull(path) {
