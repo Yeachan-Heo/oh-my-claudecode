@@ -985,6 +985,10 @@ While a group is enabled, the server sends one instructions line for it.
 
 Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner. The guard fails closed. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
 
+## ACP provider keys
+
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's adapter receives it. `omc acp doctor` reports a login file of an adapter and notes that the login takes precedence over the key.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.

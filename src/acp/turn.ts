@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import type { AcpAgentSpec } from './config.js';
 import { AcpConnection } from './client.js';
+import { storedProviderCredentials } from './credentials.js';
 import { listenControl, type ControlServer } from './control.js';
 import { AcpError } from './jsonrpc.js';
 import type { PermissionContext } from './permissions.js';
@@ -93,6 +94,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       spec: options.spec,
       cwd,
       ...(options.env ? { env: options.env } : {}),
+      credentials: storedProviderCredentials(options.alias),
       onUpdate: (params) => {
         appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
         const update = (params as { update?: { sessionUpdate?: string; content?: { type?: string; text?: string } } })

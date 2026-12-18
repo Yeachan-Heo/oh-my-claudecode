@@ -47,6 +47,8 @@ export interface OpenOptions {
   spec: AcpAgentSpec;
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
+  credentials?: Record<string, string>;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
 }
@@ -70,7 +72,7 @@ export class AcpConnection {
     const env = options.env ?? process.env;
     const child = spawn(options.spec.command, options.spec.args, {
       cwd: options.cwd,
-      env: adapterEnv(options.spec.envAllow, env),
+      env: { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       // Own process group, so close() can reach the adapter's children too.
