@@ -97,7 +97,8 @@ describe('every Node entry point hardens the Windows executable search', () => {
   const read = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
   const hardens = (rel: string) => /windows-search\.(js|mjs|cjs)['"]/.test(read(rel)) && /^\s*hardenWindowsExeSearch\(\);/m.test(read(rel));
   // A bundled library, not a process: skill-bridge.cjs is require()d by skill-injector.mjs.
-  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts']);
+  // memory-utility/bridge.ts is require()d by scripts/memory-utility-posttool.mjs, the same as learner/bridge.ts.
+  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'src/hooks/memory-utility/bridge.ts']);
 
   function entryPoints(): string[] {
     const found = new Set<string>();
