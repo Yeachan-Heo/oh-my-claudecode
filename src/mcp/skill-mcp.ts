@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { z } from 'zod';
 import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skills/skills.js';
+import { redactTokens } from '../notifications/redact.js';
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -29,6 +30,9 @@ const LIST_LIMIT_MS = 15_000;
 const CALL_LIMIT_MS = 60_000;
 /** A server that no call has used for this long is closed. The next call starts it again. */
 const IDLE_LIMIT_MS = 5 * 60_000;
+/** A server is started up to this many times, with a pause between the tries. */
+const START_ATTEMPTS = 3;
+const START_RETRY_DELAY_MS = 500;
 /** A result of a skill server is cut to this many bytes, frame included. */
 const RESULT_LIMIT_BYTES = 20 * 1024;
 
@@ -46,6 +50,15 @@ function errorResult(text: string): ToolResult {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The text of an error with keys and tokens masked: each mask is shown as [REDACTED]. */
+function redactSecrets(text: string): string {
+  return redactTokens(text, { keyShapes: true }).split('****').join('[REDACTED]');
+}
+
+function failure(error: unknown): ToolResult {
+  return errorResult(redactSecrets(`Error: ${errorMessage(error)}`));
 }
 
 function invalidArgs(error: z.ZodError): ToolResult {
@@ -158,13 +171,27 @@ function touch(key: string): void {
   connection.idleTimer.unref();
 }
 
+/** Starts a server, trying again after a failed start, up to START_ATTEMPTS times. */
+async function startWithRetries(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= START_ATTEMPTS; attempt += 1) {
+    try {
+      return await startConnection(config);
+    } catch (error) {
+      lastError = error;
+      if (attempt < START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS));
+    }
+  }
+  throw new Error(`MCP server ${key} did not start after ${START_ATTEMPTS} attempts: ${errorMessage(lastError)}`);
+}
+
 /** The client of a skill server: the running one, the one that is starting, or a new one. */
 function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Client> {
   const existing = connections.get(key);
   if (existing) return Promise.resolve(existing.client);
   let pending = starting.get(key);
   if (!pending) {
-    pending = startConnection(config)
+    pending = startWithRetries(key, config)
       .then((client) => {
         connections.set(key, { client });
         client.onclose = () => {
@@ -232,7 +259,7 @@ const skillMcpListTool: ToolDef = {
       const text = JSON.stringify({ tools }, null, 2);
       return { content: [{ type: 'text', text: frameServerResult(text, 'skill_mcp_list') }] };
     } catch (error) {
-      return errorResult(`Error: ${errorMessage(error)}`);
+      return failure(error);
     }
   },
 };
@@ -250,7 +277,7 @@ const skillMcpCallTool: ToolDef = {
     try {
       return await callSkillTool(skill, server, tool, toolArgs);
     } catch (error) {
-      return errorResult(`Error: ${errorMessage(error)}`);
+      return failure(error);
     }
   },
 };
