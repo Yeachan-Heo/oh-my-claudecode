@@ -1015,6 +1015,7 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   let atEnd = atBase;
   for (const event of ordered.slice(toBase.length)) atEnd = step(atEnd, event);
   const absorbed = [...toBase, ...late].map(({ name }) => name);
+  const last = [...toBase, ...late, ...ordered.slice(toBase.length)].at(-1)?.event ?? null; // the call the list is shown after (the journal names its op)
   if (!atEnd.record) return { record: snap ?? null, broken: atEnd.broken, absorbed, changed: false, done, generation };
   const record = {
     ...listFields(atEnd.record),
@@ -1028,7 +1029,7 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   // with the write, and an older call that becomes visible after it (a moved tree) is behind them, as it is behind a call that changed the list.
   if (changed && toBase.length) record.base_name = toBase[toBase.length - 1].name;
   if (changed) record.rev += 1;
-  return { record, broken: false, absorbed, changed, done, generation };
+  return { record, broken: false, absorbed, changed, done, generation, last };
 }
 
 // Folds the events of the folder into a list: what the events give, and what a reader sees.
@@ -1039,6 +1040,67 @@ function fold(path, key, env) {
 
 // The list file after a fold that changed it: the record and the names of the events settled so far (the newest EVENTS_KEPT).
 export const foldedRecord = (f) => ({ ...f.record, folded: [...f.done, ...f.absorbed].slice(-Math.max(EVENTS_KEPT, f.absorbed.length)) });
+
+// --- event journal of the lists (opt-in: OMC_TASK_JOURNAL=1) -----------------------------------------------------------------
+// Every list change that syncList publishes is one numbered record in <logdir>/journal/: the list after the change, and the operation of the
+// call that made it. The number is the next one of the file journal/seq, taken under its own lock; the record is written to a temp file and
+// linked to its name, which never overwrites an existing record. A failed write is a row in task-list.jsonl and never breaks the hook.
+export const journalDir = (env = process.env) => join(taskListLogDir(env), 'journal');
+export const journalOn = (env = process.env) => env.OMC_TASK_LIST === '1' && env.OMC_TASK_JOURNAL === '1';
+
+// The operation of a list change, from the call that made it: replace, start, done, advance, create, update or complete.
+function journalOp(tool, input) {
+  if (tool === 'TodoWrite' || input?.items !== undefined) return 'replace';
+  if (tool === 'TaskCreate') return 'create';
+  if (tool === 'TaskUpdate') return input?.status === 'completed' ? 'complete' : 'update';
+  if (input?.start !== undefined) return 'start';
+  if (input?.done !== undefined) return 'done';
+  if (input?.advance === true) return 'advance';
+  if (input?.append !== undefined) return 'create';
+  return 'update';
+}
+
+// The number of the next record: one more than the number in journal/seq (1 when there is no file yet), skipping a number whose record
+// already exists (a record linked before journal/seq was written). A seq file that holds no number is an error.
+function nextJournalSeq(dir, seqPath) {
+  let seq = 1;
+  if (existsSync(seqPath)) {
+    const text = readFileSync(seqPath, 'utf8').trim();
+    if (!/^\d{1,12}$/.test(text)) throw new Error('journal seq is not a number');
+    seq = Number(text) + 1;
+  }
+  while (existsSync(join(dir, `${String(seq).padStart(12, '0')}.json`))) seq += 1;
+  return seq;
+}
+
+// Appends the record of one published list change. Runs under the list's lock (see syncList). Fail-open: any failure is a row in task-list.jsonl.
+function appendJournal(list, last, env) {
+  const dir = journalDir(env);
+  const seqPath = join(dir, 'seq');
+  try {
+    mkdirSync(dir, { recursive: true });
+    const written = withFileLock(seqPath, () => {
+      const seq = nextJournalSeq(dir, seqPath);
+      const name = `${String(seq).padStart(12, '0')}.json`;
+      const tmp = join(dir, `${name}.${randomBytes(6).toString('hex')}.tmp`);
+      const body = JSON.stringify({
+        v: LIST_RECORD_VERSION, seq, ts: new Date().toISOString(), session_id: list.session_id, agent: list.agent,
+        op: journalOp(last?.tool_name, last?.tool_input), tool: list.tool, items: list.items,
+      });
+      try {
+        const fd = openSync(tmp, 'wx', 0o600);
+        try { writeAll(fd, body); } finally { closeSync(fd); }
+        linkSync(tmp, join(dir, name));
+      } finally {
+        try { unlinkSync(tmp); } catch { /* moved by the link, or never created */ }
+      }
+      atomicWriteFileSync(seqPath, String(seq));
+    }, env);
+    if (!written) storeEvent('journal_append_failed', seqPath, env);
+  } catch {
+    storeEvent('journal_append_failed', seqPath, env);
+  }
+}
 
 // Under the lock: fold, write the list, then remove the events that went into `base` (retention: the folder holds the events of the window, and
 // whatever no fold under the lock has taken yet). An event file whose name is already in `folded` is a leftover of a fold that was interrupted
@@ -1072,6 +1134,7 @@ export function syncList(sessionId, key, env = process.env) {
     const next = foldedRecord(f);
     if (!publishJson(path, next, current, env)) return;
     saved = next;
+    if (journalOn(env)) appendJournal(next, f.last, env);
     remove(f.absorbed);
   }, env, SYNC_STALE_MS);
   return ok ? saved : false;
