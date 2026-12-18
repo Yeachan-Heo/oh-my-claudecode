@@ -27,6 +27,8 @@ const ROW_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** Pre-recipe directories filled by PR code on the host: never a valid seed. */
 const LEGACY_DIRS = ['m2repo-head', 'm2repo-prev'];
 const SEED_MARKER = 'seed.json';
+/** Local repository inside the seed container; copied out as the arm's seed. */
+const SEED_REPO = '/omc-m2';
 const SEED_TIMEOUT_SEC = 3600;
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -191,9 +193,9 @@ export function seedArm(options: SeedOptions): SeedMarker {
     mustRun(runtime, ['start', name], 'start seed container');
     mustRun(runtime, ['cp', `${source}/.`, `${name}:/work`], 'copy sanitized source in');
     mustRun(runtime, ['exec', '-i', name, 'sh', '-c', 'mkdir -p /opt/omc && umask 077 && cat > /opt/omc/settings.xml'], 'write mirror settings', mirrorSettings(mirror));
-    const build = runtimeCall(runtime, ['exec', '-w', '/work', name, 'mvn', '-B', '-ntp', '-s', '/opt/omc/settings.xml', '-DskipTests', 'install'], undefined, SEED_TIMEOUT_SEC * 1000);
+    const build = runtimeCall(runtime, ['exec', '-w', '/work', name, 'mvn', '-B', '-ntp', '-s', '/opt/omc/settings.xml', `-Dmaven.repo.local=${SEED_REPO}`, '-DskipTests', 'install'], undefined, SEED_TIMEOUT_SEC * 1000);
     if (build.status !== 0) throw new Error(`seed build failed (exit ${build.status ?? 124}): ${build.stderr.trim()}`);
-    mustRun(runtime, ['cp', `${name}:/root/.m2/repository`, m2], 'copy seeded repository out');
+    mustRun(runtime, ['cp', `${name}:${SEED_REPO}`, m2], 'copy seeded repository out');
   } finally {
     runtimeCall(runtime, ['rm', '-f', name]);
   }

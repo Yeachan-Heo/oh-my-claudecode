@@ -174,13 +174,14 @@ describe('verify-pr java profile', () => {
     expect(create.some((arg) => arg.includes('settings.xml'))).toBe(false);
 
     expect(dockerArgs('cp')).toContainEqual(['cp', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
-    expect(dockerArgs('cp')).toContainEqual(['cp', `${name}:/root/.m2/repository`, m2RepoDir(roundDir, 'head')]);
+    expect(dockerArgs('cp')).toContainEqual(['cp', `${name}:/omc-m2`, m2RepoDir(roundDir, 'head')]);
     const settingsWrite = readDockerCalls().find((call) => call.args[0] === 'exec' && call.args.includes('-i'));
     expect(settingsWrite?.args).toContain(name);
     expect(settingsWrite?.input).toContain('<mirrorOf>*</mirrorOf>');
     expect(settingsWrite?.input).toContain(`<url>${DEFAULT_MIRROR}</url>`);
     const seedBuild = readDockerCalls().find((call) => call.args.includes('install'));
     expect(seedBuild?.args).toContain('/opt/omc/settings.xml');
+    expect(seedBuild?.args).toContain('-Dmaven.repo.local=/omc-m2');
     expect(dockerArgs('rm')).toContainEqual(['rm', '-f', name]);
 
     expect(marker.credentialFree).toBe(true);
