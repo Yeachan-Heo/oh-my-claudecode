@@ -9,6 +9,8 @@ export const ULTRAGOAL_BRIEF = 'brief.md';
 export const ULTRAGOAL_GOALS = 'goals.json';
 export const ULTRAGOAL_LEDGER = 'ledger.jsonl';
 export const ULTRAGOAL_PLANS_SUBDIR = 'plans';
+/** Line printed by `omc ultragoal status` once every story is resolved; the aggregate /goal condition quotes it. */
+export const ULTRAGOAL_DONE_LINE = 'ultragoal: DONE (all stories resolved)';
 export class UltragoalError extends Error {
 }
 function iso(now = new Date()) {
@@ -160,17 +162,30 @@ function isResolvedStatus(status) {
 function planDirRelative(planId) {
     return planId ? `${ULTRAGOAL_DIR}/${ULTRAGOAL_PLANS_SUBDIR}/${planId}` : ULTRAGOAL_DIR;
 }
-function aggregateClaudeObjective(goals, planId) {
+/** `reserve` is the number of characters a caller appends after the objective; the 4,000 limit applies to the whole text. */
+function aggregateClaudeObjective(goals, planId, reserve = 0) {
     const planDir = planDirRelative(planId);
     const prefix = `Complete all ultragoal stories in ${planDir}/${ULTRAGOAL_GOALS}: `;
     const suffix = goals.map((goal) => `${goal.id} ${goal.title}`).join('; ');
     const full = `${prefix}${suffix}`;
-    if (full.length <= 4000)
+    if (full.length <= 4000 - reserve)
         return full;
     const fallback = `Complete all ultragoal stories listed in ${planDir}/${ULTRAGOAL_GOALS}. Use ${planDir}/${ULTRAGOAL_LEDGER} as the durable audit trail.`;
-    if (fallback.length <= 4000)
+    if (fallback.length <= 4000 - reserve)
         return fallback;
     throw new UltragoalError('Generated aggregate Claude /goal objective exceeds the 4,000 character limit.');
+}
+function goalMaxTurns() {
+    const parsed = Number.parseInt(process.env[ULTRAGOAL_GOAL_MAX_TURNS_ENV] ?? '', 10);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+/**
+ * Appends the status-output proof: the /goal evaluator sees only the conversation, so the condition names the
+ * line that `omc ultragoal status` prints once every story is resolved.
+ */
+function withProofClause(objective, turns) {
+    const turnsClause = turns > 0 ? `, or stop after ${turns} turns` : '';
+    return `${objective.replace(/\.$/, '')}. Done when \`omc ultragoal status\` shown in this conversation prints the line \`${ULTRAGOAL_DONE_LINE}\`${turnsClause}.`;
 }
 function expectedClaudeObjective(plan, goal) {
     return claudeGoalMode(plan) === 'aggregate'
@@ -199,6 +214,7 @@ function titleFromObjective(objective, fallback) {
 // Ceiling on goals derived from a loose list in the brief. Unset, 0 or any non-positive
 // value means no ceiling. Explicit goal arguments are never limited.
 const ULTRAGOAL_MAX_CANDIDATES_ENV = 'OMC_ULTRAGOAL_MAX_CANDIDATES';
+const ULTRAGOAL_GOAL_MAX_TURNS_ENV = 'OMC_ULTRAGOAL_GOAL_MAX_TURNS';
 function maxDerivedGoalCandidates() {
     const parsed = Number.parseInt(process.env[ULTRAGOAL_MAX_CANDIDATES_ENV] ?? '', 10);
     return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
@@ -328,8 +344,12 @@ export async function createUltragoalPlan(cwd, options) {
         claudeGoalMode: options.claudeGoalMode ?? 'aggregate',
         goals: candidates,
     };
-    if (plan.claudeGoalMode === 'aggregate')
-        plan.claudeObjective = aggregateClaudeObjective(candidates, planId);
+    if (plan.claudeGoalMode === 'aggregate') {
+        const turns = goalMaxTurns();
+        const proofReserve = withProofClause('', turns).length;
+        plan.claudeObjective = withProofClause(aggregateClaudeObjective(candidates, planId, proofReserve), turns);
+        plan.claudeObjectiveProof = 'status-output';
+    }
     await mkdir(ultragoalDir(cwd, planId), { recursive: true });
     await writeFile(ultragoalBriefPath(cwd, planId), options.brief.endsWith('\n') ? options.brief : `${options.brief}\n`);
     await writePlan(cwd, plan);
@@ -512,20 +532,26 @@ export async function checkpointUltragoal(cwd, options) {
     if (options.status === 'failed') {
         assertActiveInProgressCheckpoint(plan, goal, 'failed');
     }
+    const finalRunCheckpoint = isFinalRunCompletionCandidate(plan, goal);
+    const statusOutputProof = plan.claudeObjectiveProof === 'status-output';
+    // A status-output plan validates the gate at every final candidate: the /goal may still be active there.
+    const finalGateCheckpoint = options.status === 'complete'
+        && finalRunCheckpoint
+        && (statusOutputProof || !options.allowActiveFinalClaudeGoal);
     let aggregateCompletion;
     if (options.status === 'complete') {
         assertActiveInProgressCheckpoint(plan, goal, 'complete');
         const expectedObjective = expectedClaudeObjective(plan, goal);
         const aggregateMode = claudeGoalMode(plan) === 'aggregate';
-        const finalRunCheckpoint = isFinalRunCompletionCandidate(plan, goal);
+        const requireCompleteSnapshot = aggregateMode && finalRunCheckpoint && !statusOutputProof && !options.allowActiveFinalClaudeGoal;
         const snapshot = options.claudeGoal === undefined ? null : parseClaudeGoalSnapshot(options.claudeGoal);
         const reconciliation = reconcileClaudeGoalSnapshot(snapshot, {
             expectedObjective,
             allowedStatuses: aggregateMode
-                ? (finalRunCheckpoint && !options.allowActiveFinalClaudeGoal ? ['complete'] : ['active'])
+                ? (finalRunCheckpoint && statusOutputProof ? ['active', 'complete'] : (requireCompleteSnapshot ? ['complete'] : ['active']))
                 : ['complete'],
             requireSnapshot: true,
-            requireComplete: !aggregateMode || (finalRunCheckpoint && !options.allowActiveFinalClaudeGoal),
+            requireComplete: !aggregateMode || requireCompleteSnapshot,
         });
         if (!reconciliation.ok) {
             const completedTaskScopedAggregateSnapshot = snapshot?.available
@@ -554,10 +580,10 @@ export async function checkpointUltragoal(cwd, options) {
                 throw new UltragoalError(`${formatClaudeGoalReconciliation(reconciliation)}${taskScopedRequirement}${remediation}`);
             }
         }
-        if (finalRunCheckpoint && !options.allowActiveFinalClaudeGoal)
+        if (finalGateCheckpoint)
             goal.evidence = options.evidence;
     }
-    const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || (isFinalRunCompletionCandidate(plan, goal) && !options.allowActiveFinalClaudeGoal))
+    const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || finalGateCheckpoint)
         ? validateQualityGate(options.qualityGate)
         : undefined;
     if (aggregateCompletion) {
@@ -726,8 +752,10 @@ function buildPerStoryClaudeGoalInstruction(goal, plan) {
 function buildAggregateClaudeGoalInstruction(goal, plan) {
     const objective = plan.claudeObjective ?? aggregateClaudeObjective(plan.goals, plan.planId);
     const finalStory = isFinalRunCompletionCandidate(plan, goal);
+    const statusOutputProof = plan.claudeObjectiveProof === 'status-output';
+    const turnLimited = statusOutputProof && goalMaxTurns() > 0;
     const createPayload = { condition: objective };
-    const checkpointStatus = finalStory ? 'complete' : 'active';
+    const checkpointStatus = finalStory && !statusOutputProof ? 'complete' : 'active';
     return [
         'Ultragoal aggregate-goal handoff',
         `Plan: ${plan.goalsPath}`,
@@ -749,13 +777,19 @@ function buildAggregateClaudeGoalInstruction(goal, plan) {
         finalStory
             ? `  omc ultragoal record-review-blockers --goal-id ${goal.id} --title "Resolve final code-review blockers" --objective "<blocker-resolution objective>" --evidence "<review findings>" --claude-goal-json "<active /goal snapshot JSON or path>"`
             : null,
-        finalStory
+        finalStory && !statusOutputProof
             ? '- If the final review is clean (APPROVE + CLEAR), clear the /goal (or let the auto-clear fire when the condition holds), share a fresh complete /goal snapshot, then checkpoint with --quality-gate-json.'
             : null,
+        finalStory && statusOutputProof
+            ? '- If the final review is clean (APPROVE + CLEAR), checkpoint with --quality-gate-json while the /goal is still active, then run `omc ultragoal status`. The /goal clears itself once that output prints the DONE line.'
+            : null,
         `- Checkpoint this OMC story with a fresh /goal snapshot whose objective matches the aggregate payload and whose status is ${checkpointStatus}:`,
-        finalStory
+        finalStory && !statusOutputProof
             ? `  omc ultragoal checkpoint --goal-id ${goal.id} --status complete --evidence "<tests/files/PR evidence>" --claude-goal-json "<fresh complete /goal snapshot JSON or path>" --quality-gate-json "<quality gate JSON or path>"`
-            : `  omc ultragoal checkpoint --goal-id ${goal.id} --status complete --evidence "<tests/files/PR evidence>" --claude-goal-json "<fresh /goal snapshot JSON or path>"`,
+            : `  omc ultragoal checkpoint --goal-id ${goal.id} --status complete --evidence "<tests/files/PR evidence>" --claude-goal-json "<fresh /goal snapshot JSON or path>"${finalStory ? ' --quality-gate-json "<quality gate JSON or path>"' : ''}`,
+        turnLimited
+            ? '- If the turn limit clears the /goal before the DONE line prints, ask the user to set /goal again with the same condition, and do not checkpoint with status complete.'
+            : null,
         '- If blocked or failed, checkpoint with --status failed and the failure evidence; rerun complete-goals --retry-failed to resume.',
         '',
         'Suggested /goal payload (model-facing — invoke /goal in-session; if you cannot, e.g. standalone Claude Code, ask the user to):',
