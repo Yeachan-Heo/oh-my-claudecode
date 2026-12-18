@@ -19,6 +19,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
+- [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -803,6 +804,22 @@ task_list(done=[1], advance=true)
 
 ---
 
+## Agent Result
+
+Final report of a subagent, saved by the SubagentStop hook. Registered only when `OMC_AGENT_RESULT=1` is set when the MCP server starts.
+
+Tool: `agent_result`.
+
+Without `id`, lists the saved results. With `id`, returns `limit` characters (default 4000) of the report from `offset`; the footer gives the next offset. `query` reads one field of the first JSON in the report, e.g. `items.0.n`.
+
+```
+agent_result()
+agent_result(id="<agent_id>", offset=4000)
+agent_result(id="<agent_id>", query="items.0.n")
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -867,6 +884,30 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Enabling Tool Groups
+
+Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
+
+```bash
+export OMC_ENABLE_TOOLS="sqlite,github"
+```
+
+While a group is enabled, the server sends one instructions line for it.
+
+| Group | Tools |
+|-------|-------|
+| `sqlite` | `sqlite_read` |
+| `mermaid` | `render_mermaid` |
+| `archive` | `archive_read` |
+| `conflict` | `conflict_list`, `conflict_resolve` |
+| `github` | `github_view` |
+| `telegram` | `telegram_send_file` |
+| `codegraph` | `codegraph` |
+| `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
+| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
+| `ssh` | `ssh_exec` |
+| `image` | `generate_image` |
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -889,6 +930,9 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `agent-result` | `agent_result` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+
+The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.

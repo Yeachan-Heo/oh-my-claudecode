@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 
 /**
  * PreToolUse Hook: OMC Reminder Enforcer (Node.js)
@@ -13,6 +14,7 @@ import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
@@ -24,6 +26,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
+import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -1934,8 +1937,19 @@ async function getAgentTrackingInfo(stateDir, directory, sessionId = '') {
   return { running: 0, total: 0 };
 }
 
-// Get todo status from project-local todos only
-async function getTodoStatus(directory) {
+// Get todo status. With OMC_TASK_LIST=1 and a list for the calling agent (agent_id, else the main thread) the counts come from
+// that list only; otherwise from project-local todos only.
+async function getTodoStatus(directory, data) {
+  if (process.env.OMC_TASK_LIST === '1' && isValidSessionId(data?.session_id)) {
+    const lib = await import('./lib/jev-task-list.mjs');
+    const record = lib.readList(data.session_id, lib.agentKey(data), await lib.hookEnv(data));
+    if (record) {
+      const pending = record.items.filter(item => item.status === 'pending').length;
+      const inProgress = record.items.filter(item => item.status === 'in_progress').length;
+      return pending + inProgress > 0 ? `[${inProgress} active, ${pending} pending] ` : '';
+    }
+  }
+
   let pending = 0;
   let inProgress = 0;
 
@@ -3109,20 +3123,55 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
-function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+function appendGuardRow(point, data, toolName, stateDir, row) {
   try {
     const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(logDir, { recursive: true });
-    const logPath = join(logDir, 'plan-write-guard.jsonl');
+    const logPath = join(logDir, `${point}.jsonl`);
     rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
     appendRegularFile(logPath, JSON.stringify({
       ts: new Date().toISOString(),
-      point: 'plan-write-guard',
+      point,
       ...jevLogContextOf(data),
       tool_name: toolName,
       ...row,
     }) + '\n');
   } catch { /* logging never breaks the hook */ }
+}
+
+function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+  appendGuardRow('plan-write-guard', data, toolName, stateDir, row);
+}
+
+// Opt-in review records guard (OMC_ULTRAGOAL_STRICT_GATE=1): review-records.jsonl is written by the SubagentStop hook only,
+// so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
+const REVIEW_RECORDS_FILE = 'review-records.jsonl';
+
+function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
+  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const filePaths = [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
+    .filter((value) => typeof value === 'string' && value.trim() !== '');
+  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  if (recordsPath === undefined) return null;
+  appendGuardRow('review-records-guard', data, toolName, stateDir, { decision: 'deny', path: recordsPath.slice(0, 300) });
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[REVIEW RECORDS GUARD] ${REVIEW_RECORDS_FILE} is written only by the SubagentStop hook (denied: "${recordsPath.slice(0, 200)}").`,
+    },
+  };
+}
+
+function planWriteTargets(data) {
+  return [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
+    .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
@@ -3139,10 +3188,7 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
-    const filePaths = [data.tool_input, data.toolInput]
-      .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
-      .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
-      .filter((value) => typeof value === 'string' && value.trim() !== '');
+    const filePaths = planWriteTargets(data);
     if (filePaths.length === 0) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
@@ -3160,6 +3206,99 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
         permissionDecisionReason: `[PLAN WRITE GUARD] The planner may write only Markdown files under ${PLAN_WRITE_DIR}/ (denied: "${filePath.slice(0, 200)}"). Write the plan to ${PLAN_WRITE_DIR}/<name>${PLAN_WRITE_EXT} instead.`,
+      },
+    };
+  } catch { return null; }
+}
+
+// Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1). While ralplan, or deep-interview in its deep-interview phase,
+// is live for the session, a call without agent_type (the main session) may write only inside the OMC state root, the plan
+// directories of planDirectories and the project memory directories under the Claude config directory. Live means active,
+// not stale (see isStaleModeState) and not awaiting confirmation. A live state of any other mode in MODE_STATE_FILES or of
+// autoresearch silences the guard: that mode is the work the planning hands to. Only the four write tools are checked.
+const PLAN_PHASE_MODES = [
+  { mode: 'ralplan', phase: null },
+  { mode: 'deep-interview', phase: 'deep-interview' },
+];
+const PLAN_PHASE_SILENCING_STATE_FILES = [...MODE_STATE_FILES, 'autoresearch-state.json'];
+
+function isLiveModeState(state) {
+  return state?.active === true && !isStaleModeState(state);
+}
+
+function activePlanPhaseMode(stateDir, sessionId) {
+  for (const { mode, phase } of PLAN_PHASE_MODES) {
+    const { state } = readSessionModeState(stateDir, mode, sessionId);
+    if (!isLiveModeState(state) || isAwaitingConfirmation(state)) continue;
+    if (phase !== null && state.current_phase !== phase) continue;
+    return mode;
+  }
+  return null;
+}
+
+function otherModeLive(stateDir, sessionId) {
+  return PLAN_PHASE_SILENCING_STATE_FILES.some((file) => {
+    const mode = file.slice(0, -'-state.json'.length);
+    return isLiveModeState(readSessionModeState(stateDir, mode, sessionId).state);
+  });
+}
+
+// Project memory directories: <config dir>/projects/<project>/memory, the auto memory layout of Claude Code.
+function claudeMemoryDirectories() {
+  const projects = join(getClaudeConfigDir(), 'projects');
+  try {
+    return readdirSync(projects, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => join(projects, entry.name, 'memory'));
+  } catch {
+    return [];
+  }
+}
+
+function planPhaseWriteRoots(stateDir, cwd) {
+  return [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
+    .map((root) => walkKernelPath(root, cwd))
+    .filter((root) => root !== null);
+}
+
+function insideRoot(path, root) {
+  const rel = relative(root, path);
+  return rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel);
+}
+
+// The raw path and the normalized path, each as the kernel resolves it (a link followed where it stands, see walkKernelPath),
+// must lie inside a real root. No extension condition applies: the roots are the directories the guard trusts.
+function omcWritePathAllowed(filePath, roots, cwd) {
+  const resolved = [walkKernelPath(filePath, cwd), walkKernelPath(resolve(cwd, filePath), cwd)];
+  return resolved.every((real) => real !== null && roots.some((root) => insideRoot(real, root)));
+}
+
+function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessionId) {
+  if (process.env.OMC_PLAN_PHASE_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  try {
+    const hasAgentType = [data?.agent_type, data?.agentType].some((value) => typeof value === 'string' && value.trim() !== '');
+    if (hasAgentType) return null;
+    const mode = activePlanPhaseMode(stateDir, sessionId);
+    if (mode === null || otherModeLive(stateDir, sessionId)) return null;
+    const filePaths = planWriteTargets(data);
+    if (filePaths.length === 0) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const roots = planPhaseWriteRoots(stateDir, cwd);
+    const deniedPath = filePaths.find((candidate) => !omcWritePathAllowed(candidate, roots, cwd));
+    if (deniedPath === undefined) return null;
+    appendPlanWriteGuardRow(data, toolName, stateDir, {
+      point: 'plan-phase-write-guard',
+      agent_type: null,
+      mode,
+      path: deniedPath.slice(0, 300),
+      decision: 'deny',
+    });
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[PLAN PHASE WRITE GUARD] ${mode} planning is active in this session, so this write is refused. Write the plan to ${PLAN_WRITE_DIR}/ instead. Code changes wait until the user approves them and the work moves to an execution mode. To stop planning, the user runs /oh-my-claudecode:cancel.`,
       },
     };
   } catch { return null; }
@@ -3204,12 +3343,36 @@ async function main() {
       }
     }
 
+    const sessionId =
+      typeof data.session_id === 'string'
+        ? data.session_id
+        : typeof data.sessionId === 'string'
+          ? data.sessionId
+          : '';
+
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
+      if (reviewRecordsDeny) {
+        reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(reviewRecordsDeny, data);
+        return;
+      }
       const planWriteDeny = evaluatePlanWriteGuard(toolName, data, directory, stateDir);
       if (planWriteDeny) {
         planWriteDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-write-guard', planWriteDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(planWriteDeny, data);
+        return;
+      }
+    }
+
+    // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state
+    // roots while ralplan or deep-interview planning is live. See evaluatePlanPhaseWriteGuard.
+    if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const planPhaseDeny = evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessionId);
+      if (planPhaseDeny) {
+        planPhaseDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-phase-write-guard', planPhaseDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(planPhaseDeny, data);
         return;
       }
     }
@@ -3263,12 +3426,6 @@ async function main() {
       }
     }
 
-    const sessionId =
-      typeof data.session_id === 'string'
-        ? data.session_id
-        : typeof data.sessionId === 'string'
-          ? data.sessionId
-          : '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
 
     // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
@@ -3481,6 +3638,14 @@ async function main() {
       // OMC_JEV_MAX_EFFORT_ALWAYS=1: the cap holds whether or not Jev set the effort.
       const effortCapped = capExplicitEffort(updatedToolInput || toolInput);
       if (effortCapped) updatedToolInput = effortCapped;
+      // model-overlay (opt-in OMC_MODEL_OVERLAY=1): record the model of this Agent call for the subagent overlay.
+      if (isModelOverlayEnabled() && toolInput.subagent_type) {
+        try {
+          const agentModel = (updatedToolInput || toolInput).model;
+          const agentSessionDir = sessionDirFor(await resolveOmcStateRoot(directory), data.session_id || data.sessionId || '');
+          if (agentSessionDir && agentModel) rememberAgentCallModel(agentSessionDir, toolInput.subagent_type, agentModel);
+        } catch { /* best-effort */ }
+      }
     }
 
     // Send notification when AskUserQuestion is about to execute (user input needed)
@@ -3508,7 +3673,7 @@ async function main() {
       }
     }
 
-    const todoStatus = await getTodoStatus(directory);
+    const todoStatus = await getTodoStatus(directory, data);
 
     // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
     // preflight blocks Task/Agent spawning when context is exhausted, this

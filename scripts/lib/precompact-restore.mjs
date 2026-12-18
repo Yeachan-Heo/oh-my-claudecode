@@ -1,3 +1,4 @@
+/* global process */
 // PreCompact checkpoint restore helper (issue #3817).
 //
 // This helper is intentionally self-contained because SessionStart imports it
@@ -20,9 +21,13 @@ import { createHash } from 'crypto';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 
-const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// Exported for the retention of the Jev checkpoint in jev-compaction-state.mjs.
+export const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const CHECKPOINT_MAX_BYTES = 256 * 1024;
 const RESTORE_CONTEXT_MAX_CHARS = 1200;
+// With OMC_JEV_CHECKPOINT=active the restore budget grows so that the current-work block fits; any other value keeps the limit above.
+const RESTORE_CONTEXT_CURRENT_WORK_MAX_CHARS = 2000;
+const restoreContextMaxChars = () => (process.env.OMC_JEV_CHECKPOINT === 'active' ? RESTORE_CONTEXT_CURRENT_WORK_MAX_CHARS : RESTORE_CONTEXT_MAX_CHARS);
 // With the cleaning writers a path or a mode name whose written form is longer than this is replaced by a notice.
 const MAX_RESTORE_PATH_CHARS = 250;
 const MAX_RESTORE_NAME_CHARS = 80;
@@ -536,10 +541,27 @@ function formatRestoreContext(checkpoint, path, writers) {
     lines.push(`Plan file: ${identifier(boulder.active_plan, MAX_RESTORE_PATH_CHARS)}`);
   }
   if (checkpoint.wisdom_exported) lines.push('', 'Plan wisdom was exported before compaction (see .omc/state/checkpoints/wisdom-*.md).');
+  // The current-work block (last user request, last action, recent files) written by a PreCompact or Jev checkpoint under OMC_JEV_CHECKPOINT=active.
+  const work = checkpoint.current_work;
+  if (work && typeof work === 'object' && !Array.isArray(work) && (work.last_user_message || work.last_tool_call || Array.isArray(work.recent_files))) {
+    // Host text from a transcript is data: cleaned with the writers when they are given, and cut to its length in any case.
+    const clip = (value, max) => (writers ? writers.cleanHostText(value, max) : value.slice(0, max));
+    lines.push('', 'Current work at compaction time:');
+    if (typeof work.last_user_message === 'string' && work.last_user_message) lines.push(`- Last user request: ${clip(work.last_user_message, 200)}`);
+    if (work.last_tool_call && typeof work.last_tool_call === 'object' && typeof work.last_tool_call.tool === 'string' && work.last_tool_call.tool) {
+      const where = typeof work.last_tool_call.where === 'string' && work.last_tool_call.where ? ` (${clip(work.last_tool_call.where, 200)})` : '';
+      lines.push(`- Last action: ${clip(work.last_tool_call.tool, 80)}${where}`);
+    }
+    if (Array.isArray(work.recent_files)) {
+      const files = work.recent_files.filter((f) => typeof f === 'string' && f);
+      if (files.length > 0) lines.push(`- Recent files: ${files.map((f) => identifier(f, MAX_RESTORE_PATH_CHARS)).join(', ')}`);
+    }
+  }
   lines.push('', 'Treat this as prior-session context only. Prioritize the current user request; consult the plan/PRD files above before resuming long-running work.', `Raw checkpoint: ${identifier(path, MAX_RESTORE_PATH_CHARS)}`);
   const text = lines.join('\n');
-  if (writers) return writers.fitLines(text, RESTORE_CONTEXT_MAX_CHARS);
-  return text.length <= RESTORE_CONTEXT_MAX_CHARS ? text : text.slice(0, RESTORE_CONTEXT_MAX_CHARS - 1) + '…';
+  const limit = restoreContextMaxChars();
+  if (writers) return writers.fitLines(text, limit);
+  return text.length <= limit ? text : text.slice(0, limit - 1) + '…';
 }
 
 function preparePreCompactCheckpointRestoreOnce(omcRoot, sessionId, writers) {
