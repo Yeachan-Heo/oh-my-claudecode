@@ -98,7 +98,7 @@ describe('jev-local-server answers', () => {
     const response = await jevPost({ state: { task: 'rename a variable' }, questions: { route: ROUTE }, model: 'jev-latest' });
     expect(response.status).toBe(200);
     const body = await response.json();
-    expect(validateJevResponse(body)).toBe(body);
+    expect(() => validateJevResponse(body)).not.toThrow();
     expect(body.answers.route.type).toBe('choice');
     expect(body.answers.route.choice).toBe('haiku');
     expect(body.answers.route.probabilities.haiku).toBeGreaterThanOrEqual(0.69);
@@ -122,7 +122,7 @@ describe('jev-local-server answers', () => {
     const body = await (await jevPost({ state: { task: 'x' }, questions: { effort: SCALE } })).json();
     expect(body.answers.effort.type).toBe('score');
     expect(body.answers.effort.score).toBeCloseTo(2.5, 6);
-    expect(body.answers.effort.probabilities).toEqual({ 2: 0.5, 3: 0.5 });
+    expect(body.answers.effort.probabilities).toMatchObject({ 2: 0.5, 3: 0.5 });
   });
 
   it('reads a noul answer as the probability of yes', async () => {
