@@ -8,6 +8,7 @@ import {
   type ReplyListenerState,
 } from "../reply-listener.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
+import { tmuxExec } from "../../cli/tmux-utils.js";
 
 // One fake Telegram endpoint: getUpdates returns the queued updates once, sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
@@ -154,5 +155,41 @@ describe("chat routes in the reply listener", () => {
     await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe("pane titles for routed sessions", () => {
+  const ROUTES_TWO = parseReplyRoutes([
+    { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
+    { platform: "telegram", chat: "124", target: { pane: "%8" }, allowFrom: ["42"], activation: "always" },
+  ]);
+  const configWithTwoRoutes = (): ReplyListenerDaemonConfig => ({ ...daemonConfig(), routes: ROUTES_TWO });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  it("names an empty pane after the first sentence of the first routed request, at most 40 characters", async () => {
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => (args[0] === "display-message" ? "" : ""));
+    telegram.updates.push(update(4, 503, "Run the whole test suite now. Then report the result.", 42, 123));
+    const state = daemonState();
+
+    await pollTelegram(configWithTwoRoutes(), state, rateLimiter);
+    await deliverRoutedMessages(configWithTwoRoutes(), state, rateLimiter);
+    await settle();
+
+    expect(tmuxExec).toHaveBeenCalledWith(
+      ["select-pane", "-t", "%7", "-T", "Run the whole test suite now"],
+      expect.anything(),
+    );
+  });
+
+  it("keeps a pane title that is already set", async () => {
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => (args[0] === "display-message" ? "my work" : ""));
+    telegram.updates.push(update(5, 504, "a second request", 42, 124));
+    const state = daemonState();
+
+    await pollTelegram(configWithTwoRoutes(), state, rateLimiter);
+    await deliverRoutedMessages(configWithTwoRoutes(), state, rateLimiter);
+    await settle();
+
+    expect(tmuxExec).not.toHaveBeenCalledWith(expect.arrayContaining(["select-pane"]), expect.anything());
   });
 });
