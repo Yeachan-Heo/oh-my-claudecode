@@ -115,7 +115,10 @@ import {
   VOICE_MAX_SECONDS,
 } from "./telegram-voice.js";
 
-import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { NotificationConfig, ReplyConfig, XReplyConfig } from "./types.js";
+import { defaultChannelHttp } from "./channel-transports.js";
+import { runChannelAction } from "./channel-actions.js";
+import { PhaseReactor, followTurnPhases, pointerProgressPath, reactionEmoji, type ReactionPlatform } from "./phase-reactions.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -1575,6 +1578,7 @@ async function pollDiscord(
       if (success) {
         state.messagesInjected++;
         await acknowledgeDiscordInjection(config, msg.id);
+        followPhaseReactions(config, "discord-bot", msg.id, mapping);
       } else {
         state.errors++;
       }
@@ -1835,6 +1839,7 @@ export async function pollTelegram(
       if (success) {
         state.messagesInjected++;
         await acknowledgeTelegramInjection(config, msg.message_id);
+        followPhaseReactions(config, "telegram", String(msg.message_id), mapping);
       } else {
         state.errors++;
       }
@@ -1859,6 +1864,59 @@ interface TelegramFileRef {
   file_name?: string;
   mime_type?: string;
   file_size?: number;
+}
+
+/**
+ * Shows the phase of the turn that an injected message started, as a reaction on that message (OMC_CHANNEL_MEDIA=1).
+ * The follow ends with the turn. The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM). A failed
+ * reaction is logged; the reply is not affected.
+ */
+function followPhaseReactions(
+  config: ReplyListenerDaemonConfig,
+  platform: ReactionPlatform,
+  messageRef: string,
+  mapping: SessionMapping,
+): void {
+  if (!channelMediaEnabled()) return;
+  const progressPath = pointerProgressPath(mapping.sessionId);
+  const chat = reactionChat(config, platform);
+  if (progressPath === null || chat === null) return;
+  const reactor = new PhaseReactor(
+    async (phase) => {
+      await runChannelAction(
+        { action: "react", channel: platform, target: chat.target, messageId: messageRef, emoji: reactionEmoji(platform, phase) },
+        { config: chat.config, http: defaultChannelHttp },
+      );
+    },
+    (error) => log(`WARN: ${platform} phase reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  );
+  followTurnPhases({ progressPath, setPhase: (phase) => reactor.setPhase(phase) });
+}
+
+/** The chat of a platform with the token the reaction needs, or null when the platform has no configured chat. */
+function reactionChat(
+  config: ReplyListenerDaemonConfig,
+  platform: ReactionPlatform,
+): { target: string; config: NotificationConfig } | null {
+  if (platform === "telegram") {
+    if (!config.telegramBotToken || !config.telegramChatId) return null;
+    return {
+      target: config.telegramChatId,
+      config: { telegram: { enabled: true, botToken: config.telegramBotToken, chatId: config.telegramChatId } },
+    };
+  }
+  if (platform === "discord-bot") {
+    if (!config.discordBotToken || !config.discordChannelId) return null;
+    return {
+      target: config.discordChannelId,
+      config: { "discord-bot": { enabled: true, botToken: config.discordBotToken, channelId: config.discordChannelId } },
+    };
+  }
+  if (!config.slackBotToken || !config.slackChannelId) return null;
+  return {
+    target: config.slackChannelId,
+    config: { "slack-bot": { enabled: true, botToken: config.slackBotToken, channelId: config.slackChannelId } },
+  };
 }
 
 /** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
@@ -2004,6 +2062,7 @@ async function handleTelegramMedia(
     state.messagesInjected++;
     writeDaemonState(state);
     await acknowledgeTelegramInjection(config, messageId);
+    followPhaseReactions(config, "telegram", String(messageId), mapping);
   } else {
     state.errors++;
     writeDaemonState(state);
@@ -2274,6 +2333,7 @@ async function pollLoop(): Promise<void> {
               state.messagesInjected++;
               writeDaemonState(state);
               await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
+              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping);
             } else {
               state.errors++;
               writeDaemonState(state);
