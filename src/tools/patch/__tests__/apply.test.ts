@@ -137,13 +137,14 @@ describe('applyPatch', () => {
     expect(existsSync(undoDir)).toBe(false);
   });
 
-  it('stores the original bytes of each changed file in its undo record', () => {
+  it('stores the original bytes and mode of each changed file in its undo record', () => {
+    const mode = statSync(join(root, 'src', 'app.py')).mode & 0o777;
     const result = applyPatch(patch(['*** Update File: src/app.py', '@@', '-import os', '+import sys']), options());
     const recordDir = join(undoDir, result.id ?? '');
     const manifest = JSON.parse(readFileSync(join(recordDir, 'manifest.json'), 'utf8')) as {
-      files: Array<{ path: string; copy: string | null }>;
+      files: Array<{ path: string; copy: string | null; mode?: number }>;
     };
-    expect(manifest.files).toEqual([{ path: join('src', 'app.py'), copy: '0.bin' }]);
+    expect(manifest.files).toEqual([{ path: join('src', 'app.py'), copy: '0.bin', mode }]);
     expect(readFileSync(join(recordDir, '0.bin'), 'utf8')).toBe('import os\nprint("Hi")\n');
   });
 
