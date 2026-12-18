@@ -13,20 +13,25 @@
 // The script always writes the bundle to a file. stdout gets one JSON line with the path, the hash, the control token
 // and the counts. It also writes <state root>/audits/<id>/pending.json {sessionId, controlToken, bundlePath, ts}; the
 // verdict script (session-audit-verdict.mjs) checks the control token against it.
-// Exit codes: 0 written, 2 usage error or no transcript.
+// --child (variant C): the bundle is also sent to a fresh claude child and its answer is judged (session-audit-verdict.mjs).
+// Exit codes: 0 written (and judged ok with --child), 1 the child failed, 2 usage error or no transcript, 3 the child's
+// answer is invalid (nothing written).
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
+import { judgeAnswer } from './session-audit-verdict.mjs';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
 const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
+const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
 
 // Limits of the bundle in characters (the total stays under 120 000 characters).
 export const LIMITS = Object.freeze({
@@ -50,6 +55,9 @@ const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const CHUNK_CHARS = 1200;
 
 export class UsageError extends Error {}
+
+// The child claude call failed (start, time limit, exit code or an answer without a result).
+export class ChildError extends Error {}
 
 // Text split into chunks whose encoded length is at most CHUNK_CHARS. `<` and `>` are written as \u003c and \u003e
 // (6 characters each), see writeAuditBundle.
@@ -199,7 +207,7 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
 }
 
 function parseArgs(argv) {
-  const opts = { session: null, transcript: null, cwd: process.cwd(), focus: '', out: null };
+  const opts = { session: null, transcript: null, cwd: process.cwd(), focus: '', out: null, child: false };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => {
@@ -214,6 +222,7 @@ function parseArgs(argv) {
       case '--cwd': opts.cwd = value(); break;
       case '--focus': opts.focus = value(); break;
       case '--out': opts.out = value(); break;
+      case '--child': opts.child = true; break;
       default: throw new UsageError(`unknown argument: ${flag}`);
     }
   }
@@ -272,6 +281,7 @@ export async function writeAuditBundle(opts, env = process.env) {
   writeFileSync(join(auditDir, 'pending.json'), `${JSON.stringify({ sessionId, controlToken: bundle.controlToken, bundlePath, ts: new Date().toISOString() })}\n`, { mode: 0o600 });
 
   return {
+    sessionId,
     bundlePath,
     bundleHash: bundle.bundleHash,
     controlToken: bundle.controlToken,
@@ -284,15 +294,40 @@ export async function writeAuditBundle(opts, env = process.env) {
   };
 }
 
+// Variant C: the bundle goes to a fresh claude child through the shared launcher; its answer is checked by the verdict
+// script's judgeAnswer, the same check as the SubagentStop hook. The child has no tools and no session.
+async function askAuditChild(opts, summary, env) {
+  const child = await runClaudeChild({
+    env,
+    role: AUDIT_ROLE,
+    model: AUDIT_MODEL,
+    prompt: childPrompt({ token: summary.controlToken, bundleText: readFileSync(summary.bundlePath, 'utf8') }),
+  });
+  if (child.timedOut) throw new ChildError('claude child stopped at the time limit');
+  if (child.error || child.code !== 0) throw new ChildError(`claude child failed (${child.error || `exit ${child.code ?? child.signal}`})`);
+  let answer;
+  try { answer = JSON.parse(child.stdout); } catch { throw new ChildError('claude child gave no JSON answer'); }
+  if (!answer || typeof answer !== 'object' || answer.is_error || typeof answer.result !== 'string') {
+    throw new ChildError('claude child answered with an error');
+  }
+  return judgeAnswer({ sessionId: summary.sessionId, cwd: resolve(opts.cwd), answer: answer.result });
+}
+
 async function main(argv) {
   try {
-    const summary = await writeAuditBundle(parseArgs(argv));
-    process.stdout.write(`${JSON.stringify(summary)}\n`);
-    return 0;
+    const opts = parseArgs(argv);
+    const summary = await writeAuditBundle(opts);
+    const out = opts.child ? { ...summary, ...(await askAuditChild(opts, summary, process.env)) } : summary;
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return out.status === 'invalid' ? 3 : 0;
   } catch (error) {
     if (error instanceof UsageError) {
       process.stderr.write(`session audit: ${error.message}\n`);
       return 2;
+    }
+    if (error instanceof ChildError) {
+      process.stderr.write(`session audit: ${error.message}\n`);
+      return 1;
     }
     throw error;
   }
