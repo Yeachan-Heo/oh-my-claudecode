@@ -1030,6 +1030,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
 | `pr-reviewers`            | Rank reviewers for a PR and request one with consent; needs `OMC_PR_REVIEWERS=1` | `/oh-my-claudecode:pr-reviewers`            |
+| `issue-create`            | Draft a GitHub issue from the repository template; create it after the user agrees | `/oh-my-claudecode:issue-create`            |
+| `effort`                  | Estimate an issue as SMALL, MEDIUM or LARGE with OMC categories                | `/oh-my-claudecode:effort`                  |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `guard`                   | Session guard: careful Bash asks; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |

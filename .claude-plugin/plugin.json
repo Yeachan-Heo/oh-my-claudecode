@@ -70,6 +70,8 @@
     "./skills/plan/",
     "./skills/pr/",
     "./skills/pr-reviewers/",
+    "./skills/issue-create/",
+    "./skills/effort/",
     "./skills/principles/",
     "./skills/project-session-manager/",
     "./skills/ralph/",
