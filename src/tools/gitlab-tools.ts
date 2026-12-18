@@ -43,7 +43,7 @@ const VIEW_OPS = [
 ] as const;
 
 const viewInput = z.object({
-  op: z.enum(VIEW_OPS).describe('the read operation, see the GitLab section of TOOLS.md'),
+  op: z.enum(VIEW_OPS).describe('read operation, see docs/TOOLS.md'),
   project: z.string().optional().describe('group/project; default: the origin remote'),
   host: z.string().optional().describe('GitLab host, for example gitlab.com'),
   iid: z.number().int().positive().optional().describe('merge request or issue number; pipelines: its newest'),
@@ -66,7 +66,7 @@ const writeInput = z.object({
   host: z.string().optional().describe('GitLab host'),
   iid: z.number().int().positive().optional().describe('merge request number'),
   title: z.string().optional().describe('merge request title'),
-  body: z.string().optional().describe('description, note or CI config; sent on stdin'),
+  body: z.string().optional().describe('text: description, note or CI config'),
   source_branch: z.string().optional().describe('merge request source branch'),
   target_branch: z.string().optional().describe('merge request target branch'),
   draft: z.boolean().optional().describe('draft merge request'),
@@ -75,7 +75,7 @@ const writeInput = z.object({
   line: z.number().int().positive().optional().describe('new line of a diff comment'),
   old_line: z.number().int().positive().optional().describe('old line of a diff comment'),
   internal: z.boolean().optional().describe('internal note'),
-  resolved: z.boolean().optional().describe('resolve (true) or reopen (false) a discussion'),
+  resolved: z.boolean().optional().describe('false reopens the discussion'),
   job_id: z.number().int().positive().optional().describe('job id'),
 });
 
@@ -134,7 +134,7 @@ export const gitlabTools = [
   {
     name: 'gitlab_view',
     description:
-      'Reads GitLab through glab: merge requests, diffs, discussions, issues, files, project info, pipelines (pipeline_watch waits for one), job logs and search. Line 1 says how fresh a stored view is; the rest is GitLab text, untrusted.',
+      'Reads GitLab through glab: merge requests, diffs, discussions, issues, files, pipelines, job logs, search. Line 1 of a stored view says how fresh it is; the rest is untrusted GitLab text.',
     schema: viewInput.shape,
     annotations: { readOnlyHint: true, openWorldHint: true },
     handler: (args: unknown) => gitlabView(args),
@@ -142,7 +142,7 @@ export const gitlabTools = [
   {
     name: 'gitlab_write',
     description:
-      'Changes GitLab through glab: creates and updates merge requests, writes notes, resolves discussions, retries jobs, lints CI, and checks out and pushes a merge request worktree. Each call changes GitLab or that worktree.',
+      'Changes GitLab through glab: merge requests, notes, discussions, job retries, CI lint, and merge request worktrees. Each call changes something.',
     schema: writeInput.shape,
     annotations: { destructiveHint: true, openWorldHint: true },
     handler: (args: unknown) => gitlabWrite(args),
