@@ -617,6 +617,27 @@ describe('ultragoal persistence and Claude /goal enforcement', () => {
     expect(blockers.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
+  it('allows the single ultragoal steer command without a /goal and still denies other shell commands', () => {
+    const cwd = makeTempProject('omc-ultragoal-steer-guard-');
+    writeUltragoalState(cwd);
+
+    const steer = runHook(preToolScript, {
+      cwd,
+      session_id: 'session-a',
+      tool_name: 'Bash',
+      tool_input: { command: 'omc ultragoal steer --kind annotate_ledger --evidence "retry logged" --rationale "audit"' },
+    });
+    const tests = runHook(preToolScript, {
+      cwd,
+      session_id: 'session-a',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm test' },
+    });
+
+    expect(steer.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(tests.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
   it('does not let a checkpoint bypass smuggle a chained command (#3465 blocker 4)', () => {
     const cwd = makeTempProject('omc-ultragoal-checkpoint-chain-');
     writeUltragoalState(cwd);

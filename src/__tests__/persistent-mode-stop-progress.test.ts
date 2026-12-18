@@ -400,6 +400,25 @@ describe("persistent-mode Stop rows and the provider process", () => {
   });
 });
 
+describe("persistent-mode Stop progress with ultragoal steering", () => {
+  it("releases Stop at the seventh block when only annotate_ledger rows are added between the blocks", async () => {
+    const sid = "steer-annotate-only";
+    const root = await writeState(sid);
+    const ledger = path.join(root, "ultragoal", "ledger.jsonl");
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+    for (let i = 1; i <= 7; i++) {
+      const o = json(runHook({ OMC_JEV_STOP_PROGRESS: "1" }, sid, { transcript_path: writeTranscript(sid) }));
+      if (i < 7) {
+        expect(o.decision).toBe("block");
+      } else {
+        expect(o.decision).toBeUndefined();
+        expect(String(o.systemMessage ?? "")).toMatch(/after 7 Stop blocks without progress/);
+      }
+      fs.appendFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), event: "steering_accepted", steeringKind: "annotate_ledger", message: "retry logged" }) + "\n");
+    }
+  });
+});
+
 describe("persistent-mode Stop progress with tool errors", () => {
   it("includes tool error retry guidance in the reason when a tool error is recorded", async () => {
     const sid = "tool-error-guidance";
