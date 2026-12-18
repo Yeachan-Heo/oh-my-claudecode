@@ -13,6 +13,7 @@
 import { z } from 'zod';
 import { lspClientManager, getAllServers, getServerForFile, formatHover, formatLocations, formatDocumentSymbols, formatWorkspaceSymbols, formatDiagnostics, formatCodeActions, formatWorkspaceEdit, countEdits } from './lsp/index.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
+import { isGroupedOutputEnabled } from './grouped-file-output.js';
 /**
  * Helper to handle LSP errors gracefully.
  * Uses runWithClientLease to protect the client from idle eviction
@@ -96,7 +97,7 @@ export const lspGotoDefinitionTool = {
         const { file, line, character } = args;
         return withLspClient(file, 'goto definition', async (client) => {
             const locations = await client.definition(file, line - 1, character);
-            return formatLocations(locations);
+            return formatLocations(locations, { grouped: isGroupedOutputEnabled() });
         });
     }
 };
@@ -119,7 +120,7 @@ export const lspFindReferencesTool = {
             if (!locations || locations.length === 0) {
                 return 'No references found';
             }
-            return `Found ${locations.length} reference(s):\n\n${formatLocations(locations)}`;
+            return `Found ${locations.length} reference(s):\n\n${formatLocations(locations, { grouped: isGroupedOutputEnabled() })}`;
         });
     }
 };
@@ -157,7 +158,7 @@ export const lspWorkspaceSymbolsTool = {
             if (!symbols || symbols.length === 0) {
                 return `No symbols found matching: ${query}`;
             }
-            return `Found ${symbols.length} symbol(s) matching "${query}":\n\n${formatWorkspaceSymbols(symbols)}`;
+            return `Found ${symbols.length} symbol(s) matching "${query}":\n\n${formatWorkspaceSymbols(symbols, { grouped: isGroupedOutputEnabled() })}`;
         });
     }
 };
