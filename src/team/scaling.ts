@@ -92,6 +92,7 @@ import {
   removeWorkerWorktree,
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
+  resolveLeaderBranch,
 } from "./git-worktree.js";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
@@ -1426,6 +1427,9 @@ export async function scaleUpOwned(
                 })),
                 cwd: leaderCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
+                ...(process.env.OMC_TEAM_PR_FLOW === "1"
+                  ? { prFlowBaseBranch: resolveLeaderBranch(leaderCwd) }
+                  : {}),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);
               const overlayContent = await readFile(overlayPath, "utf-8");

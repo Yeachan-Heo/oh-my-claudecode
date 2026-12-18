@@ -550,6 +550,10 @@ export function getWorkerEnv(
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
   }
+  // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
+  if (env.OMC_TEAM_PR_FLOW === '1') {
+    workerEnv.OMC_TEAM_PR_FLOW = '1';
+  }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
     const value = env[key];

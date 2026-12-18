@@ -80,6 +80,8 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
   'team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload',
 ]);
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
+const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
+
 const RECOVERY_ERROR_CODES = new Set([
   'invalid_input', 'team_not_found', 'worker_not_found', 'worker_not_dead', 'runtime_v2_required',
   'invalid_persisted_state', 'runtime_owner_unavailable', 'runtime_owner_fence_lost',
@@ -1084,6 +1086,11 @@ export async function executeTeamApiOperation(
         }
         if (transitionError !== undefined && typeof transitionError !== 'string') {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'error must be a string when provided' } };
+        }
+        // Under the team PR flow a completed task reports its pull request on its own line.
+        if (to === 'completed' && process.env.OMC_TEAM_PR_FLOW === '1'
+          && !(typeof transitionResult === 'string' && PR_RESULT_LINE.test(transitionResult))) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'result must contain PR: <url> in PR flow' } };
         }
         const result = await teamTransitionTaskStatus(
           teamName,
