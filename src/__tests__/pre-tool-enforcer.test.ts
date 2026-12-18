@@ -3473,7 +3473,8 @@ describe('pre-tool-enforcer task list status prefix', () => {
 
     const output = runPreToolEnforcerWithEnv(bashInput(sid, { agent_id: 'a1' }), switchOn());
 
-    expect(advisoryOf(output).startsWith('[0 active, 1 pending] ')).toBe(true);
+    // The first pending task is auto-started, so the subagent's list has 1 active, 0 pending.
+    expect(advisoryOf(output).startsWith('[1 active, 0 pending] ')).toBe(true);
   });
 
   it('adds no counts without the switch, even when a list exists', () => {
