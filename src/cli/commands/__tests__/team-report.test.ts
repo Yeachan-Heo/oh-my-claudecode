@@ -84,6 +84,7 @@ describe('omc team-report', () => {
       runner: (...a) => runner(...a),
       fetchImpl: fetchImpl as unknown as typeof fetch,
       discordToken: () => discordToken,
+      missionBoard: () => ({ missions: [] }),
       now: () => NOW,
     });
     await command.parseAsync(args, { from: 'user' });

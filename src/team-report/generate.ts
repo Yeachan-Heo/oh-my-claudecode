@@ -7,6 +7,7 @@ import type { IntakeRunner } from '../cli/commands/intake.js';
 import { buildReport, type DiscordInput, type TeamReportData } from './aggregate.js';
 import { collectDiscord } from './collect-discord.js';
 import { collectGithub, reportWindow, type ReportPeriod } from './collect-github.js';
+import type { MissionBoardSection } from './mission-board.js';
 import type { TeamReportStore } from './store.js';
 
 const ORG_PATTERN = /^[A-Za-z0-9_.-]+$/;
@@ -28,6 +29,7 @@ export interface GenerateDeps {
   runner?: IntakeRunner;
   fetchImpl?: typeof fetch;
   discordToken?: () => string | undefined;
+  missionBoard?: () => MissionBoardSection;
 }
 
 export interface GenerateResult {
@@ -76,6 +78,7 @@ export async function generateTeamReport(options: GenerateOptions, store: TeamRe
     generatedAt: options.now.toISOString(),
     github: github.events,
     ...(discord ? { discord } : {}),
+    ...(deps.missionBoard ? { missionBoard: deps.missionBoard() } : {}),
     warnings: github.warnings,
   });
   const id = store.insert(data);

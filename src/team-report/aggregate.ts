@@ -5,6 +5,7 @@
 
 import type { GithubEvent, ReportWindow } from './collect-github.js';
 import type { DiscordMessage } from './collect-discord.js';
+import type { MissionBoardSection } from './mission-board.js';
 
 export interface PersonRow {
   person: string;
@@ -40,6 +41,7 @@ export interface TeamReportData {
   people: PersonRow[];
   repos: RepoRow[];
   discord?: DiscordSection;
+  missionBoard?: MissionBoardSection;
   warnings: string[];
 }
 
@@ -54,6 +56,7 @@ export interface BuildReportInput {
   generatedAt: string;
   github: GithubEvent[];
   discord?: DiscordInput;
+  missionBoard?: MissionBoardSection;
   warnings: string[];
 }
 
@@ -140,6 +143,7 @@ export function buildReport(input: BuildReportInput): TeamReportData {
     people: sortedPeople,
     repos: sortedRepos,
     ...(discord ? { discord } : {}),
+    ...(input.missionBoard ? { missionBoard: input.missionBoard } : {}),
     warnings: [...input.warnings],
   };
 }

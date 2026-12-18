@@ -17,6 +17,7 @@ import { redactTokens } from '../../notifications/redact.js';
 import type { IntakeRunner } from './intake.js';
 import { generateTeamReport } from '../../team-report/generate.js';
 import { REPORT_PERIODS, type ReportPeriod } from '../../team-report/collect-github.js';
+import { currentMissionBoard, type MissionBoardSection } from '../../team-report/mission-board.js';
 import { renderTeamReport } from '../../team-report/template.js';
 import { TeamReportStore } from '../../team-report/store.js';
 
@@ -26,6 +27,7 @@ export interface TeamReportDeps {
   runner?: IntakeRunner;
   fetchImpl?: typeof fetch;
   discordToken: () => string | undefined;
+  missionBoard: () => MissionBoardSection;
   now: () => Date;
 }
 
@@ -38,7 +40,12 @@ function defaultDiscordToken(): string | undefined {
   return getNotificationConfig()?.['discord-bot']?.botToken || undefined;
 }
 
-const defaultDeps: TeamReportDeps = { storePath: defaultStorePath, discordToken: defaultDiscordToken, now: () => new Date() };
+const defaultDeps: TeamReportDeps = {
+  storePath: defaultStorePath,
+  discordToken: defaultDiscordToken,
+  missionBoard: () => currentMissionBoard(process.cwd()),
+  now: () => new Date(),
+};
 
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
@@ -95,7 +102,7 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
             now: deps.now(),
           },
           store,
-          { runner: deps.runner, fetchImpl: deps.fetchImpl, discordToken: deps.discordToken },
+          { runner: deps.runner, fetchImpl: deps.fetchImpl, discordToken: deps.discordToken, missionBoard: deps.missionBoard },
         );
         if (options.json) console.log(JSON.stringify({ id, ...data }, null, 2));
         else process.stdout.write(renderTeamReport(id, data));

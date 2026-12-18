@@ -55,6 +55,20 @@ export function renderTeamReport(id: number | undefined, data: TeamReportData, s
     lines.push('');
   }
 
+  if (data.missionBoard) {
+    lines.push('## Current sessions', '');
+    if (data.missionBoard.missions.length === 0) {
+      lines.push('No active missions.', '');
+    } else {
+      lines.push('| Mission | Source | Status | Workers | Tasks done | Updated |', '|---|---|---|---:|---:|---|');
+      for (const mission of data.missionBoard.missions) {
+        const done = `${mission.taskCounts.completed}/${mission.taskCounts.total}`;
+        lines.push(`| ${cell(mission.name)} | ${mission.source} | ${mission.status} | ${mission.workerCount} | ${done} | ${mission.updatedAt} |`);
+      }
+      lines.push('');
+    }
+  }
+
   if (data.warnings.length > 0) {
     lines.push('## Warnings', '');
     for (const warning of data.warnings) lines.push(`- ${warning}`);
