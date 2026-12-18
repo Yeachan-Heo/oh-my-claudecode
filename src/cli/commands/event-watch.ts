@@ -81,6 +81,7 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
     staleMs: minutes * 60_000,
     keywords,
     github: options.gh,
+    githubStatus: options.ghStatus === true,
   };
 }
 

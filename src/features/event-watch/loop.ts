@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { emitWatchEvent, type NotifyLike } from './emit.js';
 import { observeGitRepos } from './git.js';
 import { GITHUB_POLL_MS, createGithubState, observeGithub } from './github.js';
+import { GITHUB_STATUS_POLL_MS, createStatusState, observeGithubStatus } from './statuspage.js';
 import { gitStateFile } from './paths.js';
 import { createTmuxState, observeTmuxPanes, sampleTmuxPanes, type PaneSample } from './tmux.js';
 import { FatalWatchError, type WatchEvent } from './types.js';
@@ -17,6 +18,8 @@ export interface WatchOptions {
   keywords: readonly string[];
   /** owner/repo polled with the gh CLI for pull requests and workflow runs. */
   github?: string;
+  /** Poll the public GitHub status page for the Actions component. */
+  githubStatus?: boolean;
 }
 
 export interface WatchDeps {
@@ -24,6 +27,8 @@ export interface WatchDeps {
   notify?: NotifyLike;
   /** Pane sampler; defaults to the tmux server. Returns null when tmux is not available. */
   panes?: () => PaneSample[] | null;
+  /** HTTP client for the status page; defaults to the global fetch. */
+  fetchFn?: typeof fetch;
   /** Diagnostic lines for failed collector runs. */
   log?: (line: string) => void;
 }
@@ -79,6 +84,16 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
       everyMs: GITHUB_POLL_MS,
       nextDueMs: 0,
       run: () => observeGithub(repo, githubState, emit),
+    });
+  }
+
+  if (options.githubStatus === true) {
+    const statusState = createStatusState();
+    collectors.push({
+      name: 'github-status',
+      everyMs: GITHUB_STATUS_POLL_MS,
+      nextDueMs: 0,
+      run: () => observeGithubStatus(statusState, emit, deps.fetchFn),
     });
   }
 
