@@ -84,6 +84,18 @@ export interface CompactCheckpoint {
             };
         };
     };
+    /**
+     * Current work at compaction time, read from the transcript tail. Written only with OMC_JEV_CHECKPOINT=active;
+     * the restore reader reads these fields.
+     */
+    current_work?: {
+        last_user_message?: string;
+        last_tool_call?: {
+            tool: string;
+            where?: string;
+        };
+        recent_files?: string[];
+    };
 }
 export interface HookOutput {
     continue: boolean;
@@ -118,9 +130,17 @@ export declare function saveModeSummary(directory: string, sessionId?: string): 
  */
 export declare function collectPlanRefs(directory: string, sessionId?: string): CompactCheckpoint["plan_refs"];
 /**
- * Create a compact checkpoint
+ * Read the current work from the last 64 KiB of the transcript (OMC_JEV_CHECKPOINT=active).
  */
-export declare function createCompactCheckpoint(directory: string, trigger: "manual" | "auto", sessionId?: string): Promise<CompactCheckpoint>;
+export declare function collectCurrentWork(transcriptPath: string | undefined): CompactCheckpoint["current_work"];
+/**
+ * Create a compact checkpoint
+ * `extra.currentWorkActive` adds the current_work block read from `extra.transcriptPath` (OMC_JEV_CHECKPOINT=active).
+ */
+export declare function createCompactCheckpoint(directory: string, trigger: "manual" | "auto", sessionId?: string, extra?: {
+    transcriptPath?: string;
+    currentWorkActive?: boolean;
+}): Promise<CompactCheckpoint>;
 /**
  * The writer of the text cleaning module (scripts/lib/context-text-sanitize.mjs) that the summary uses when the
  * caller passes it, for the prompts of the active modes that it quotes from their state files.
