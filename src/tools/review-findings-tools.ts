@@ -224,5 +224,6 @@ export const reportFindingsTool = {
   description:
     'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Outcomes go on every finding in a call after fixes, or on none.',
   schema: reportFindingsSchema,
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (args: unknown) => reportFindingsHandler(args),
 };
