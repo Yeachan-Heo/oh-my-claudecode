@@ -1,0 +1,246 @@
+/**
+ * Core of the tool-result compression (scripts/lib/tool-output-compress.mjs): log, search and diff results are cut to
+ * the lines that matter, a Read result is never cut, a result that saves too little is left alone, and the original is
+ * stored as it was given.
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  compressToolOutput,
+  compressedMarker,
+  isCompressedOutput,
+  storeOriginal,
+} from '../../scripts/lib/tool-output-compress.mjs';
+
+const FIXTURES = fileURLToPath(new URL('./fixtures/tool-output/', import.meta.url));
+const ESC = String.fromCharCode(27);
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+const readFixture = (name: string) => readFileSync(join(FIXTURES, name), 'utf8');
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const OMISSION = /^\[\.\.\. \d+ lines omitted\]$/;
+
+const tempDirs: string[] = [];
+const makeTempDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-compress-'));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+// Lines of exactly `width` bytes, no trailing newline: 65 lines of 65 B make 4 289 B, above the 4 096 B floor.
+const fixedLines = (count: number, width = 65) =>
+  Array.from({ length: count }, (_, i) => `line ${String(i).padStart(3, '0')} ${'.'.repeat(width - 9)}`).join('\n');
+
+describe('compressToolOutput: log results', () => {
+  it('keeps the 3 FAILED lines and the summary line, and shrinks to at most 15% of the input', () => {
+    const text = readFixture('pytest-log.txt');
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('log');
+    expect(result!.text.split('\n').filter((line) => line.startsWith('FAILED tests/')).length).toBe(3);
+    expect(result!.text).toContain('3 failed, 997 passed in 41.2s');
+    expect(bytes(result!.text)).toBeLessThanOrEqual(bytes(text) * 0.15);
+    expect(result!.savedBytes).toBe(bytes(text) - bytes(result!.text));
+    expect(result!.sha).toBe(sha256(text));
+  });
+
+  it('keeps every line as it is in the input, apart from the omission markers', () => {
+    const text = readFixture('pytest-log.txt');
+    const inputLines = new Set(text.split('\n'));
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    for (const line of result!.text.split('\n')) {
+      if (OMISSION.test(line)) continue;
+      expect(inputLines.has(line), `not an input line: ${line}`).toBe(true);
+    }
+  });
+
+  it('returns null for the same log cut to 3 KB', () => {
+    const cut = readFixture('pytest-log.txt').split('\n').slice(0, 50).join('\n') + '\n';
+
+    expect(bytes(cut)).toBeLessThan(4096);
+    expect(compressToolOutput({ toolName: 'Bash', text: cut })).toBeNull();
+  });
+
+  it('returns null when the saving is under 1 KiB, at about 22% of the input', () => {
+    // 65 lines: 20 first and 30 last are kept, 15 are omitted (about 970 B saved).
+    expect(compressToolOutput({ toolName: 'Bash', text: fixedLines(65) })).toBeNull();
+  });
+
+  it('compresses when the saving is at least 1 KiB and 20%', () => {
+    // 80 lines: 30 are omitted (about 2 KB saved).
+    const result = compressToolOutput({ toolName: 'Bash', text: fixedLines(80) });
+
+    expect(result).not.toBeNull();
+    expect(result!.text).toContain('[... 30 lines omitted]');
+  });
+
+  it('returns null when the saving is under 20%, with the 1 KiB floor switched off', () => {
+    // 60 lines of 70 bytes (4 259 B): 10 lines are omitted, about 15% of the input.
+    const text = fixedLines(60, 70);
+
+    expect(compressToolOutput({ toolName: 'Bash', text, limits: { minSavedBytes: 0 } })).toBeNull();
+  });
+
+  it('keeps every error line of the input', () => {
+    const errors = Array.from({ length: 12 }, (_, i) => `Traceback case ${i} failed with error code ${i}`);
+    const filler = Array.from({ length: 200 }, (_, i) => `ok line ${String(i).padStart(3, '0')} ${'.'.repeat(40)}`);
+    const text = [...filler.slice(0, 60), ...errors.map((line, i) => `${filler[70 + i * 8]}\n${line}`), ...filler.slice(120)].join('\n') + '\n';
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    for (const line of errors) expect(result!.text).toContain(line);
+  });
+
+  it('collapses repeated lines to one line with a count', () => {
+    const text = 'retrying connection\n'.repeat(300) + 'done\n';
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.text).toBe('retrying connection [×300]\ndone\n');
+  });
+
+  it('removes ANSI sequences, progress rewrites and spinner-only lines', () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `\x1b[32mline ${String(i).padStart(3, '0')} ok\x1b[0m ${'.'.repeat(20)}`);
+    lines[4] = 'download 10%\rdownload 55%\rdownload 100%';
+    lines[6] = '⠋';
+    const result = compressToolOutput({ toolName: 'Bash', text: lines.join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.text).not.toContain(ESC);
+    expect(result!.text).toContain('download 100%');
+    expect(result!.text).not.toContain('download 55%');
+    expect(result!.text).not.toContain('⠋');
+    expect(result!.text).not.toContain('\r');
+  });
+});
+
+describe('compressToolOutput: search results', () => {
+  it('keeps at most 15 files and 5 hits per file, adds the count of the rest', () => {
+    const text = readFixture('grep-300.txt');
+    const inputLines = new Set(text.split('\n'));
+    const result = compressToolOutput({ toolName: 'Grep', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('search');
+    const hits = result!.text.split('\n').filter((line) => /^(.+?):(\d+):/.test(line));
+    const perFile = new Map<string, number>();
+    for (const line of hits) {
+      const file = line.split(':')[0];
+      perFile.set(file, (perFile.get(file) ?? 0) + 1);
+    }
+    expect(perFile.size).toBe(15);
+    for (const count of perFile.values()) expect(count).toBeLessThanOrEqual(5);
+    for (const line of hits) expect(inputLines.has(line), `not an input line: ${line}`).toBe(true);
+    // 300 hits, 75 kept: 225 omitted, and every one of the 40 files has omitted hits.
+    expect(result!.text.split('\n')).toContain('[+225 more matches in 40 files]');
+  });
+
+  it('returns null for a Read result, whatever its text', () => {
+    const text = readFixture('grep-300.txt');
+
+    expect(compressToolOutput({ toolName: 'Read', text })).toBeNull();
+  });
+});
+
+describe('compressToolOutput: diff results', () => {
+  it('keeps the headers and the changed lines with one line of context', () => {
+    const context = (i: number) => ` context line ${String(i).padStart(2, '0')} ${'.'.repeat(60)}`;
+    const text = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,80 +1,80 @@',
+      ...Array.from({ length: 40 }, (_, i) => context(i)),
+      '-old value',
+      '+new value',
+      ...Array.from({ length: 39 }, (_, i) => context(i + 40)),
+      '',
+    ].join('\n');
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('diff');
+    expect(result!.text).toContain('diff --git a/src/app.ts b/src/app.ts');
+    expect(result!.text).toContain('@@ -1,80 +1,80 @@');
+    expect(result!.text).toContain('-old value');
+    expect(result!.text).toContain('+new value');
+    expect(result!.text).toContain(context(39));
+    expect(result!.text).not.toContain(context(10));
+  });
+});
+
+describe('compressToolOutput: refusals', () => {
+  it.each(['Read', 'Edit', 'Write', 'NotebookEdit'])('never compresses a %s result', (toolName) => {
+    expect(compressToolOutput({ toolName, text: readFixture('pytest-log.txt') })).toBeNull();
+  });
+
+  it('does not compress its own output again', () => {
+    const result = compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt') });
+    const marked = result!.text + compressedMarker({ originalBytes: 57057, compressedBytes: bytes(result!.text), kind: 'log', path: '/state/x/y.txt' });
+
+    expect(isCompressedOutput(marked)).toBe(true);
+    expect(isCompressedOutput(readFixture('pytest-log.txt'))).toBe(false);
+    expect(compressToolOutput({ toolName: 'Bash', text: marked })).toBeNull();
+  });
+
+  it('returns null when the time budget is already spent', () => {
+    expect(compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt'), limits: { budgetMs: 0 } })).toBeNull();
+  });
+
+  it('returns null when the compressor runs past its 2 s budget', () => {
+    const now = vi.spyOn(Date, 'now');
+    try {
+      now.mockReturnValueOnce(1_000).mockReturnValue(3_500);
+      expect(compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt') })).toBeNull();
+    } finally {
+      now.mockRestore();
+    }
+  });
+});
+
+describe('compressedMarker', () => {
+  it('writes the size change, the kind and the path of the original', () => {
+    expect(compressedMarker({ originalBytes: 61440, compressedBytes: 7210, kind: 'log', path: '/state/compress/s/abc.txt' })).toBe(
+      '[omc-compressed: 61440→7210 B, kind=log, original: /state/compress/s/abc.txt]',
+    );
+  });
+});
+
+describe('storeOriginal', () => {
+  it('writes the text as given to <state>/state/compress/<session>/<sha12>.txt and returns the path', () => {
+    const root = makeTempDir();
+    const text = readFixture('pytest-log.txt');
+    const { path, sha12 } = storeOriginal(root, 'session-1', text);
+
+    expect(sha12).toBe(sha256(text).slice(0, 12));
+    expect(path).toBe(join(root, 'state', 'compress', 'session-1', `${sha12}.txt`));
+    expect(readFileSync(path, 'utf8')).toBe(text);
+  });
+
+  it('leaves no temporary file next to the stored original', () => {
+    const root = makeTempDir();
+    const { path } = storeOriginal(root, 'session-1', 'original text\n');
+
+    expect(readdirSync(join(root, 'state', 'compress', 'session-1'))).toEqual([basename(path)]);
+  });
+
+  it('keeps a session name with path separators inside the compress directory', () => {
+    const root = makeTempDir();
+    const { path } = storeOriginal(root, '../../escape', 'text\n');
+
+    expect(path.startsWith(join(root, 'state', 'compress') + '/')).toBe(true);
+    expect(path).not.toContain('..');
+  });
+});

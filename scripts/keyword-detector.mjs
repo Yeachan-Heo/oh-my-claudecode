@@ -29,11 +29,13 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { isOffRecord, offRecordCommand, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -601,10 +603,13 @@ function looksLikeSystemEcho(text) {
  * 2. Otherwise, if the raw prompt looks like a pure echo, substitute the
  *    placeholder sentinel.
  * 3. Finally, hard-truncate to MAX_STATE_PROMPT_LEN chars.
+ *
+ * With OMC_PRIVATE_TAGS=1 the text inside <private> tags is removed first.
  */
 function sanitizePromptForState(prompt) {
   if (typeof prompt !== 'string') return '';
-  const trimmed = prompt.trim();
+  const kept = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const trimmed = kept.trim();
   if (!trimmed) return '';
 
   const stripped = stripSystemEchoes(trimmed).trim();
@@ -2147,6 +2152,39 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
+const NO_RECALL_NOTE = 'OMC: no-recall: this prompt runs without memory recall.';
+
+/** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
+function recordHelpReason(offRecord) {
+  return [
+    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    '- omc: off-record: this session sends nothing out and writes no memory',
+    '- omc: on-record: this session sends again',
+    '- omc: no-recall <prompt>: this prompt runs without memory recall',
+    '- omc: help: this list',
+    `off-record: ${offRecord ? 'yes' : 'no'}`,
+    'This prompt was not sent to the model. It stays in the host transcript.',
+  ].join('\n');
+}
+
+/**
+ * The no-recall note joins the single JSON this hook prints, as hookSpecificOutput.additionalContext. Output that is
+ * not a JSON object is printed unchanged.
+ */
+function attachNoRecallNote() {
+  const print = console.log.bind(console);
+  console.log = (...args) => {
+    let output;
+    try { output = JSON.parse(args[0]); } catch { output = undefined; }
+    if (args.length !== 1 || !output || typeof output !== 'object' || Array.isArray(output)) return print(...args);
+    const specific = output.hookSpecificOutput ?? { hookEventName: 'UserPromptSubmit' };
+    const existing = specific.additionalContext;
+    specific.additionalContext = existing ? `${NO_RECALL_NOTE}\n\n${existing}` : NO_RECALL_NOTE;
+    output.hookSpecificOutput = specific;
+    return print(JSON.stringify(output));
+  };
+}
+
 /**
  * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
  * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
@@ -2273,6 +2311,29 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    if (recordCommand) {
+      try {
+        await setOffRecord({ directory, sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+    }
+
+    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
+    const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
+    if (recordSwitch.command === 'help') {
+      const offRecord = await isOffRecord(sessionId, directory);
+      console.log(JSON.stringify({
+        decision: 'block',
+        reason: recordHelpReason(offRecord),
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true },
+      }));
+      return;
+    }
+    if (recordSwitch.command === 'no-recall') attachNoRecallNote();
 
     // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
     if (process.env.OMC_CHANNEL_STREAM) {

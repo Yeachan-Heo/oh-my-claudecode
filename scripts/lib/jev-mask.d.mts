@@ -8,3 +8,6 @@ export function maskSecrets(text: string, options?: { keepGitHashes?: boolean })
 
 /** Mask only the body of private key blocks (PEM, PGP and SSH2), keeping both header lines. */
 export function maskPrivateKeys(text: string): string;
+
+/** Mask the narrow profile used for tool results: private keys, credentials, headers and token prefixes. */
+export function maskHighConfidenceSecrets(text: string): string;

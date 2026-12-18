@@ -58,6 +58,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BRIDGE_SCRIPT",
       "class": "public"
     },
@@ -107,6 +111,10 @@
     },
     {
       "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
       "class": "public"
     },
     {
@@ -179,6 +187,10 @@
     },
     {
       "name": "OMC_ESCALATION_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EVENT_LEDGER",
       "class": "internal"
     },
     {
@@ -255,6 +267,10 @@
     },
     {
       "name": "OMC_GROK_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GROUPED_OUTPUT",
       "class": "public"
     },
     {
@@ -538,6 +554,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOTIFY_OUTBOX",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -567,6 +587,26 @@
     },
     {
       "name": "OMC_NTFY_TOPIC",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBSERVATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBS_REMOTE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBS_REMOTE_SECRET_ENV",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBS_REMOTE_URL",
       "class": "internal"
     },
     {
@@ -644,6 +684,10 @@
     {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
+      "class": "public"
     },
     {
       "name": "OMC_PROJECT_MEMORY_FRAME",
@@ -780,6 +824,10 @@
     {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SECRETS_HELPER",
+      "class": "public"
     },
     {
       "name": "OMC_SECURITY",
@@ -998,6 +1046,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_TASK_LEASE_MS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_WORKER",
       "class": "public"
     },
@@ -1119,6 +1171,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

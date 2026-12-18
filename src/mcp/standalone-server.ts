@@ -24,8 +24,10 @@ import { optInInstructions } from '../tools/opt-in-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 
 hardenWindowsExeSearch();
+installCrashHandlers('mcp');
 
 type StandaloneCallToolHandler = (
   request: CallToolRequest,

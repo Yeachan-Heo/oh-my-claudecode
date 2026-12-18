@@ -18,9 +18,10 @@ const { stripOverrides, stripProviderEnv } = require('./env.cjs');
 // Limit of one call, in milliseconds (the audit reads a bundle of up to 120 000 characters in one call).
 const CHILD_TIMEOUT_MS = 240000;
 
-// Arguments of the safe call; the role goes in with --system-prompt, the prompt on stdin.
-function safeCallArgs({ model, role }) {
-  return ['-p', '--model', model, '--tools', '', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--permission-mode', 'plan', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--system-prompt', role];
+// Arguments of the safe call; the role goes in with --system-prompt, the prompt on stdin. maxTurns (optional) adds --max-turns.
+function safeCallArgs({ model, role, maxTurns }) {
+  const turns = maxTurns ? ['--max-turns', String(maxTurns)] : [];
+  return ['-p', '--model', model, '--tools', '', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--permission-mode', 'plan', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--system-prompt', role, ...turns];
 }
 
 // Environment of the child: the caller's environment without the provider, the overrides and every ANTHROPIC_* variable.
@@ -48,7 +49,7 @@ function startChild({ binary, args, env, cwd, prompt }) {
 
 // One complete call in an empty temporary directory. Resolves { code, signal, stdout, stderr, timedOut, error } and never
 // rejects: a start error is in `error`, the caller decides what it means.
-function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS }) {
+function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS, maxTurns }) {
   return new Promise((resolve) => {
     const workDir = mkdtempSync(join(tmpdir(), 'claude-child-'));
     const cleanEnv = childEnv(env);
@@ -66,7 +67,7 @@ function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS
       resolve({ stdout, stderr, timedOut, ...result });
     };
     try {
-      child = startChild({ binary: childBinary(env), args: safeCallArgs({ model, role }), env: cleanEnv, cwd: workDir, prompt });
+      child = startChild({ binary: childBinary(env), args: safeCallArgs({ model, role, maxTurns }), env: cleanEnv, cwd: workDir, prompt });
     } catch (error) {
       done({ code: null, signal: null, error: error.code || error.message });
       return;

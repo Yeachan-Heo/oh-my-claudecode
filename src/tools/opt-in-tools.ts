@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { telegramTools } from './telegram-tools.js';
+import { memTools } from './mem-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -28,6 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
+  [TOOL_CATEGORIES.MEM]: 'mem: mem_search, mem_timeline and mem_get search prior transcripts in three steps.',
 };
 
 /**
@@ -35,15 +37,16 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  * Each group step adds one row, for example:
  *   ...(groupOn(TOOL_CATEGORIES.SQLITE, env) ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
-export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
+export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
     ...(groupOn(TOOL_CATEGORIES.TELEGRAM, env) ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM) : []),
     ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(groupOn(TOOL_CATEGORIES.MEM, env) ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
   ];
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
-function groupOn(group: string, env: NodeJS.ProcessEnv): boolean {
+function groupOn(group: string, env: OptInEnv): boolean {
   if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
   return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
