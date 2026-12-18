@@ -15,6 +15,7 @@ import {
   requiredMcpServers,
   toolSearchDisabled,
 } from '../../../scripts/lib/mcp-health.mjs';
+import type { McpHealthRecord, McpServerStatus } from '../../../scripts/lib/mcp-health.mjs';
 
 const NOW = Date.parse('2026-12-18T10:00:00.000Z');
 const HOUR_MS = 60 * 60 * 1000;
@@ -169,14 +170,14 @@ describe('requiredMcpServers and toolSearchDisabled', () => {
 });
 
 describe('mcpHealthNotice', () => {
-  const health = {
+  const health: McpHealthRecord = {
     checkedAt: new Date(NOW).toISOString(),
     servers: [
       { name: 't', status: 'connected' },
       { name: 'gh', status: 'failed' },
       { name: 'docs', status: 'needs-auth' },
     ],
-  } as const;
+  };
 
   it('names a failed required server and says not to assume its tools', () => {
     const notice = mcpHealthNotice(health, { required: ['gh'], toolSearchOff: false }) ?? '';
@@ -208,7 +209,7 @@ describe('mcpHealthNotice', () => {
   });
 
   it('cuts a long notice to the byte cap and marks the cut', () => {
-    const long = Array.from({ length: 20 }, (_, i) => ({ name: `server-${i}-${'x'.repeat(90)}`, status: 'failed' }));
+    const long = Array.from({ length: 20 }, (_, i): McpServerStatus => ({ name: `server-${i}-${'x'.repeat(90)}`, status: 'failed' }));
     const notice = mcpHealthNotice(
       { checkedAt: health.checkedAt, servers: long },
       { required: long.map((server) => server.name) },
@@ -351,7 +352,7 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
 
     const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
     expect(additionalContext).not.toContain('gh: failed');
-    await waitFor(() => healthFiles().length === 1 && claudeCalls().length === 1);
+    await waitFor(() => healthFiles().some((file) => file.endsWith('.json')) && claudeCalls().length === 1);
     expect(claudeCalls()).toHaveLength(1);
   }, 60_000);
 
@@ -359,7 +360,7 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
     setConfig({ mcp: { required: ['gh'] } });
 
     expect(runStart({ OMC_MCP_HEALTH: '1' }).additionalContext).not.toContain('gh: failed');
-    await waitFor(() => healthFiles().length === 1);
+    await waitFor(() => healthFiles().some((file) => file.endsWith('.json')));
 
     const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
     expect(additionalContext).toContain('gh: failed (required)');
