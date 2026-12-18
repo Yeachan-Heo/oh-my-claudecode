@@ -116,17 +116,19 @@ describe('TDD model check through the production hook entry (command variant, OM
 describe('claude launcher (scripts/provider/lib/claude-child.cjs)', () => {
   it('stops a child that runs past its time limit and reports it as timed out', async () => {
     const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
-    const hang = join(dir, 'hang.cjs');
-    writeFileSync(hang, 'setTimeout(() => {}, 60000);\n');
-    const result = await runClaudeChild({ binary: process.execPath, args: [hang], prompt: '', timeoutMs: 300, env: { PATH: process.env.PATH ?? '' }, cwd: dir });
+    const hang = join(dir, 'hang-claude');
+    writeFileSync(hang, '#!/usr/bin/env node\nsetTimeout(() => {}, 60000);\n');
+    chmodSync(hang, 0o755);
+    const result = await runClaudeChild({ binary: hang, prompt: '', timeoutMs: 300, env: { PATH: process.env.PATH ?? '' }, cwd: dir });
     expect(result.timedOut, 'the limit was hit').toBe(true);
   });
 
   it('gives the child no ANTHROPIC_* variables and DISABLE_OMC=1', async () => {
     const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
-    const echo = join(dir, 'echo-env.cjs');
-    writeFileSync(echo, "process.stdout.write(JSON.stringify({ a: process.env.ANTHROPIC_BASE_URL ?? null, d: process.env.DISABLE_OMC ?? null }));\n");
-    const result = await runClaudeChild({ binary: process.execPath, args: [echo], prompt: '', timeoutMs: 5000, env: { PATH: process.env.PATH ?? '', ANTHROPIC_BASE_URL: 'https://example.invalid' }, cwd: dir });
+    const echo = join(dir, 'echo-claude');
+    writeFileSync(echo, "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ a: process.env.ANTHROPIC_BASE_URL ?? null, d: process.env.DISABLE_OMC ?? null }));\n");
+    chmodSync(echo, 0o755);
+    const result = await runClaudeChild({ binary: echo, prompt: '', timeoutMs: 5000, env: { PATH: process.env.PATH ?? '', ANTHROPIC_BASE_URL: 'https://example.invalid' }, cwd: dir });
     expect(JSON.parse(result.stdout)).toEqual({ a: null, d: '1' });
   });
 });

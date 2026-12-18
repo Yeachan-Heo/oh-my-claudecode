@@ -1,3 +1,4 @@
+/* global process */
 // TDD guard (OMC_TDD_GUARD). The PreToolUse hook refuses a write to a source file until the session shows the test step that
 // comes first: in the order modes a test edit newer than the last green test run; in the strict modes a red test run newer
 // than the last test edit and the last green run. The PostToolUse hooks record the events that the rules read.
@@ -39,6 +40,16 @@ export const STRICT_REFUSAL = '[TDD GUARD] run the test and watch it fail first:
 export function tddGuardMode(env = process.env) {
   const mode = MODES.get(String(env?.OMC_TDD_GUARD ?? '').trim());
   return mode ? { ...mode } : null;
+}
+
+/** True when the model check (OMC_TDD_GUARD_MODEL=1, lib/tdd-model-guard.mjs) is on. Only the trimmed value 1 counts. */
+export function tddModelOn(env = process.env) {
+  return String(env?.OMC_TDD_GUARD_MODEL ?? '').trim() === '1';
+}
+
+/** True when the guard records its state: a rule mode or the model check is on. */
+export function tddStateOn(env = process.env) {
+  return tddGuardMode(env) !== null || tddModelOn(env);
 }
 
 /** True for the skill name tdd, with or without the plugin prefix. */

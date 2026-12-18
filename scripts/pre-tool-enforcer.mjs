@@ -35,7 +35,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
-import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3166,8 +3166,9 @@ function evaluateGeneratedFileGuard(toolName, data, directory) {
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
 async function evaluateTddGuard(toolName, data, directory) {
+  if (!tddStateOn(process.env)) return null;
   const mode = tddGuardMode(process.env);
-  if (mode === null) return null;
+  const model = tddModelOn(process.env);
   try {
     const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
     const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
@@ -3180,7 +3181,13 @@ async function evaluateTddGuard(toolName, data, directory) {
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const rel = relativeWritePath(data, cwd);
     if (rel === null || !isGuardedSource(rel)) return null;
-    const refusal = tddWriteRefusal(mode, readTddState(readPath));
+    const state = readTddState(readPath);
+    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+    if (refusal === null && model) {
+      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+      refusal = await modelTddRefusal({ rel, data, state });
+    }
     if (refusal === null) return null;
     return {
       continue: true,
