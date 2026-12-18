@@ -7,7 +7,13 @@
  * Ported from oh-my-opencode's rules-injector hook.
  */
 
-import type { RuleMetadata, RuleFrontmatterResult } from './types.js';
+import type {
+  ContentRuleAction,
+  ContentRuleEvent,
+  ContentRuleRepeat,
+  RuleMetadata,
+  RuleFrontmatterResult,
+} from './types.js';
 import { stripLeadingUtf8Bom } from '../../utils/frontmatter.js';
 
 /**
@@ -72,12 +78,90 @@ function parseYamlContent(yamlContent: string): RuleMetadata {
       metadata.globs = mergeGlobs(metadata.globs, value);
       i += consumed;
       continue;
+    } else if (key === 'condition') {
+      const { value, consumed } = parseConditionValue(rawValue, lines, i);
+      metadata.condition = value;
+      i += consumed;
+      continue;
+    } else if (key === 'tools') {
+      const { value, consumed } = parseArrayOrStringValue(rawValue, lines, i);
+      metadata.tools = Array.isArray(value) ? value : [value];
+      i += consumed;
+      continue;
+    } else if (key === 'conditionFlags') {
+      const flags = parseStringValue(rawValue);
+      if (/^[ims]*$/.test(flags)) metadata.conditionFlags = flags;
+      else markInvalid(metadata, key);
+    } else if (key === 'on') {
+      const on = parseStringValue(rawValue);
+      if (isOneOf(on, CONTENT_RULE_EVENTS)) metadata.on = on;
+      else markInvalid(metadata, key);
+    } else if (key === 'action') {
+      const action = parseStringValue(rawValue);
+      if (isOneOf(action, CONTENT_RULE_ACTIONS)) metadata.action = action;
+      else markInvalid(metadata, key);
+    } else if (key === 'repeat') {
+      const repeat = parseStringValue(rawValue);
+      if (isOneOf(repeat, CONTENT_RULE_REPEATS)) metadata.repeat = repeat;
+      else markInvalid(metadata, key);
     }
 
     i++;
   }
 
   return metadata;
+}
+
+const CONTENT_RULE_EVENTS: readonly ContentRuleEvent[] = ['tool-input', 'tool-output', 'final-text'];
+const CONTENT_RULE_ACTIONS: readonly ContentRuleAction[] = ['deny', 'remind'];
+const CONTENT_RULE_REPEATS: readonly ContentRuleRepeat[] = ['once', 'always'];
+
+function isOneOf<T extends string>(value: string, allowed: readonly T[]): value is T {
+  return (allowed as readonly string[]).includes(value);
+}
+
+function markInvalid(metadata: RuleMetadata, key: string): void {
+  metadata.invalidFields = [...(metadata.invalidFields ?? []), key];
+}
+
+/**
+ * Value of a `condition` field. A list is written as `- pattern` lines under the key. A pattern is taken literally when it
+ * is unquoted or single-quoted; a double-quoted pattern unescapes only \\ and \" (so `"rm\\s+-rf"` is `rm\s+-rf`).
+ * A pattern is never split on commas, and a ` #` inside quotes stays part of it.
+ */
+function parseConditionValue(
+  rawValue: string,
+  lines: string[],
+  currentIndex: number
+): { value: string | string[]; consumed: number } {
+  if (rawValue) return { value: parseConditionPattern(rawValue), consumed: 1 };
+
+  const items: string[] = [];
+  let consumed = 1;
+  for (let j = currentIndex + 1; j < lines.length; j++) {
+    const arrayMatch = lines[j].match(/^\s*-\s*(.*)$/);
+    if (arrayMatch) {
+      const pattern = parseConditionPattern(stripTrailingComment(arrayMatch[1]));
+      if (pattern) items.push(pattern);
+      consumed++;
+    } else if (lines[j].trim() === '') {
+      consumed++;
+    } else {
+      break;
+    }
+  }
+  return { value: items.length > 0 ? items : '', consumed };
+}
+
+function parseConditionPattern(rawValue: string): string {
+  const value = rawValue.trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    return value.slice(1, -1).replace(/\\([\\"])/g, '$1');
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1);
+  }
+  return value;
 }
 
 /**

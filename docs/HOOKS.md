@@ -566,6 +566,82 @@ Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable fil
 
 Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
 
+#### Role Bash Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the agents that must not change files. With `OMC_ROLE_BASH_GUARD=shadow` the guard only writes rows to `role-bash-guard.jsonl`; with `deny` it refuses the call. A role is guarded when its `agent_type` is in the role map. The default map gives the `readonly` profile to `analyst`, `architect`, `code-reviewer`, `critic`, `document-specialist`, `explore` and `security-reviewer`, and the `verify` profile to `verifier` and `scientist` (all with the `oh-my-claudecode:` prefix).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ROLE_BASH_GUARD` | `off` | `off` (default, and any value other than the two below), `shadow` (one row per judged call, decision `would-deny` for a refusal) or `deny` (refuses the call). |
+| `OMC_ROLE_BASH_GUARD_ROLES` | the default map | Comma-separated `agent_type=profile` entries (`readonly` or `verify`). When set, it replaces the default map; an entry with another profile name is skipped. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `role-bash-guard.jsonl`. |
+
+The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit` and `ast_grep_replace` with `dryRun: false`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
+
+The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
+
+A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
+
+#### Bash Intercept (`pre-tool-enforcer.mjs`)
+
+Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-separated list of rule names; an empty or unset value turns the intercept off, and an unknown name is ignored.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+
+Refusing rules stop the call with a reason that names the tool to use instead:
+
+- `cat`: `cat FILE`, `head -N FILE`, `head -n N FILE`, `tail -N FILE` and `tail -n N FILE` as the whole command, with no redirection. The reason says `Use the Read tool`. Paths under `/dev/` and `/proc/` pass.
+- `sed`: `sed -i`, `sed --in-place`, `perl -i`, in any segment of the command, also through `xargs` and the wrappers that `devUnwrap` reads. The reason says `Use the Edit tool`.
+- `search`: `grep -r` (and `-R`, `--recursive`) and `rg` as the whole command, and `find` with `-name` or `-iname` and no action (`-exec`, `-delete`, `-ok` and the file-writing `-fprint` forms). The reason says `Use the Grep tool` or `Use the Glob tool`. Not in the suggested starting set: the Grep and Glob tools are not available by default on macOS, Linux and WSL, and the hook does not see the session's tool list. Enable it only where the session has both tools.
+
+Rewriting rules change the command text through `updatedInput` and add one note to `additionalContext`. Only the prefix or the last segment changes; the other fields of `tool_input` stay as they are, and the shell checks and the git guardrails read the original command.
+
+- `tail`: a pipeline of exactly two segments whose last segment is `tail`, `tail -N` or `tail -n N` gets `set -o pipefail; ` in front. The exit code of the producer then shows in the result, which is what a test run needs. The note says so.
+- `tail-strip`: a pipeline of two or more segments whose last segment is `tail`, `tail -N` or `tail -n N` with a count under 100 loses that segment. Counts of 100 and more are a request for a large end of the output and stay. The note says `Trailing "| tail" removed`.
+- `head`: the same for a last segment `head`, `head -N` or `head -n N` with a count of 50 or more. It stays when a producer ends on a signal when `head` closes the pipe (`yes`, `tail`, `journalctl`, `cat`, `find`, `kubectl` and similar) or when an earlier segment has `-f`, `-F`, `--follow`, `-w` or `--watch`.
+
+`tail` and `tail-strip` exclude each other: with both listed, `tail` is active and one warning row goes to `bash-intercept.jsonl` for each Bash call.
+
+The rewrites are not made for a multi-line command, a command with `pipefail` already in it, a command that the splitter cannot read (substitutions, control constructs), a `Monitor` call (`updatedInput` does not apply there), or `permission_mode` `auto` (an input changed without a decision may be rejected there). Codex is skipped entirely: it has no Read or Edit tool. A refusal of an earlier guard (the role guard, the ultragoal and goal guards, the shell checks) leaves no rewrite and no note behind.
+
+Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
+
+The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
+
+#### Content Rules (`OMC_CONTENT_RULES`)
+
+Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per session.
+
+Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules` or `~/.claude/rules` with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
+
+```markdown
+---
+condition: 'git\s+push\s+.*--force'
+action: deny
+on: tool-input
+tools: [Bash]
+---
+Never force push. Ask the user first.
+```
+
+Fields:
+
+- `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas.
+- `on`: `tool-input` (default; the text is the `command`, `file_path`, `content`, `new_string`, `old_string`, `pattern`, `prompt`, `url` and `query` fields of the tool input, or the whole input when it has none), `tool-output` (the tool response, PostToolUse) or `final-text` (the last assistant message, Stop and SubagentStop).
+- `tools`: tool names the rule applies to (default: all).
+- `globs` or `paths`: optional; the rule applies only when the `file_path` of the call matches.
+- `action`: `deny` refuses the call with `[RULE <path>] <text>` as the reason (`on: tool-input` only); `remind` (default) adds the text to the context of the call and lets it pass.
+- `repeat`: `once` (default) adds a remind text once per session and agent; `always` adds it on every match.
+
+A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error.
+
+Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms and all conditions of one call 500 ms; a rule that runs out of time is disabled for the rest of the session (row `timeout`). `safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`); a pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes. A rule with `condition` is never a path rule: the path injector does not inject it.
+
+The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

@@ -53,6 +53,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { secretCommand } from './commands/secret.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { secretsCheckCommand } from './commands/secrets.js';
@@ -1787,6 +1788,7 @@ program.addCommand(checkpointCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 program.addCommand(factoryCommand());
+program.addCommand(secretCommand());
 
 /**
  * Returns the fully-configured commander program.

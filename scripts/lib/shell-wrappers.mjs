@@ -11,6 +11,10 @@ export const DEV_WRAPPERS = {
   xargs: { val: ['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--delimiter', '--max-chars', '--arg-file', '--process-slot-var'], opt: 'lei' }, // opt: -l, -e and -i (and their long forms) take an attached value only, so the rest of a cluster after them is that value
 };
 
+// The option of a long list that a word names: the whole name, or a prefix of it with at least one character after the dashes (getopt_long reads an
+// unambiguous prefix as the option it abbreviates).
+export const longOption = (list, name) => list.find((v) => v === name || (name.length >= 3 && v.startsWith(name)));
+
 // A long option of a wrapper written as a prefix takes its value in the next word too (measured: env --unse, nice --a, timeout --s, stdbuf --o and xargs --process
 // do); a prefix that two options share makes the tool stop with an error, so it does not matter how it is read.
 export const wrapperTakesValue = (val, a) => val.includes(a) || (a.startsWith('--') && a.length > 2 && !a.includes('=') && val.some((v) => v.startsWith(a)));
