@@ -252,6 +252,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
   it('quotes the remote working directory for cmd on a Windows host', async () => {
     installProbingSsh('%OS%|%COMSPEC%|');
     await sshExec.handler({ host: 'prod', command: 'dir' });
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
     expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && dir');
