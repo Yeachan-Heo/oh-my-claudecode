@@ -18,14 +18,18 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). |
+| `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). With `apiKey: { "none": true }` a private network address (`10/8`, `172.16/12`, `192.168/16`) may also use `http`. |
 | `accounts` | non-empty array of account entries | required, or `apiKey` | Pool of accounts of the profile. Each entry: `id` (1 to 64 letters, digits, `_` or `-`, unique in the profile), `label`, `type` (`api-key` or `oauth-token`), `key` (object with exactly one of `file`, `env`, `command`), and optionally `priority` (whole number), `maxUsedPercent` (0 to 100), `roles` (string[]). An unknown field in an entry is an error (exit 2). |
-| `apiKey` | object with exactly one of `file`, `env`, `command` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
+| `apiKey` | object with exactly one of `file`, `env`, `command`, or `none: true` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. `none: true`: no key; the base URL must be a loopback or private network address, the gateway sends no credential, and the key helper prints a placeholder token that the endpoint ignores. |
 | `accountPool` | object | defaults in Notes | Account pool settings: `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
 | `models.<tier>.wireApi` | `anthropic`, `chat-completions` or `responses` | `anthropic` | Wire format of that model at the provider. `anthropic` sends the request unchanged. The other two translate requests and answers (text, tools, images, streams) through the gateway; a context overflow becomes a 400 `invalid_request_error` with `capability_rejected: prompt_too_long`. No auto-detection; any other value is a profile error that names the field. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
+| `models.<tier>.pricing` | `{ input, output, cacheWrite, cacheRead }`, numbers from 0 | absent | USD per million tokens. The gateway does not use them; cost reports read them. |
+| `extraHeaders` | object of header names to strings | `{}` | Headers added to each provider request. `authorization`, `x-api-key`, `host` and `content-length` are refused (exit 2). |
+| `extraBody` | object | `{}` | Fields merged into each `/v1/messages` request body, for example `{ "top_k": 20 }`. `model`, `messages` and `stream` are refused (exit 2). |
+| `sessionAffinityHeader` | header name or null | null | When set, each provider request carries this header with the first 16 hex characters of sha256 of the Claude Code session id, so a router can keep one session on one backend. Off by default. |
 | `shimNames` | string[] | `[]` | Extra shim names next to `claude`. |
 | `claudeBinary` | path or null | null | Real `claude` binary. |
 | `stateDir` | path | `~/.omc/state/provider/<profile>` | State directory of the profile. |
@@ -379,6 +383,15 @@ Two small opt-in changes outside `scripts/provider/` let a provider session work
 
 `examples/provider/zai.providers.jsonc` holds the Z.ai coding endpoint: base URL `https://api.z.ai/api/anthropic`, models `glm-5.4[1m]` (opus and sonnet) and `glm-5.3-flash[1m]` (haiku), model prefix `glm-`, quota adapter `monitor-limits`, error codes 1308, 1310 (quota) and 1305 (throttle), and a 1000000-token context window. Choose the key source yourself. The preset contains no personal or machine-specific values.
 
+## Local OpenAI-compatible endpoints
+
+`examples/provider/local-openai.providers.jsonc` is a preset for Ollama on `127.0.0.1:11434`: `apiKey: { "none": true }` and `wireApi: "chat-completions"` for every tier. The same shape works for llama.cpp, LM Studio and vLLM with their own base URL and model id.
+
+- A model id with the prefix `local/` is sent upstream without it for a translated wire format (`local/Qwen/Qwen2.5-Coder-7B-Instruct` becomes `Qwen/Qwen2.5-Coder-7B-Instruct`). An `anthropic` model is sent unchanged.
+- The main session (`provider-launch.cjs`) refuses a profile whose model has a translated wire format, with exit 2, until the tool-use probe is on record. Background tasks (`provider-task`) and workers (`provider-worker`) use the translation. The probe is `node scripts/provider/probe-main-session-tools.cjs` with `OMC_PROVIDER_PROFILES_FILE` and `OMC_PROVIDER_PROFILE` set; it needs a local server with a tool-capable model and a Claude Code install, and the owner runs it. It starts its own launch with `OMC_PROVIDER_TRANSLATED_MAIN=1`, the only use of that variable.
+- `node scripts/provider/provider-models.cjs discover --profile NAME [--json]` prints the model ids that `GET {baseUrl}/models` returns. `detect [--json]` probes Ollama (`OLLAMA_HOST` is honoured), llama.cpp on `8080` and `9931`, and LM Studio on `1234`, 3 seconds per address, and prints the engines that answer.
+- Every field of this section is optional. Without `apiKey none`, `sessionAffinityHeader`, `extraHeaders`, `extraBody` and `wireApi`, the requests and headers are sent as before.
+
 ## Local proxy
 
 `scripts/provider/provider-proxy.mjs` is a small reverse proxy that sits between provider sessions and the provider. One background server runs per state directory. It never starts by itself: nothing changes until `provider-proxy.mjs start` is run, and tools that look for it (`lib/proxy-state.cjs`) use the provider directly when no live proxy exists.
@@ -412,7 +425,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | Option | Default | Meaning |
 |---|---|---|
 | `--profile` | none | Profile to read. |
-| `--upstream` | profile `baseUrl` | Provider base URL. `https`, or `http` for a loopback host. A value that comes from the environment must be a loopback address, so a stray exported variable cannot redirect the key. |
+| `--upstream` | profile `baseUrl` | Provider base URL. `https`, or `http` for a loopback host (or a private network host when the profile has `apiKey none`). A value that comes from the environment must be a loopback address, so a stray exported variable cannot redirect the key. |
 | `--api-key-command` | key of the first account (`command`) | Executable that prints the key. No shell, no arguments, 10 s limit. |
 | `--api-key-file` | key of the first account (`file`) | File that holds the key. |
 | `--api-key-env` | key of the first account (`env`) | Name of a variable in the server environment. |
