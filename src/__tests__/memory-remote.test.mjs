@@ -75,7 +75,7 @@ function runObservation(payload, env) {
     env: { ...process.env, OMC_OBSERVATIONS: '', ...env },
     timeout: 20_000,
   });
-  return { status: result.status, stdout: result.stdout ?? '' };
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
 function bashPayload(cwd, sessionId, toolUseId, command) {
@@ -100,11 +100,12 @@ function envelopeOf(stdout) {
 
 describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)', () => {
   beforeAll(() => {
-    execFileSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], {
+    const built = spawnSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], {
       cwd: PACKAGE_ROOT,
-      stdio: 'ignore',
+      encoding: 'utf-8',
       timeout: 120_000,
     });
+    if (built.status !== 0) throw new Error(`bridge build failed: ${built.stderr}`);
     bridge = requireBridge(join(PACKAGE_ROOT, 'dist', 'hooks', 'memory-recall-bridge.cjs'));
   });
 
@@ -129,7 +130,7 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
     });
     expect(result.status).toBe(0);
     const get = server.requests.find(request => request.method === 'GET' && request.url.startsWith('/api/hooks/context'));
-    expect(get).toBeDefined();
+    expect(get, `hook stdout: ${result.stdout.slice(0, 300)} stderr: ${result.stderr.slice(-1500)}`).toBeDefined();
     const query = new URL(get.url, server.url).searchParams;
     expect(query.get('scope')).toBe('session-start');
     expect(query.get('project')).toBe(basename(cwd));
@@ -180,7 +181,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
       ingestEnv(server.url),
     );
     expect(hook.status).toBe(0);
-    expect(server.requests.length).toBe(1);
+    expect(server.requests.length, `hook stderr: ${hook.stderr}`).toBe(1);
     const post = server.requests[0];
     expect(post.method).toBe('POST');
     expect(post.url).toBe('/api/hooks/ingest');
@@ -194,6 +195,21 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(envelope.payload.tool_name).toBe('Bash');
     expect(envelope.payload.tool_use_id).toBe('tu-secret');
     expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('captures a tool call in process: the spool holds the sanitized envelope when the send fails', async () => {
+    const cwd = tempDir('remote-inproc-');
+    const payload = bashPayload(cwd, 'ingest-inproc', 'tu-inproc', 'echo sk-ant-api03-BBBBBBBBBBBBBBBBBBBB <private>x</private>');
+    await bridge.captureRemoteEvent({
+      payload,
+      root: cwd,
+      env: ingestEnv('http://127.0.0.1:9'),
+      fetchImpl: async () => { throw new Error('connection refused'); },
+    });
+    const lines = spoolLines(cwd);
+    expect(lines.length).toBe(1);
+    expect(lines[0]).not.toContain('BBBBBBBBBBBBBBBB');
+    expect(lines[0]).not.toContain('<private>');
   });
 
   it('keeps every field at 16 KB or less', async () => {
