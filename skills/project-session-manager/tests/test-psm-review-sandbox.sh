@@ -158,6 +158,10 @@ run_review() {
     OUT="${CASE_DIR}/out.txt"
     env "$@" bash "$PSM" review o/r#7 > "$OUT" 2>&1
     RC=$?
+    if [[ "$RC" -ne 0 ]]; then
+        echo "      psm review exited ${RC}:"
+        cat "$OUT"
+    fi
 }
 
 find_worktree() {
@@ -246,7 +250,7 @@ expect_eq "tiered with FORCE_HARDWARE needs the VM even for a collaborator" \
 expect_eq "auto without the probe stays on the host with a note" \
     "ok|host|sandbox probe not confirmed; review runs on the host without the sandbox" "$(decide auto external '')"
 expect_eq "auto external without verify-pr exec runs under the Claude Code sandbox" \
-    "ok|cc-sandbox|omc verify-pr exec unavailable; external code runs under the Claude Code sandbox" \
+    "ok|cc-sandbox|omc verify-pr exec unavailable; PR code runs under the Claude Code sandbox" \
     "$(decide auto external '' "$PROBE")"
 expect_eq "auto collaborator runs in the Claude Code sandbox" "ok|cc-sandbox|" "$(decide auto collaborator '' "$PROBE")"
 expect_eq "unknown mode is refused" "refuse||unknown OMC_PSM_REVIEW_SANDBOX value: bogus" "$(decide bogus collaborator '')"
