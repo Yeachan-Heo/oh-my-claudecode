@@ -9,7 +9,7 @@ import { open, readChannel, seal } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
 import { rpcMethods } from './rpc.js';
 import { A2A_PATH, signRequest } from './request-sig.js';
-import { readIdentity, readTrust } from './trust.js';
+import { cardOf, readIdentity, readTrust } from './trust.js';
 
 const REQUEST_TIMEOUT_MS = 120_000;
 
@@ -40,6 +40,36 @@ export interface A2aSendResult {
 interface RpcResponse {
   result?: { id: string; contextId: string; status: { state: string }; reply?: string; sealed?: unknown };
   error?: { message: string };
+}
+
+/**
+ * Asks the instance at `address` to accept this one: a signed knock carrying this instance's card. The peer keeps it as pending
+ * until its owner accepts it; a known instance gets its current status back.
+ */
+export async function sendKnock(options: {
+  stateDir: string;
+  address: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<string> {
+  const identity = readIdentity(options.stateDir);
+  if (!identity) throw new Error('no identity in this state dir; run omc a2a id first');
+  const channelKey = guardEnabled(options.env) ? readChannel(options.stateDir)?.publicKey : undefined;
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'omc/knock', params: { card: cardOf(identity, channelKey) } });
+  const response = await fetch(`${options.address.replace(/\/$/, '')}${A2A_PATH}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-a2a-peer': identity.name,
+      'x-a2a-sig': signRequest(identity.privateKey, A2A_PATH, body),
+    },
+    body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const json = (await response.json()) as RpcResponse & { result?: { status?: string } };
+  if (!response.ok || json.error || typeof json.result?.status !== 'string') {
+    throw new Error(`the knock was refused: ${json.error?.message ?? `HTTP ${response.status}`}`);
+  }
+  return json.result.status;
 }
 
 export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendResult> {

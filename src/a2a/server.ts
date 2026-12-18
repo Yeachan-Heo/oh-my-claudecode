@@ -121,8 +121,8 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
   function taskView(task: TaskRecord, peer: TrustedPeer): Record<string, unknown> {
     const reply: Record<string, unknown> = {};
     if (task.reply !== undefined) {
-      if (guard) reply.sealed = seal(task.reply, peer.channelKey ?? '');
-      else reply.reply = task.reply;
+      if (!guard) reply.reply = task.reply;
+      else if (peer.channelKey) reply.sealed = seal(task.reply, peer.channelKey);
     }
     return { id: task.taskId, contextId: task.contextId, status: { state: toA2ATaskState(task.state) }, ...reply };
   }
@@ -270,17 +270,21 @@ export async function startA2aServer(options: A2aServerOptions): Promise<{ url: 
   if (!isLoopback(host)) throw new Error('the A2A server binds to loopback only in this release');
   const handle = createA2aHandler(options);
   const server = createServer(async (incoming, outgoing) => {
-    const body = await readBody(incoming);
-    if (body === undefined) {
-      send(outgoing, { status: 413, body: { error: 'body-too-large' } });
-      return;
+    try {
+      const body = await readBody(incoming);
+      if (body === undefined) {
+        send(outgoing, { status: 413, body: { error: 'body-too-large' } });
+        return;
+      }
+      const reply = await handle({
+        path: incoming.url ?? '',
+        headers: incoming.headers as Record<string, string | undefined>,
+        body,
+      });
+      send(outgoing, reply);
+    } catch {
+      send(outgoing, { status: 500, body: { error: 'internal' } });
     }
-    const reply = await handle({
-      path: incoming.url ?? '',
-      headers: incoming.headers as Record<string, string | undefined>,
-      body,
-    });
-    send(outgoing, reply);
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

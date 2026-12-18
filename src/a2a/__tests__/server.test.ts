@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sendKnock } from '../client.js';
 import { startA2aServer, type A2aCore } from '../server.js';
+import { readTrust } from '../trust.js';
 import { makePeer, rpc, trust } from './support.js';
 
 const ON = { OMC_A2A: '1' };
@@ -76,6 +78,17 @@ describe('A2A server contract', () => {
     const done = await rpc(server!.url, alpha.dir, 'SendMessage', params);
     const refused = await rpc(server!.url, alpha.dir, 'CancelTask', { id: done.json.result.id });
     expect(refused.json.error?.message).toMatch(/not cancelable/);
+  });
+
+  it('keeps a knock from an unknown instance as one pending peer until it is accepted', async () => {
+    const stranger = makePeer('delta');
+    const address = server!.url;
+    expect(await sendKnock({ stateDir: stranger.dir, address, env: ON })).toBe('pending');
+    expect(await sendKnock({ stateDir: stranger.dir, address, env: ON })).toBe('pending');
+    const kept = readTrust(bravo.dir).peers.filter((peer) => peer.name === 'delta');
+    expect(kept.map((peer) => peer.status)).toEqual(['pending']);
+    const refused = await rpc(server!.url, stranger.dir, 'SendMessage', { message: { messageId: 'p', parts: [] } });
+    expect(refused.status).toBe(403);
   });
 
   it('refuses to start while OMC_A2A is off', async () => {
