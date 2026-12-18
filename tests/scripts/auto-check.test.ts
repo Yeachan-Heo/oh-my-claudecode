@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -170,6 +170,75 @@ describe('auto check: lint after an edit', () => {
     const run = runHook(sb, [], edit(file, 'Write'));
     expect(run.additionalContext).toContain('ruff-ran check');
     expect(run.additionalContext).toContain('mod.py');
+  });
+});
+
+// The lint command passes only when the file already holds the formatter's output.
+const FORMATTED_LINT = ['node', '-e', "if (!require('fs').readFileSync(process.argv[1], 'utf-8').includes('const x = 1;')) { process.stderr.write('UNFORMATTED'); process.exit(1); }", '{file}'];
+const FORMAT_STUB = "import { writeFileSync } from 'node:fs';\nwriteFileSync(process.argv[2], 'const x = 1;\\n');\n";
+
+function findFile(dir: string, name: string): string | undefined {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isFile() && entry.name === name) return path;
+    if (entry.isDirectory()) {
+      const found = findFile(path, name);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK=1)', () => {
+  it('formats the edited file before the lint command reads it', () => {
+    const sb = sandbox(JSON.stringify({
+      formatter: { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
+      autoCheck: { lint: { '.ts': FORMATTED_LINT } },
+    }));
+    writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'const  x=1');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(readFileSync(file, 'utf-8')).toBe('const x = 1;\n');
+    expect(run.additionalContext).not.toContain('UNFORMATTED');
+    expect(run.additionalContext).toContain('formatted by stub');
+  });
+
+  it('with the formatter off, the lint command sees the file as it was edited', () => {
+    const sb = sandbox(JSON.stringify({ formatter: false, autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'const  x=1');
+    const run = runHook(sb, [], edit(file));
+    expect(readFileSync(file, 'utf-8')).toBe('const  x=1');
+    expect(run.additionalContext).toContain('UNFORMATTED');
+  });
+
+  it('a failing formatter is logged, and the lint command still runs', () => {
+    const sb = sandbox(JSON.stringify({
+      formatter: { failing: { command: [process.execPath, 'fail-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
+      autoCheck: { lint: { '.ts': FORMATTED_LINT } },
+    }));
+    writeFileSync(join(sb.proj, 'fail-fmt.mjs'), "process.stderr.write('boom\\n');\nprocess.exit(1);\n");
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'const  x=1');
+    const run = runHook(sb, [], edit(file));
+    expect(run.additionalContext).toContain('UNFORMATTED');
+    const logPath = findFile(sb.proj, 'formatter.log') ?? findFile(sb.home, 'formatter.log');
+    expect(logPath).toBeDefined();
+    expect(readFileSync(logPath as string, 'utf-8')).toContain('failing');
+  });
+
+  it('a formatter that changes nothing adds no note', () => {
+    const sb = sandbox(JSON.stringify({
+      formatter: { noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
+      autoCheck: { lint: { '.ts': FORMATTED_LINT } },
+    }));
+    writeFileSync(join(sb.proj, 'noop-fmt.mjs'), 'process.exitCode = 0;\n');
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.json).toEqual({ continue: true, suppressOutput: true });
   });
 });
 
