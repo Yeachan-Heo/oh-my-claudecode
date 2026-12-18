@@ -13,10 +13,12 @@ import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skills/skills.js';
 import { redactTokens } from '../notifications/redact.js';
+import { AuthorizationRequired, closeOAuthSessions, oauthSessionFor } from './skill-mcp-oauth.js';
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -60,6 +62,8 @@ function redactSecrets(text: string): string {
 }
 
 function failure(error: unknown): ToolResult {
+  // The authorization address is what the user needs, and it carries no secret: it is not masked.
+  if (error instanceof AuthorizationRequired) return errorResult(error.message);
   return errorResult(redactSecrets(`Error: ${errorMessage(error)}`));
 }
 
@@ -144,7 +148,7 @@ function childEnvironment(extra: Record<string, string> | undefined): Record<str
 }
 
 /** The SDK transport of a server: a stdio child process, or a streamable HTTP endpoint (the sse type is read as http). */
-function createTransport(config: SkillMcpServerConfig): Transport {
+function createTransport(config: SkillMcpServerConfig, authProvider: OAuthClientProvider | undefined): Transport {
   if (config.type === 'stdio') {
     return new StdioClientTransport({
       command: config.command,
@@ -154,16 +158,22 @@ function createTransport(config: SkillMcpServerConfig): Transport {
   }
   return new StreamableHTTPClientTransport(new URL(config.url), {
     requestInit: config.headers ? { headers: config.headers } : undefined,
+    authProvider,
   });
 }
 
-async function startConnection(config: SkillMcpServerConfig): Promise<Client> {
+async function startConnection(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  const session = config.type === 'http' ? await oauthSessionFor(key, config.url) : undefined;
+  if (session) session.provider.pendingUrl = undefined;
   const client = new Client({ name: 'omc-skill-mcp', version: '1.0.0' });
-  const transport = createTransport(config);
+  const transport = createTransport(config, session?.provider);
   try {
     await client.connect(transport, { timeout: START_LIMIT_MS });
   } catch (error) {
     await client.close().catch(() => undefined);
+    if (error instanceof UnauthorizedError && session?.provider.pendingUrl) {
+      throw new AuthorizationRequired(key, session.provider.pendingUrl, session.redirect);
+    }
     throw error;
   }
   return client;
@@ -187,8 +197,10 @@ async function startWithRetries(key: string, config: SkillMcpServerConfig): Prom
   let lastError: unknown;
   for (let attempt = 1; attempt <= START_ATTEMPTS; attempt += 1) {
     try {
-      return await startConnection(config);
+      return await startConnection(key, config);
     } catch (error) {
+      // An authorization that is pending is not retried: a new try would replace the flow the user is about to complete.
+      if (error instanceof AuthorizationRequired) throw error;
       lastError = error;
       if (attempt < START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS));
     }
@@ -306,4 +318,5 @@ export async function closeAllSkillMcp(): Promise<void> {
       return connection.client.close().catch(() => undefined);
     }),
   );
+  await closeOAuthSessions();
 }
