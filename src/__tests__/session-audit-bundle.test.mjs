@@ -8,6 +8,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const BUNDLE = fileURLToPath(new URL('../../scripts/session-audit-bundle.mjs', import.meta.url));
 const SID = 'sess-0001';
+// Text of exactly n characters made of words and spaces (a run of 40+ word characters is a token and gets masked).
+const wordsOf = (n) => Array.from({ length: n }, (_, i) => (i % 30 === 29 ? ' ' : 'a')).join('');
 const ts = (n) => `2026-12-18T09:00:0${n}.000Z`;
 const line = (o) => JSON.stringify(o);
 
@@ -17,7 +19,7 @@ function mainTranscript(extraAssistant = []) {
     line({ type: 'user', sessionId: SID, timestamp: ts(1), message: { role: 'user', content: 'Napraw test sum.' } }),
     line({ type: 'assistant', sessionId: SID, timestamp: ts(2), message: { id: 'msg_1', role: 'assistant', content: [{ type: 'thinking', thinking: 'private reasoning' }, { type: 'text', text: 'ASSISTANT_PROSE_MARKER plan' }], usage: { input_tokens: 10, output_tokens: 4 } } }),
     line({ type: 'assistant', sessionId: SID, timestamp: ts(2), message: { id: 'msg_2', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'sum.js' } }] } }),
-    line({ type: 'user', sessionId: SID, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'x'.repeat(5000) }] } }),
+    line({ type: 'user', sessionId: SID, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: wordsOf(5000) }] } }),
     line({ type: 'user', sessionId: SID, timestamp: ts(4), message: { role: 'user', content: 'Dodaj test dla zera.' } }),
     line({ type: 'assistant', sessionId: SID, timestamp: ts(5), message: { id: 'msg_3', role: 'assistant', content: [{ type: 'text', text: 'ASSISTANT_PROSE_MARKER two' }, { type: 'tool_use', id: 'tu_2', name: 'Bash', input: { command: 'npm test' } }] } }),
     line({ type: 'user', sessionId: SID, timestamp: ts(6), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_2', content: 'ok' }] } }),
@@ -114,7 +116,7 @@ describe('session audit bundle', () => {
 
   it('keeps every line of the bundle file under 2000 characters, even for an 8000-character request', () => {
     const sid = 'sess-long';
-    const long = 'a'.repeat(7990) + ' <tag> ' + 'b'.repeat(20);
+    const long = `${wordsOf(7980)} <tag> ${wordsOf(12)}`;
     writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: long } }) + '\n');
     const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-long') } });
     expect(r.status, r.stderr).toBe(0);
