@@ -263,6 +263,19 @@ export OMC_TELEGRAM_CHAT_ID="123456789"
 
 Env vars are auto-detected by the notification system without needing `.omc-config.json`.
 
+Feishu / Lark (group chat, off unless `OMC_FEISHU=1`):
+
+```bash
+export OMC_FEISHU=1
+export OMC_FEISHU_APP_ID="cli_xxx"
+export OMC_FEISHU_APP_SECRET="..."
+export OMC_FEISHU_CHAT_ID="oc_xxx"
+export OMC_FEISHU_AUTHORIZED_OPEN_IDS="ou_xxx"   # comma-separated; empty rejects every reply
+export OMC_FEISHU_DOMAIN="feishu"               # or "lark" for open.larksuite.com
+```
+
+The app needs the `im:message` scope and a bot in the group. Replies are taken only from the listed open IDs, only when they mention the bot and reply to a notification message.
+
 ---
 
 ## Discord Setup
