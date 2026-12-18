@@ -1,51 +1,20 @@
-# oh-my-claudecode v5.12.0: add the inline, let parallel executors, add tools allowlist
+# oh-my-claudecode v5.13.0: run advisor roles
 
 ## Release Notes
 
-Release with **7 new features**, **1 security improvement**, **3 bug fixes** across **15 merged PRs**.
+Release with **1 new feature** across **1 merged PR**.
 
 ### Highlights
 
-- **feat(jev-compaction): add the inline binding row behind a default-off constant** (#5583)
-- **feat(agents): let parallel executors hand build and test runs to the parent** (#5579)
-- **feat(agents): add tools allowlist to read-only agents** (#5575)
-- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE** (#5572)
-- **feat(subagent-tracker): count subagent transcript tokens at stop** (#5570)
-- **fix(security): project omc.jsonc can only tighten user security settings** (#5587)
+- **feat(ask): run advisor roles read-only by default** (#5578)
 
 ### New Features
 
-- **feat(jev-compaction): add the inline binding row behind a default-off constant** (#5583)
-- **feat(agents): let parallel executors hand build and test runs to the parent** (#5579)
-- **feat(agents): add tools allowlist to read-only agents** (#5575)
-- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE** (#5572)
-- **feat(subagent-tracker): count subagent transcript tokens at stop** (#5570)
-- **feat(skills): flag suspicious autoresearch iterations** (#5577)
-- **feat(jev): trace superseded stop-hook rows behind OMC_JEV_COMPACT_HOOK_ROWS** (#5582)
-
-### Security & Hardening
-
-- **fix(security): project omc.jsonc can only tighten user security settings** (#5587)
-
-### Bug Fixes
-
-- **fix(agents): restore the executor task list step and update prompt budgets** (#5588)
-- **fix(tools): report and refuse unsafe ast_grep_replace writes** (#5573)
-- **fix(ultragoal): name the status output as the aggregate /goal completion proof** (#5569)
-
-### Refactoring
-
-- **refactor(agents): cap agent prompt size and drop motivational prose** (#5580)
-- **refactor(skills): split deep-interview into core and helper files** (#5567)
-
-### Documentation
-
-- **docs(skills): move rarely used omc-doctor and team sections out of SKILL.md** (#5576)
-- **docs(skills): add re-review round rules to plan, ralplan and ultragoal** (#5568)
+- **feat(ask): run advisor roles read-only by default** (#5578)
 
 ### Stats
 
-- **15 PRs merged** | **7 new features** | **3 bug fixes** | **1 security/hardening improvement** | **0 other changes**
+- **1 PR merged** | **1 new feature** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -54,7 +23,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.12.0
+npm install -g oh-my-claude-sisyphus@5.13.0
 ```
 
 **Claude Code plugin:**
@@ -63,7 +32,7 @@ npm install -g oh-my-claude-sisyphus@5.12.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.11.0...v5.12.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.12.0...v5.13.0
 
 ## Contributors
 
