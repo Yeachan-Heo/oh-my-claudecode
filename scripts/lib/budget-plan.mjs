@@ -1,3 +1,5 @@
+/* global process */
+
 /**
  * Token budget plan across ultragoal goals (`omc budget`).
  *
