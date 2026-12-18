@@ -2,13 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe } from 'vitest';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory, CustomNote, UserDirective } from '../../../hooks/project-memory/types.js';
-
-/** The suite runs only where the fake child is a POSIX shell script. */
-export const describeIfPosix = process.platform === 'win32' ? describe.skip : describe;
 
 /**
  * A fresh directory that is a git repository. OMC keeps the state of a non-git directory in one shared location, so every fixture

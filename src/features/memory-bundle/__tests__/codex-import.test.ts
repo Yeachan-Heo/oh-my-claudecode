@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js';
 import { readAllPages } from '../../../hooks/wiki/storage.js';
-import { describeIfPosix, tempDir, writeText } from './test-helpers.js';
+import { tempDir, writeText } from './test-helpers.js';
 
 /** A fake `claude`: records its arguments and its DISABLE_OMC variable, then answers with a JSON result. */
 function fakeClaude(dir: string): string {
@@ -29,6 +29,9 @@ function codexDir(): string {
   writeText(join(dir, 'MEMORY.md'), `# Memory\n\n${sections.join('\n')}`);
   return dir;
 }
+
+// The suite runs only where the fake child is a POSIX shell script.
+const describeIfPosix = process.platform === 'win32' ? describe.skip : describe;
 
 describeIfPosix('omc memory import --from codex', () => {
   let project: string;
