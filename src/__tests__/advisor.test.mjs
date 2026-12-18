@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -37,6 +37,8 @@ function makeFixture() {
   const home = join(root, 'home');
   mkdirSync(project, { recursive: true });
   mkdirSync(home, { recursive: true });
+  // Outside a repository the state root is the user's one, so the project is a repository.
+  execFileSync('git', ['init', '-q'], { cwd: project });
   const claude = join(root, 'claude');
   writeFileSync(claude, `#!${process.execPath}\n${FAKE_CLAUDE}`);
   chmodSync(claude, 0o755);
