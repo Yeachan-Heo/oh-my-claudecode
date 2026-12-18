@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -262,5 +265,79 @@ describe('pr-program diff-snapshot', () => {
     const { diff } = await load('diff-snapshot.mjs');
 
     expect(() => diff(null, { result_completeness: { complete: true } })).toThrow('not a PR-program snapshot');
+  });
+});
+
+describe('pr-program monitor-state', () => {
+  const roots: string[] = [];
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function gitRoot(gitignore: string | null): string {
+    const root = mkdtempSync(join(tmpdir(), 'omc-pr-program-'));
+    roots.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    if (gitignore !== null) writeFileSync(join(root, '.gitignore'), gitignore);
+    return root;
+  }
+
+  function runMonitor(root: string, current: string, extra: string[] = []) {
+    return spawnSync(
+      process.execPath,
+      [join(SKILL_DIR, 'scripts', 'monitor-state.mjs'), '--root', root, '--id', 'demo', '--current', current, ...extra],
+      { encoding: 'utf8' },
+    );
+  }
+
+  it('refuses to write program state when git does not ignore it', async () => {
+    const { recordRun } = await load('monitor-state.mjs');
+    const root = gitRoot(null);
+
+    expect(() => recordRun({ root, id: 'demo', current: snapshot([snapshotRow(7)]), now: NOW })).toThrow('not_ignored');
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
+  it('counts quiet runs in monitor.json and prints nothing for them', () => {
+    const root = gitRoot('.omc/\n');
+    const current = join(root, 'current.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)])));
+
+    const first = runMonitor(root, current);
+    const second = runMonitor(root, current);
+    const third = runMonitor(root, current);
+
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain('"added"');
+    expect(second.stdout).toBe('');
+    expect(third.stdout).toBe('');
+    const monitor = JSON.parse(readFileSync(join(root, '.omc', 'state', 'pr-program', 'demo', 'monitor.json'), 'utf8'));
+    expect(monitor).toMatchObject({ consecutive_no_change: 2, material_change: false });
+  });
+
+  it('reports a scope change without advancing the baseline until it is reset', () => {
+    const root = gitRoot('.omc/\n');
+    const current = join(root, 'current.json');
+    const baseline = join(root, '.omc', 'state', 'pr-program', 'demo', 'baseline.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)], { fingerprint: 'fp-1' })));
+    runMonitor(root, current);
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)], { fingerprint: 'fp-2' })));
+
+    const changed = runMonitor(root, current);
+
+    expect(changed.stdout).toContain('"scopeChanged": true');
+    expect(JSON.parse(readFileSync(baseline, 'utf8')).fingerprint).toBe('fp-1');
+
+    const reset = runMonitor(root, current, ['--reset-baseline']);
+    expect(reset.stdout).toContain('"added"');
+    expect(JSON.parse(readFileSync(baseline, 'utf8')).fingerprint).toBe('fp-2');
+  });
+
+  it('parses loop intervals and rejects unknown units', async () => {
+    const { parseInterval } = await load('monitor-state.mjs');
+
+    expect(parseInterval('30m')).toBe(30 * 60_000);
+    expect(() => parseInterval('30w')).toThrow('invalid interval');
   });
 });
