@@ -51,7 +51,7 @@ describe('recoverPage', () => {
       provenance: 'snapshot',
       snapshot_date: '2026-08-01',
       url: ARTICLE_URL,
-      tried: [],
+      tried: [{ route: 'wayback', outcome: 'ok' }],
       next: [],
     });
     expect(result.text).toHaveLength(6144);
@@ -69,14 +69,18 @@ describe('recoverPage', () => {
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0 });
 
     expect(result).toMatchObject({ ok: true, route: 'archive.md', provenance: 'snapshot', snapshot_date: null });
-    expect(result.tried).toEqual(['wayback:http_404', 'archive.ph:rate_limited']);
+    expect(result.tried).toEqual([
+      { route: 'wayback', outcome: 'none' },
+      { route: 'archive.ph', outcome: 'rate_limited' },
+      { route: 'archive.md', outcome: 'ok' },
+    ]);
     const urls = web.urls();
     expect(urls.indexOf('https://archive.ph/newest/https://ex.com/a')).toBeLessThan(
       urls.indexOf('https://archive.md/newest/https://ex.com/a'),
     );
   });
 
-  it('rejects a 300-byte redirect stub as too small', async () => {
+  it('rejects a 300-byte redirect stub as a stub', async () => {
     const stub = page(300, 'Redirecting', '<meta http-equiv="refresh" content="0;url=https://ex.com/a">');
     const web = fakeWeb((url) => {
       if (url.startsWith(WAYBACK_DISCOVERY)) return { body: waybackSnapshot() };
@@ -87,7 +91,7 @@ describe('recoverPage', () => {
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0 });
 
     expect(result.ok).toBe(false);
-    expect(result.tried[0]).toMatch(/^wayback:body_too_small:/);
+    expect(result.tried[0]).toEqual({ route: 'wayback', outcome: 'stub' });
   });
 
   it('rejects a meta-refresh page that points back at the original host', async () => {
@@ -101,7 +105,7 @@ describe('recoverPage', () => {
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0 });
 
     expect(result.ok).toBe(false);
-    expect(result.tried).toContain('wayback:redirect_stub');
+    expect(result.tried).toContainEqual({ route: 'wayback', outcome: 'stub' });
   });
 
   it('never calls Jina without JINA_API_KEY', async () => {
@@ -132,8 +136,29 @@ describe('recoverPage', () => {
 
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0 });
 
-    expect(result).toMatchObject({ ok: false, code: 3, text: '', next: ['api-pivot', 'browser'] });
-    expect(result.tried).toEqual(['wayback:http_404', 'archive.ph:http_404', 'archive.md:http_404', 'archive.li:http_404', 'archive.is:http_404']);
+    expect(result).toMatchObject({
+      ok: false,
+      code: 3,
+      text: '',
+      next: {
+        pivot: [
+          'https://ex.com/api/a',
+          'https://ex.com/a.json',
+          'https://ex.com/graphql',
+          'https://ex.com/feed',
+          'https://ex.com/rss',
+          'https://ex.com/sitemap.xml',
+        ],
+        browser: 'browser-tier',
+      },
+    });
+    expect(result.tried).toEqual([
+      { route: 'wayback', outcome: 'none' },
+      { route: 'archive.ph', outcome: 'none' },
+      { route: 'archive.md', outcome: 'none' },
+      { route: 'archive.li', outcome: 'none' },
+      { route: 'archive.is', outcome: 'none' },
+    ]);
   });
 
   it('stops trying routes once the time budget is spent', async () => {
@@ -149,12 +174,72 @@ describe('recoverPage', () => {
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => clock.t });
 
     expect(result.ok).toBe(false);
-    expect(result.tried).toContain('budget:exhausted');
+    expect(result.tried).toContainEqual({ route: 'budget', outcome: 'error' });
     expect(web.urls().some((url) => url.startsWith('https://archive.ph/'))).toBe(false);
   });
 
   it('rejects a URL that is not http or https', async () => {
     await expect(recoverPage('ftp://ex.com/a', { fetch: fakeWeb(() => null).fetch })).rejects.toThrow(TypeError);
+  });
+});
+
+describe('recoverPage API-first pivot', () => {
+  const API_URL = 'https://ex.com/api/a';
+  const ladderMisses = (url) => url.startsWith(WAYBACK_DISCOVERY) || url.includes('/newest/') || url.startsWith('https://web.archive.org/');
+
+  it('does not request any pivot candidate without OMC_PAGE_RECOVERY=1', async () => {
+    const web = fakeWeb(() => ({ body: page(6144, 'Just a moment...') }));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0, pivot: true });
+
+    expect(web.urls().some((url) => url.startsWith('https://ex.com/'))).toBe(false);
+    expect(result.next.pivot).toContain('https://ex.com/api/a');
+  });
+
+  it('returns the first API candidate that passes validation as a live copy', async () => {
+    const web = fakeWeb((url) => (url === API_URL ? { body: JSON.stringify({ text: 'x'.repeat(4096) }) } : null));
+
+    const result = await recoverPage(ARTICLE_URL, {
+      fetch: web.fetch,
+      env: { OMC_PAGE_RECOVERY: '1' },
+      now: () => 0,
+      pivot: true,
+    });
+
+    expect(result).toMatchObject({ ok: true, code: 0, route: 'api-pivot', provenance: 'live', source: API_URL });
+    expect(result.tried.at(-1)).toEqual({ route: 'api-pivot', outcome: 'ok' });
+  });
+
+  it('tries at most six candidates, never GraphQL, and reports a stub for each', async () => {
+    const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
+
+    const result = await recoverPage(ARTICLE_URL, {
+      fetch: web.fetch,
+      env: { OMC_PAGE_RECOVERY: '1' },
+      now: () => 0,
+      pivot: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, code: 3 });
+    const pivotTries = result.tried.filter((entry) => entry.route === 'api-pivot');
+    expect(pivotTries).toEqual([
+      { route: 'api-pivot', outcome: 'stub' },
+      { route: 'api-pivot', outcome: 'stub' },
+      { route: 'api-pivot', outcome: 'stub' },
+      { route: 'api-pivot', outcome: 'stub' },
+      { route: 'api-pivot', outcome: 'stub' },
+    ]);
+    expect(web.urls().some((url) => url.endsWith('/graphql'))).toBe(false);
+    expect(web.urls().filter((url) => url.startsWith('https://ex.com/')).length).toBeLessThanOrEqual(6);
+  });
+
+  it('takes alternate feed links from a recovered copy into the candidates', async () => {
+    const copy = page(6144, 'Just a moment...', '<link rel="alternate" type="application/rss+xml" href="/feed.xml">');
+    const web = fakeWeb((url) => (url.startsWith(WAYBACK_DISCOVERY) ? null : url.startsWith('https://web.archive.org/') ? { body: copy } : null));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0 });
+
+    expect(result.next.pivot).toContain('https://ex.com/feed.xml');
   });
 });
 
