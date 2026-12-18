@@ -250,6 +250,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
+    },
+    {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
       "class": "internal"
     },

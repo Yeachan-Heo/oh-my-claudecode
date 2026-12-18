@@ -1,0 +1,102 @@
+/**
+ * generate_image: an image from a prompt through the provider that OMC_IMAGE_PROVIDER names. It is registered only with
+ * the `image` group (OMC_ENABLE_TOOLS, see tools/opt-in-tools.ts). Each image is saved under .omc/artifacts/images and
+ * the path is returned, so the image itself never goes into the model context.
+ */
+
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { ToolDef } from '../../mcp/tool-registry.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { resolveOmcPath, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { loadImageConfig, type ImageProviderName } from './config.js';
+import { extensionForMime } from './bytes.js';
+import { redactProviderText } from './http.js';
+import { resolveImageOptions } from './options.js';
+import { buildPrompt } from './prompt.js';
+import { imageInput, imageShape } from './schema.js';
+import { openaiImageProvider } from './providers/openai.js';
+import type { ImageProvider, InlineImage } from './types.js';
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const IMAGE_TIMEOUT_MS = 3 * 60 * 1000;
+
+const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
+
+function providerFor(name: ImageProviderName): ImageProvider {
+  switch (name) {
+    case 'openai':
+      return openaiImageProvider;
+    default:
+      throw new Error(`Provider "${name}" is not available in this build`);
+  }
+}
+
+/** Writes one image under .omc/artifacts/images, named by its content, with mode 0600. Returns the path. */
+function saveImage(image: InlineImage): string {
+  const bytes = Buffer.from(image.data, 'base64');
+  const name = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+  const file = resolveOmcPath(`artifacts/images/${name}.${extensionForMime(image.mimeType)}`, validateWorkingDirectory());
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, bytes, { mode: 0o600 });
+  chmodSync(file, 0o600);
+  return file;
+}
+
+export const generateImageTool: ToolDef = {
+  name: 'generate_image',
+  description:
+    'Generate an image from a prompt with the provider that OMC_IMAGE_PROVIDER names. Each image is saved under .omc/artifacts/images and its path is returned.',
+  annotations: { openWorldHint: true },
+  schema: imageShape,
+  handler: async (args) => {
+    if (isExternalLLMDisabled()) {
+      return {
+        content: [{ type: 'text', text: 'generate_image is refused: disableExternalLLM is set in the security configuration.' }],
+        isError: true,
+      };
+    }
+    // The key is known once the configuration loads; every error text is redacted with it, including a failed request.
+    let apiKey: string | undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
+    try {
+      const input = imageInput.safeParse(args);
+      if (!input.success) {
+        const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
+        throw new Error(`Invalid arguments: ${details}`);
+      }
+      const config = loadImageConfig();
+      apiKey = config.apiKey;
+      const options = resolveImageOptions(input.data);
+      const provider = providerFor(config.provider);
+      const result = await provider.generate(
+        {
+          model: config.model,
+          apiKey: config.apiKey,
+          baseUrl: config.baseUrl ?? provider.defaultBaseUrl,
+          prompt: buildPrompt(input.data),
+          options,
+        },
+        controller.signal,
+      );
+      if (result.images.length === 0) return ok('No image data returned.');
+      const paths = result.images.map(saveImage);
+      return ok(`Generated ${paths.length} image(s) with ${config.provider} (${config.model}):\n${paths.join('\n')}`);
+    } catch (error) {
+      const message = controller.signal.aborted
+        ? 'Image request did not finish within 3 minutes.'
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      return { content: [{ type: 'text', text: redactProviderText(message, apiKey) }], isError: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+};
+
+/** The image tools of the `image` group, in registration order. */
+export const imageTools: ToolDef[] = [generateImageTool];
