@@ -6984,6 +6984,7 @@ export async function startTeamV2(
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
             ...(assignment.role ? { role: assignment.role } : {}),
+            ...(outputFile ? { output_file: outputFile } : {}),
             stateRoot: teamStateRoot(leaderCwd, sanitized),
           },
           promptArgs,
