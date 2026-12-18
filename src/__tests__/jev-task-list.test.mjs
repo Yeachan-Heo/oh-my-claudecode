@@ -2003,3 +2003,84 @@ describe('task list: edits of the user (omc tasks, edited_by user)', () => {
     }
   });
 });
+
+describe('task list: the open tasks line of SessionStart', () => {
+  const items = [
+    { content: 'Alpha', status: 'completed' },
+    { content: 'Beta', status: 'in_progress', note: 'Working on it.' },
+    { content: 'Gamma', status: 'pending' },
+  ];
+  const OPEN = 'Open tasks: [in progress] Beta; [pending] Gamma';
+
+  it('openTasksLine lists the open tasks in order, skips completed ones, and is empty without open tasks', () => {
+    expect(L.openTasksLine({ items })).toBe(OPEN);
+    expect(L.openTasksLine({ items: [{ content: 'Alpha', status: 'completed' }] })).toBe('');
+    expect(L.openTasksLine({ items: [] })).toBe('');
+    expect(L.openTasksLine(null)).toBe('');
+  });
+
+  it('openTasksLine shows at most 10 open tasks of at most 120 characters each, and counts the rest', () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ content: `task ${i + 1} ${'z'.repeat(200)}`, status: 'pending' }));
+    const parts = L.openTasksLine({ items: many }).split('; ');
+    expect(parts).toHaveLength(11);
+    expect(parts[10]).toBe('+2 more');
+    for (const part of parts.slice(0, 10)) expect(part.replace('Open tasks: ', '').length).toBeLessThanOrEqual('[pending] '.length + 120);
+    expect(parts[0]).toMatch(/^Open tasks: \[pending\] task 1 z+…$/);
+  });
+
+  const sessionStart = (sid, source, env, transcript_path) => hook('session-start.mjs', {
+    session_id: sid,
+    cwd: PROJECT,
+    source,
+    transcript_path: transcript_path ?? TRANSCRIPT(),
+    hook_event_name: 'SessionStart',
+  }, env);
+  const contextOf = (out) => out.json?.hookSpecificOutput?.additionalContext ?? '';
+  const openLines = (out) => contextOf(out).split('Open tasks: ').length - 1;
+  let PROJECT;
+  beforeAll(() => {
+    PROJECT = join(TMP, 'project');
+    mkdirSync(join(PROJECT, '.git'), { recursive: true });
+  });
+
+  it('compact and resume add the open tasks once, startup and a run without the switch add nothing', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items });
+    const home = join(TMP, 'home-open-tasks');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home });
+    const compact = await sessionStart(sid, 'compact', env);
+    expect(compact.code).toBe(0);
+    expect(openLines(compact)).toBe(1);
+    expect(contextOf(compact)).toContain(OPEN);
+    expect(contextOf(compact)).not.toContain('Alpha');
+    const resume = await sessionStart(sid, 'resume', env);
+    expect(openLines(resume)).toBe(1);
+    expect(contextOf(resume)).toContain(OPEN);
+    const startup = await sessionStart(sid, 'startup', env);
+    expect(contextOf(startup)).not.toContain('Open tasks: ');
+    const off = await sessionStart(sid, 'compact', envFor({ HOME: home, USERPROFILE: home, OMC_TASK_LIST: undefined }));
+    expect(contextOf(off)).not.toContain('Open tasks: ');
+  });
+
+  it('compact adds no second open tasks line when the work-state registry already shows them', async () => {
+    const sid = session();
+    const home = join(TMP, 'home-open-tasks-registry');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home, OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' });
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items }), env);
+    const out = await sessionStart(sid, 'compact', env);
+    expect(contextOf(out)).toContain(OPEN);
+    expect(openLines(out)).toBe(1);
+  });
+
+  it('a subagent transcript names the list of that agent', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Sub task', status: 'pending' }] }, { agent_id: 'a1b2' });
+    const home = join(TMP, 'home-open-tasks-sub');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home });
+    const out = await sessionStart(sid, 'compact', env, join(TMP, sid, 'subagents', 'agent-a1b2.jsonl'));
+    expect(contextOf(out)).toContain('Open tasks: [in progress] Sub task'); // the only pending task of the list starts by itself
+  });
+});
