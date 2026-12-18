@@ -570,6 +570,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
