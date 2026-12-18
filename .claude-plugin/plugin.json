@@ -42,6 +42,7 @@
     "./skills/execute/",
     "./skills/external-context/",
     "./skills/figure-it-out/",
+    "./skills/find-simplifications/",
     "./skills/fix-ci/",
     "./skills/fix-merge-conflicts/",
     "./skills/get-pr-comments/",
