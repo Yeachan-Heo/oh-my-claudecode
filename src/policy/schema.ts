@@ -3,6 +3,9 @@
  * written by hand and read with jsonc-parser. A file that does not parse, a key that is not defined, or a value of
  * the wrong type is one `policy/policy-jsonc-invalid` finding that names the key; the other sections are then not
  * applied. A section only checks what it names, so an absent section or key is no requirement.
+ *
+ * The section names of the policy file and the check ids follow the policy reference of openclaw (MIT licence,
+ * docs/cli/policy/*.md): names and structure only, no text is copied.
  */
 
 import { existsSync, readFileSync } from 'fs';
