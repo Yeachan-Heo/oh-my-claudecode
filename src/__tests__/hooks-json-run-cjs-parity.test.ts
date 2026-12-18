@@ -120,6 +120,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
+  { id: 'mu-bash', script: 'memory-utility-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'npm test' }, 'Error: Exit code 1') },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
