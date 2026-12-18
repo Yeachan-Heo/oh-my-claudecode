@@ -68,7 +68,13 @@ import {
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
 import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
-import { isAdapterActivated, platformAdapter, platformAdapters, type InboundHandler } from "./platforms/registry.js";
+import {
+  isAdapterActivated,
+  platformAdapter,
+  platformAdapters,
+  type InboundHandler,
+  type PromptOutcome,
+} from "./platforms/registry.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -616,7 +622,7 @@ async function handleAdapterMessage(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
-): Promise<boolean> {
+): Promise<PromptOutcome | "failed"> {
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
@@ -635,32 +641,32 @@ async function handleAdapterMessage(
           });
         }
       }
-      return false;
+      return "dropped";
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
-      return false;
+      return "dropped";
     case "route": {
       const queued = routeInbound(message, config);
       if (!queued) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
-      return queued;
+      return queued ? "delivered" : "failed";
     }
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {
         const decided = handleApprovalReply(mapping.approvalRef, message.text, message.platform) !== null;
         if (!decided) log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
-        return decided;
+        return decided ? "delivered" : "dropped";
       }
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
         state.errors++;
-        return false;
+        return "failed";
       }
       const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
       if (success) state.messagesInjected++;
       else state.errors++;
       writeDaemonState(state);
-      return success;
+      return success ? "delivered" : "failed";
     }
   }
 }
@@ -1268,8 +1274,8 @@ async function acknowledgeIngress(
 }
 
 /**
- * Hands one durable inbound message to the reply path. The adapter's hooks run around it: beforePrompt may drop the
- * message, onPromptSettled sees whether it was handled. A failing hook is logged; a failing reply path is retried.
+ * Hands one durable inbound message to the reply path. beforePrompt may drop it. A failed reply is returned to the queue
+ * for retry, and onPromptSettled runs only once the message is delivered or dropped for good. A failing hook is logged.
  */
 async function drainAdapterInbound(
   message: InboundMessage,
@@ -1279,10 +1285,11 @@ async function drainAdapterInbound(
 ): Promise<boolean> {
   const adapter = platformAdapter(message.platform);
   if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return true;
-  const handled = await handleAdapterMessage(message, config, state, rateLimiter);
+  const outcome = await handleAdapterMessage(message, config, state, rateLimiter);
+  if (outcome === "failed") return false;
   if (adapter?.onPromptSettled) {
     try {
-      await adapter.onPromptSettled(message, handled);
+      await adapter.onPromptSettled(message, outcome);
     } catch (error) {
       log(`WARN: ${message.platform} prompt hook failed: ${String(error)}`);
     }

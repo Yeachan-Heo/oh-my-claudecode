@@ -295,30 +295,10 @@ export async function teamsBeforePrompt(
   return true;
 }
 
-/** onPromptSettled: a message the session did not take gets a short notice in the same conversation. Best effort. */
-export async function teamsPromptSettled(
-  message: InboundMessage,
-  handled: boolean,
-  env: NodeJS.ProcessEnv = process.env,
-  fetchImpl: typeof fetch = fetch,
-  store: TeamsReferenceStore = teamsReferenceStore(),
-): Promise<void> {
-  if (handled) return;
-  const token = botTokenFor(teamsSettings(env), fetchImpl);
-  const reference = store.get(message.chat);
-  if (!token || !reference) return;
-  try {
-    await postActivity(reference, await token.get(), { type: "message", text: "Your message could not be delivered to a session." }, fetchImpl);
-  } catch {
-    // The notice is best effort; the failure is not retried.
-  }
-}
-
 export const teamsAdapter: PlatformAdapter = {
   id: "teams",
   durableInbound: true,
   beforePrompt: (message) => teamsBeforePrompt(message),
-  onPromptSettled: (message, handled) => teamsPromptSettled(message, handled),
   send: (payload) => sendTeams(payload),
   async startInbound(onMessage, signal, log) {
     const settings = teamsSettings();

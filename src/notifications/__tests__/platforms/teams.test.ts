@@ -14,7 +14,6 @@ import {
   TEAMS_MAX_TEXT_CHARS,
   TeamsReferenceStore,
   teamsBeforePrompt,
-  teamsPromptSettled,
   teamsRoute,
 } from "../../platforms/teams.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
@@ -240,21 +239,13 @@ describe("teams outbound and hooks", () => {
     expect(parts.every((part) => Array.from(part).length <= TEAMS_MAX_TEXT_CHARS)).toBe(true);
   });
 
-  it("sends a typing indicator before a prompt and a notice when a message was not handled", async () => {
+  it("sends a typing indicator before a prompt", async () => {
     const store = new TeamsReferenceStore(join(dir, "out-4.json"));
     store.remember("a:dm-1", { serviceUrl: SERVICE, conversationId: "a:dm-1", activityId: "act-1" });
     const message: InboundMessage = { platform: "teams", chat: "a:dm-1", senderId: "t:a", sender: "A", messageId: "m", text: "x" };
-
     const typing: Array<{ url: string; init: RequestInit }> = [];
     expect(await teamsBeforePrompt(message, teamsEnv, fakeFetch(typing), store)).toBe(true);
     expect(JSON.parse(String(typing[0].init.body))).toEqual({ type: "typing" });
-
-    const handled: Array<{ url: string; init: RequestInit }> = [];
-    await teamsPromptSettled(message, true, teamsEnv, fakeFetch(handled), store);
-    expect(handled).toHaveLength(0);
-    await teamsPromptSettled(message, false, teamsEnv, fakeFetch(handled), store);
-    expect(handled).toHaveLength(1);
-    expect(JSON.parse(String(handled[0].init.body)).text).toContain("could not be delivered");
   });
 
   it("stores references across reads and writes", () => {

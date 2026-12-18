@@ -11,6 +11,9 @@ import { BUILTIN_PLATFORM_ADAPTERS } from "./builtin.js";
 /** Receives one inbound message. The caller applies the sender gate, deduplication and routing. */
 export type InboundHandler = (message: InboundMessage) => void | Promise<void>;
 
+/** Final outcome of a durable inbound message. A message whose reply failed is retried by the queue and gets none. */
+export type PromptOutcome = "delivered" | "dropped";
+
 export interface PlatformAdapter {
   /** Platform id: the value of the route `platform` field and of the notification platform name. */
   readonly id: string;
@@ -21,8 +24,8 @@ export interface PlatformAdapter {
   readonly durableInbound?: true;
   /** Durable inbound only: awaited before the message is handled; false drops it. */
   readonly beforePrompt?: (message: InboundMessage) => Promise<boolean>;
-  /** Durable inbound only: awaited after the message was handled (true) or not (false). */
-  readonly onPromptSettled?: (message: InboundMessage, handled: boolean) => Promise<void>;
+  /** Durable inbound only: awaited once the message is delivered or dropped for good. */
+  readonly onPromptSettled?: (message: InboundMessage, outcome: PromptOutcome) => Promise<void>;
   /** Deliver one notification. Errors are reported in the result, never thrown. */
   send(payload: NotificationPayload): Promise<NotificationResult>;
   /** Receive messages until `signal` aborts. Only adapters that take input implement it. */
