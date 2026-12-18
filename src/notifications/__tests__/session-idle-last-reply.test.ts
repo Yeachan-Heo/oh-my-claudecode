@@ -1,0 +1,115 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The platform stub: the dispatcher records the message it would send.
+type DispatchCall = [unknown, string, { message: string; lastAssistantMessage?: string }, unknown];
+const mockDispatch = vi.fn<(...args: DispatchCall) => Promise<unknown>>(async () => ({
+  anySuccess: false,
+  results: [],
+}));
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
+  dispatchNotifications: (...args: DispatchCall) => mockDispatch(...args),
+}));
+
+const CONFIG = {
+  enabled: true,
+  "discord-bot": { enabled: true, botToken: "test-token", channelId: "test-channel" },
+};
+const mockGetNotificationConfig = vi.fn<() => unknown>(() => CONFIG);
+vi.mock("../config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config.js")>()),
+  getNotificationConfig: () => mockGetNotificationConfig(),
+  isEventEnabled: () => true,
+}));
+
+vi.mock("../tmux.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../tmux.js")>()),
+  getCurrentTmuxPaneId: () => "%42",
+  getCurrentTmuxSession: () => "main",
+}));
+
+const mockCapturePaneContent = vi.fn<(paneId: string, lines?: number) => string>(
+  () => "$ npm test\nAll tests passed",
+);
+vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+  capturePaneContent: (paneId: string, lines?: number) => mockCapturePaneContent(paneId, lines),
+}));
+
+import { notify } from "../index.js";
+
+async function idleMessage(data: { lastAssistantMessage?: string }): Promise<string> {
+  await notify("session-idle", { sessionId: "s", ...data });
+  expect(mockDispatch).toHaveBeenCalledTimes(1);
+  return mockDispatch.mock.calls[0][2].message;
+}
+
+describe("session-idle carries the last assistant reply", () => {
+  let fixtureHome: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(() => {
+    fixtureHome = mkdtempSync(join(tmpdir(), "omc-idle-last-reply-"));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = fixtureHome;
+    process.env.USERPROFILE = fixtureHome;
+    process.env.OMC_NOTIFY_VERBOSITY = "session";
+    delete process.env.OMC_REDACT_KEY_SHAPES;
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_NOTIFY_VERBOSITY;
+    delete process.env.OMC_REDACT_KEY_SHAPES;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    rmSync(fixtureHome, { recursive: true, force: true });
+  });
+
+  it("shows the reply in place of the pane tail at a level that includes the tail", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "Gotowe: 3 pliki" });
+    expect(message).toContain("Gotowe: 3 pliki");
+    expect(message).not.toContain("Recent output");
+    expect(mockCapturePaneContent).not.toHaveBeenCalled();
+  });
+
+  it("keeps the pane tail when there is no reply", async () => {
+    const message = await idleMessage({});
+    expect(message).toContain("**Recent output:**");
+    expect(message).toContain("All tests passed");
+    expect(message).not.toContain("Last reply");
+  });
+
+  it("cuts the reply to 1500 characters", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "x".repeat(5000) });
+    expect(message).toContain("x".repeat(1500));
+    expect(message).not.toContain("x".repeat(1501));
+  });
+
+  it("leaves the reply out at a level without the pane tail", async () => {
+    process.env.OMC_NOTIFY_VERBOSITY = "minimal";
+    const message = await idleMessage({ lastAssistantMessage: "Gotowe: 3 pliki" });
+    expect(message).not.toContain("Gotowe");
+    expect(message).not.toContain("Last reply");
+  });
+
+  it("masks key shapes in the reply when OMC_REDACT_KEY_SHAPES=1", async () => {
+    process.env.OMC_REDACT_KEY_SHAPES = "1";
+    const message = await idleMessage({ lastAssistantMessage: "klucz sk-ant-abc123def456 koniec" });
+    expect(message).toContain("klucz sk-");
+    expect(message).not.toContain("abc123def456");
+  });
+
+  it("masks the token shapes that are always on", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "klucz sk-ant-api03-abcdefghijklmnop koniec" });
+    expect(message).toContain("klucz sk-ant-api****");
+    expect(message).not.toContain("abcdefghijklmnop");
+  });
+});

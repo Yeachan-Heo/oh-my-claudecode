@@ -30,6 +30,7 @@ import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } fr
 import { compressToolOutput, compressedMarker, storeOriginal } from './lib/tool-output-compress.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { isOffRecord, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1390,7 +1391,9 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      processRememberTags(clippedToolOutput, directory);
+      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
+      const offRecord = offRecordSwitchOn() && await isOffRecord(sessionId, directory);
+      if (!offRecord) processRememberTags(clippedToolOutput, directory);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
