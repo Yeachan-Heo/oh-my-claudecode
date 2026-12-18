@@ -5,6 +5,7 @@
  * nothing, shadow sends and records but gives no answer to the rule, and active waits for the answer.
  */
 
+import process from 'node:process';
 import { choiceOf, noulProbability, scoreOf } from './jev-answers.mjs';
 import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { jevModeFor, recordJevShadow } from './jev-shadow.mjs';

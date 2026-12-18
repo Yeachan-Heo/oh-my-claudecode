@@ -5,6 +5,7 @@
  * the tool, the shape of the tool result and whether the result text carries `Exit code N`. The text itself is never written.
  */
 
+import { Buffer } from 'node:buffer';
 import { appendFileSync } from 'node:fs';
 import process from 'node:process';
 
