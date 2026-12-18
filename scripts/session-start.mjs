@@ -20,6 +20,7 @@ import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1829,6 +1830,8 @@ async function main() {
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     startAutoMemoryInBackground(directory, sessionId);
+    // The observer takes the queue of the sessions before this one; the current session is still running.
+    startObserverInBackground({ directory, exclude: sessionId ?? '' });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

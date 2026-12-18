@@ -32,6 +32,7 @@ import {
   writeJobs,
 } from './lib/auto-memory-store.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
+import { OBSERVER_LINE } from './lib/observation-store.mjs';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
@@ -214,8 +215,9 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession }
     } catch {
       continue;
     }
-    if (firstUserText(entries).trimStart().startsWith(EXTRACTION_LINE)) {
-      // A transcript of this pipeline's own prompt is never extracted (the defence against reading its own answers).
+    const opening = firstUserText(entries).trimStart();
+    if (opening.startsWith(EXTRACTION_LINE) || opening.startsWith(OBSERVER_LINE)) {
+      // A transcript of this pipeline's own prompt, or of the observer's, is never extracted (the defence against reading its own answers).
       jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'skipped', at: now };
       writeJobs(dir, jobs);
       report.skipped += 1;
