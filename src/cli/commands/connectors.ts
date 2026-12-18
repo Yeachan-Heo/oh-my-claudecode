@@ -127,16 +127,17 @@ export async function githubPublicProbe(options: {
 /** The cursor of a reply monitor: the newest updated_at it has reported, or null before the first run. */
 function readCursor(file: string): string | null {
   if (!existsSync(file)) return null;
-  let value: { since?: unknown };
+  let value: unknown;
   try {
     value = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
     throw new Error(`cursor file is not valid JSON: ${file}`);
   }
-  if (typeof value.since !== 'string' || Number.isNaN(Date.parse(value.since))) {
+  const since = typeof value === 'object' && value !== null ? (value as { since?: unknown }).since : undefined;
+  if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) {
     throw new Error(`cursor file has no valid since time: ${file}`);
   }
-  return value.since;
+  return since;
 }
 
 /**

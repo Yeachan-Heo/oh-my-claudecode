@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
   brief,
   githubPublicProbe,
@@ -97,8 +98,13 @@ function argvLog(): string {
   return existsSync(path) ? readFileSync(path, 'utf8') : '';
 }
 
+/** The connectors directory: OMC_STATE_DIR holds one directory per project, so the path comes from getOmcRoot. */
+function connectorsDir(): string {
+  return join(getOmcRoot(undefined, env), 'connectors');
+}
+
 function cardsPath(): string {
-  return join(state, 'connectors', 'cards', `${today}.jsonl`);
+  return join(connectorsDir(), 'cards', `${today}.jsonl`);
 }
 
 beforeEach(() => {
@@ -150,7 +156,7 @@ describe('omc connectors install-check', () => {
 
 describe('evidence card', () => {
   it('is rejected at exit 1 when operation is external_write, and nothing is written', async () => {
-    mkdirSync(join(state, 'connectors', 'cards'), { recursive: true });
+    mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });
     const card = {
       channel: 'github',
       backend: 'gh CLI',
@@ -165,7 +171,7 @@ describe('evidence card', () => {
       maturity_score: 1,
       maturity_reason: 'r',
     };
-    const path = join(state, 'connectors', 'cards', `${today}.jsonl`);
+    const path = join(connectorsDir(), 'cards', `${today}.jsonl`);
     writeFileSync(path, `${JSON.stringify(card)}\n`);
     const before = readFileSync(path, 'utf8');
     const result = await brief({ date: today, env });
@@ -221,7 +227,7 @@ describe('omc connectors github-reply-monitor', () => {
 
 describe('omc connectors brief', () => {
   it('lists mature and weak signals with source URLs and leaves out private-boundary cards', async () => {
-    mkdirSync(join(state, 'connectors', 'cards'), { recursive: true });
+    mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });
     const base = {
       channel: 'github',
       backend: 'gh CLI',
@@ -270,28 +276,28 @@ describe('omc connectors publish-gate', () => {
   }
 
   function writeConsent(value: unknown): void {
-    mkdirSync(join(state, 'connectors'), { recursive: true });
-    writeFileSync(join(state, 'connectors', 'consent.json'), JSON.stringify(value));
+    mkdirSync(connectorsDir(), { recursive: true });
+    writeFileSync(join(connectorsDir(), 'consent.json'), JSON.stringify(value));
   }
 
   it('refuses without an owner consent file and writes no audit entry', async () => {
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(1);
-    expect(existsSync(join(state, 'connectors', 'audit.jsonl'))).toBe(false);
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
   });
 
   it('refuses when the consent scope names another account', async () => {
     writeConsent({ ...consent, account: 'someone-else' });
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(1);
-    expect(existsSync(join(state, 'connectors', 'audit.jsonl'))).toBe(false);
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
   });
 
   it('records the body, account, sources, stop conditions and consent scope with consent', async () => {
     writeConsent(consent);
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(0);
-    const entry = JSON.parse(readFileSync(join(state, 'connectors', 'audit.jsonl'), 'utf8').trim());
+    const entry = JSON.parse(readFileSync(join(connectorsDir(), 'audit.jsonl'), 'utf8').trim());
     expect(entry).toEqual(
       expect.objectContaining({
         body: 'Draft reply body',
