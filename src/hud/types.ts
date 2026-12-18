@@ -29,6 +29,8 @@ export interface BackgroundTask {
   status: 'running' | 'completed' | 'failed';
   startTime?: string; // Alias for compatibility
   exitCode?: number; // For tracking abnormal termination
+  /** agent_id of the subagent that started the job; absent when started by the main thread */
+  ownerAgentId?: string;
 }
 
 export interface OmcHudState {
@@ -105,7 +107,7 @@ export interface StatuslineStdin {
 
 export interface TodoItem {
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'abandoned';
   activeForm?: string;
 }
 

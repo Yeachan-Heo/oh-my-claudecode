@@ -249,6 +249,26 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
   } catch { /* the registry never breaks a hook */ }
 }
 
+/**
+ * The workflow modes of a PreCompact checkpoint (saveModeSummary) as one registry event per mode, when the compaction point is on.
+ * The checkpoint text already carries them into the context after the compaction, so these events only keep the story and the
+ * phase of the checkpoint in the registry: the same data is not written a second time to the context.
+ */
+export function recordModeCheckpoint(sessionId, activeModes, env = process.env) {
+  try {
+    if (!sessionId || !activeModes || !compactionEnabled(env)) return;
+    const events = [];
+    const ultragoal = activeModes.ultragoal;
+    if (ultragoal && typeof ultragoal === 'object') events.push({ t: 'mode', mode: 'ultragoal', id: String(ultragoal.story ?? '').slice(0, 200), artifact: String(ultragoal.artifact ?? '').slice(0, 400), cycle: Number(ultragoal.cycle) || 0 });
+    const ralplan = activeModes.ralplan;
+    if (ralplan && typeof ralplan === 'object') events.push({ t: 'mode', mode: 'ralplan', phase: String(ralplan.phase ?? '').slice(0, 100) });
+    if (!events.length) return;
+    const path = registryPath(sessionId, null, env);
+    mkdirSync(dirname(path), { recursive: true });
+    appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
+  } catch { /* the registry never breaks the checkpoint */ }
+}
+
 /** The registry folded from its event file: {files, git, tasks, error}, its lists within `budgets`, or undefined without a file. */
 export function foldRegistry(sessionId, agentId, env = process.env, budgets = REFERENCE_BUDGETS) {
   let text;
@@ -272,6 +292,13 @@ export function foldRegistry(sessionId, agentId, env = process.env, budgets = RE
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
+/** The open tasks of a registry as one line; abandoned tasks are not open. null when no task is open. */
+export function openTasksLine(tasks) {
+  const open = tasks.filter((x) => x.status !== 'abandoned');
+  if (open.length === 0) return null;
+  return 'Open tasks: ' + open.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; ');
+}
+
 /**
  * The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say.
  * `options.afterJev`: the text follows a Jev compaction that removed something, so the open tasks are left out (see afterSessionStart).
@@ -281,7 +308,8 @@ export function renderRegistry(sessionId, agentId, env = process.env, writers, b
   if (!reg) return '';
   const lines = [];
   // After a Jev compaction (options.afterJev) the tasks stay in the conversation, so they are not written again.
-  if (reg.tasks.length && !options.afterJev) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
+  const tasksLine = options.afterJev ? null : openTasksLine(reg.tasks);
+  if (tasksLine) lines.push(tasksLine);
   if (reg.error) lines.push(`Last tool error with no later successful call of the same: ${reg.error.tool}(${reg.error.input}): ${reg.error.text}`);
   if (reg.git.length) lines.push('Recent git changes: ' + reg.git.join(' | '));
   // With the cleaning writers of the SessionStart hook a changed file is written exactly (escaped, not cleaned), and a text over

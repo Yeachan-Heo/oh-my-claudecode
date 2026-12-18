@@ -1,7 +1,7 @@
 ---
 name: deep-interview
 description: Socratic deep interview with mathematical ambiguity gating before explicit execution approval
-argument-hint: "[--frontier] [--autoresearch] <idea or vague description>"
+argument-hint: "[--frontier] [--autoresearch] [--crystallize] <idea or vague description>"
 pipeline: [deep-interview, plan]
 handoff-policy: approval-required
 handoff: .omc/specs/deep-interview-{slug}.md
@@ -103,6 +103,17 @@ Deep Interview threshold: <resolvedThresholdPercent> (source: <resolvedThreshold
    - Substitute `<resolvedThreshold>`, `<resolvedThresholdPercent>`, and `<resolvedThresholdSource>` throughout the remaining instructions and in spec-template.md, examples.md, and reference.md before continuing.
    - Include `threshold_source` in the first `state_write(mode="deep-interview")` state payload and preserve it on later state updates.
    - Include both threshold and source in the final spec metadata.
+
+## Crystallize Mode (`--crystallize`)
+
+When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversation so far instead of interviewing.
+- Phase 0 still runs first and emits the threshold line. Do not skip it.
+- Skip Phase 1 through Phase 3: no brownfield exploration, no Round 0, no questions, no ambiguity scoring. Go to Phase 4 with the conversation as the source.
+- The Phase 4 metadata adds `- Source: conversation`. Add an `## Open Assumptions` section: each point the conversation did not settle, with the default you will use.
+- Approval: show the spec path and a short summary, then ask with AskUserQuestion (`Approve spec` / `Revise spec`). Silence or a plain-text "ok" is not approval.
+- Only after Approve: run `sha256sum` on the spec file, then `state_write(mode="deep-interview", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>", "approved_spec_sha256": "<hex>"})`.
+- Any later edit to the spec makes the hook refuse autopilot, ralph, team and ultragoal with "spec changed after approval, approve it again". Approve the changed spec again to proceed.
+- Then continue with Phase 5 as usual.
 
 ## Phase 1: Initialize
 

@@ -93,12 +93,22 @@ Jumping into code without understanding requirements leads to rework, scope cree
 
 **State lifecycle**: The persistent-mode stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. The skill **MUST** manage this state:
 
-- **On entry**: Call `state_write(mode="ralplan", active=true, session_id=<current_session_id>)` before step 1
+- **On entry**: Call `state_write(mode="ralplan", active=true, current_phase="intent", session_id=<current_session_id>)` before step 1
+- **Before iteration 1**: after the intent fields below are written, call `state_write(mode="ralplan", current_phase="planning", session_id=<current_session_id>)`. The `intent` phase is a working phase: a Stop in it blocks like any other working phase, and session restore names it.
 - **On handoff to execution** (approval → ralph/team): Call `state_write(mode="ralplan", active=false, session_id=<current_session_id>)`. Do NOT use `state_clear` here — `state_clear` writes a 30-second cancel signal that disables stop-hook enforcement for ALL modes, leaving the newly launched execution mode unprotected.
 - **On true terminal exit** (rejection, non-interactive plan output, error/abort): Call `state_clear(mode="ralplan", session_id=<current_session_id>)` — no execution mode follows, so the cancel signal window is harmless.
 - Do NOT clear during intermediate steps like Critic approval or max-iteration presentation, as the user may still select "Request changes".
 
 Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished. Always pass `session_id` to avoid clearing other concurrent sessions' state.
+
+**Intent stage** (before iteration 1, while the phase is `intent`): the Planner writes these five fields into the plan artifact under an `## Intent` heading:
+- **User goal**: what the user wants, in the planner's own words.
+- **Out of scope**: what this plan will not change.
+- **Success criterion**: the observable result that shows the goal is met.
+- **Assumptions**: facts taken as true without evidence.
+- **Open questions**: what the user must answer; mark each one that blocks planning.
+
+Architect and Critic receive this block as fixed input in every iteration, next to the plan snapshot.
 
 1. **Planner** creates initial plan and a compact **RALPLAN-DR summary** before any Architect review. The summary **MUST** include:
    - **Principles** (3-5)

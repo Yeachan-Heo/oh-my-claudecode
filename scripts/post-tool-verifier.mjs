@@ -1321,6 +1321,11 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   return composed;
 }
 
+// The answer of the task list tool: updatedToolOutput replaces the output the model reads. This is the one place that picks the field.
+function listReplyOutput(text) {
+  return { updatedToolOutput: [{ type: 'text', text }] };
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1360,11 +1365,23 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
 
     // Opt-in task list (OMC_TASK_LIST=1): this hook saves the list call, so the list needs no hook of its own (see jev-task-list.mjs).
+    // Only the task list tool answers with the list; the host's own list tools keep their output.
     let listRecord = null;
+    let listOutput = null;
     if (process.env.OMC_TASK_LIST === '1') {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
-        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) listRecord = await lib.recordListCall(data, await lib.hookEnv(data));
+        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
+          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          if (lib.LIST_TOOL_RE.test(toolName)) {
+            // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
+            // and was not saved keeps the host's output.
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const listText = listRecord ? lib.renderList(listRecord) : null;
+            const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
+            if (text) listOutput = listReplyOutput(text);
+          }
+        }
       } catch { /* never breaks the hook */ }
     }
 
@@ -1441,6 +1458,8 @@ async function main() {
     const hookOutput = {};
     if (composed.message) hookOutput.additionalContext = composed.message;
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
+    // The task list reply, when the list tool answered, replaces the output the model reads.
+    if (listOutput) Object.assign(hookOutput, listOutput);
     if (Object.keys(hookOutput).length > 0) {
       response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
     }

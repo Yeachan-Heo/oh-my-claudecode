@@ -78,6 +78,11 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
+   Before the final story, run `omc ultragoal validation-plan --json`. It returns the risk level and the lanes
+   (`unit`, `types-lint`, `qa`, `code-review`, `architect-review`) for the changed paths. Run every lane it returns
+   before the final checkpoint. A docs-only change needs `qa`; a change under auth, migrations, data deletion,
+   public API or hook files needs all five. Pass `--risk` only to raise the level.
+
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```
    omc ultragoal record-review-blockers --goal-id G00X-... \
@@ -95,6 +100,10 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    omc ultragoal status
    ```
    Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
+
+6. When a blocker stops the active goal, steer before you stop. Start with `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`: a blocker is `resolvable` unless only the user can clear it. Other kinds (split, reorder, revise, mark-blocked) and the steering ceiling are in [steering.md](steering.md).
+
+   Record the triage with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`. `human_blocked` means only the user can clear the blocker. The classification is advisory and stays current until the next goal event; details are in [triage.md](triage.md).
 
 </How_To_Use>
 

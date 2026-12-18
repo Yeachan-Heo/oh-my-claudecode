@@ -1165,6 +1165,8 @@ export interface HookInput {
   toolOutput?: unknown;
   /** Working directory */
   directory?: string;
+  /** agent_id of the subagent that made this tool call; absent in the main thread */
+  agent_id?: string;
 }
 
 /**
@@ -1173,6 +1175,8 @@ export interface HookInput {
 export interface HookOutput {
   /** Whether to continue with the operation */
   continue: boolean;
+  /** 'block' sends `reason` back to a subagent, which keeps working (SubagentStop) */
+  decision?: "block";
   /** Optional message to inject into context */
   message?: string;
   /** Reason for blocking (when continue=false) */
@@ -2721,6 +2725,7 @@ function processPreToolUse(input: HookInput): HookOutput {
         toolInput.subagent_type,
         directory,
         input.sessionId,
+        input.agent_id,
       );
     }
   }
@@ -2746,6 +2751,7 @@ function processPreToolUse(input: HookInput): HookOutput {
         "bash",
         directory,
         input.sessionId,
+        input.agent_id,
       );
     }
   }
@@ -3238,7 +3244,7 @@ async function processHookImpl(
         ) {
           return { continue: true };
         }
-        const { processSubagentStop } =
+        const { handleSubagentStop } =
           await import("./subagent-tracker/index.js");
         // Reconstruct snake_case fields from normalized camelCase input.
         // Same normalization mismatch as subagent-start: cwd→directory, session_id→sessionId.
@@ -3255,10 +3261,13 @@ async function processHookImpl(
           hook_event_name: "SubagentStop",
           output: normalizedStop.output as string | undefined,
           success: normalizedStop.success as boolean | undefined,
+          last_assistant_message: normalizedStop.last_assistant_message as string | undefined,
+          stop_hook_active: normalizedStop.stop_hook_active as boolean | undefined,
+          background_tasks: normalizedStop.background_tasks as SubagentStopInput["background_tasks"],
         };
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
-        return processSubagentStop(stopInput);
+        return handleSubagentStop(stopInput);
       }
 
       case "pre-compact": {

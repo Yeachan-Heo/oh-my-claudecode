@@ -1,4 +1,4 @@
-/* global process, console, Buffer */
+/* global process, Buffer */
 // Task lists of agents: storage, update semantics and the PostToolUse entry point.
 // Opt-in: the hooks do nothing unless OMC_TASK_LIST=1 (see scripts/post-tool-verifier.mjs and scripts/jev-task-list-state.mjs).
 // The list of every agent is what the agent itself sent to a list tool (source of truth: the tool_input of a call that ran, as the
@@ -27,7 +27,7 @@ export const LISTS_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 export const RECORD_MAX_BYTES = 1024 * 1024; // the largest list or event file the reader accepts; the writers stay below it
 export const LOG_MAX_BYTES = 50 * 1024 * 1024; // size at which task-list.jsonl and batches.jsonl are rotated
 const SWEEP_EVERY_MS = 3600 * 1000;
-const STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const STATUSES = new Set(['pending', 'in_progress', 'completed', 'abandoned']);
 const SESSION_ID = /^(?!\.)[A-Za-z0-9._-]{1,200}$/; // a safe session id, never "." or ".." or a name starting with a dot
 const AGENT_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TASK_ID = /^[A-Za-z0-9_-]{1,40}$/;
@@ -354,21 +354,26 @@ export function updateShape(input, noteField = null) {
   const done = input?.done === undefined ? undefined : arrayOf(input.done);
   // a list has at most ITEMS_MAX tasks: more numbers than that, or a number above it, change nothing and would only make the event large
   if (input?.done !== undefined && (!done || done.length > ITEMS_MAX || done.some((n) => intOf(n) === null || intOf(n) > ITEMS_MAX))) return { ok: false, why: 'done' };
+  const drop = input?.drop === undefined ? undefined : arrayOf(input.drop);
+  if (input?.drop !== undefined && (!drop || drop.length > ITEMS_MAX || drop.some((n) => intOf(n) === null || intOf(n) > ITEMS_MAX))) return { ok: false, why: 'drop' };
   if (input?.start !== undefined && (intOf(input.start) === null || intOf(input.start) > ITEMS_MAX)) return { ok: false, why: 'start' };
   if (input?.advance !== undefined && typeof input.advance !== 'boolean') return { ok: false, why: 'advance' };
-  if (!items && !done && input?.start === undefined && input?.advance !== true) return { ok: false, why: 'empty' };
-  return { ok: true, items, done: done?.map(intOf), start: input?.start === undefined ? undefined : intOf(input.start), advance: input?.advance === true };
+  if (!items && !done && !drop && input?.start === undefined && input?.advance !== true) return { ok: false, why: 'empty' };
+  return { ok: true, items, done: done?.map(intOf), drop: drop?.map(intOf), start: input?.start === undefined ? undefined : intOf(input.start), advance: input?.advance === true };
 }
 
-// update_plan / task_list semantics (update_plan's own description): items replace the list; done marks 1-based numbers completed; start
+// update_plan / task_list semantics (update_plan's own description): items replace the list; done marks 1-based numbers completed; drop marks
+// them abandoned (a task that will not be done: it counts neither as open nor as done); start
 // marks one in_progress and, as "Keep exactly one step in_progress" says, puts any other task in progress back to pending; advance
 // completes the task in progress and starts the next pending one (the first pending after it, else the first pending).
 // A note of a task sent again without a note is kept only when the content is the same and the task was and still is in progress.
 // advance, done or start without an existing list change nothing (null), so an unreadable file never ends as an empty list.
-export function applyUpdate(items, input, noteField) {
+// strict (opts.strict, the task list tool): the call is refused as a whole, { rejected: reason }, when a number of done or start is beyond the
+// list (after its items) or when there is no list to change; the same call without the option applies what it can.
+export function applyUpdate(items, input, noteField, opts = {}) {
   const shape = updateShape(input, noteField);
   if (!shape.ok) return null;
-  if (!shape.items && items.length === 0) return null;
+  if (!shape.items && items.length === 0) return opts.strict ? { rejected: 'no list yet, send items first' } : null;
   let list = items.map((x) => ({ ...x }));
   if (shape.items) {
     const old = new Map(list.map((x) => [x.content, x]));
@@ -377,7 +382,12 @@ export function applyUpdate(items, input, noteField) {
       return before?.note && !x.note && before.status === 'in_progress' && x.status === 'in_progress' ? { ...x, note: before.note } : x;
     });
   }
+  if (opts.strict) {
+    const beyond = [...(shape.done ?? []), ...(shape.drop ?? []), ...(shape.start !== undefined ? [shape.start] : [])].find((n) => n > list.length);
+    if (beyond !== undefined) return { rejected: `no task ${beyond} (list has ${list.length})` };
+  }
   for (const n of shape.done ?? []) if (list[n - 1]) list[n - 1].status = 'completed';
+  for (const n of shape.drop ?? []) if (list[n - 1]) list[n - 1].status = 'abandoned';
   if (shape.start && list[shape.start - 1]) {
     list.forEach((x, i) => { if (i !== shape.start - 1 && x.status === 'in_progress') x.status = 'pending'; });
     list[shape.start - 1].status = 'in_progress';
@@ -389,6 +399,24 @@ export function applyUpdate(items, input, noteField) {
     if (next < 0) next = list.findIndex((x) => x.status === 'pending');
     if (next >= 0) list[next].status = 'in_progress';
   }
+  return list;
+}
+
+// Why the task list tool's call is refused by the list it meets (a dry run of the strict applyUpdate), or null when the list takes it.
+// Called with the list after the call: a refused call leaves that list as it was, so the reason is the same as before the call.
+export function updateRejection(items, input) {
+  const result = applyUpdate(items, input, 'note', { strict: true });
+  return result && !Array.isArray(result) ? result.rejected : null;
+}
+
+// The tasks without an id are the ones this list owns (a task with an id is held by the host, so its status is not changed here): at most
+// one of them stays in progress, the first, and when no task of the list is in progress the first pending one without an id starts.
+function normalizeInProgress(list) {
+  const own = list.filter((x) => x.id === undefined);
+  for (const x of own.filter((y) => y.status === 'in_progress').slice(1)) x.status = 'pending';
+  if (list.some((x) => x.status === 'in_progress')) return list;
+  const next = own.find((x) => x.status === 'pending');
+  if (next) next.status = 'in_progress';
   return list;
 }
 
@@ -446,7 +474,10 @@ export function nextList(record, data, env = process.env, broken = false) {
   const input = data?.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
   const items = Array.isArray(record?.items) ? record.items : [];
   if (broken && !replacesList(tool, input)) return null;
-  if (LIST_TOOL_RE.test(tool)) return applyUpdate(items, input, 'note');
+  if (LIST_TOOL_RE.test(tool)) {
+    const list = applyUpdate(items, input, 'note', { strict: true });
+    return Array.isArray(list) ? normalizeInProgress(list) : null; // applyUpdate returns fresh copies, so the normalized list is new as well; a refused call changes nothing
+  }
   if (tool === 'mcp__ccd_turn__update_plan') return applyUpdate(items, input, null);
   if (tool === 'mcp__ccd_turn__wrap_up') return items.length ? items.map((x) => ({ ...x, status: 'completed' })) : null; // wrap_up checks off the task list (its description)
   if (tool === 'TodoWrite') {
@@ -737,10 +768,10 @@ export const eventsDir = (path) => (path ? path.replace(/\.json$/, '.events') : 
 // What of a tool input goes to disk in an event: only the fields nextList reads (and of a task only content, subject, status and note),
 // strings masked (arrays sent as JSON text parsed first, so masking cannot break them) and then cut to the longest text a list keeps
 // (NOTE_MAX; the cut comes after the masking, so a secret is never cut in half). An event stays small and holds nothing unmasked.
-const LIST_INPUT_KEYS = ['items', 'todos', 'done', 'start', 'advance', 'subject', 'description', 'taskId', 'status'];
+const LIST_INPUT_KEYS = ['items', 'todos', 'done', 'drop', 'start', 'advance', 'subject', 'description', 'taskId', 'status'];
 // The arguments that are arrays (a model may send any of them as JSON text, and nextList reads them as arrays): parsed before they are kept,
 // since text cut to KEEP_CHARS is no array any more and the call would change nothing when the journal is replayed.
-const ARRAY_KEYS = new Set(['items', 'todos', 'done']);
+const ARRAY_KEYS = new Set(['items', 'todos', 'done', 'drop']);
 const TASK_KEYS = ['content', 'subject', 'status', 'note'];
 const KEEP_CHARS = Math.max(CONTENT_MAX, NOTE_MAX);
 // The most of a text the masking walks: the text of a call is cut to this before the masking rules run, so a call with an enormous text cannot
@@ -769,7 +800,7 @@ function persistedInput(tool, input) {
   for (const k of LIST_INPUT_KEYS) {
     if (source[k] === undefined) continue;
     const list = ARRAY_KEYS.has(k) ? arrayOf(source[k]) : null;
-    kept[k] = list ? list.map(k === 'done' ? boundedValue : boundedTask) : boundedValue(source[k]);
+    kept[k] = list ? list.map(k === 'done' || k === 'drop' ? boundedValue : boundedTask) : boundedValue(source[k]);
   }
   if (Array.isArray(kept.items)) kept.items = kept.items.slice(0, ITEMS_MAX + 1);
   if (tool === 'TodoWrite' && Array.isArray(kept.todos)) {
@@ -838,7 +869,12 @@ function applyEvent(record, event, key, env, broken) {
   const changed = nextList(record, event, env, broken);
   if (!changed) return record;
   // a completed task has no note; above ITEMS_MAX the newest tasks stay, the record counts the dropped ones
-  const all = changed.map((x) => (x.status === 'completed' && x.note !== undefined ? (({ note, ...rest }) => rest)(x) : x));
+  const all = changed.map((x) => {
+    if (x.status !== 'completed' || x.note === undefined) return x;
+    const rest = { ...x };
+    delete rest.note;
+    return rest;
+  });
   const items = all.slice(-ITEMS_MAX);
   // a TodoWrite event keeps only the newest ITEMS_MAX tasks of the call and the number it held (persistedInput)
   const sent = event.tool_name === 'TodoWrite' && Number.isInteger(event.tool_input?.todos_total) ? Math.max(all.length, event.tool_input.todos_total) : all.length;
@@ -1023,6 +1059,41 @@ export function readList(sessionId, key, env = process.env) {
   } catch {
     return null;
   }
+}
+
+// The list as the answer of the task list tool shows it: the open tasks by their number (the number done and start take), the completed
+// ones and the abandoned ones only counted. In-progress tasks come first so the one being worked on is never the one left out; at most LIST_TEXT_ITEMS open tasks,
+// each cut to LIST_TEXT_ITEM_MAX characters, and the rest counted as "+N more". The text stays within LIST_TEXT_MAX. null without tasks.
+export const LIST_TEXT_MAX = 1200;
+const LIST_TEXT_ITEMS = 10;
+const LIST_TEXT_ITEM_MAX = 120;
+export function renderList(record) {
+  const items = Array.isArray(record?.items) ? record.items : [];
+  if (items.length === 0) return null;
+  const done = items.filter((x) => x.status === 'completed').length;
+  // abandoned tasks are counted apart: they are neither done nor open, so the total leaves them out
+  const abandoned = items.filter((x) => x.status === 'abandoned').length;
+  const header = `Tasks ${done}/${items.length - abandoned} done${abandoned ? `, ${abandoned} abandoned` : ''}`;
+  const open = items.map((x, i) => ({ x, n: i + 1 })).filter(({ x }) => x.status !== 'completed' && x.status !== 'abandoned');
+  if (open.length === 0) return `${header}. ${abandoned ? 'No open tasks.' : 'All tasks completed.'}`;
+  const ordered = [...open.filter(({ x }) => x.status === 'in_progress'), ...open.filter(({ x }) => x.status !== 'in_progress')];
+  const line = ({ x, n }) => {
+    const s = `${n}. ${x.content}`;
+    return s.length > LIST_TEXT_ITEM_MAX ? `${s.slice(0, LIST_TEXT_ITEM_MAX - 1)}…` : s;
+  };
+  const textOf = (shown) => {
+    const part = ordered.slice(0, shown);
+    const inProgress = part.filter(({ x }) => x.status === 'in_progress');
+    const pending = part.filter(({ x }) => x.status !== 'in_progress');
+    const rest = open.length - shown;
+    const lines = [`${header}. In progress: ${inProgress.map(line).join('; ') || 'none'}`];
+    if (pending.length) lines.push(`Pending: ${pending.map(line).join('; ')}`);
+    if (rest > 0) lines[lines.length - 1] += `; +${rest} more`;
+    return lines.join('\n');
+  };
+  let shown = Math.min(open.length, LIST_TEXT_ITEMS);
+  while (shown > 0 && textOf(shown).length > LIST_TEXT_MAX) shown -= 1;
+  return textOf(shown);
 }
 
 // The agent whose transcript a SessionStart names (<session>/subagents/agent-<id>.jsonl), else undefined.
