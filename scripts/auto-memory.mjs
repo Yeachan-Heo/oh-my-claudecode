@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 // Autonomous project memory. With OMC_AUTO_MEMORY=1 a rebuild reads the earlier sessions of the project that have been
 // idle for 12 hours to 30 days, asks a fresh `claude` for an extract of each one (phase 1: raw/<session>.md) and then asks once
 // for the summary of all extracts (phase 2: memory_summary.md and MEMORY.md). The session start reads the summary.

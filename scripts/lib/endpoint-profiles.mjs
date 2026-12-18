@@ -1,3 +1,4 @@
+/* global process, URL */
 /**
  * Registry of named endpoint profiles for background model calls and for the Jev point.
  *

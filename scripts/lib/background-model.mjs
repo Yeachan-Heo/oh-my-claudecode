@@ -1,3 +1,4 @@
+/* global process */
 /**
  * One model call for the background work: the autonomous memory pipeline and, later, the observer and the tuners.
  *

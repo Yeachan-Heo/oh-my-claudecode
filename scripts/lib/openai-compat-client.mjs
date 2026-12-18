@@ -1,3 +1,4 @@
+/* global fetch, AbortController, URL */
 /**
  * Chat client for OpenAI-compatible endpoints: one POST to <baseUrl>/chat/completions, classified failures,
  * holds after a 429 and rotation of keys and profiles.
