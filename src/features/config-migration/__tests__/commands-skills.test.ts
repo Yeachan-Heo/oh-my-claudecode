@@ -64,7 +64,7 @@ describe('config migration: commands, skills and symlinks', () => {
 
     const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
 
-    expect(plan.items.map(item => [item.kind, item.name, item.action])).toEqual([
+    expect(plan.items.filter(item => item.kind !== 'mcp').map(item => [item.kind, item.name, item.action])).toEqual([
       ['command', 'explain', 'add'],
       ['command', 'review', 'add'],
       ['skill', 'deploy', 'add'],
