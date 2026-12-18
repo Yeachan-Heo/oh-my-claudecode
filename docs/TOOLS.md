@@ -867,6 +867,26 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Offload Task
+
+Registered only when `OMC_ENABLE_TOOLS` names `offload`. The tasks are the `offload.tasks` table of the provider profile (see `docs/PROVIDER-WORKERS.md`).
+
+### Tool
+
+#### `offload_task`
+
+Runs one named task on a cheaper model of the profile. The worker reads the project files itself, so their text does not enter the agent context. The answer comes back as untrusted output; its last line is the cost of the call (`worker: in N / out M tokens`). Each call adds one line to `<stateDir>/offload/ledger.jsonl`.
+
+- `summarize`: files and a question.
+- `digest`: a file with command output and a question. Names, numbers, paths and error lines are kept as written. The tool runs no shell command; the agent writes the output to a file with its own shell tool.
+- `generate`: a template in `files`, a specification in `text`, and the file to write in `target`. The file is written atomically; the answer is `wrote <target> (<n> lines)`.
+
+Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
+
+```
+offload_task(task="sum", text="What does the build script do?", files=["scripts/build.sh"])
+```
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +910,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `offload` | `offload_task` |
 
 ## Disabling Tool Groups
 
@@ -913,6 +934,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `offload` | `offload_task` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
