@@ -1,0 +1,275 @@
+/**
+ * Questions from a subagent to the parent (OMC_SUBAGENT_QUESTIONS=1). A subagent cannot ask the user; a first line
+ * `NEED: question | option | option` in its report reaches the parent as a reminder to ask the user and to resume the
+ * agent with SendMessage. The report arrives through a foreground Agent result, or in the background through the
+ * SubagentStop of the agent, which the next PostToolUse of the main conversation reports.
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "fs";
+import { homedir, tmpdir } from "os";
+import { join } from "path";
+import { fileURLToPath } from "url";
+import {
+  flushPendingWrites,
+  processSubagentStart,
+  processSubagentStop,
+  type SubagentStopInput,
+} from "../hooks/subagent-tracker/index.js";
+import { recordHandbackReport } from "../hooks/subagent-tracker/report-source.js";
+import {
+  NEED_REMINDER_MAX_BYTES,
+  NEED_START_HINT,
+  needReminder,
+  parseNeed,
+  recordSubagentNeed,
+  takeSubagentNeeds,
+} from "../../scripts/lib/subagent-need.mjs";
+
+const SESSION = "sess-subagent-need";
+const POST_TOOL_VERIFIER = fileURLToPath(new URL("../../scripts/post-tool-verifier.mjs", import.meta.url));
+
+describe("parseNeed", () => {
+  it("reads the question and the options of a first line NEED", () => {
+    expect(parseNeed("NEED: Which DB? | Postgres | SQLite\nreszta")).toEqual({
+      question: "Which DB?",
+      options: ["Postgres", "SQLite"],
+    });
+  });
+
+  it("skips leading blank lines and accepts a question without options", () => {
+    expect(parseNeed("\n  \nNEED: Ship now?")).toEqual({ question: "Ship now?", options: [] });
+  });
+
+  it.each(["Zrobione. NEED: x", "Done.", "", "NEED:   ", "NEED: | yes"])("returns null for %j", (text) => {
+    expect(parseNeed(text)).toBeNull();
+  });
+
+  it("returns null for a value that is not a string", () => {
+    expect(parseNeed(undefined)).toBeNull();
+    expect(parseNeed(42)).toBeNull();
+  });
+});
+
+describe("needReminder", () => {
+  it("names the question, the options, the agent and both ways to answer", () => {
+    const text = needReminder({ agentId: "a1", question: "Which DB?", options: ["Postgres", "SQLite"] });
+    for (const part of ["Which DB?", "Postgres", "a1", "AskUserQuestion", "SendMessage"]) {
+      expect(text).toContain(part);
+    }
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(NEED_REMINDER_MAX_BYTES);
+  });
+
+  it("keeps the budget, the agent id and the resume instruction for a long question", () => {
+    const text = needReminder({ agentId: "a2", question: "\u00e9".repeat(2000), options: ["x".repeat(500)] });
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(NEED_REMINDER_MAX_BYTES);
+    expect(text).toContain("a2");
+    expect(text).toContain("SendMessage");
+  });
+});
+
+describe("recordSubagentNeed and takeSubagentNeeds", () => {
+  let omcRoot: string;
+  let tempRoot: string;
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), "subagent-need-"));
+    omcRoot = join(tempRoot, ".omc");
+  });
+
+  afterEach(() => {
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it("keeps one pending question per agent and hands it over once", () => {
+    const need = { question: "Deploy now?", options: ["yes", "no"] };
+    expect(recordSubagentNeed(omcRoot, SESSION, "a2", need)).toBe(true);
+    expect(recordSubagentNeed(omcRoot, SESSION, "a2", need)).toBe(true);
+    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([{ agentId: "a2", question: "Deploy now?", options: ["yes", "no"] }]);
+    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("writes the pending question with owner-only permissions", () => {
+    recordSubagentNeed(omcRoot, SESSION, "a2", { question: "Deploy now?", options: [] });
+    const file = join(omcRoot, "state", "sessions", SESSION, "subagent-need", "a2.json");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it.each(["", "../escape", "a/b", "with space"])("refuses the agent id %j without writing", (agentId) => {
+    expect(recordSubagentNeed(omcRoot, SESSION, agentId, { question: "x", options: [] })).toBe(false);
+    expect(existsSync(join(omcRoot, "state"))).toBe(false);
+  });
+
+  it("returns nothing for a session without pending questions or with an unsafe session id", () => {
+    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([]);
+    expect(takeSubagentNeeds(omcRoot, "../escape")).toEqual([]);
+  });
+});
+
+describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
+  let testDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousSwitch: string | undefined;
+
+  const transcriptPath = () => join(testDir, "transcript.jsonl");
+  const pendingFile = (agentId: string) => join(testDir, ".omc", "state", "sessions", SESSION, "subagent-need", `${agentId}.json`);
+
+  function startAgent(agentId: string): string {
+    const output = processSubagentStart({
+      session_id: SESSION,
+      transcript_path: transcriptPath(),
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: agentId,
+      agent_type: "oh-my-claudecode:executor",
+      prompt: "do the task",
+    });
+    flushPendingWrites();
+    return output.hookSpecificOutput?.additionalContext ?? "";
+  }
+
+  function stop(agentId: string, extra: Partial<SubagentStopInput> = {}): void {
+    processSubagentStop({
+      session_id: SESSION,
+      transcript_path: transcriptPath(),
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: agentId,
+      ...extra,
+    });
+    flushPendingWrites();
+  }
+
+  // Runs the PostToolUse hook as a subprocess, as Claude Code does, and returns its additionalContext.
+  function postToolUse(payload: Record<string, unknown>, questions = "1"): string {
+    const stdout = execFileSync(process.execPath, [POST_TOOL_VERIFIER], {
+      cwd: testDir,
+      input: JSON.stringify({ hook_event_name: "PostToolUse", session_id: SESSION, cwd: testDir, ...payload }),
+      encoding: "utf8",
+      timeout: 10_000,
+      env: {
+        ...process.env,
+        HOME: testDir,
+        USERPROFILE: testDir,
+        CLAUDE_PLUGIN_ROOT: "",
+        CLAUDE_CONFIG_DIR: join(testDir, ".claude"),
+        DISABLE_OMC: "",
+        OMC_SKIP_HOOKS: "",
+        OMC_STATE_DIR: "",
+        OMC_QUIET: "0",
+        OMC_SUBAGENT_QUESTIONS: questions,
+      },
+    });
+    return JSON.parse(stdout.trim()).hookSpecificOutput?.additionalContext ?? "";
+  }
+
+  beforeEach(() => {
+    testDir = mkdtempSync(join(homedir(), "subagent-need-test-"));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousSwitch = process.env.OMC_SUBAGENT_QUESTIONS;
+    process.env.HOME = testDir;
+    process.env.USERPROFILE = testDir;
+    process.env.OMC_SUBAGENT_QUESTIONS = "1";
+    mkdirSync(join(testDir, ".omc", "state"), { recursive: true });
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousSwitch === undefined) delete process.env.OMC_SUBAGENT_QUESTIONS;
+    else process.env.OMC_SUBAGENT_QUESTIONS = previousSwitch;
+    rmSync(testDir, { recursive: true, force: true });
+  });
+
+  it("adds the NEED hint to the start context only with the switch on", () => {
+    expect(startAgent("a0")).toContain(NEED_START_HINT);
+    process.env.OMC_SUBAGENT_QUESTIONS = "";
+    expect(startAgent("a9")).not.toContain(NEED_START_HINT);
+  });
+
+  it("reminds the parent of a NEED line in a foreground agent result", () => {
+    const context = postToolUse({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "executor", prompt: "x" },
+      tool_response: { status: "completed", agentId: "a1", content: [{ type: "text", text: "NEED: Which DB? | Postgres | SQLite\nreszta" }] },
+    });
+    for (const part of ["Which DB?", "AskUserQuestion", "SendMessage", "a1"]) {
+      expect(context).toContain(part);
+    }
+    expect(Buffer.byteLength(context, "utf8")).toBeLessThanOrEqual(NEED_REMINDER_MAX_BYTES);
+  });
+
+  it("stays silent about a NEED line of a foreground result when the switch is off", () => {
+    const context = postToolUse(
+      {
+        tool_name: "Agent",
+        tool_input: { subagent_type: "executor", prompt: "x" },
+        tool_response: { status: "completed", agentId: "a1", content: [{ type: "text", text: "NEED: Which DB? | Postgres | SQLite" }] },
+      },
+      "",
+    );
+    expect(context).not.toContain("AskUserQuestion");
+  });
+
+  it("ignores a NEED text that is not the first line of a foreground result", () => {
+    const context = postToolUse({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "executor", prompt: "x" },
+      tool_response: { status: "completed", agentId: "a1", content: [{ type: "text", text: "Zrobione. NEED: x" }] },
+    });
+    expect(context).not.toContain("AskUserQuestion");
+  });
+
+  it("ignores a background launch, whose report has not arrived yet", () => {
+    const context = postToolUse({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "executor", prompt: "x", run_in_background: true },
+      tool_response: { status: "async_launched", agentId: "a2" },
+    });
+    expect(context).not.toContain("AskUserQuestion");
+  });
+
+  it("keeps a background question until the next PostToolUse of the main conversation, then hands it over once", () => {
+    startAgent("a2");
+    stop("a2", { last_assistant_message: "NEED: Deploy now? | yes | no" });
+    expect(existsSync(pendingFile("a2"))).toBe(true);
+
+    const inAgent = postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" }, agent_id: "a2" });
+    expect(inAgent).not.toContain("Deploy now?");
+    expect(existsSync(pendingFile("a2"))).toBe(true);
+
+    const inMain = postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" } });
+    expect(inMain).toContain("Deploy now?");
+    expect(inMain).toContain("a2");
+    expect(existsSync(pendingFile("a2"))).toBe(false);
+
+    expect(postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" } })).not.toContain("Deploy now?");
+  });
+
+  it("keeps one pending question when the same agent stops twice", () => {
+    startAgent("a1");
+    stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });
+    stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });
+    expect(takeSubagentNeeds(join(testDir, ".omc"), SESSION)).toEqual([{ agentId: "a1", question: "Deploy now?", options: ["yes", "no"] }]);
+  });
+
+  it("takes the question from the handback report before last_assistant_message", () => {
+    startAgent("a3");
+    recordHandbackReport(join(testDir, ".omc"), SESSION, "a3", "NEED: Ship it? | yes | no");
+    stop("a3", { last_assistant_message: "Done." });
+    expect(takeSubagentNeeds(join(testDir, ".omc"), SESSION)).toEqual([{ agentId: "a3", question: "Ship it?", options: ["yes", "no"] }]);
+  });
+
+  it("records no pending question when the switch is off", () => {
+    process.env.OMC_SUBAGENT_QUESTIONS = "";
+    startAgent("a4");
+    stop("a4", { last_assistant_message: "NEED: Deploy now? | yes | no" });
+    expect(existsSync(pendingFile("a4"))).toBe(false);
+  });
+});
