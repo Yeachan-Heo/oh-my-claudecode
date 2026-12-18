@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
+  ChatActivation,
   debounceMsFromEnv,
   InboundBatcher,
   parseReplyRoutes,
@@ -204,5 +205,62 @@ describe("debounceMsFromEnv", () => {
     expect(debounceMsFromEnv()).toBe(250);
     process.env.OMC_REPLY_DEBOUNCE_MS = "soon";
     expect(debounceMsFromEnv()).toBe(1500);
+  });
+});
+
+describe("ChatActivation", () => {
+  const ROUTE = parseReplyRoutes([
+    { ...TELEGRAM_ROUTE, chat: "-100", allowFrom: ["42"], mentionPatterns: ["@omc_bot"] },
+  ])[0];
+  const MATCH = { route: ROUTE, key: "telegram:-100", paneId: "%7" };
+  const from = (sender: string, senderId: string, text: string): InboundMessage =>
+    message({ chat: "-100", sender, senderId, messageId: `${sender}-${text}`, text });
+
+  it("injects only a mention and keeps the other messages as context", () => {
+    const activation = new ChatActivation();
+
+    expect(activation.consider(MATCH, [from("alice", "43", "hi")])).toEqual([]);
+    expect(activation.consider(MATCH, [from("bob", "44", "deploy?")])).toEqual([]);
+    expect(activation.consider(MATCH, [from("carol", "45", "@omc_bot status")])).toEqual([
+      "[Chat messages since your last reply - for context] alice: hi | bob: deploy? " +
+        "[Current message - respond to this] carol: @omc_bot status",
+    ]);
+    expect(activation.consider(MATCH, [from("dave", "46", "thanks")])).toEqual([]);
+  });
+
+  it("treats a reply to a message of the bot as a mention", () => {
+    const activation = new ChatActivation();
+    const reply = { ...from("erin", "47", "yes"), replyToBot: true };
+
+    expect(activation.consider(MATCH, [reply])).toEqual(["[Current message - respond to this] erin: yes"]);
+  });
+
+  it("drops the oldest context so the injection fits maxInjectChars and keeps the current message", () => {
+    const activation = new ChatActivation();
+    const route = parseReplyRoutes([
+      { ...TELEGRAM_ROUTE, chat: "-100", allowFrom: ["42"], mentionPatterns: ["@omc_bot"], maxInjectChars: 4000 },
+    ])[0];
+    const matchWide = { route, key: "telegram:-100", paneId: "%7" };
+    for (let index = 0; index < 60; index++) {
+      activation.consider(matchWide, [from(`u${index}`, `${100 + index}`, "x".repeat(100))]);
+    }
+
+    const [text] = activation.consider(matchWide, [from("carol", "45", "@omc_bot status")]);
+
+    expect(text.length).toBeLessThanOrEqual(4000);
+    expect(text.endsWith("[Current message - respond to this] carol: @omc_bot status")).toBe(true);
+    expect(text).toContain("u59: ");
+    expect(text).not.toContain("u0: ");
+  });
+
+  it("changes the activation only when the owner (first allowFrom id) asks, and never injects the command", () => {
+    const activation = new ChatActivation();
+    const mentionOnly = { ...MATCH, route: { ...ROUTE, activation: "mention" as const } };
+
+    expect(activation.consider(mentionOnly, [from("bob", "43", "/activation always")])).toEqual([]);
+    expect(activation.consider(mentionOnly, [from("bob", "43", "hi")])).toEqual([]);
+
+    expect(activation.consider(mentionOnly, [from("alice", "42", "/activation always")])).toEqual([]);
+    expect(activation.consider(mentionOnly, [from("bob", "43", "hi")])).toEqual(["hi"]);
   });
 });
