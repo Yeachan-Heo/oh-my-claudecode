@@ -15,7 +15,7 @@ describe("phaseOfRow", () => {
     ["Edit", "editing"],
     ["Write", "editing"],
   ])("maps the %s tool to %s", (tool, phase) => {
-    expect(phaseOfRow({ kind: "tool", tool, arg: "src/secret.ts" })).toBe(phase);
+    expect(phaseOfRow({ kind: "tool", tool })).toBe(phase);
   });
 
   it("maps the end, error and interrupt rows to done, failed and stopped", () => {

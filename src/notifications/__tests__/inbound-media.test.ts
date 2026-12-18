@@ -122,7 +122,7 @@ describe("renderInboundParts", () => {
 
 describe("discordInboundFiles", () => {
   it("maps Discord attachments to files that download from their CDN url", async () => {
-    const fetchMock = vi.fn(async () => new Response(Buffer.from("PNG-BYTES")));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("PNG-BYTES")));
     vi.stubGlobal("fetch", fetchMock);
     const [file] = discordInboundFiles([
       { id: "1", filename: "shot.png", size: 9, url: "https://cdn.discordapp.com/attachments/1/2/shot.png", content_type: "image/png" },
@@ -148,7 +148,7 @@ describe("discordInboundFiles", () => {
 
 describe("slackInboundFiles", () => {
   it("downloads Slack files with the bot token and takes at most 8 of them", async () => {
-    const fetchMock = vi.fn(async () => new Response(Buffer.from("SLACK")));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("SLACK")));
     vi.stubGlobal("fetch", fetchMock);
     const files = Array.from({ length: 10 }, (_, index) => ({
       id: `F${index}`,
