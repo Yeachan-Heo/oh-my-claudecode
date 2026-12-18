@@ -37,12 +37,23 @@ interface SessionOutcome {
   connected: boolean;
 }
 
+/** The parts of a WebSocket the adapter uses; a test injects a stand-in with this surface. */
+export interface MattermostSocket {
+  send(data: string): void;
+  close(): void;
+  addEventListener(type: string, listener: (event: { data?: unknown }) => void): void;
+}
+
+export type MattermostSocketConstructor = new (url: string) => MattermostSocket;
+
 export interface MattermostInboundOptions {
   settings: MattermostSettings;
   onMessage: InboundHandler;
   signal: AbortSignal;
   log: (message: string) => void;
   fetchImpl?: typeof fetch;
+  /** WebSocket constructor for the event stream; defaults to the global one. Injected by tests. */
+  webSocketImpl?: MattermostSocketConstructor;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -204,7 +215,10 @@ function handlePosted(
 }
 
 /** One connection: resolve the bot identity, open the WebSocket, authenticate and read events until it closes. */
-async function runSession(options: MattermostInboundOptions): Promise<SessionOutcome> {
+async function runSession(
+  options: MattermostInboundOptions,
+  socketImpl: MattermostSocketConstructor,
+): Promise<SessionOutcome> {
   const { settings, onMessage, signal, log } = options;
   const fetchImpl = options.fetchImpl ?? fetch;
 
@@ -239,7 +253,7 @@ async function runSession(options: MattermostInboundOptions): Promise<SessionOut
       resolve({ stop: true, connected: false });
       return;
     }
-    const ws = new WebSocket(websocketUrl(settings.serverUrl));
+    const ws = new socketImpl(websocketUrl(settings.serverUrl));
     let connected = false;
     let settled = false;
     const finish = (outcome: SessionOutcome): void => {
@@ -260,7 +274,7 @@ async function runSession(options: MattermostInboundOptions): Promise<SessionOut
     ws.addEventListener("message", (event) => {
       let frame: unknown;
       try {
-        frame = JSON.parse(String((event as { data?: unknown }).data));
+        frame = JSON.parse(String(event.data));
       } catch {
         return;
       }
@@ -291,10 +305,17 @@ async function runSession(options: MattermostInboundOptions): Promise<SessionOut
  */
 export async function runMattermostInbound(options: MattermostInboundOptions): Promise<void> {
   const { signal, log } = options;
+  // The global WebSocket needs Node 20.10+ (--experimental-websocket on Node 20). Without it the adapter still sends.
+  const socketImpl =
+    options.webSocketImpl ?? (globalThis.WebSocket as unknown as MattermostSocketConstructor | undefined);
+  if (!socketImpl) {
+    log("WARN: WebSocket not available, Mattermost input requires Node 20.10+");
+    return;
+  }
   const sleep = options.sleep ?? delay;
   let attempt = 0;
   while (!signal.aborted) {
-    const outcome = await runSession(options);
+    const outcome = await runSession(options, socketImpl);
     if (outcome.stop || signal.aborted) return;
     if (outcome.connected) attempt = 0;
     const pause = mattermostReconnectDelayMs(attempt++);
@@ -307,11 +328,6 @@ export const mattermostAdapter: PlatformAdapter = {
   id: "mattermost",
   send: (payload) => sendMattermost(payload),
   async startInbound(onMessage, signal, log) {
-    // The global WebSocket needs Node 20.10+; without it the adapter still sends.
-    if (typeof WebSocket === "undefined") {
-      log("WARN: WebSocket not available, Mattermost input requires Node 20.10+");
-      return;
-    }
     let settings: MattermostSettings | null;
     try {
       settings = mattermostSettings();
