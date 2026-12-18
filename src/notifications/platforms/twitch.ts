@@ -156,13 +156,19 @@ export function sendTwitch(
   return new Promise<NotificationResult>((resolve) => {
     let finished = false;
     let sent = false;
-    let session: ReturnType<typeof openSession> | undefined;
+    const session = openSession(settings, connect, (line) => {
+      if (line.startsWith("PING")) {
+        session.write(`PONG${line.slice(4)}`);
+        return;
+      }
+      if (isOwnJoin(line, nick, channel)) sendParts();
+    });
     const finish = (result: NotificationResult): void => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      if (result.success) session?.socket.end();
-      else session?.socket.destroy();
+      if (result.success) session.socket.end();
+      else session.socket.destroy();
       resolve(result);
     };
     const timer = setTimeout(
@@ -170,19 +176,12 @@ export function sendTwitch(
       REQUEST_TIMEOUT_MS,
     );
     const sendParts = (): void => {
-      if (sent || !session) return;
+      if (sent) return;
       sent = true;
       for (const part of splitForIrc(payload.message)) session.write(`PRIVMSG #${channel} :${part}`);
       session.write("QUIT");
       finish({ platform: "twitch", success: true });
     };
-    session = openSession(settings, connect, (line) => {
-      if (line.startsWith("PING")) {
-        session?.write(`PONG${line.slice(4)}`);
-        return;
-      }
-      if (isOwnJoin(line, nick, channel)) sendParts();
-    });
     session.socket.on("error", (error) => finish({ platform: "twitch", success: false, error: `Twitch send failed: ${String(error)}` }));
     session.socket.on("close", () => finish({ platform: "twitch", success: false, error: "Twitch connection closed before the send" }));
   });

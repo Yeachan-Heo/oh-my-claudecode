@@ -9,7 +9,7 @@ import {
 import { decodeServerFrame, encodeClientFrame, openWebSocket } from "../../platforms/ws-client.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 import { runTwitchInbound, sendTwitch, twitchPrivmsg } from "../../platforms/twitch.js";
-import { startFakeWsServer, waitFor, type FakeWsServer } from "./ws-fake.js";
+import { startFakeWsServer, waitFor } from "./ws-fake.js";
 
 const servers: Array<{ close(): Promise<void> }> = [];
 
