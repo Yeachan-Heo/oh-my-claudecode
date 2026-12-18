@@ -24,6 +24,7 @@ export interface HubServerOptions {
 export const SECRET_MIN_LENGTH = 24;
 export const COOKIE_NAME = 'omc_hub';
 
+const BODY_LIMIT_BYTES = 64 * 1024;
 const WATCH_TIMEOUT_MS = 25_000;
 const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]'];
 
@@ -71,6 +72,15 @@ function hostnameOf(host: string | undefined): string | undefined {
   }
 }
 
+/** The host (with port) of an Origin header value, lowercased; undefined when it is not an origin. */
+function originHostOf(origin: string): string | undefined {
+  try {
+    return new URL(origin).host.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
 function headerText(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
   return Array.isArray(value) ? value[0] : value;
@@ -108,6 +118,37 @@ function sendResult(res: ServerResponse, result: CoordinatorResult): void {
   if (result.ok) sendJson(res, 200, result.data);
   else sendJson(res, statusOf(result.error.code), result);
 }
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (!(headerText(req, 'content-type') ?? '').toLowerCase().startsWith('application/json')) {
+    throw new HubError(415, 'content_type_required', 'send the body as application/json');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const piece = chunk as Buffer;
+    size += piece.length;
+    if (size > BODY_LIMIT_BYTES) throw new HubError(413, 'body_too_large', 'the body is larger than 64 KiB');
+    chunks.push(piece);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HubError(400, 'invalid_json', 'the body is not JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new HubError(400, 'body_required', 'the body is a JSON object');
+  return parsed as Record<string, unknown>;
+}
+
+/** The fields of `source` named in `keys` that are set; nothing else is forwarded. */
+function pick(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) if (source[key] !== undefined) out[key] = source[key];
+  return out;
+}
+
+const START_FIELDS = ['cwd', 'prompt', 'name', 'model', 'profile', 'permission_mode', 'deny_instead_of_prompting', 'idempotency_key', 'worktree'];
 
 /** A path segment (a session, question or request id), decoded. */
 function segmentOf(raw: string): string {
@@ -199,6 +240,49 @@ export function createHubServer(options: HubServerOptions): Server {
     return sendError(res, 404, 'not_found', 'no such route');
   }
 
+  /** The checks every change passes before its body is read. */
+  function changeRefusal(req: IncomingMessage): { status: number; code: string; message: string } | undefined {
+    if (secretDigest === undefined) return { status: 403, code: 'secret_required', message: 'changes need OMC_HUB_SECRET, also on loopback' };
+    if (!authorized(req)) return { status: 401, code: 'unauthorized', message: 'the secret is missing or wrong' };
+    if (env.OMC_COORDINATOR_MCP_MUTATIONS !== '1') {
+      return { status: 403, code: 'mutations_disabled', message: 'this change needs OMC_COORDINATOR_MCP_MUTATIONS=1' };
+    }
+    const origin = headerText(req, 'origin');
+    if (origin !== undefined && originHostOf(origin) !== (headerText(req, 'host') ?? '').toLowerCase()) {
+      return { status: 403, code: 'origin_mismatch', message: 'the Origin does not match the Host' };
+    }
+    return undefined;
+  }
+
+  async function changeRoute(res: ServerResponse, req: IncomingMessage, url: URL): Promise<void> {
+    if (url.pathname === '/api/sessions') {
+      return sendResult(res, await call('start_session', pick(await readJsonBody(req), START_FIELDS)));
+    }
+    const prompt = /^\/api\/sessions\/([^/]+)\/prompt$/.exec(url.pathname);
+    if (prompt) {
+      const body = await readJsonBody(req);
+      const text = typeof body.prompt === 'string' ? body.prompt : '';
+      // The coordinator refuses the same prompts (send_prompt); refusing here keeps them away from it.
+      if (/^[/!]/.test(text.trimStart())) {
+        throw new HubError(400, 'prompt_not_allowed', 'a prompt that starts with / or ! is a command of the host, not a message: it is not sent');
+      }
+      return sendResult(res, await call('send_prompt', { session: segmentOf(prompt[1]), ...pick(body, ['prompt', 'on_fork']) }));
+    }
+    const stop = /^\/api\/sessions\/([^/]+)\/stop$/.exec(url.pathname);
+    if (stop) return sendResult(res, await call('stop_session', { session: segmentOf(stop[1]) }));
+    const answer = /^\/api\/questions\/([^/]+)\/answer$/.exec(url.pathname);
+    if (answer) {
+      const body = await readJsonBody(req);
+      return sendResult(res, await call('submit_answer', { question_id: segmentOf(answer[1]), ...pick(body, ['answers']) }));
+    }
+    const decision = /^\/api\/permissions\/([^/]+)\/decision$/.exec(url.pathname);
+    if (decision) {
+      const body = await readJsonBody(req);
+      return sendResult(res, await call('decide_permission', { request_id: segmentOf(decision[1]), ...pick(body, ['decision', 'message']) }));
+    }
+    return sendError(res, 404, 'not_found', 'no such route');
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const hostname = hostnameOf(headerText(req, 'host'));
     if (hostname === undefined || !allowedHostnames.has(hostname)) {
@@ -211,6 +295,11 @@ export function createHubServer(options: HubServerOptions): Server {
     if (method === 'GET') {
       if (!authorized(req)) return sendError(res, 401, 'unauthorized', 'the secret is missing or wrong');
       return readRoute(res, req, url);
+    }
+    if (method === 'POST') {
+      const refusal = changeRefusal(req);
+      if (refusal) return sendError(res, refusal.status, refusal.code, refusal.message);
+      return changeRoute(res, req, url);
     }
     return sendError(res, 404, 'not_found', 'no such route');
   }
