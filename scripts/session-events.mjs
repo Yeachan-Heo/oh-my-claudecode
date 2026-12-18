@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process */
+/* global console, process */
 /**
  * Stream Deck pending-action hook (ESM). `session-events.mjs deck` is registered on PermissionRequest (matcher `*`) and on
  * Notification (matcher `idle_prompt`) in hooks/hooks.json. It only records what the session waits for, so `omc deck`
