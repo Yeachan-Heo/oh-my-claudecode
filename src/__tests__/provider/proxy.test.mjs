@@ -5,6 +5,7 @@
 // listener address, profile layering and the opt-in behavior.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -831,6 +832,36 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(sent.model).toBe('acme-large[1m]');
     expect(sent.messages).toEqual([{ role: 'user', content: 'hi' }]);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('(32c) sessionAffinityHeader: the upstream gets a hash of the Claude Code session id only when the profile names the header', async () => {
+    const dir = join(tmp.dir, 'affinity-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, sessionAffinityHeader: 'x-litellm-session-id', proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const send = (headers) => new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end('{}');
+    });
+    expect(await send({ 'x-claude-code-session-id': 's1' })).toBe(200);
+    expect(await send({})).toBe(200);
+    expect(fake.requests[0].headers['x-litellm-session-id']).toBe(createHash('sha256').update('s1').digest('hex').slice(0, 16));
+    expect(fake.requests[1].headers['x-litellm-session-id']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+    const plain = writeProfile(join(tmp.dir, 'affinity-off'), { baseUrl: fake.url, proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env: plain.env })).code).toBe(0);
+    const off = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env: plain.env })).out);
+    await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: off.port, method: 'POST', path: '/v1/messages', headers: { 'x-claude-code-session-id': 's1' } }, (res) => { res.resume(); res.on('end', done); });
+      req.end('{}');
+    });
+    expect(fake.requests[2].headers['x-litellm-session-id']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env: plain.env })).code).toBe(0);
   });
 
   it('(33) retry parameters from the profile apply: a limit of one retry gives two upstream requests and the last 429 is passed on', async () => {

@@ -195,6 +195,18 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(profile.loadProfile(writeProfile(join(tmp.dir, 'xb-none')).env).profile.extraBody).toEqual({});
   });
 
+  it('sessionAffinityHeader: off by default; a header name is accepted; a name the gateway sets itself or a malformed name exits 2', () => {
+    expect(profile.loadProfile(writeProfile(join(tmp.dir, 'aff-default')).env).profile.sessionAffinityHeader).toBeNull();
+    const ok = writeProfile(join(tmp.dir, 'aff-ok'), { sessionAffinityHeader: 'x-litellm-session-id' });
+    expect(profile.loadProfile(ok.env).profile.sessionAffinityHeader).toBe('x-litellm-session-id');
+    for (const name of ['authorization', 'content-length', 'bad name']) {
+      const { env } = writeProfile(join(tmp.dir, `aff-${name.replace(/ /g, '_')}`), { sessionAffinityHeader: name });
+      const error = codeOf(() => profile.loadProfile(env));
+      expect(error, name).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, name).toContain('sessionAffinityHeader');
+    }
+  });
+
   it('rejects wrong types and ranges with exit 2 and the field name in the message', () => {
     const bad = [
       [{ limits: { maxSessions: -1 } }, 'limits.maxSessions'],
