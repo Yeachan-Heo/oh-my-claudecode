@@ -122,6 +122,22 @@ function git(repoRoot: string, args: string[], cwd = repoRoot): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
 }
 
+/** OMC_TEAM_STACK_BASE=1 enables base-ref validation and stacked task bases. Default off. */
+export function isStackBaseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_TEAM_STACK_BASE === '1';
+}
+
+/** Resolve a base ref to a full commit id, or throw stack_base_unresolved. Never falls back to HEAD. */
+function resolveStackBaseCommit(repoRoot: string, ref: string): string {
+  try {
+    return git(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
+  } catch {
+    const error = new Error(`stack_base_unresolved: cannot resolve base ref ${ref}`);
+    (error as Error & { code?: string }).code = 'stack_base_unresolved';
+    throw error;
+  }
+}
+
 function localBranchExists(repoRoot: string, branch: string): boolean {
   try {
     git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
@@ -557,14 +573,18 @@ export function ensureWorkerWorktree(
     return info;
   }
 
+  const baseRef = options.baseRef !== undefined && isStackBaseEnabled()
+    ? resolveStackBaseCommit(repoRoot, options.baseRef)
+    : options.baseRef;
+
   const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
   ensureDirWithMode(wtDir);
 
   const args = mode === 'named'
     ? (options.resumeBranch !== undefined && localBranchExists(repoRoot, branch)
       ? ['worktree', 'add', wtPath, branch]
-      : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
-    : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
+      : ['worktree', 'add', '-b', branch, wtPath, baseRef ?? 'HEAD'])
+    : ['worktree', 'add', '--detach', wtPath, baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
 
   const info: EnsureWorkerWorktreeResult = {
