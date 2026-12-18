@@ -163,7 +163,7 @@ export function scrubSandboxEnv(env: NodeJS.ProcessEnv): ScrubbedEnv {
   const child_env: Record<string, string> = {};
   for (const name of CHILD_ENV_ALLOWLIST) {
     const value = env[name];
-    if (value !== undefined && !SECRET_NAME.test(name)) child_env[name] = value;
+    if (value !== undefined) child_env[name] = value;
   }
   const scrubbed_keys = Object.keys(env)
     .filter((name) => SECRET_NAME.test(name) && env[name] !== undefined)
