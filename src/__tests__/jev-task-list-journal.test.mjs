@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, URL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import process from 'node:process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -17,10 +17,12 @@ const CASE_MS = 60_000;
 const RECORD = /^\d{12}\.json$/;
 
 let TMP;
+let L;
 let counter = 0;
 
-beforeAll(() => {
+beforeAll(async () => {
   TMP = mkdtempSync(join(tmpdir(), 'omc-task-journal-'));
+  L = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'jev-task-list.mjs')).href);
 });
 
 afterAll(() => {
@@ -102,5 +104,40 @@ describe('event journal of the task lists', () => {
     const expected = Array.from({ length: 40 }, (_, i) => `${String(i + 1).padStart(12, '0')}.json`);
     expect(recordNames(c)).toEqual(expected);
     expect(recordOf(c, 40).seq).toBe(40);
+  }, CASE_MS);
+});
+
+describe('retention of the event journal', () => {
+  const DAY = 24 * 3600 * 1000;
+
+  it('keeps the newest RETAIN_ROWS records and removes the older ones on prune', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '5', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+    for (let n = 1; n <= 8; n += 1) await hook(c, listCall('retain-rows', n, { append: [`task ${n}`] }), environment);
+    expect(recordNames(c)).toHaveLength(8);
+
+    L.pruneJournal(environment);
+
+    expect(recordNames(c)).toEqual(['000000000004.json', '000000000005.json', '000000000006.json', '000000000007.json', '000000000008.json']);
+  }, CASE_MS);
+
+  it('keeps every fresh record while RETAIN_DAYS protects them, even past RETAIN_ROWS', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '5', OMC_TASK_JOURNAL_RETAIN_DAYS: '7' });
+    for (let n = 1; n <= 8; n += 1) await hook(c, listCall('retain-days', n, { append: [`task ${n}`] }), environment);
+
+    L.pruneJournal(environment);
+
+    expect(recordNames(c)).toHaveLength(8);
+  }, CASE_MS);
+
+  it('removes the records older than RETAIN_DAYS when no row floor protects them', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '7' });
+    for (let n = 1; n <= 3; n += 1) await hook(c, listCall('retain-age', n, { append: [`task ${n}`] }), environment);
+
+    L.pruneJournal(environment, Date.now() + 8 * DAY);
+
+    expect(recordNames(c)).toEqual([]);
   }, CASE_MS);
 });
