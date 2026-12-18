@@ -79,6 +79,7 @@ import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
+import { modelCostCommand } from './commands/model-cost.js';
 import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -1464,6 +1465,26 @@ Examples:
   $ omc jev status --json                       Output the state as JSON`)
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+// Cost per model from CodexBar's cost report (off unless OMC_MODEL_COST=1).
+program
+  .command('model-cost')
+  .description('Cost per model from CodexBar cost reports (needs OMC_MODEL_COST=1)')
+  .option('--provider <name>', 'codex or claude (default: codex)')
+  .option('--mode <mode>', 'current (the latest model) or all (default: current)')
+  .option('--model <name>', 'report this model instead of the current one')
+  .option('--days <n>', 'limit to the last N days of rows', integerOption(1))
+  .option('--format <format>', 'text or json (default: text)')
+  .option('--pretty', 'pretty-print the JSON output')
+  .option('--input <path>', "read the codexbar cost JSON from a file, or '-' for stdin")
+  .addHelpText('after', `
+Examples:
+  $ OMC_MODEL_COST=1 omc model-cost                          Cost of the current Codex model
+  $ OMC_MODEL_COST=1 omc model-cost --mode all --format json Cost per model as JSON`)
+  .action(async (options) => {
+    const exitCode = await modelCostCommand(options);
     process.exit(exitCode);
   });
 

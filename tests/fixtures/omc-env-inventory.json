@@ -354,6 +354,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MODEL_COST",
+      "class": "public"
+    },
+    {
       "name": "OMC_MODEL_HIGH",
       "class": "internal"
     },

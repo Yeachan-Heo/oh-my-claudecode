@@ -152,9 +152,9 @@ describe('omc model-cost', () => {
         { date: isoDay(today), modelBreakdowns: [{ modelName: 'new', cost: 1 }] },
       ],
     };
-    const argsFile = fakeCodexbar(payload);
+    const argsFile = fakeCodexbar([payload]);
 
-    await expect(modelCostCommand({ mode: 'all', days: '2', format: 'json' })).resolves.toBe(0);
+    await expect(modelCostCommand({ mode: 'all', days: 2, format: 'json' })).resolves.toBe(0);
 
     expect(readFileSync(argsFile, 'utf-8').split('\n').filter(Boolean)).toEqual([
       'cost',
