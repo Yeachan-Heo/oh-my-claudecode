@@ -40,7 +40,7 @@ const WIKI_CATEGORIES: [string, ...string[]] = [
  * error message uses the caller-supplied label and a basename-only trusted
  * root so host paths the caller did not supply are not disclosed.
  */
-function resolveWikiRoot(
+export function resolveWikiRoot(
   workingDirectory: string | undefined,
 ): { ok: true; root: string } | { ok: false; error: ForeignWorkingDirectoryError } {
   const resolution: WorkingDirectoryResolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);

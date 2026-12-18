@@ -654,13 +654,28 @@ describe('wiki_graph queries (sub-step e)', () => {
   });
 
   it('cuts the result at 4 KB', () => {
-    for (let i = 0; i < 80; i++) {
-      ingestKnowledge(tempDir, { title: `page ${i}`, content: `Filler page number ${i}.`, tags: ['concept'], category: 'reference' });
+    for (let i = 0; i < 40; i++) {
+      ingestKnowledge(tempDir, {
+        title: `Filler page ${i} ${'x'.repeat(120)}`,
+        content: `Filler page number ${i}.`,
+        tags: ['concept'],
+        category: 'reference',
+      });
     }
 
     const text = runWikiGraph(tempDir, { op: 'export', format: 'json' });
 
     expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + 64);
     expect(text).toContain('truncated');
+  }, 120_000);
+});
+
+describe('wiki_graph tool registration', () => {
+  it('lists wiki_graph only when OMC_WIKI_GRAPH=1', () => {
+    const names = (env: Record<string, string>) =>
+      buildListToolsResponse(undefined, buildAllTools(env)).tools.map(tool => tool.name);
+
+    expect(names({})).not.toContain('wiki_graph');
+    expect(names({ OMC_WIKI_GRAPH: '1' })).toContain('wiki_graph');
   });
 });

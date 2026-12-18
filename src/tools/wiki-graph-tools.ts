@@ -1,0 +1,73 @@
+/**
+ * Wiki graph MCP tools (graph mode).
+ *
+ * Registered only when OMC_WIKI_GRAPH=1 is set when the MCP server starts.
+ */
+
+import { z } from 'zod';
+import { runWikiGraph } from '../hooks/wiki/graph.js';
+import type { ToolDefinition } from './types.js';
+import { resolveWikiRoot } from './wiki-tools.js';
+
+// ============================================================================
+// wiki_graph
+// ============================================================================
+
+export const wikiGraphTool: ToolDefinition<{
+  op: z.ZodEnum<['neighbors', 'backlinks', 'traverse', 'path', 'timeline', 'communities', 'export']>;
+  node: z.ZodOptional<z.ZodString>;
+  from: z.ZodOptional<z.ZodString>;
+  to: z.ZodOptional<z.ZodString>;
+  hops: z.ZodOptional<z.ZodNumber>;
+  since: z.ZodOptional<z.ZodString>;
+  format: z.ZodOptional<z.ZodEnum<['json', 'graphml', 'jsonld']>>;
+  includeStale: z.ZodOptional<z.ZodBoolean>;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'wiki_graph',
+  description: 'Query the typed relations between wiki pages (graph mode). ops: neighbors, backlinks (relations and [[links]]), traverse (1 or 2 hops), path (up to 2 hops), timeline (relations by since), communities (connected components over relations), export (json, graphml, jsonld). The graph is built from live pages on each call. Relations whose evidence is gone are hidden unless includeStale. The result is cut at 4 KB.',
+  schema: {
+    op: z.enum(['neighbors', 'backlinks', 'traverse', 'path', 'timeline', 'communities', 'export']).describe('Query to run'),
+    node: z.string().optional().describe('Page for neighbors and backlinks (title or filename)'),
+    from: z.string().optional().describe('Start page for traverse and path'),
+    to: z.string().optional().describe('End page for path'),
+    hops: z.number().int().optional().describe('Hops for traverse: 1 or 2 (default 1)'),
+    since: z.string().optional().describe('Timeline: only relations dated on or after this date'),
+    format: z.enum(['json', 'graphml', 'jsonld']).optional().describe('Export format (default json)'),
+    includeStale: z.boolean().optional().describe('Include relations whose evidence is no longer in the page'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text' as const, text: `Error querying wiki graph: ${resolved.error.message}` }],
+          isError: true,
+        };
+      }
+      const text = runWikiGraph(resolved.root, {
+        op: args.op,
+        node: args.node,
+        from: args.from,
+        to: args.to,
+        hops: args.hops,
+        since: args.since,
+        format: args.format,
+        includeStale: args.includeStale,
+      });
+      return { content: [{ type: 'text' as const, text }] };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error querying wiki graph: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
+/** Graph-mode tools, registered next to the wiki tools when OMC_WIKI_GRAPH=1. */
+export const wikiGraphTools = [wikiGraphTool];
