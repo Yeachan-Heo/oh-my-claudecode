@@ -985,7 +985,9 @@ export function readRequestFile(path) {
 const isMain =
   Boolean(process.argv[1]) &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+// Kept in a function, not top-level await: the CLI bundle (scripts/build-cli.mjs, cjs) imports this module
+// through lib/jev-task-list.mjs, and esbuild rejects top-level await in cjs output.
+async function runAsMain() {
   try {
     const requestFileFlag = process.argv.indexOf("--request-file");
     const requestFile =
@@ -1008,4 +1010,8 @@ if (isMain) {
       }),
     );
   }
+}
+
+if (isMain) {
+  void runAsMain();
 }
