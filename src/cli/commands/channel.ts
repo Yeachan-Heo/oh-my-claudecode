@@ -10,8 +10,10 @@ import { probePlatforms, probesFailed, type PlatformProbes } from '../../notific
 import { openIngressQueue, type IngressState } from '../../notifications/ingress-queue.js';
 import { buildDaemonConfig, getReplyListenerStatus } from '../../notifications/reply-listener.js';
 import type { StartupFailure } from '../../notifications/startup-failures.js';
+import { directoryEntries, type ContactKind } from '../../notifications/observed-contacts.js';
 
 const DEFAULT_SOURCES = 'inbox';
+const DEFAULT_FRESH_SECONDS = 7 * 24 * 60 * 60;
 
 interface ChannelOptions {
   sources: string;
@@ -60,6 +62,19 @@ export function channelCommand(): Command {
     .command('resubmit <id>')
     .description('Put a dead reply back in the queue for one more injection')
     .action((id: string) => runDeadLetterResubmit(id));
+
+  const directory = channel
+    .command('directory')
+    .description('Chats and people the reply listener has seen (requires OMC_CHANNELS_OPS=1)');
+
+  for (const [name, kind] of [['peers', 'peer'], ['groups', 'group']] as const) {
+    directory
+      .command(name)
+      .description(`List the ${name} seen within --fresh seconds, most recent first`)
+      .option('--fresh <seconds>', 'only contacts seen within this many seconds', String(DEFAULT_FRESH_SECONDS))
+      .option('--json', 'print JSON')
+      .action((options: DirectoryOptions) => runDirectory(name, kind, options));
+  }
 
   return channel;
 }
@@ -180,6 +195,29 @@ function runDeadLetterList(options: { json?: boolean }): void {
     }
   } finally {
     queue.close();
+  }
+}
+
+interface DirectoryOptions {
+  fresh: string;
+  json?: boolean;
+}
+
+function runDirectory(name: 'peers' | 'groups', kind: ContactKind, options: DirectoryOptions): void {
+  if (!requireOpsSwitch(`omc channel directory ${name}`)) return;
+  const freshSeconds = Number(options.fresh);
+  if (!Number.isFinite(freshSeconds) || freshSeconds <= 0) {
+    console.error('--fresh must be a positive number of seconds');
+    process.exitCode = 1;
+    return;
+  }
+  const entries = directoryEntries(kind, freshSeconds);
+  if (options.json) {
+    console.log(JSON.stringify(entries, null, 2));
+    return;
+  }
+  for (const entry of entries) {
+    console.log(`${entry.platform}\t${entry.chatId}\t${entry.userId ?? '-'}\t${entry.label}\t${entry.lastSeen}`);
   }
 }
 
