@@ -196,11 +196,11 @@ describe('session guard CLI', () => {
   const CLI_PATH = join(process.cwd(), 'scripts', 'session-guard-cli.mjs');
   const CLI_SESSION = 'ses-cli';
 
-  function runCli(args: string[], sessionId: string | undefined = CLI_SESSION) {
+  function runCli(args: string[], sessionId: string | null = CLI_SESSION) {
     return spawnSync(process.execPath, [CLI_PATH, ...args], {
       cwd: projectDir,
       input: '',
-      env: hookEnv({ CLAUDE_CODE_SESSION_ID: sessionId }),
+      env: hookEnv({ CLAUDE_CODE_SESSION_ID: sessionId ?? undefined }),
       encoding: 'utf8',
       timeout: 60000,
       windowsHide: true,
@@ -247,7 +247,7 @@ describe('session guard CLI', () => {
   });
 
   it('exits 2 and writes no state without CLAUDE_CODE_SESSION_ID', () => {
-    const result = runCli(['guard', 'src'], undefined);
+    const result = runCli(['guard', 'src'], null);
     expect(result.status).toBe(2);
     expect(readGuardState(guardStateDir, '')).toBeNull();
   });
