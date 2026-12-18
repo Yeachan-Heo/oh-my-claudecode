@@ -81,6 +81,8 @@ function claudeReply(prompt: string): Promise<string> {
         resolve(stdout);
       },
     );
+    // A CLI that exits before it reads its stdin gives EPIPE here. Its exit status reaches the callback above.
+    child.stdin?.on('error', () => undefined);
     child.stdin?.end(prompt);
   });
 }
