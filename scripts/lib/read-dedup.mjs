@@ -1,3 +1,5 @@
+/* global process */
+
 // Unchanged-file read placeholder (OMC_READ_DEDUP=1, off by default).
 //
 // The Read tool keeps every result in the conversation, so reading a file again while its content is still in the
