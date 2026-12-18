@@ -39,7 +39,7 @@ export function claimsCompletion(message) {
   const folded = message.replace(/\r\n?/g, '\n')
     // A heading ends its own block even when ordinary prose follows.
     .replace(/^[ \t]*#{1,6}[ \t][^\n]*\n/gm, '$&\n')
-    .replace(/(?<!  |\\|\n)\n(?![ \t]*(?:\n|>|(?:[-+*]|\d+[.)]|#{1,6})[ \t]))/g, ' ');
+    .replace(/(?<! {2}|\\|\n)\n(?![ \t]*(?:\n|>|(?:[-+*]|\d+[.)]|#{1,6})[ \t]))/g, ' ');
   // Strip emphasis at word edges without splitting snake_case identifiers.
   const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.

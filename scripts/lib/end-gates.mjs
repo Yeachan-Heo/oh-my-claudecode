@@ -2,6 +2,7 @@
 // a system message. The finalize gate blocks a completion claim while the finalize receipts for HEAD are missing.
 // Counters live per session and HEAD in state/sessions/<id>/finalize-gate.json; the reason set of the last block
 // decides whether a stop_hook_active re-entry may block again (it blocks only when the missing set changed).
+import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
