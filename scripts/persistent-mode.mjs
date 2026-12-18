@@ -34,6 +34,7 @@ import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { evaluateEndGates } from "./lib/end-gates.mjs";
+import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2798,6 +2799,15 @@ async function main() {
       const reminder = await taskListStopReminder(data, sessionId);
       if (reminder) {
         emit({ decision: "block", reason: reminder });
+        return;
+      }
+    }
+
+    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs).
+    if (advisorEnabled()) {
+      const advisorBlock = takeAdvisorStopBlock(stateDir, sessionIdRaw);
+      if (advisorBlock) {
+        emit({ decision: "block", reason: advisorBlock });
         return;
       }
     }

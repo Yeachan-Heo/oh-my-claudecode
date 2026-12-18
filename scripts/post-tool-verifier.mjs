@@ -23,7 +23,7 @@ import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId }
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { advisorEnabled, onMainToolCall } from './lib/advisor.mjs';
+import { advisorEnabled, onMainToolCall, takeAdvisorNotes } from './lib/advisor.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1263,15 +1263,20 @@ async function main() {
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
 
-    // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript (scripts/lib/advisor.mjs).
-    if (advisorEnabled() && !data.agent_id && !data.agentId) {
+    // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript, and the
+    // session's unread review notes are shown with this call's output (scripts/lib/advisor.mjs).
+    const advisorStateDir = advisorEnabled() ? join(await resolveOmcStateRoot(directory), 'state') : null;
+    const advisorSessionId = data.session_id || data.sessionId || '';
+    const advisorMainCall = Boolean(advisorStateDir) && !data.agent_id && !data.agentId;
+    if (advisorMainCall) {
       try {
-        onMainToolCall({
-          stateDir: join(await resolveOmcStateRoot(directory), 'state'),
-          directory,
-          transcriptPath: data.transcript_path,
-          sessionId: data.session_id || data.sessionId || '',
-        });
+        onMainToolCall({ stateDir: advisorStateDir, directory, transcriptPath: data.transcript_path, sessionId: advisorSessionId });
+      } catch { /* the advisor never breaks the hook */ }
+    }
+    let advisorNotes = null;
+    if (advisorMainCall) {
+      try {
+        advisorNotes = takeAdvisorNotes(advisorStateDir, advisorSessionId);
       } catch { /* the advisor never breaks the hook */ }
     }
 
@@ -1326,6 +1331,7 @@ async function main() {
         toolInput,
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      advisorNotes,
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse

@@ -86,6 +86,59 @@ export function appendInboxEntry(dir, entry) {
   appendFileSync(join(dir, INBOX_FILE), `${JSON.stringify(entry)}\n`);
 }
 
+function readInbox(dir) {
+  let text;
+  try {
+    text = readFileSync(join(dir, INBOX_FILE), 'utf8');
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      // A line that does not parse is skipped; the entries around it stay.
+    }
+  }
+  return entries;
+}
+
+function writeInbox(dir, entries) {
+  writeAtomic(join(dir, INBOX_FILE), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+}
+
+/** The session's unread notes, each shown once: returns their lines and marks them read, or null when there is none. */
+export function takeAdvisorNotes(stateDir, sessionId) {
+  const dir = advisorDir(stateDir);
+  const entries = readInbox(dir);
+  const lines = [];
+  for (const entry of entries) {
+    if (entry.read || entry.sessionId !== sessionId) continue;
+    entry.read = true;
+    lines.push(`[ADVISOR ${entry.severity}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
+  }
+  if (lines.length === 0) return null;
+  writeInbox(dir, entries);
+  return lines.join('\n');
+}
+
+/** The session's blocker notes, each holding one Stop: returns the Stop reason and marks them, or null when there is none. */
+export function takeAdvisorStopBlock(stateDir, sessionId) {
+  const dir = advisorDir(stateDir);
+  const entries = readInbox(dir);
+  const lines = [];
+  for (const entry of entries) {
+    if (entry.severity !== 'blocker' || entry.stopBlocked || entry.sessionId !== sessionId) continue;
+    entry.stopBlocked = true;
+    lines.push(`[ADVISOR blocker] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
+  }
+  if (lines.length === 0) return null;
+  writeInbox(dir, entries);
+  return `${lines.join('\n')}\nAddress the review note before ending the turn.`;
+}
+
 export function readAdvisorState(dir) {
   try {
     return { ...EMPTY_STATE, ...JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')) };
