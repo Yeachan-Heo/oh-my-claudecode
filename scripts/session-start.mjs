@@ -1774,6 +1774,13 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Session recovery record (OMC_RECOVER=1): where the session runs, so `omc recover` can resume it after a restart.
+    try {
+      const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+      recover.recordSessionForRecovery({ omcRoot, directory, data, sessionId });
+    } catch {
+      // Recovery records are advisory: never break session start on a write error.
+    }
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
