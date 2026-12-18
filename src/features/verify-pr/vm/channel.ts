@@ -5,10 +5,11 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, constants, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync } from 'node:fs';
+import { createServer, type Server, type Socket } from 'node:net';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { MAX_BUNDLE_BYTES } from './plan.js';
+import { CHANNEL_IDLE_MS, MAX_BUNDLE_BYTES } from './plan.js';
 
 const BASE_REF = 'refs/omc/vm/base';
 const HEAD_REF = 'refs/omc/vm/head';
@@ -113,4 +114,59 @@ export async function stageBundle(options: {
     // A ref that was never written makes `update-ref -d` fail; that is expected and ignored.
     for (const ref of [BASE_REF, HEAD_REF]) spawnSync('git', ['-C', options.clone, 'update-ref', '-d', ref], { stdio: 'ignore' });
   }
+}
+
+export const FRAME_HEADER = /^OK (\d{1,12})$/;
+
+/** One frame: the `OK <length>` line, then the payload. */
+export function frame(payload: Buffer): Buffer {
+  return Buffer.concat([Buffer.from(`OK ${payload.length}\n`), payload]);
+}
+
+export interface ChannelServer {
+  close(): Promise<void>;
+}
+
+function listen(socketPath: string, onConnection: (socket: Socket) => void): Promise<Server> {
+  const server = createServer({ allowHalfOpen: true }, onConnection);
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, () => {
+      server.off('error', reject);
+      resolve(server);
+    });
+  });
+}
+
+function closeServer(server: Server, socketPath: string): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => {
+      rmSync(socketPath, { force: true });
+      resolve();
+    });
+  });
+}
+
+export interface InputSource {
+  /** Canonical manifest bytes. */
+  manifest: Buffer;
+  scenario: Buffer;
+  bundlePath: string;
+  bundleBytes: number;
+}
+
+/**
+ * Serves the round inputs to each connecting guest: manifest, scenario, then the bundle, then a half-close.
+ * A connection that makes no progress for `idleMs` is destroyed, so a peer that stops reading cannot hold it.
+ */
+export async function serveInputs(socketPath: string, source: InputSource, idleMs: number = CHANNEL_IDLE_MS): Promise<ChannelServer> {
+  const server = await listen(socketPath, (socket) => {
+    socket.setTimeout(idleMs, () => socket.destroy());
+    socket.on('error', () => socket.destroy());
+    socket.write(frame(source.manifest));
+    socket.write(frame(source.scenario));
+    socket.write(`OK ${source.bundleBytes}\n`);
+    pipeline(createReadStream(source.bundlePath), socket).catch(() => socket.destroy());
+  });
+  return { close: () => closeServer(server, socketPath) };
 }
