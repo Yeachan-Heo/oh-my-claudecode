@@ -369,4 +369,36 @@ describe("reply config", () => {
     const { getReplyConfig: readAgain } = await import("../config.js");
     expect(() => readAgain()).toThrow("telegram route needs allowFrom");
   });
+
+  it("reads the X adapter config only when it is enabled", async () => {
+    const x = { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] };
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: { enabled: true, x },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.x).toMatchObject({ botUserId: "777", allowFrom: ["111"], dailyReadLimit: 100 });
+
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: { enabled: true, x: { ...x, enabled: false } },
+      },
+    });
+    vi.resetModules();
+    const { getReplyConfig: readOff } = await import("../config.js");
+    expect(readOff()?.x).toBeUndefined();
+  });
 });
