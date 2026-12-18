@@ -73,7 +73,8 @@ export function resolveTrustedHerdrBin(binPath) {
   }
 }
 
-function seqPath(stateRoot, source) {
+/** The persisted seq file for a source, under <state root>/adapters/herdr/seq/. */
+export function herdrSeqPath(stateRoot, source = HERDR_BRIDGE_SOURCE) {
   const stem = source.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 80) || 'unknown-source';
   return join(stateRoot, 'adapters', 'herdr', 'seq', `${stem}.json`);
 }
@@ -94,7 +95,7 @@ function readSeq(path) {
  * in-memory counter would reset on every short-lived hook process.
  */
 export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE) {
-  const path = seqPath(stateRoot, source);
+  const path = herdrSeqPath(stateRoot, source);
   mkdirSync(dirname(path), { recursive: true });
   const locked = withStateFileLockSync(path, () => {
     const next = readSeq(path) + 1;
@@ -271,7 +272,8 @@ function authorityPath(stateRoot) {
   return join(stateRoot, 'adapters', 'herdr', 'authority.json');
 }
 
-function readAuthority(stateRoot) {
+/** The authority record, or null when none is recorded or it cannot be read. */
+export function readAuthority(stateRoot) {
   try {
     return JSON.parse(readFileSync(authorityPath(stateRoot), 'utf8'));
   } catch {
