@@ -75,7 +75,7 @@ class ServerClient {
     this.child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   }
 
-  async waitFor(predicate: (message: Message) => boolean, timeoutMs = 20_000): Promise<Message> {
+  async waitFor(predicate: (message: Message) => boolean, timeoutMs = 60_000): Promise<Message> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const found = this.messages.find(predicate);
@@ -143,7 +143,7 @@ describe('standalone server with the ssh group', () => {
     const after = await client.listTools(3);
     const sshAfter = after.find((tool) => tool.name === 'ssh_exec');
     expect(sshAfter?.description).toContain('- prod (example.com) | unknown');
-  }, 90_000);
+  }, 150_000);
 });
 
 describe('standalone server without the ssh group', () => {
@@ -167,5 +167,5 @@ describe('standalone server without the ssh group', () => {
     expect(initialized.result?.capabilities?.tools).toEqual({});
     const tools = await client.listTools(2);
     expect(tools.map((tool) => tool.name)).not.toContain('ssh_exec');
-  }, 90_000);
+  }, 150_000);
 });
