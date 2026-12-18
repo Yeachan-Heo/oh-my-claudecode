@@ -79,6 +79,7 @@ import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
+import { migrateCommand } from './commands/migrate.js';
 
 hardenWindowsExeSearch();
 
@@ -1258,6 +1259,31 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+/**
+ * Migrate command - preview importing MCP servers and instructions from Codex or Cursor
+ */
+program
+  .command('migrate')
+  .description('Preview importing MCP servers, commands, skills and instructions from Codex or Cursor (nothing is written)')
+  .addOption(
+    new Option('--from <source>', 'Source tool to import from')
+      .choices(['codex', 'cursor'])
+      .makeOptionMandatory(),
+  )
+  .addOption(
+    new Option('--scope <scope>', 'Target scope for imported MCP servers')
+      .choices(['project', 'user'])
+      .default('project'),
+  )
+  .option('--json', 'Output the plan as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc migrate --from codex
+  $ omc migrate --from cursor --scope user --json`)
+  .action((options) => {
+    process.exitCode = migrateCommand(options);
   });
 
 /**
