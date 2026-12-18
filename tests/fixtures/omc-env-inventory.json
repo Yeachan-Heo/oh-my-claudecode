@@ -674,6 +674,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_STORED_SOURCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STORED_SOURCE_MAX_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_STOP_GATE",
       "class": "public"
     },
