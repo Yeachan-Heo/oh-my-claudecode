@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -58,10 +59,15 @@ describe('PR flow: worker overlay', () => {
 
 describe('PR flow: completion requires a PR line', () => {
   let cwd: string;
-  const teamName = 'pr-complete-team';
+  let teamName: string;
+  let previousHome: string | undefined;
 
   beforeEach(async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-pr-flow-complete-'));
+    // A fresh team name and an isolated HOME keep each case independent of the others.
+    teamName = `pr-complete-${randomUUID().slice(0, 8)}`;
+    previousHome = process.env.HOME;
+    process.env.HOME = cwd;
     process.env[PR_FLOW] = '1';
     const base = join(getOmcRoot(cwd), 'state', 'team', teamName);
     await mkdir(join(base, 'tasks'), { recursive: true });
@@ -91,6 +97,8 @@ describe('PR flow: completion requires a PR line', () => {
 
   afterEach(async () => {
     delete process.env[PR_FLOW];
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     await rm(cwd, { recursive: true, force: true });
   });
 
@@ -130,7 +138,7 @@ describe('PR flow: completion requires a PR line', () => {
       claim_token: claimToken,
       result: 'Summary: x\nPR: https://github.com/o/r/pull/3',
     }, cwd);
-    expect(completed.ok).toBe(true);
+    expect(completed).toMatchObject({ ok: true });
   });
 
   it('does not require a PR line without the switch', async () => {
