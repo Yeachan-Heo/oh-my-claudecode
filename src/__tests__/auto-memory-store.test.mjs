@@ -2,9 +2,10 @@
 // rebuild at a time. The lease test starts two real processes at the same moment.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const STORE_URL = pathToFileURL(fileURLToPath(new URL('../../scripts/lib/auto-memory-store.mjs', import.meta.url))).href;

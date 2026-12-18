@@ -3,7 +3,9 @@
 // stub dist modules; the claude binary is a fake (OMC_CLAUDE_CHILD_BIN).
 import { spawnSync, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import process from 'node:process';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -99,7 +101,7 @@ async function waitFor(condition, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (condition()) return true;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await delay(100);
   }
   return condition();
 }
@@ -117,7 +119,7 @@ describe('session start: [AUTO MEMORY] block', () => {
     const { context } = hook(box);
     expect(context).not.toContain('[AUTO MEMORY]');
     expect(context).toContain('[PROJECT MEMORY]');
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await delay(1500);
     expect(existsSync(box.log)).toBe(false);
   }, 120000);
 
