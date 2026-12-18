@@ -1287,6 +1287,27 @@ memoryCmd
     process.exit(runAutoMemoryCommand(['clear']));
   });
 
+const memorySkillsCmd = memoryCmd
+  .command('skills')
+  .description('List and promote the skill drafts of the autonomous memory');
+
+memorySkillsCmd
+  .command('list')
+  .description('List the skill drafts of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['skills', 'list']));
+  });
+
+memorySkillsCmd
+  .command('promote <name>')
+  .description('Move a skill draft into .omc/skills of this project')
+  .option('--force', 'Replace an existing skill of the same name')
+  .action((name: string, options: { force?: boolean }) => {
+    const args = ['skills', 'promote', name];
+    if (options.force) args.push('--force');
+    process.exit(runAutoMemoryCommand(args));
+  });
+
 /**
  * Quality gates command - show normalized gate configuration and skill resolution.
  */
