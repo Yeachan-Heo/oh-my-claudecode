@@ -765,6 +765,18 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 
 The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
 
+### Read skeleton (`read-budget-preflight.mjs`)
+
+Set `OMC_READ_SKELETON` to `1` to have a full `Read` of a large source file (over the read budget, without `offset` or `limit`) return the file's skeleton instead of the budget warning or denial. The skeleton is the same file with every function, method or Python `def` body longer than five lines replaced by a marker. The marker gives the original line range and the `Read` `offset` and `limit` that show the body. Imports and signatures stay; line numbers in the markers refer to the original file.
+
+- The skeleton is written to `<state root>/state/skeleton/<sha12>.<ext>` and the `Read` is redirected to it with `updatedInput.file_path`. It is a view: `Edit` still needs the original file.
+- Covered extensions: `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`. A file with nothing to elide, a file in another language, and a bare `cat` through `Bash` keep the budget gate.
+- The skeleton is used only when it parses with as many error nodes as the original. The parser is the `@ast-grep/napi` package; without it the budget gate applies.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_READ_SKELETON` | (unset, off) | `1` redirects a full `Read` of a large source file to its skeleton, as described above. Any other value keeps the read budget gate. |
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.

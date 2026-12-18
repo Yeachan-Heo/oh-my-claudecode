@@ -6,3 +6,14 @@ module is written in JavaScript from that description.
 - headroom, licensed under the Apache License, Version 2.0: text and log compression, how compression works, its
   documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
 - rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result.
+
+scripts/lib/code-skeleton.mjs follows the documented code compression of headroom (Apache License, Version 2.0): imports and
+signatures kept, bodies longer than five lines cut, and a syntax check after the cut. No code is copied.
+
+oh-my-claudecode includes the following third-party work.
+
+aider (https://github.com/Aider-AI/aider), Apache License 2.0
+  The repository map in src/tools/repo-map-tools.ts follows the ranking described
+  in aider's repository map article: files are nodes of a graph linked by the
+  names they use, ranked with a personalised PageRank, cut to a token budget.
+  The code is written for this project; no code or text was copied.
