@@ -20,13 +20,16 @@ export type MediaEnv = Record<string, string | undefined>;
 
 export type MediaPollResult = { state: 'running' } | { state: 'done' } | { state: 'failed'; error: string };
 
-export type MediaDownload = { url: string } | { file: string };
+export interface MediaDownload {
+  url?: string;
+  file?: string;
+}
 
 export interface MediaAdapter<H = unknown> {
   readonly name: MediaProviderName;
   available(kind: MediaKind, config: MediaConfig, env: MediaEnv): boolean;
   start(request: { kind: MediaKind; prompt: string; config: MediaConfig; env: MediaEnv }): Promise<H>;
-  poll(handle: H, context: { env: MediaEnv }): Promise<MediaPollResult>;
+  poll(handle: H, context: { env: MediaEnv; config?: MediaConfig; kind?: MediaKind }): Promise<MediaPollResult>;
   download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
   cancel?(handle: H): void;
 }

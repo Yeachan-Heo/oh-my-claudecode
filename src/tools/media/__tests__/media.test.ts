@@ -4,7 +4,7 @@
  * reaches an external service.
  */
 import { fork, spawn } from 'node:child_process';
-import { createServer, type Server } from 'node:http';
+import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -71,7 +71,7 @@ afterEach(async () => {
 });
 
 /** A local HTTP server for one test. It answers `handler`; the base URL is returned. */
-async function localServer(handler: Parameters<typeof createServer>[0]): Promise<string> {
+async function localServer(handler: RequestListener): Promise<string> {
   const server = createServer(handler);
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
