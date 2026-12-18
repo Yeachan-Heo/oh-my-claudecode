@@ -26,7 +26,7 @@ function sha256(text: string): string {
 }
 
 function writeDeepInterviewState(fields: Record<string, unknown>): void {
-  const sessionDir = join(stateDir, 'sessions', SESSION_ID);
+  const sessionDir = join(omcRoot, 'state', 'sessions', SESSION_ID);
   mkdirSync(sessionDir, { recursive: true });
   writeFileSync(join(sessionDir, 'deep-interview-state.json'), JSON.stringify({ active: false, ...fields }));
 }
