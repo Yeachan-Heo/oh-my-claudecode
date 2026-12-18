@@ -6,6 +6,8 @@ level: 2
 disable-model-invocation: true
 ---
 
+<!-- Ported from the MIT-licensed gajae-code guide docs/streamdeck-integration-guide-with-cmux.md (Yeachan-Heo and Gajae Code Contributors). The safety invariants and the key map are rewritten for OMC. -->
+
 # Stream Deck + cmux operator skill
 
 cmux is the terminal host. Claude Code is the interactive runtime. The hooks of this plugin record what a session waits
