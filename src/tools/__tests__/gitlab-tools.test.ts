@@ -89,7 +89,9 @@ if (args[0] === '-C') args = args.slice(2);
 if (args[0] === 'remote' && args[1] === 'get-url') { process.stdout.write((process.env.FAKE_GIT_REMOTE || '') + '\\n'); process.exit(0); }
 if (args[0] === 'worktree' && args[1] === 'add') { fs.mkdirSync(args[4], { recursive: true }); process.exit(0); }
 if (args[0] === 'fetch' || args[0] === 'push') process.exit(0);
-const real = spawnSync(process.env.FAKE_GIT_REAL, process.argv.slice(2), { stdio: 'inherit' });
+const real = spawnSync(process.env.FAKE_GIT_REAL, process.argv.slice(2), { stdio: ['ignore', 'pipe', 'pipe'] });
+process.stdout.write(real.stdout);
+process.stderr.write(real.stderr);
 process.exit(real.status ?? 1);
 `;
 
