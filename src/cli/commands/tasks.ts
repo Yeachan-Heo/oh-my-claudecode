@@ -1,6 +1,7 @@
 /**
  * `omc tasks` - the task lists of the agents of a session, as the hooks saved them (opt-in: OMC_TASK_LIST=1), and the edits of the user on
- * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md. The session is --session, else the
+ * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md, and the sync of the main list with Azure DevOps
+ * work items (ado, opt-in: OMC_TASK_ADO=1). The session is --session, else the
  * CLAUDE_CODE_SESSION_ID that the host sets in Bash. The list directory comes from taskListEnv, so a value set only in the env block of
  * settings.json is found too.
  */
@@ -8,6 +9,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer } from '../../lib/task-events-server.js';
+import { adoCommand, type AdoFlags } from '../../features/ado-sync/command.js';
 import type { TaskListItem, TaskListRecord } from '../../../scripts/lib/jev-task-list.mjs';
 import {
   listSessionKeys,
@@ -36,6 +38,8 @@ export interface TasksOptions {
   stdin?: NodeJS.ReadableStream;
   /** Where events tail writes its records (default: process.stdout). */
   write?: (text: string) => void;
+  /** The flags of omc tasks ado (the sync with Azure DevOps). */
+  ado?: AdoFlags;
 }
 
 export interface TasksResult {
@@ -250,6 +254,7 @@ export async function tasksCommand(argv: string[], options: TasksOptions = {}): 
   const [action, ...words] = argv;
   const value = words.join(' ').trim();
   if (action === 'events') return eventsCommand(words, cwd, env, options);
+  if (action === 'ado') return adoCommand(words, { cwd, env, flags: options.ado ?? {} });
   if (action === 'export') return exportMainList(value, cwd, env, options);
   if (action === 'import') return importMainList(value, cwd, env, options);
   if (EDITS.includes(action) && value !== '') return editMainList(action, value, cwd, env, options);

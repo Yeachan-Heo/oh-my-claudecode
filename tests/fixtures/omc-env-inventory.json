@@ -666,6 +666,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TASK_ADO",
+      "class": "public"
+    },
+    {
       "name": "OMC_TASK_EVENTS_HEARTBEAT_MS",
       "class": "internal"
     },
