@@ -244,7 +244,7 @@ export async function notify(
       const hookConfig = getHookConfig();
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
-          "discord", "discord-bot", "telegram", "slack", "slack-bot", "webhook",
+          "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
@@ -278,7 +278,7 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
           ) {
             registerMessage({
               platform: r.platform,

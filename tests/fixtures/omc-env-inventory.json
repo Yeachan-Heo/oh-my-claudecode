@@ -154,6 +154,30 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FEISHU",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_DOMAIN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
