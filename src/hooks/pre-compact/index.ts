@@ -28,6 +28,8 @@ import { readBoulderState, getPlanProgress } from '../../features/boulder-state/
 import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
+import { recordModeCheckpoint } from "../../../scripts/lib/jev-compaction-state.mjs";
+import { readUltragoalPlan, resolveActivePlanId } from "../../ultragoal/artifacts.js";
 
 // ============================================================================
 // Types
@@ -50,6 +52,8 @@ export interface CompactCheckpoint {
   active_modes: {
     autopilot?: { phase: string; originalIdea: string };
     ralph?: { iteration: number; prompt: string };
+    ralplan?: { phase: string };
+    ultragoal?: { cycle: number; story: string; artifact: string };
   };
   todo_summary: {
     pending: number;
@@ -216,7 +220,40 @@ export async function saveModeSummary(
     };
   }
 
+  const ralplan = readModeState<{ active?: boolean; current_phase?: string; phase?: string }>(
+    "ralplan",
+    directory,
+    sessionId,
+    (error) => console.error("[PreCompact] Error reading ralplan-state.json:", error),
+  );
+  if (ralplan?.active) {
+    modes.ralplan = { phase: ralplan.current_phase || ralplan.phase || "unknown" };
+  }
+
+  const ultragoal = await activeUltragoalMode(directory, sessionId);
+  if (ultragoal) modes.ultragoal = ultragoal;
+
   return modes;
+}
+
+/**
+ * The ultragoal mode of a checkpoint: the active story of the plan (activeGoalId) and the plan artifact. The cycle count is the
+ * consecutive stop blocks without progress that the session counted (stopProgress.blocks, kept with OMC_JEV_STOP_PROGRESS=1; 0 otherwise).
+ */
+async function activeUltragoalMode(
+  directory: string,
+  sessionId?: string,
+): Promise<CompactCheckpoint["active_modes"]["ultragoal"] | undefined> {
+  let plan: Awaited<ReturnType<typeof readUltragoalPlan>>;
+  try {
+    plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));
+  } catch {
+    return undefined;
+  }
+  if (!plan.activeGoalId) return undefined;
+  const state = readModeState<{ stopProgress?: { blocks?: unknown } }>("ultragoal", directory, sessionId);
+  const cycle = typeof state?.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
+  return { cycle, story: plan.activeGoalId, artifact: plan.goalsPath };
 }
 
 /**
@@ -346,6 +383,7 @@ export async function createCompactCheckpoint(
   sessionId?: string,
 ): Promise<CompactCheckpoint> {
   const activeModes = await saveModeSummary(directory, sessionId);
+  recordModeCheckpoint(sessionId, activeModes);
   const todoSummary = await readTodoSummary(directory, sessionId);
   const planRefs = collectPlanRefs(directory, sessionId);
 
