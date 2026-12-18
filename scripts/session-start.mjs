@@ -14,6 +14,7 @@ import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { ensureBaseline, hookIntegrityMode } from './lib/hook-integrity.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1744,6 +1745,10 @@ async function main() {
     }
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed.
+    if (hookIntegrityMode(process.env)) {
+      try { ensureBaseline(dirname(__dirname), omcRoot); } catch { /* fail-open: a missing baseline is reported by verify */ }
+    }
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     let messages = [];
