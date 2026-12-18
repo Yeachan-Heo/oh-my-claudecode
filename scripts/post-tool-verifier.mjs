@@ -23,6 +23,7 @@ import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId }
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1287,6 +1288,7 @@ async function main() {
     }
 
     // Generate contextual message
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, toolOutput) : null;
     const message = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
         wasTruncated,
@@ -1295,6 +1297,7 @@ async function main() {
         structuredWriteFailure,
         toolInput,
       }),
+      pageRecoveryHint,
       await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
     );
 
