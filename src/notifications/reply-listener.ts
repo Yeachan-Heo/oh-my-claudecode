@@ -66,13 +66,14 @@ import {
   resolveRoute,
   type InboundMessage,
 } from "./inbound-router.js";
+import { appendRoomEvent, roomsDir } from "./room-events.js";
 import { pollXMentions } from "./x-poll.js";
 import { decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
-import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { ReplyConfig, ReplyRoute, XReplyConfig } from "./types.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -574,8 +575,33 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
   if (message.text === "") return false;
   const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
   if (!match) return false;
-  chatRouting().batcher.push(message, match);
+  const routing = chatRouting();
+  if (!routing.batcher.accept(message)) return true;
+  if (match.route.visibleReplies === "message_tool") {
+    recordRoomMessage(match.route, message);
+    return true;
+  }
+  routing.batcher.enqueue(message, match);
   return true;
+}
+
+/**
+ * Keep a message of a room for room_events. It is never injected and never answered. A write failure is logged without
+ * the message text, and the message is not retried.
+ */
+function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
+  try {
+    appendRoomEvent(roomsDir(), `${route.platform}:${route.chat}`, route.historyLimit, {
+      platform: message.platform,
+      chat: message.chat,
+      senderId: message.senderId,
+      sender: message.sender,
+      messageId: message.messageId,
+      text: message.text,
+    });
+  } catch (error) {
+    log(`WARN: room ${route.platform}:${route.chat} message ${message.messageId} was not recorded: ${redactTokens(String(error))}`);
+  }
 }
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */

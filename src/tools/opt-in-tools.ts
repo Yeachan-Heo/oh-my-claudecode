@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { telegramTools } from './telegram-tools.js';
+import { roomTools } from './room-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -28,6 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
+  [TOOL_CATEGORIES.CHANNELS]: 'channels: room_events reads what a room recorded, room_send writes to a room.',
 };
 
 /**
@@ -39,6 +41,7 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
   return [
     ...(groupOn(TOOL_CATEGORIES.TELEGRAM, env) ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM) : []),
     ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(groupOn(TOOL_CATEGORIES.CHANNELS, env) ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS) : []),
   ];
 }
 

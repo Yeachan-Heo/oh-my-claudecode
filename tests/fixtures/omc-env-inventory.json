@@ -658,6 +658,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ROOM_EVENTS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
