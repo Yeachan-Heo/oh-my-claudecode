@@ -75,7 +75,10 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
       await wait(retryBaseMs * 2 ** attempt);
       continue;
     }
-    if (response.ok) return vectorsOf(config.provider, await response.json(), batch.length);
+    if (response.ok) {
+      const body: unknown = await response.json().catch(() => null);
+      return vectorsOf(config.provider, body, batch.length);
+    }
     if (response.status === 429 || response.status >= 500) {
       if (attempt >= MAX_RETRIES) {
         throw new Error(`embedding provider returned HTTP ${response.status} after ${MAX_RETRIES} retries`);
