@@ -204,7 +204,7 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     const stateDir = tempDir();
     let interrupt: () => void = () => undefined;
     const interrupted = new Promise<void>((resolve) => {
-      interrupt = resolve;
+      interrupt = () => resolve();
     });
     const { pipes, connection } = serve(
       serverOptions({

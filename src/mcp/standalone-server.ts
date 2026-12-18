@@ -6,6 +6,8 @@
  * for discovery by Claude Code's MCP management system.
  *
  * Usage: node dist/mcp/standalone-server.js
+ *
+ * The SDK 1.x path is the default. OMC_MCP_SDK=2 serves the same tools on the SDK 2.x (src/mcp/sdk2/server.ts).
  */
 
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
@@ -18,7 +20,7 @@ import {
 import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
-import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
+import { allTools, buildAllTools, builtinToolNames, type ToolDef } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { configureCustomTools, reloadCustomTools } from '../tools/custom/state.js';
@@ -27,7 +29,21 @@ import { closeAllSkillMcp } from './skill-mcp.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
-import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
+import { getGlobalOmcStatePath } from '../utils/paths.js';
+import {
+  listSessionResources,
+  readSessionResource,
+  registerSessionResources,
+  sessionResourcesEnabled,
+} from './session-resources.js';
+import {
+  callStandaloneTool,
+  interruptPythonTask,
+  listStandaloneTools,
+  pythonTaskContext,
+  standaloneCapabilities,
+} from './standalone-handlers.js';
+import type { Sdk2Connection } from './sdk2/server.js';
 
 hardenWindowsExeSearch();
 
@@ -50,35 +66,42 @@ const customToolsEnabled = isToolGroupEnabled(
 );
 const extManagerEnabled = isExtManagerEnabled(process.env);
 const announcesListChanges = customToolsEnabled || extManagerEnabled;
+const sessionResources = sessionResourcesEnabled();
+const projectRoot = resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR);
 
 // Create the MCP server
-const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
     version: '1.0.0',
   },
   {
-    capabilities: serverCapabilities(sessionResources, announcesListChanges),
+    capabilities: standaloneCapabilities({ toolListChanged: announcesListChanges, resources: sessionResources }),
     ...(instructions ? { instructions } : {}),
   }
 );
 
 // Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
 if (sessionResources) {
-  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+  registerSessionResources(server, projectRoot);
 }
 
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
 
+// The SDK 2.x connection, when OMC_MCP_SDK=2 selected it in main().
+let sdk2: Sdk2Connection | undefined;
+
 // List available tools — delegates to tool-registry so tests exercise the same path.
-server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
-const getStandaloneTools = () => getEnabledTools(undefined, serverTools);
+server.setRequestHandler(ListToolsRequestSchema, async () => listStandaloneTools(serverTools));
 
 // Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
 const notifyToolListChanged = (): void => {
   serverTools = buildAllTools();
+  if (sdk2) {
+    sdk2.notifyToolListChanged();
+    return;
+  }
   server.sendToolListChanged().catch((error: unknown) => {
     console.error(`OMC tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -90,28 +113,7 @@ const setStandaloneCallToolRequestHandler =
 
 setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
-
-  const tool = getStandaloneTools().find(t => t.name === name);
-  if (!tool) {
-    return {
-      content: [{ type: 'text', text: `Unknown tool: ${name}` }],
-      isError: true,
-    };
-  }
-
-  try {
-    const result = await tool.handler((args ?? {}) as unknown);
-    return {
-      content: result.content,
-      isError: result.isError ?? false,
-    };
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    return {
-      content: [{ type: 'text', text: `Error: ${errorMessage}` }],
-      isError: true,
-    };
-  }
+  return callStandaloneTool(serverTools, name, args);
 });
 
 // Graceful shutdown: disconnect LSP servers on process termination (#768).
@@ -140,7 +142,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await server.close();
+    await (sdk2 ? sdk2.close() : server.close());
   } catch {
     // Best-effort — MCP transport cleanup
   }
@@ -173,6 +175,33 @@ async function main() {
       onChange: notifyToolListChanged,
       log: (line) => console.error(`OMC extension manager: ${line}`),
     });
+  }
+  if (process.env.OMC_MCP_SDK === '2') {
+    // Loaded only on this path, so the default server does not load the SDK 2.x.
+    const { serveSdk2 } = await import('./sdk2/server.js');
+    sdk2 = serveSdk2({
+      name: 't',
+      version: '1.0.0',
+      ...(instructions ? { instructions } : {}),
+      toolListChanged: announcesListChanges,
+      listTools: () => listStandaloneTools(serverTools),
+      callTool: (name, args) => callStandaloneTool(serverTools, name, args),
+      ...(sessionResources
+        ? {
+            sessionResources: {
+              list: () => listSessionResources(projectRoot),
+              read: (uri: string) => readSessionResource(projectRoot, uri),
+            },
+          }
+        : {}),
+      tasks: {
+        stateDir: getGlobalOmcStatePath('mcp-tasks'),
+        taskContext: pythonTaskContext,
+        interrupt: (context) => interruptPythonTask(serverTools, context),
+      },
+    });
+    console.error('OMC Tools MCP Server (SDK 2.x) running on stdio');
+    return;
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);
