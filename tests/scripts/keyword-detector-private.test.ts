@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'keyword-detector.mjs');
-const PROMPT = 'ralph fix bug <private>token=abc</private> now';
+const PROMPT = 'ralph this task in src/app.ts <private>token=abc</private> now';
 
 const tempDirs: string[] = [];
 
@@ -73,7 +73,7 @@ describe('keyword-detector.mjs — OMC_PRIVATE_TAGS', () => {
   it('keeps a private block out of the ralph state prompt when the switch is on', () => {
     const prompt = storedRalphPrompt('1');
 
-    expect(prompt).toContain('ralph fix bug');
+    expect(prompt).toContain('ralph this task in src/app.ts');
     expect(prompt).not.toContain('token=abc');
   });
 
