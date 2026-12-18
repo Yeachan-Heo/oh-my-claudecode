@@ -64,6 +64,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
 | `refit/SKILL.md` | refit | Cross-session environment retrospective: OMC instruments (trace, friction, logs, notepads) in, user-approved fixes out onto checks/steering/tooling/information surfaces |
+| `semantic-grep-install/SKILL.md` | semantic-grep-install | Manual-only zvec-grep installer: states the effects, installs and connects only after an explicit `Install zg` answer |
 | `session-flow/SKILL.md` | session-flow | Reorient in the current session with an evidence-backed flow map |
 | `minimal-code-discipline/SKILL.md` | minimal-code-discipline | YAGNI-ladder writing-time discipline: existence-first, reuse before writing, shortest correct diff |
 | `minimal-prose-discipline/SKILL.md` | minimal-prose-discipline | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action |

@@ -57,3 +57,4 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
+| `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |
