@@ -5,6 +5,8 @@ import { getOmcRoot } from "../../lib/worktree-paths.js";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 
 export interface FinalizeCommand {
@@ -52,6 +54,37 @@ export function finalizeInit({ cwd, yes = false, out = console.log }: FinalizeIn
   writeFinalizeSection(cwd, { commands: proposal, requirePr: false, requireReview: false });
   out("Saved the finalize section to .claude/omc.jsonc.");
   return 0;
+}
+
+export interface FinalizeVerdict {
+  verdict: "COMPLETE" | "BLOCKED" | "OWNER_CONFIRMATION_REQUIRED" | "NOT_CONFIGURED";
+  reasons: string[];
+  missing: string[];
+}
+
+export interface FinalizeCheckOptions {
+  cwd: string;
+  lanes?: string[];
+  json?: boolean;
+  out?: (line: string) => void;
+}
+
+/** Prints the verdict for HEAD. Exit code 0 only for COMPLETE. */
+export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: FinalizeCheckOptions): number {
+  const result = evaluateFinalize(cwd, {
+    omcRoot: getOmcRoot(cwd),
+    config: loadConfig(cwd).finalize,
+    lanes,
+    network: true,
+  }) as FinalizeVerdict;
+  if (json) {
+    out(JSON.stringify(result));
+  } else {
+    out(`verdict: ${result.verdict}`);
+    for (const reason of result.reasons) out(`  - ${reason}`);
+    if (result.verdict === "NOT_CONFIGURED") out("Run `omc finalize init` to propose the commands.");
+  }
+  return result.verdict === "COMPLETE" ? 0 : 1;
 }
 
 export interface FinalizeRunOptions {

@@ -55,7 +55,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
-import { finalizeInit, finalizeRun } from './commands/finalize.js';
+import { finalizeCheck, finalizeInit, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1268,6 +1268,16 @@ finalizeCmd
   .option('--yes', 'save the proposal to .claude/omc.jsonc')
   .action((options) => {
     process.exitCode = finalizeInit({ cwd: process.cwd(), yes: options.yes === true });
+  });
+
+finalizeCmd
+  .command('check')
+  .description('Print the completion verdict for HEAD; exit 0 only when COMPLETE')
+  .option('--lanes <lanes>', 'comma-separated validation lanes; only commands in these lanes count')
+  .option('--json', 'print the verdict as JSON')
+  .action((options) => {
+    const lanes = typeof options.lanes === 'string' ? options.lanes.split(',').map((lane: string) => lane.trim()).filter(Boolean) : undefined;
+    process.exitCode = finalizeCheck({ cwd: process.cwd(), lanes, json: options.json === true });
   });
 
 finalizeCmd

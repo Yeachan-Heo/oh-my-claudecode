@@ -61,6 +61,48 @@ function writeReceipt(omcRoot, receipt) {
   writeFileSync(receiptFile(omcRoot, receipt.name), `${JSON.stringify(receipt, null, 2)}\n`);
 }
 
+function readJsonFile(file) {
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** The open pull request seen for HEAD: { head, number, state }. Written by the network check, read by the hook. */
+export function readPrReceipt(omcRoot) {
+  return readJsonFile(join(omcRoot, 'finalize', 'pr.json'));
+}
+
+export function writePrReceipt(omcRoot, receipt) {
+  mkdirSync(join(omcRoot, 'finalize'), { recursive: true });
+  writeFileSync(join(omcRoot, 'finalize', 'pr.json'), `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+/** The latest review verdict for a commit: { head, verdict, evidence, source, kind, at }. */
+export function readReview(omcRoot) {
+  return readJsonFile(join(omcRoot, 'finalize', 'review.json'));
+}
+
+/**
+ * Records a review verdict for HEAD. APPROVE is an approval; any other verdict is kept as a review-failure so that a
+ * later check reports it instead of finding no review at all.
+ */
+export function recordReview(omcRoot, { head, verdict, evidence, source }) {
+  mkdirSync(join(omcRoot, 'finalize'), { recursive: true });
+  const receipt = {
+    head,
+    verdict,
+    evidence,
+    source,
+    kind: verdict === 'APPROVE' ? 'approval' : 'review-failure',
+    at: new Date().toISOString(),
+  };
+  writeFileSync(join(omcRoot, 'finalize', 'review.json'), `${JSON.stringify(receipt, null, 2)}\n`);
+  return receipt;
+}
+
 /** A receipt is valid when its command passed on the current HEAD and the working tree is clean. */
 export function isReceiptValid(receipt, { cwd, omcRoot }) {
   if (!receipt || receipt.timedOut || receipt.exitCode !== 0) return false;
