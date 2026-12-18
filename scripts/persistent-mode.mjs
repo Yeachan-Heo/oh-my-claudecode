@@ -28,6 +28,7 @@ import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
+import { currentBlockerClassification, ultragoalPlanDir } from "./lib/ultragoal-plan.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -1157,7 +1158,7 @@ function isUltragoalTerminalState(state, omcRoot) {
   const phase = normalizePhaseValue(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(omcRoot, "ultragoal", "goals.json"));
+  const plan = readJsonFile(join(ultragoalPlanDir(omcRoot, state.plan_id), "goals.json"));
   if (!plan || typeof plan !== "object") return false;
   // The plan's own verdict (written with every save) decides first; plans written before the field existed use the rule below.
   if (typeof plan.resolved === "boolean") return plan.resolved;
@@ -1268,10 +1269,10 @@ function countLedgerGoalStateChanges(ledgerText) {
 }
 
 // The work-state hash: git status over the paths this session saved plus
-// the count of goal state changes in the ultragoal ledger. Guard denials are out of the hash
+// the count of goal state changes in the plan ledger. Guard denials are out of the hash
 // (a denial is not progress). The previous parts are kept past a git error
 // or timeout, and only a successful read replaces a part.
-function workStateHash(directory, omcRoot, sessionPaths, previous) {
+function workStateHash(directory, planDir, sessionPaths, previous) {
   const prev = (previous && typeof previous === "object" && !Array.isArray(previous)) ? previous : {};
   let gitPart = typeof prev.git === "string" ? prev.git : "";
   let ledgerPart = typeof prev.ledger === "string" ? prev.ledger : "";
@@ -1283,7 +1284,7 @@ function workStateHash(directory, omcRoot, sessionPaths, previous) {
     } catch { /* git missing or failing: the previous part stays */ }
   }
   try {
-    const ledger = readFileSync(join(omcRoot, "ultragoal", "ledger.jsonl"), "utf8");
+    const ledger = readFileSync(join(planDir, "ledger.jsonl"), "utf8");
     ledgerPart = "ledger=" + countLedgerGoalStateChanges(ledger);
   } catch { /* no ledger: the previous part stays */ }
   return {
@@ -2358,11 +2359,22 @@ async function main() {
             return;
           }
 
+          // A current human_blocked classification of the active goal is the same kind of exit: the agent has triaged the
+          // blocker as one only the user can clear. Only the audit trail is written; the classification never closes the goal.
+          const planDir = ultragoalPlanDir(omcRoot, ultragoal.state.plan_id);
+          const activeGoalId = readJsonFile(join(planDir, "goals.json"))?.activeGoalId;
+          if (currentBlockerClassification(planDir, activeGoalId) === "human_blocked") {
+            writeStopReleaseRow({ action: "stop-acknowledged-exit", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
+            writeStopEndRow("blocked-with-reason", progressState.totalBlocks, sessionId, stateDir);
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the blocker is classified human_blocked; the block counter is not spent." });
+            return;
+          }
+
           // The progress condition: the call classifier between the blocks
           // (the accumulator gains this window's saved paths before the hash
           // reads them) plus the work-state hash over the session's saved paths.
           const classification = classifySinceBlock(data.transcript_path || data.transcriptPath || "", progressState.ts, progressState.progress);
-          const stateHash = workStateHash(directory, omcRoot, progressState.progress.state().paths, progressState.parts);
+          const stateHash = workStateHash(directory, planDir, progressState.progress.state().paths, progressState.parts);
           const newHash = stateHash.hash;
           const progressObserved = classification.progress || (Boolean(progressState.hash) && newHash !== progressState.hash);
 

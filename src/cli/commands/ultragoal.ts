@@ -9,6 +9,8 @@ import {
   addUltragoalGoal,
   buildClaudeGoalInstruction,
   checkpointUltragoal,
+  classifyBlocker,
+  lastBlockerClassification,
   createUltragoalPlan,
   isUltragoalDone,
   listUltragoalPlanIds,
@@ -32,6 +34,7 @@ Usage:
   omc ultragoal complete-goals [<goal-id>] [--retry-failed] [--plan-id <id>] [--json]
   omc ultragoal add-goal --title <title> --objective <text> [--evidence <text>] [--plan-id <id>] [--json]
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
+  omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text> [--plan-id <id>] [--json]
   omc ultragoal steer --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|mark_blocked_superseded|annotate_ledger> --evidence <text> --rationale <text>
                       [--goal-id <id>] [--title <title> --objective <text>] [--child <title::objective>]... [--order <id,id,...>] [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
@@ -121,7 +124,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -242,9 +245,14 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
           requireSnapshot: false,
         })
         : null;
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation });
+      const blockerClassification = await lastBlockerClassification(cwd, planId);
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification });
       else {
         printStatus(plan);
+        if (blockerClassification) {
+          const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
+          console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
+        }
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }
@@ -282,6 +290,22 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       else {
         console.log(`ultragoal final review blockers recorded: ${result.blockedGoal.id} -> review_blocked; added ${result.addedGoal.id}`);
         printStatus(result.plan);
+      }
+      return;
+    }
+
+    if (command === 'classify-blocker') {
+      const classification = readValue(rest, '--classification') ?? '';
+      const evidence = readValue(rest, '--evidence');
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
+      const result = await classifyBlocker(cwd, { classification, evidence, planId });
+      if (json) printJson({ ok: true, goal: result.goal, classification, summary: summarizeUltragoalPlan(result.plan) });
+      else {
+        console.log(`ultragoal blocker classified: ${result.goal.id} ${classification}`);
+        if (classification === 'human_blocked') {
+          console.log('End this turn with the line below; the Stop hook releases the turn only with OMC_JEV_STOP_PROGRESS=1.');
+          console.log(`BLOCKED: ${evidence?.trim() ?? ''}`);
+        }
       }
       return;
     }

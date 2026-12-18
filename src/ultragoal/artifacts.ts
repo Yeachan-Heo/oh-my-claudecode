@@ -50,6 +50,9 @@ export type UltragoalSteeringMutationKind =
   | 'annotate_ledger';
 /** `superseded`: replaced by goals in `supersededBy`; `blocked`: no replacement, the plan cannot end. */
 export type UltragoalSteeringStatus = 'superseded' | 'blocked';
+/** Advisory triage of a blocker: `human_blocked` means only the user can clear it. */
+export type BlockerClassification = 'resolvable' | 'human_blocked';
+export const BLOCKER_CLASSIFICATIONS: readonly BlockerClassification[] = ['resolvable', 'human_blocked'];
 
 export const ULTRAGOAL_STEERING_MUTATION_KINDS: readonly UltragoalSteeringMutationKind[] = [
   'add_subgoal',
@@ -130,11 +133,14 @@ export interface UltragoalLedgerEntry {
     | 'final_review_failed'
     | 'goal_review_blocked'
     | 'steering_accepted'
-    | 'steering_rejected';
+    | 'steering_rejected'
+    | 'blocker_classified';
   goalId?: string;
   status?: UltragoalStatus;
   /** Set on steering entries: the mutation kind the entry records. */
   steeringKind?: UltragoalSteeringMutationKind;
+  /** Set on blocker_classified entries. */
+  classification?: BlockerClassification;
   message?: string;
   claudeGoal?: unknown;
   evidence?: string;
@@ -1123,6 +1129,88 @@ export async function steerUltragoal(cwd: string, options: SteerUltragoalOptions
     message: options.rationale,
   }, plan.planId);
   return { plan, accepted: true, reasons: [], goal };
+}
+
+export interface ClassifyBlockerOptions {
+  /** Raw value from the command line; validated against BLOCKER_CLASSIFICATIONS. */
+  classification: string;
+  evidence?: string;
+  now?: Date;
+  planId?: string;
+}
+
+/**
+ * Records the triage of the blocker that stops the active goal. Advisory: the plan is not changed and no hook refuses
+ * anything because of it; a human_blocked classification only lets the Stop hook release the turn when its switch is on.
+ */
+export async function classifyBlocker(cwd: string, options: ClassifyBlockerOptions): Promise<{ plan: UltragoalPlan; goal: UltragoalItem }> {
+  const plan = await readUltragoalPlan(cwd, options.planId);
+  if (!BLOCKER_CLASSIFICATIONS.includes(options.classification as BlockerClassification)) {
+    throw new UltragoalError(`Invalid --classification: ${options.classification}; expected resolvable or human_blocked.`);
+  }
+  const evidence = assertNonEmpty(options.evidence, '--evidence');
+  const goal = plan.activeGoalId ? plan.goals.find((candidate) => candidate.id === plan.activeGoalId) : undefined;
+  if (!goal || goal.status !== 'in_progress') {
+    throw new UltragoalError('classify-blocker needs an active ultragoal: start the goal that is blocked before classifying its blocker.');
+  }
+  const now = iso(options.now);
+  await appendLedger(cwd, {
+    ts: now,
+    event: 'blocker_classified',
+    goalId: goal.id,
+    status: goal.status,
+    classification: options.classification as BlockerClassification,
+    evidence,
+  }, plan.planId);
+  return { plan, goal };
+}
+
+/** Ledger events that end a blocker classification: after any of them the classification no longer describes the active goal. */
+const CLASSIFICATION_STALE_EVENTS: ReadonlySet<UltragoalLedgerEntry['event']> = new Set([
+  'goal_started',
+  'goal_resumed',
+  'goal_retried',
+  'goal_completed',
+  'goal_failed',
+  'goal_blocked',
+  'goal_review_blocked',
+  'final_review_failed',
+  'aggregate_completed',
+  'steering_accepted',
+]);
+
+/** The last blocker classification in the ledger, with `valid` set when it names the active goal and no later event ended it. */
+export async function lastBlockerClassification(cwd: string, planId?: string): Promise<{ classification: BlockerClassification; goalId: string; evidence: string; valid: boolean } | null> {
+  const plan = await readUltragoalPlan(cwd, planId);
+  let raw = '';
+  try {
+    raw = await readFile(ultragoalLedgerPath(cwd, planId), 'utf-8');
+  } catch {
+    return null;
+  }
+  let last: UltragoalLedgerEntry | undefined;
+  let stale = false;
+  for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+    let entry: UltragoalLedgerEntry;
+    try {
+      entry = JSON.parse(line) as UltragoalLedgerEntry;
+    } catch {
+      continue;
+    }
+    if (entry.event === 'blocker_classified') {
+      last = entry;
+      stale = false;
+    } else if (CLASSIFICATION_STALE_EVENTS.has(entry.event)) {
+      stale = true;
+    }
+  }
+  if (!last?.classification || last.goalId === undefined) return null;
+  return {
+    classification: last.classification,
+    goalId: last.goalId,
+    evidence: last.evidence ?? '',
+    valid: !stale && last.goalId === plan.activeGoalId,
+  };
 }
 
 export async function recordFinalReviewBlockers(cwd: string, options: RecordFinalReviewBlockersOptions): Promise<{ plan: UltragoalPlan; blockedGoal: UltragoalItem; addedGoal: UltragoalItem }> {
