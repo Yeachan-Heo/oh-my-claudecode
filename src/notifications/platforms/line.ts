@@ -18,7 +18,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
-import { senderAllowed } from "./inbound.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 import { writeSecureJson } from "./secure-json.js";
 
@@ -525,6 +524,8 @@ export const lineAdapter: PlatformAdapter = {
       log("ERROR: LINE listener not started: OMC_LINE_CHANNEL_ACCESS_TOKEN and OMC_LINE_CHANNEL_SECRET are required");
       return;
     }
+    // Loaded here, not imported: inbound.ts reaches this adapter through the registry, so a static import is a cycle.
+    const { senderAllowed } = await import("./inbound.js");
     await runLineInbound({
       settings: { ...settings, accessToken, channelSecret },
       onMessage,
