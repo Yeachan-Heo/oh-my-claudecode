@@ -19,6 +19,17 @@ export const TOOL_CATEGORIES = {
     DEEPINIT: 'deepinit',
     WIKI: 'wiki',
     TASK_LIST: 'task-list',
+    SQLITE: 'sqlite',
+    MERMAID: 'mermaid',
+    ARCHIVE: 'archive',
+    CONFLICT: 'conflict',
+    GITHUB: 'github',
+    TELEGRAM: 'telegram',
+    CODEGRAPH: 'codegraph',
+    HINDSIGHT: 'hindsight',
+    RESEARCH: 'research',
+    SSH: 'ssh',
+    IMAGE: 'image',
 };
 // Hook event names
 export const HOOK_EVENTS = {

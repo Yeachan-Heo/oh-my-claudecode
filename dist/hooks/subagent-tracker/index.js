@@ -18,6 +18,7 @@ import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { recordAgentStart, recordAgentStop } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
+import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
 import { collectWorktreeDirtyEvidence, EVIDENCE_DEADLINE_MS, isAbnormalTermination, } from './worktree-evidence.js';
 export const COST_LIMIT_USD = 1.0;
 export const DEADLOCK_CHECK_THRESHOLD = 3;
@@ -558,11 +559,22 @@ export function processSubagentStart(input) {
             }
             // Check for stale agents
             const staleAgents = getStaleAgents(state);
+            // model-overlay (opt-in OMC_MODEL_OVERLAY=1): the overlay of the agent's model, appended to the start context.
+            let overlayContext = "";
+            if (isModelOverlayEnabled() && sessionId) {
+                try {
+                    const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, input.cwd).sessionScoped);
+                    const overlay = subagentOverlay({ sessionDir, agentType: input.agent_type, now: Date.now() });
+                    if (overlay)
+                        overlayContext = `\n\n${overlay.full}`;
+                }
+                catch { /* advisory: the start context stays as it is */ }
+            }
             return {
                 continue: true,
                 hookSpecificOutput: {
                     hookEventName: "SubagentStart",
-                    additionalContext: `Agent ${input.agent_type} started (${input.agent_id})`,
+                    additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}`,
                     agent_count: state.agents.filter((a) => a.status === "running").length,
                     stale_agents: staleAgents.map((a) => a.agent_id),
                 },

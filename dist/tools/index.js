@@ -10,6 +10,7 @@ import { astTools } from './ast-tools.js';
 import { pythonReplTool } from './python-repl/index.js';
 import { taskListTool } from './task-list-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
+import { buildOptInTools } from './opt-in-tools.js';
 export { lspTools } from './lsp-tools.js';
 export { astTools } from './ast-tools.js';
 export { pythonReplTool } from './python-repl/index.js';
@@ -23,6 +24,8 @@ export const allCustomTools = [
     // Opt-in, as in the MCP registries (src/mcp/tool-registry.ts, src/mcp/omc-tools-server.ts): the task-list tool is part of this
     // aggregate only when OMC_TASK_LIST=1 is set when the module loads. Without it the array is what it was.
     ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool] : []),
+    // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
+    ...buildOptInTools(process.env),
 ];
 /**
  * Get tools by category

@@ -199,6 +199,15 @@ describe('task_list replies', () => {
     expect(r.content[0].text).toBe('List accepted: 2 task(s), in progress: Write hook.');
   });
 
+  it('names the first task in progress, or the task that starts when none is in progress', async () => {
+    let r = await call({ items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] });
+    expect(r.content[0].text).toBe('List accepted: 2 task(s), in progress: Alpha.');
+    r = await call({ items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'in_progress' }] });
+    expect(r.content[0].text).toBe('List accepted: 2 task(s), in progress: Alpha.');
+    r = await call({ items: [{ content: 'Alpha', status: 'completed' }] });
+    expect(r.content[0].text).toBe('List accepted: 1 task(s), in progress: none.');
+  });
+
   it('accepts items sent as JSON text, and advance, done and start', async () => {
     const r = await call({ items: JSON.stringify([{ content: 'A', status: 'pending' }]) });
     expect(r.isError).toBeUndefined();
