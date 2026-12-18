@@ -64,6 +64,13 @@ describe('a2a switch', () => {
 });
 
 describe('omc a2a agents list / show', () => {
+  it('refuses every command while OMC_A2A is off', async () => {
+    writeJson(userAgentsFile(userDir), [{ name: 'partner', agent_card_url: 'https://a.example/card.json' }]);
+    expect(await listAgents(ctx({}))).toBe(1);
+    expect(err.join('\n')).toContain('OMC_A2A=1');
+    expect(out).toEqual([]);
+  });
+
   it('lists each agent with its source and state, and no secret values', async () => {
     writeJson(userAgentsFile(userDir), [
       {
