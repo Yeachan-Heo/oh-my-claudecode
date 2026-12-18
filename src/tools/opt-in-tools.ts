@@ -29,7 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
 };
 
 /** A group is on when it is named in OMC_ENABLE_TOOLS (and not in OMC_DISABLE_TOOLS); meetings also needs OMC_MEETINGS=1. */
-function groupOn(group: string, env: OptInEnv): boolean {
+function groupOn(group: string, env: OptInEnv = process.env): boolean {
   if (group === TOOL_CATEGORIES.MEETINGS && env.OMC_MEETINGS !== '1') return false;
   return isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
 }
