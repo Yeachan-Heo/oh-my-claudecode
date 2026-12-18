@@ -45,6 +45,8 @@ export interface AgentSessionOptions {
   mcpServers?: Record<string, McpServerConfig>;
   /** Called once the SDK reports the Claude session id of this conversation. */
   onSessionId?: (sessionId: string) => void;
+  /** Called with the slash command names the SDK reports at startup (system/init). */
+  onCommands?: (names: string[]) => void;
 }
 
 interface Turn {
@@ -59,6 +61,7 @@ export class AgentSession {
   private readonly queue = new PromptQueue();
   private readonly query: Query;
   private readonly onSessionId: ((sessionId: string) => void) | undefined;
+  private readonly onCommands: ((names: string[]) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
   private ended: Error | undefined;
@@ -66,6 +69,7 @@ export class AgentSession {
 
   constructor(options: AgentSessionOptions) {
     this.onSessionId = options.onSessionId;
+    this.onCommands = options.onCommands;
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
     const sdkOptions = {
       ...base,
@@ -147,6 +151,12 @@ export class AgentSession {
     }
     const turn = this.turn;
     switch (message.type) {
+      case 'system': {
+        if (message.subtype === 'init' && Array.isArray(message.slash_commands)) {
+          this.onCommands?.(message.slash_commands.filter((name): name is string => typeof name === 'string'));
+        }
+        return;
+      }
       case 'stream_event': {
         const event = message.event as { type?: string; delta?: { type?: string; text?: unknown } } | undefined;
         if (turn && event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {

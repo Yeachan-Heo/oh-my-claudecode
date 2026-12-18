@@ -205,11 +205,16 @@ class AcpAgentServer {
       cwd: record.cwd,
       mcpServers,
       ...(conversation ?? {}),
-      onSessionId: (sdkSessionId) => {
+        onSessionId: (sdkSessionId) => {
         record.sdkSessionId = sdkSessionId;
         record.updatedAt = new Date().toISOString();
         saveAgentSession(record);
       },
+      onCommands: (names) =>
+        this.peer.notify('session/update', {
+          sessionId: record.id,
+          update: { sessionUpdate: 'available_commands_update', availableCommands: commandsOf(names) },
+        }),
     });
     this.sessions.set(record.id, { session, record, remembered: new Map() });
     saveAgentSession(record);
@@ -298,6 +303,35 @@ function promptText(prompt: unknown): string {
     .join('\n');
   if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text block');
   return text;
+}
+
+/**
+ * Claude Code commands that open a terminal screen (a picker, a settings dialog or a login flow). An
+ * editor cannot show that screen, so these commands are not offered to it.
+ */
+const TERMINAL_COMMANDS: ReadonlySet<string> = new Set([
+  'agents',
+  'bug',
+  'config',
+  'doctor',
+  'help',
+  'hooks',
+  'ide',
+  'login',
+  'logout',
+  'mcp',
+  'memory',
+  'model',
+  'permissions',
+  'resume',
+  'terminal-setup',
+  'theme',
+  'vim',
+]);
+
+/** The commands an editor can offer, in the ACP available_commands shape. */
+function commandsOf(names: readonly string[]): Array<{ name: string; description: string }> {
+  return names.filter((name) => !TERMINAL_COMMANDS.has(name)).map((name) => ({ name, description: '' }));
 }
 
 /** ACP session/update payload for one engine event. */
