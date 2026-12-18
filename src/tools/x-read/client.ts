@@ -1,6 +1,6 @@
 /**
  * Client of the xAI Responses API for the hosted x_search tool, used by x_read and open to other x_search tools.
- * Plain fetch with a 60 s timeout and a 4 MiB cap on the reply. The key comes from OMC_X_API_KEY or XAI_API_KEY, the
+ * Plain fetch with a 60 s timeout unless the call sets another, and a 4 MiB cap on the reply. The key comes from OMC_X_API_KEY or XAI_API_KEY, the
  * model from OMC_X_MODEL and the base URL from OMC_X_BASE_URL. Ported from oh-my-pi crates/web/src/sites/twitter.rs
  * (MIT): the request body (`open`) and the choice of the final answer (`answer`).
  */
@@ -24,6 +24,8 @@ export interface XSearchCall {
   input: unknown;
   tools: unknown[];
   model: string;
+  /** Milliseconds before the call gives up. Defaults to 60 s. */
+  timeoutMs?: number;
 }
 
 /** The model that x_read and x_search use: OMC_X_MODEL, or the default. */
@@ -42,8 +44,9 @@ export async function callXSearch(call: XSearchCall): Promise<unknown> {
   const check = validateServiceUrl(baseUrl, { allowLoopbackHttp: true });
   if (!check.allowed) throw new Error(`OMC_X_BASE_URL ${check.reason}`);
 
+  const timeoutMs = call.timeoutMs ?? TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${baseUrl}/responses`, {
       method: 'POST',
@@ -72,7 +75,7 @@ export async function callXSearch(call: XSearchCall): Promise<unknown> {
       throw new Error('xAI returned a reply that is not JSON');
     }
   } catch (error) {
-    if (controller.signal.aborted) throw new Error(`xAI did not answer within ${TIMEOUT_MS / 1000} s`);
+    if (controller.signal.aborted) throw new Error(`xAI did not answer within ${timeoutMs / 1000} s`);
     throw error;
   } finally {
     clearTimeout(timer);
@@ -174,11 +177,11 @@ function replyTooLarge(): Error {
   return new Error('xAI reply is larger than 4 MiB');
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function arr(value: unknown, key: string): unknown[] {
+export function arr(value: unknown, key: string): unknown[] {
   const found = isRecord(value) ? value[key] : undefined;
   return Array.isArray(found) ? found : [];
 }
