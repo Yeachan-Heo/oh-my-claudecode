@@ -1,0 +1,267 @@
+import { spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+
+// Auto lint and test with a fix report (scripts/auto-check.mjs). The commands in these tests are `node -e`
+// stubs and a fake ruff on PATH; the feature runs no real linter or test runner here.
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SCRIPT = join(REPO_ROOT, 'scripts', 'auto-check.mjs');
+const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as {
+  hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ timeout: number; args?: string[] }> }>>;
+};
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tmp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+interface Sandbox {
+  home: string;
+  proj: string;
+  bin: string;
+}
+
+// A project with an optional `autoCheck` section in `.omc/config.json` (the project file is read after the user file).
+function sandbox(autoCheck?: unknown): Sandbox {
+  const sb = { home: tmp('ac-home-'), proj: tmp('ac-proj-'), bin: tmp('ac-bin-') };
+  if (autoCheck !== undefined) {
+    mkdirSync(join(sb.proj, '.omc'), { recursive: true });
+    writeFileSync(join(sb.proj, '.omc', 'config.json'), typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
+  }
+  return sb;
+}
+
+interface HookRun {
+  status: number | null;
+  json: Record<string, any> | undefined;
+  additionalContext: string;
+  reason: string;
+  decision: string | undefined;
+}
+
+function runHook(sb: Sandbox, args: string[], payload: Record<string, unknown>, env: Record<string, string> = {}, script = SCRIPT): HookRun {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: sb.proj,
+    env: {
+      PATH: `${dirname(process.execPath)}:${sb.bin}:/usr/local/bin:/usr/bin:/bin`,
+      HOME: sb.home,
+      LANG: 'C.UTF-8',
+      CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+      OMC_AUTO_CHECK: '1',
+      ...env,
+    },
+    input: JSON.stringify({ session_id: 'sess-1', cwd: sb.proj, ...payload }),
+    encoding: 'utf-8',
+    timeout: 60_000,
+  });
+  if (result.status === null) throw new Error(`auto-check did not exit: ${result.error?.message ?? result.signal}`);
+  const stdout = result.stdout.trim();
+  const json = stdout ? JSON.parse(stdout) as Record<string, any> : undefined;
+  return {
+    status: result.status,
+    json,
+    additionalContext: String(json?.hookSpecificOutput?.additionalContext ?? ''),
+    reason: String(json?.reason ?? ''),
+    decision: json?.decision,
+  };
+}
+
+const edit = (file: string, tool = 'Edit') => ({
+  hook_event_name: 'PostToolUse',
+  tool_name: tool,
+  tool_input: { file_path: file, old_string: 'a', new_string: 'b' },
+  tool_response: { success: true },
+});
+const stop = { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' };
+
+const FAIL_LINT = ['node', '-e', "process.stderr.write('E1');process.exit(1)"];
+const PASS_LINT = ['node', '-e', 'process.exit(0)'];
+
+describe('auto check: switch and config', () => {
+  it('with the switch off it exits at once and runs no lint command', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', "require('fs').writeFileSync('ran.txt','x');process.exit(1)"] } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], edit(file), { OMC_AUTO_CHECK: '' });
+    expect(run.status).toBe(0);
+    expect(run.json).toEqual({ continue: true });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('an unreadable config file is ignored and the hook continues', () => {
+    const sb = sandbox('{ not json');
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toBe('');
+  });
+});
+
+describe('auto check: lint after an edit', () => {
+  it('a failing lint command puts its output into additionalContext', () => {
+    const sb = sandbox({ lint: { '.ts': FAIL_LINT } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(run.json?.hookSpecificOutput?.hookEventName).toBe('PostToolUse');
+    expect(run.additionalContext).toContain('E1');
+    expect(run.additionalContext).toContain('a.ts');
+  });
+
+  it('a passing lint command adds no output', () => {
+    const sb = sandbox({ lint: { '.ts': PASS_LINT } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(run.json).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('the file path reaches the command through {file} as one argument', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', 'process.stderr.write(process.argv[1]);process.exit(1)', '{file}'] } });
+    const file = join(sb.proj, 'nested', 'b.ts');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'export const b = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.additionalContext).toContain('b.ts');
+  });
+
+  it('the fourth failure of one file gets one note to stop, and the rounds before it ask for a fix', () => {
+    const sb = sandbox({ lint: { '.ts': FAIL_LINT } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const runs = [1, 2, 3, 4].map(() => runHook(sb, [], edit(file)));
+    for (const run of runs.slice(0, 3)) {
+      expect(run.additionalContext).toContain('E1');
+      expect(run.additionalContext).not.toContain('stop');
+    }
+    expect(runs[3].additionalContext).toContain('stop');
+    expect(runs[3].additionalContext).not.toContain('E1');
+  });
+
+  it('a preset supplies the command for its language, with the file path after the preset arguments', () => {
+    const sb = sandbox({ preset: 'ruff' });
+    const fakeRuff = join(sb.bin, 'ruff');
+    writeFileSync(fakeRuff, '#!/bin/sh\necho "ruff-ran $*" >&2\nexit 1\n');
+    chmodSync(fakeRuff, 0o755);
+    const file = join(sb.proj, 'mod.py');
+    writeFileSync(file, 'x = 1\n');
+    const run = runHook(sb, [], edit(file, 'Write'));
+    expect(run.additionalContext).toContain('ruff-ran check');
+    expect(run.additionalContext).toContain('mod.py');
+  });
+});
+
+describe('auto check: syntax report when no lint command is set', () => {
+  it('a Python file that does not parse gets a report with its line number', () => {
+    const sb = sandbox();
+    const file = join(sb.proj, 'bad.py');
+    writeFileSync(file, 'def f(:\n    pass\n');
+    const run = runHook(sb, [], edit(file, 'Write'));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toMatch(/line 1\b/);
+  });
+
+  it('a Python file that parses gets no report', () => {
+    const sb = sandbox();
+    const file = join(sb.proj, 'good.py');
+    writeFileSync(file, 'def f(x):\n    return x\n');
+    const run = runHook(sb, [], edit(file, 'Write'));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toBe('');
+  });
+
+  it('without ast-grep the report is left out and the hook exits 0', () => {
+    // The scripts and the symbol module are copied into a directory with no node_modules: the ast-grep import fails there.
+    const root = tmp('ac-noast-');
+    cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+    cpSync(join(REPO_ROOT, 'dist', 'features', 'enclosing-symbol'), join(root, 'dist', 'features', 'enclosing-symbol'), { recursive: true });
+    const sb = sandbox();
+    const file = join(sb.proj, 'bad.py');
+    writeFileSync(file, 'def f(:\n    pass\n');
+    const run = runHook(sb, [], edit(file, 'Write'), { CLAUDE_PLUGIN_ROOT: root }, join(root, 'scripts', 'auto-check.mjs'));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toBe('');
+  });
+});
+
+describe('auto check: test run on Stop', () => {
+  const FAIL_TEST = ['node', '-e', "process.stdout.write('FAIL x');process.exit(1)"];
+
+  it('a Stop after an edit runs the test command and blocks on its failure', () => {
+    const sb = sandbox({ test: FAIL_TEST });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.decision).toBe('block');
+    expect(run.reason).toContain('FAIL x');
+  });
+
+  it('a Stop without an edit since the last run does not run the test command', () => {
+    const sb = sandbox({ test: ['node', '-e', "require('fs').appendFileSync('runs.txt','x');process.exit(1)"] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const first = runHook(sb, ['stop'], stop);
+    expect(first.decision).toBeUndefined();
+    expect(existsSync(join(sb.proj, 'runs.txt'))).toBe(false);
+    runHook(sb, [], edit(file));
+    runHook(sb, ['stop'], stop);
+    expect(readFileSync(join(sb.proj, 'runs.txt'), 'utf-8')).toBe('x');
+    const again = runHook(sb, ['stop'], stop);
+    expect(again.decision).toBeUndefined();
+    expect(readFileSync(join(sb.proj, 'runs.txt'), 'utf-8')).toBe('x');
+  });
+
+  it('after maxFixRounds failures the Stop is not blocked any more', () => {
+    const sb = sandbox({ test: FAIL_TEST, maxFixRounds: 1 });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
+  });
+
+  it('a green run clears the failure count', () => {
+    // The stub passes while ok.flag exists in the project.
+    const sb = sandbox({ test: ['node', '-e', "process.exit(require('fs').existsSync('ok.flag') ? 0 : 1)"], maxFixRounds: 1 });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+    writeFileSync(join(sb.proj, 'ok.flag'), '');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
+    rmSync(join(sb.proj, 'ok.flag'));
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+  });
+});
+
+describe('auto check: registration in hooks/hooks.json', () => {
+  it('runs on Write, Edit and MultiEdit with a 30 second timeout', () => {
+    const entry = HOOKS.hooks.PostToolUse?.find(group => group.matcher === 'Write|Edit|MultiEdit'
+      && group.hooks.some(hook => hook.args?.at(-1) === '${CLAUDE_PLUGIN_ROOT}/scripts/auto-check.mjs'));
+    expect(entry?.hooks[0]?.timeout).toBe(30);
+  });
+
+  it('runs its test step on Stop with the stop argument and a 130 second timeout', () => {
+    const hook = HOOKS.hooks.Stop?.flatMap(group => group.hooks)
+      .find(candidate => candidate.args?.at(-1) === 'stop' && candidate.args.includes('${CLAUDE_PLUGIN_ROOT}/scripts/auto-check.mjs'));
+    expect(hook?.timeout).toBe(130);
+  });
+});

@@ -43,13 +43,13 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 5,
+  PostToolUse: 7,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 7,
+  Stop: 9,
   SessionEnd: 1,
 };
 
@@ -58,13 +58,13 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 6,
+  PostToolUse: 9,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 9,
+  Stop: 12,
   SessionEnd: 1,
 };
 
