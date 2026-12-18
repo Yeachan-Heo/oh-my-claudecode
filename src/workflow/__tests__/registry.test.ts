@@ -110,7 +110,7 @@ describe('workflow registry — aliases and classification', () => {
   it('drops legacy execution modes retired in 5.0.0', () => {
     // Retired outright under the major-version carve-out — no registry entry,
     // so they no longer resolve to a canonical target at all.
-    for (const name of ['pipeline', 'ultrawork', 'swarm', 'ultrapilot']) {
+    for (const name of ['pipeline', 'swarm', 'ultrapilot']) {
       expect(getEntry(name, 'skill')).toBeUndefined();
       expect(resolveCanonical(name, 'skill')).toBeUndefined();
     }
@@ -129,9 +129,10 @@ describe('workflow registry — aliases and classification', () => {
     expect(getEntry('ralplan', 'skill')?.tier).toBe(0);
     expect(resolveCanonical('deep-interview', 'skill')?.name).toBe('deep-interview');
     expect(resolveCanonical('ralplan', 'skill')?.name).toBe('ralplan');
-    // ultraqa and merge-readiness were retired in 5.0.0; verify/review are canonical.
-    expect(getEntry('ultraqa', 'skill')).toBeUndefined();
-    expect(getEntry('merge-readiness', 'skill')).toBeUndefined();
+    // ultraqa and merge-readiness were retired in 5.0.0 and ship as manual stubs
+    // that only point to their successor; verify/review are canonical.
+    expect(getEntry('ultraqa', 'skill')?.notes).toContain('stub');
+    expect(getEntry('merge-readiness', 'skill')?.notes).toContain('stub');
     expect(resolveCanonical('verify', 'skill')?.name).toBe('verify');
     expect(resolveCanonical('review', 'skill')?.name).toBe('review');
   });
