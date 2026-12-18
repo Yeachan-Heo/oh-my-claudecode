@@ -8,13 +8,19 @@ import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect
 const MAX_FILE_BYTES = 1024 * 1024;
 const IGNORED_DIRS = new Set(['.git', 'node_modules']);
 
+/** One batch for a sink: the prompt and the first comment that triggered it. */
+export interface AiCommentDelivery {
+  prompt: string;
+  trigger: AiComment;
+}
+
 export interface AiCommentWatchOptions {
   /** Repository root that is watched recursively. */
   root: string;
   /** Omc state root; `<omcRoot>/state/watch/sent.json` records delivered comments. */
   omcRoot: string;
-  /** Delivers one prompt to the session. Returns false when the delivery failed. */
-  deliver: (prompt: string) => boolean;
+  /** Delivers one batch to the session. Returns false when the delivery failed. */
+  deliver: (delivery: AiCommentDelivery) => boolean;
   /** Quiet time before changed files are read. Default 300 ms. */
   debounceMs?: number;
 }
@@ -74,7 +80,7 @@ function processFile(
   omcRel: string,
   rel: string,
   sent: Set<string>,
-  deliver: (prompt: string) => boolean,
+  deliver: (delivery: AiCommentDelivery) => boolean,
   statePath: string,
 ): void {
   if (rel.split(/[\\/]/).some((segment) => IGNORED_DIRS.has(segment))) return;
@@ -101,7 +107,7 @@ function processFile(
   if (fresh.length === 0) return;
 
   const prompt = buildAiCommentPrompt([{ file: rel, content, comments }]);
-  if (!deliver(prompt)) return;
+  if (!deliver({ prompt, trigger: fresh[0] })) return;
   for (const comment of fresh) sent.add(keyOf(comment));
   saveSent(statePath, sent);
 }

@@ -49,7 +49,7 @@ describe('startAiCommentWatch with a tmux sink', () => {
       root: repo,
       omcRoot,
       debounceMs: 50,
-      deliver: (prompt) => deliverToTmuxPane('%9', prompt),
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
     });
     try {
       writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
@@ -75,7 +75,7 @@ describe('startAiCommentWatch with a tmux sink', () => {
       root: repo,
       omcRoot,
       debounceMs: 50,
-      deliver: (prompt) => deliverToTmuxPane('%9', prompt),
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
     });
     try {
       writeFileSync(join(repo, 'ignored.py'), '# ignored note AI!\n');
