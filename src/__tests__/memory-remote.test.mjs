@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -67,15 +67,33 @@ function ingestEnv(url) {
   };
 }
 
-function runObservation(payload, env) {
-  const result = spawnSync(NODE, [OBSERVATION_SCRIPT], {
-    cwd: payload.cwd,
-    encoding: 'utf-8',
-    input: JSON.stringify({ hook_event_name: 'PostToolUse', ...payload }),
-    env: { ...process.env, OMC_OBSERVATIONS: '', ...env },
-    timeout: 20_000,
+// A hook run as a child process. Asynchronous on purpose: the claude-mem and ingest servers live in this process, so a
+// blocking spawn would leave their requests unanswered until the hook's own timeout ends.
+function runChild(script, cwd, input, env, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn(NODE, [script], { cwd, env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdin.on('error', () => {});
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+    child.stdin.end(input);
   });
-  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+}
+
+function runObservation(payload, env) {
+  return runChild(
+    OBSERVATION_SCRIPT,
+    payload.cwd,
+    JSON.stringify({ hook_event_name: 'PostToolUse', ...payload }),
+    { ...process.env, OMC_OBSERVATIONS: '', ...env },
+    20_000,
+  );
 }
 
 function bashPayload(cwd, sessionId, toolUseId, command) {
@@ -137,13 +155,13 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
       OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url),
       OMC_TEST_CMEM_TOKEN: 'cmem-token',
     };
-    const result = spawnSync(NODE, [SESSION_START_SCRIPT], {
+    const result = await runChild(
+      SESSION_START_SCRIPT,
       cwd,
-      encoding: 'utf-8',
-      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'cmem-start', cwd, source: 'startup' }),
-      env: { ...process.env, ...env },
-      timeout: 30_000,
-    });
+      JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'cmem-start', cwd, source: 'startup' }),
+      { ...process.env, ...env },
+      30_000,
+    );
     expect(result.status).toBe(0);
     const get = server.requests.find(request => request.method === 'GET' && request.url.startsWith('/api/hooks/context'));
     expect(get, `hook stdout: ${result.stdout.slice(0, 300)} stderr: ${result.stderr.slice(-1500)}`).toBeDefined();
@@ -192,7 +210,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
   it('posts a sanitized observation envelope with the platform header and drops the private block and the key', async () => {
     const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
     const cwd = tempDir('remote-secret-');
-    const hook = runObservation(
+    const hook = await runObservation(
       bashPayload(cwd, 'ingest-1', 'tu-secret', 'echo sk-ant-api03-AAAAAAAAAAAAAAAAAAAA <private>tajne</private>'),
       ingestEnv(server.url),
     );
@@ -233,7 +251,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const cwd = tempDir('remote-cap-');
     const payload = bashPayload(cwd, 'ingest-2', 'tu-big', 'ls');
     payload.tool_response = { stdout: 'a'.repeat(40_000), exit_code: 0 };
-    runObservation(payload, ingestEnv(server.url));
+    await runObservation(payload, ingestEnv(server.url));
     const sent = JSON.parse(server.requests[0].body).batch[0].payload;
     expect(Buffer.byteLength(sent.tool_response, 'utf8')).toBeLessThanOrEqual(16 * 1024);
   });
@@ -243,12 +261,12 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const port = Number(new URL(first.url).port);
     await first.close();
     const cwd = tempDir('remote-down-');
-    const down = runObservation(bashPayload(cwd, 'ingest-3', 'tu-first', 'echo first'), ingestEnv(first.url));
+    const down = await runObservation(bashPayload(cwd, 'ingest-3', 'tu-first', 'echo first'), ingestEnv(first.url));
     expect(down.status).toBe(0);
     expect(spoolLines(cwd).length).toBe(1);
 
     const back = await startServer(() => ({ status: 202, body: '{"accepted":2}' }), port);
-    runObservation(bashPayload(cwd, 'ingest-3', 'tu-second', 'echo second'), ingestEnv(back.url));
+    await runObservation(bashPayload(cwd, 'ingest-3', 'tu-second', 'echo second'), ingestEnv(back.url));
     const batch = JSON.parse(back.requests[0].body).batch;
     expect(batch.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-first', 'tu-second']);
     expect(spoolLines(cwd)).toEqual([]);
@@ -263,12 +281,12 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     });
     const cwd = tempDir('remote-413-');
     const env = ingestEnv(server.url);
-    for (const id of ['a', 'b', 'c']) runObservation(bashPayload(cwd, 'ingest-4', `tu-${id}`, `echo ${id}`), env);
+    for (const id of ['a', 'b', 'c']) await runObservation(bashPayload(cwd, 'ingest-4', `tu-${id}`, `echo ${id}`), env);
     expect(spoolLines(cwd).length).toBe(3);
 
     refuseBatches = true;
     const before = server.requests.length;
-    runObservation(bashPayload(cwd, 'ingest-4', 'tu-d', 'echo d'), env);
+    await runObservation(bashPayload(cwd, 'ingest-4', 'tu-d', 'echo d'), env);
     const sent = server.requests.slice(before);
     expect(sent[0].status).toBe(413);
     expect(JSON.parse(sent[0].body).batch.length).toBe(4);
@@ -282,11 +300,11 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const server = await startServer(() => ({ status: 429, headers: { 'retry-after': '60' }, body: '{}' }));
     const cwd = tempDir('remote-429-');
     const env = ingestEnv(server.url);
-    runObservation(bashPayload(cwd, 'ingest-5', 'tu-1', 'echo 1'), env);
+    await runObservation(bashPayload(cwd, 'ingest-5', 'tu-1', 'echo 1'), env);
     expect(server.requests.length).toBe(1);
     expect(spoolLines(cwd).length).toBe(1);
 
-    runObservation(bashPayload(cwd, 'ingest-5', 'tu-2', 'echo 2'), env);
+    await runObservation(bashPayload(cwd, 'ingest-5', 'tu-2', 'echo 2'), env);
     expect(server.requests.length).toBe(1);
     expect(spoolLines(cwd).length).toBe(2);
   });
@@ -298,7 +316,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const logDir = tempDir('remote-off-log-');
     const env = { ...ingestEnv(server.url), OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
     await setOffRecord({ directory: cwd, sessionId: 'ingest-6', offRecord: true }, { ...process.env, ...env });
-    runObservation(bashPayload(cwd, 'ingest-6', 'tu-off', 'echo off'), env);
+    await runObservation(bashPayload(cwd, 'ingest-6', 'tu-off', 'echo off'), env);
     expect(server.requests.length).toBe(0);
     expect(spoolLines(cwd)).toEqual([]);
   });
@@ -306,7 +324,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
   it('sends nothing and writes no spool without the switch', async () => {
     const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
     const cwd = tempDir('remote-none-');
-    const hook = runObservation(bashPayload(cwd, 'ingest-7', 'tu-none', 'echo none'), {
+    const hook = await runObservation(bashPayload(cwd, 'ingest-7', 'tu-none', 'echo none'), {
       OMC_MEMORY_REMOTE_URL: server.url,
       OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
       OMC_TEST_REMOTE_KEY: 'test-remote-key',
