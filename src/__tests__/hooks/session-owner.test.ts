@@ -315,3 +315,23 @@ describe('session owner at UserPromptSubmit (scripts/keyword-detector.mjs)', () 
     expect(readOwner().pid).toBe(host);
   });
 });
+
+describe('session owner at SessionEnd (scripts/session-end.mjs)', () => {
+  const SESSION_END = fileURLToPath(new URL('../../../scripts/session-end.mjs', import.meta.url));
+  const end = { hook_event_name: 'SessionEnd', session_id: SESSION, cwd: project, reason: 'other' };
+
+  it('removes the owner file that names this host', () => {
+    const host = liveHost();
+    writeOwner(host, identity(host));
+    runHook(SESSION_END, end, { OMC_SESSION_OWNERSHIP: 'enforce', OMC_SESSION_OWNER_PID: String(host) });
+    expect(existsSync(ownerFile)).toBe(false);
+  });
+
+  it('keeps the owner file that names another host', () => {
+    const owner = liveHost();
+    const other = liveHost();
+    writeOwner(owner, identity(owner));
+    runHook(SESSION_END, end, { OMC_SESSION_OWNERSHIP: 'enforce', OMC_SESSION_OWNER_PID: String(other) });
+    expect(readOwner().pid).toBe(owner);
+  });
+});
