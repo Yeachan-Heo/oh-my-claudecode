@@ -9,7 +9,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -241,6 +241,87 @@ async function deliver(env, { method, params, cliArgs }, timeoutMs) {
   return socketResult ?? { ok: false, detail: 'no herdr transport', error: 'no socket or trust-pinned binary' };
 }
 
+const WORKFLOW_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
+
+/**
+ * True while an OMC workflow that outlives one Stop is active. The release of the
+ * pane waits for those, as the state files budget-guard reads describe them.
+ */
+function workflowActive(stateRoot, sessionId) {
+  for (const mode of WORKFLOW_MODES) {
+    const legacy = join(stateRoot, 'state', `${mode}-state.json`);
+    const scoped = typeof sessionId === 'string' && sessionId
+      ? join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`)
+      : null;
+    const path = scoped && existsSync(scoped) ? scoped : legacy;
+    if (!existsSync(path)) continue;
+    try {
+      if (JSON.parse(readFileSync(path, 'utf8'))?.active === true) return true;
+    } catch {
+      // an unreadable state file never keeps the pane claimed
+    }
+  }
+  return false;
+}
+
+function authorityPath(stateRoot) {
+  return join(stateRoot, 'adapters', 'herdr', 'authority.json');
+}
+
+function readAuthority(stateRoot) {
+  try {
+    return JSON.parse(readFileSync(authorityPath(stateRoot), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record that this OMC session owns the pane. The owner is the parent process of
+ * the hook, which is the Claude Code process for hooks that run in the trusted
+ * worker; a crash of that owner is what the record lets the next SessionStart see.
+ */
+function recordAuthority(stateRoot, { paneId, sessionId }) {
+  const now = new Date().toISOString();
+  const existing = readAuthority(stateRoot);
+  mkdirSync(dirname(authorityPath(stateRoot)), { recursive: true });
+  atomicWriteFileSync(authorityPath(stateRoot), `${JSON.stringify({
+    pane_id: paneId,
+    source: HERDR_BRIDGE_SOURCE,
+    owner_pid: process.ppid,
+    session_id: sessionId,
+    acquired_at: existing?.acquired_at ?? now,
+    updated_at: now,
+  }, null, 2)}\n`);
+}
+
+function clearAuthority(stateRoot) {
+  rmSync(authorityPath(stateRoot), { force: true });
+}
+
+function ownerAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else
+    return error?.code === 'EPERM';
+  }
+}
+
+/** Clear an authority record whose owner process is gone (a crash left it behind). */
+export function reconcileStaleAuthority(stateRoot) {
+  const record = readAuthority(stateRoot);
+  if (!record || ownerAlive(record.owner_pid)) return false;
+  clearAuthority(stateRoot);
+  return true;
+}
+
+function releaseArgs({ paneId, seq }) {
+  return ['pane', 'release-agent', paneId, '--source', HERDR_BRIDGE_SOURCE, '--seq', String(seq)];
+}
+
 function skipped(reason) {
   return { attempted: false, ok: false, skipped: true, reason };
 }
@@ -264,9 +345,22 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const payload = input && typeof input === 'object' ? input : {};
     const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
     const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
+    const paneId = env.HERDR_PANE_ID;
+    const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
+    if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
+    if (event === 'SessionEnd' && !workflowActive(stateRoot, sessionId)) {
+      // Whole-session shutdown with no workflow left: hand the pane back to Herdr.
+      const seq = nextSeq(stateRoot);
+      const released = await deliver(env, {
+        method: 'pane.release_agent',
+        params: { pane_id: paneId, source: HERDR_BRIDGE_SOURCE, seq },
+        cliArgs: releaseArgs({ paneId, seq }),
+      }, options.timeoutMs ?? CLI_TIMEOUT_MS);
+      if (released.ok) clearAuthority(stateRoot);
+      return { attempted: true, ok: released.ok, skipped: false, reason: released.detail, seq, released: released.ok };
+    }
     const { state } = mapLifecycleState(event, payload);
     const seq = nextSeq(stateRoot);
-    const paneId = env.HERDR_PANE_ID;
     // Only a notification carries free text; every other state is reported without a message.
     const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
     const transport = await deliver(env, {
@@ -281,6 +375,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       },
       cliArgs: reportArgs({ paneId, state, seq, message }),
     }, options.timeoutMs ?? CLI_TIMEOUT_MS);
+    if (transport.ok) recordAuthority(stateRoot, { paneId, sessionId });
     return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
     return { attempted: true, ok: false, skipped: false, reason: `report threw: ${error instanceof Error ? error.message : String(error)}` };
