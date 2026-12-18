@@ -85,6 +85,12 @@ describe('hooks async configuration (issue #4204)', () => {
     expect(hook?.async).not.toBe(true);
   });
 
+  it('post-tool-formatter MUST be sync (returns context after a file is formatted)', () => {
+    const hook = findHook(manifest, 'PostToolUse', 'post-tool-formatter.mjs');
+    expect(hook).toBeDefined();
+    expect(hook?.async).not.toBe(true);
+  });
+
   it('post-tool-rules-injector MUST be sync (returns context/decisions)', () => {
     const hook = findHook(manifest, 'PostToolUse', 'post-tool-rules-injector.mjs');
     expect(hook).toBeDefined();

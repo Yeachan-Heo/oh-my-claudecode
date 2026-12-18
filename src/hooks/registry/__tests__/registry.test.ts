@@ -222,6 +222,12 @@ describe('hook registry — selection and ordering', () => {
     for (const tool of ['Read', 'Write', 'Edit', 'MultiEdit']) {
       expect(postToolUseFor(tool)).toContain('post-tool-rules-injector.mjs');
     }
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) {
+      expect(postToolUseFor(tool)).toContain('post-tool-formatter.mjs');
+    }
+    for (const tool of ['Read', 'Bash']) {
+      expect(postToolUseFor(tool)).not.toContain('post-tool-formatter.mjs');
+    }
     for (const tool of ['Bash', 'Grep', 'Glob', 'Agent', 'Skill', 'TodoWrite']) {
       const entrypoints = postToolUseFor(tool);
       expect(entrypoints).toContain('post-tool-verifier.mjs');
