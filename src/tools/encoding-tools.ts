@@ -4,9 +4,10 @@
  * refuses a file that is not UTF-8; text_edit is the fallback for it.
  */
 
-import { readFileSync, statSync } from 'fs';
+import { closeSync, fstatSync, openSync, readFileSync, statSync } from 'fs';
 import { z } from 'zod';
-import { decodeTextFile } from './encoding/detect.js';
+import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
+import { decodeTextFile, dominantNewline, encodeTextFile } from './encoding/detect.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const TEXT_READ_MAX_LINES = 2000;
@@ -57,3 +58,75 @@ export const textReadTool = {
     }
   },
 };
+
+const textEditSchema = {
+  path: z.string().describe('File to edit, inside the project'),
+  old_string: z.string().min(1).describe("Text to replace; line ends match the file's line ends"),
+  new_string: z.string().describe('Replacement text'),
+  replace_all: z.boolean().optional().describe('Replace every match instead of requiring one (default false)'),
+  encoding: z.string().optional().describe('Encoding name; skips detection'),
+};
+
+const textEditArgs = z.object(textEditSchema);
+
+export const textEditTool = {
+  name: 'text_edit',
+  description:
+    'Use when Edit refuses with File is not valid UTF-8. Replaces old_string with new_string in a file of any text encoding and keeps its encoding, byte order mark, line ends and file mode. old_string must match once unless replace_all is true. Refuses when new_string has a character the encoding cannot hold, or when the file does not decode and encode back to the same bytes.',
+  annotations: { readOnlyHint: false, destructiveHint: true },
+  schema: textEditSchema,
+  handler: async (args: unknown) => {
+    const parsed = textEditArgs.safeParse(args ?? {});
+    if (!parsed.success) return fail(`invalid arguments: ${parsed.error.message}`);
+    const { path, old_string, new_string, replace_all = false, encoding } = parsed.data;
+    try {
+      const real = resolveToolFile(path, { insideProject: true });
+      if (!statSync(real).isFile()) return fail(`not a regular file: ${path}`);
+      // Read through a descriptor: the identity and mtime taken here are what the write checks the file against.
+      const fd = openSync(real, 'r');
+      let bytes: Buffer;
+      let snapshot: UserFileSnapshot;
+      try {
+        const stats = fstatSync(fd, { bigint: true });
+        snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+        bytes = readFileSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+
+      const file = decodeTextFile(bytes, encoding);
+      // old_string and new_string take the newline the file uses most, so an LF argument matches CRLF lines.
+      const newline = dominantNewline(file.text);
+      const oldText = old_string.replace(/\r?\n/g, newline);
+      const newText = new_string.replace(/\r?\n/g, newline);
+      if (oldText === newText) return fail('old_string and new_string are the same.');
+      const count = file.text.split(oldText).length - 1;
+      if (count === 0) return fail('old_string was not found in the file.');
+      if (count > 1 && !replace_all) {
+        return fail(`Found ${count} matches of old_string; give a longer old_string or set replace_all.`);
+      }
+      const firstAt = file.text.indexOf(oldText);
+      const firstLine = file.text.slice(0, firstAt).split('\n').length;
+      const updated = replace_all
+        ? file.text.split(oldText).join(newText)
+        : file.text.slice(0, firstAt) + newText + file.text.slice(firstAt + oldText.length);
+      // Refuses a new_string the encoding cannot hold before anything is written.
+      const out = encodeTextFile(file, updated);
+      const { fallback } = atomicReplaceUserFileSync(real, out, snapshot);
+      const replaced = replace_all ? count : 1;
+      const note = fallback ? ' The rename was refused, so the file was written in place.' : '';
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `Replaced ${replaced} occurrence(s) in ${path}, first at line ${firstLine}. encoding=${file.encoding} eol=${file.eol} bom=${file.bom.length > 0 ? 'yes' : 'no'}.${note}`,
+          },
+        ],
+      };
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  },
+};
+
+export const encodingTools = [textReadTool, textEditTool];
