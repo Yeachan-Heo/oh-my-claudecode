@@ -44,13 +44,14 @@ async function main(): Promise<void> {
 
   const server = createChannelServer(sourceInstructions(plan));
   const transport = new StdioServerTransport();
-  let runtime: ChannelRuntime | undefined;
+  // The handler is set before connect, so the protocol chains it instead of replacing it.
+  const started: { runtime?: ChannelRuntime } = {};
   transport.onclose = () => {
-    runtime?.close();
+    started.runtime?.close();
     process.exit(0);
   };
   await server.connect(transport);
-  runtime = startChannelSources(server, plan, {
+  started.runtime = startChannelSources(server, plan, {
     allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
   });
 }

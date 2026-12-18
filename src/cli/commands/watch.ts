@@ -1,9 +1,8 @@
-import { realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
 import { Command } from 'commander';
 import { deliverToChannelInbox } from '../../features/ai-comments/channel-inbox.js';
 import { deliverToTmuxPane, startAiCommentWatch } from '../../features/ai-comments/watch.js';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
+import { CHANNEL_SERVER_NAME, channelServerEntry } from '../../mcp/channel-config.js';
 import { getCurrentTmuxPaneId } from '../../notifications/tmux.js';
 
 interface WatchCommentsOptions {
@@ -86,8 +85,7 @@ function requireEnv(name: string, message: string): boolean {
   return false;
 }
 
-/** The .mcp.json entry for the omc-channel server bundle that sits next to the running CLI. */
-function channelMcpConfig(): { mcpServers: Record<string, { command: string; args: string[] }> } {
-  const bundle = join(dirname(realpathSync(process.argv[1])), 'channel-mcp.cjs');
-  return { mcpServers: { 'omc-channel': { command: process.execPath, args: [bundle] } } };
+/** The .mcp.json entry for the omc-channel server. It starts the inbox source that `omc watch comments` writes to. */
+function channelMcpConfig(): { mcpServers: Record<string, ReturnType<typeof channelServerEntry>> } {
+  return { mcpServers: { [CHANNEL_SERVER_NAME]: channelServerEntry(['inbox']) } };
 }

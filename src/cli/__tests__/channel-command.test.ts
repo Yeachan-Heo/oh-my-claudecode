@@ -68,7 +68,7 @@ describe('omc channel', () => {
       args: [expect.stringMatching(/channel-mcp\.cjs$/)],
       env: { OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'fake' },
     });
-    expect(process.exitCode).toBeUndefined();
+    expect(process.exitCode).toBe(0);
   });
 
   it('starts only the inbox source when --sources is not given', async () => {
