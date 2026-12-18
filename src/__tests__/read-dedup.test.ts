@@ -154,10 +154,12 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
 
   it('lets a read through once the file changes size or mtime', () => {
     readPost('a.txt');
+    expect(denied(readPre('a.txt'))).toBe(true);
     writeFileSync(join(proj, 'a.txt'), 'changed content, longer than before\n');
     expect(denied(readPre('a.txt'))).toBe(false);
 
     readPost('c.txt');
+    expect(denied(readPre('c.txt'))).toBe(true);
     const later = new Date(Date.now() + 60_000);
     utimesSync(join(proj, 'c.txt'), later, later);
     expect(denied(readPre('c.txt'))).toBe(false);
@@ -165,6 +167,7 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
 
   it.each(['Edit', 'Write', 'MultiEdit'])('forgets the file after %s', (tool) => {
     readPost('a.txt');
+    expect(denied(readPre('a.txt'))).toBe(true);
     changePost(tool, 'a.txt');
     expect(denied(readPre('a.txt'))).toBe(false);
   });
@@ -172,6 +175,8 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
   it('forgets every file of the session after PostCompact', () => {
     readPost('a.txt');
     readPost('c.txt');
+    expect(denied(readPre('a.txt'))).toBe(true);
+    expect(denied(readPre('c.txt'))).toBe(true);
     run(POST_COMPACT, { hook_event_name: 'PostCompact', trigger: 'auto' }, ON);
     expect(denied(readPre('a.txt'))).toBe(false);
     expect(denied(readPre('c.txt'))).toBe(false);
@@ -200,7 +205,7 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(denied(readPre('big.txt'))).toBe(false);
 
     readPost('big.txt', { input: { allow_large: true } });
-    expect(denied(readPre('big.txt'))).toBe(true);
+    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason).toContain(REASON);
   });
 
   it('never refuses an empty file, an image, or a path in context.readDedup.allowPaths', () => {
@@ -208,6 +213,8 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
       readPost(file);
       expect(denied(readPre(file))).toBe(false);
     }
+    readPost('a.txt');
+    expect(denied(readPre('a.txt'))).toBe(true);
     mkdirSync(join(proj, '.omc'), { recursive: true });
     writeFileSync(join(proj, '.omc', 'config.json'), JSON.stringify({ context: { readDedup: { allowPaths: ['a.txt'] } } }));
     readPost('a.txt');
