@@ -14,7 +14,7 @@ import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { walkKernelPath } from './lib/kernel-path.mjs';
+import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
@@ -3058,10 +3058,8 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
-const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
 const PLAN_WRITE_MAX_LINKS = 40;
 const PLAN_WRITE_DEFAULT_TYPES = ['oh-my-claudecode:planner'];
 

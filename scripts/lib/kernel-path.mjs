@@ -43,3 +43,7 @@ export function walkKernelPath(filePath, cwd, followLast = true) {
     return null;
   }
 }
+
+// The tools that write a file, and the input fields that name the path they write (the first non-blank one of a call is the target).
+export const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+export const WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
