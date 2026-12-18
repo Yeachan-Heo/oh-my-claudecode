@@ -16,7 +16,9 @@ const args = process.argv.slice(2);
 const config = JSON.parse(fs.readFileSync(args[args.indexOf('--config-file') + 1], 'utf8'));
 const guest = JSON.parse(fs.readFileSync(path.join(dir, 'fake-guest.json'), 'utf8'));
 const uds = config.vsock.uds_path;
-const child = cp.spawn('python3', [guest.script, 'run', '--input', 'unix:' + uds + '_5000', '--output', 'unix:' + uds + '_5001', '--work', guest.work, '--timeout', '60'], { stdio: ['ignore', 'ignore', 'inherit'] });
+// Each boot gets a fresh work directory, as the guest's tmpfs does; the guest refuses a directory it did not create.
+const work = guest.work + '-' + require('crypto').randomBytes(4).toString('hex');
+const child = cp.spawn('python3', [guest.script, 'run', '--input', 'unix:' + uds + '_5000', '--output', 'unix:' + uds + '_5001', '--work', work, '--timeout', '60'], { stdio: ['ignore', 'ignore', 'inherit'] });
 child.on('exit', (code) => process.exit(code === null ? 1 : code));
 `;
 
