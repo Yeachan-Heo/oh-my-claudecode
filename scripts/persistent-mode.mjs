@@ -198,7 +198,6 @@ const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
-const { checkpointFileIn, checkpointStopReason } = await import(pathToFileURL(join(__dirname, "lib", "checkpoint-rewind.mjs")).href);
 
 function readJsonFile(path) {
   try {
@@ -2154,8 +2153,9 @@ async function main() {
       childRalphRelease = null;
     };
 
-    // An open checkpoint (OMC_CHECKPOINT=1) holds the turn until its rewind, up to STOP_BLOCK_LIMIT times.
+    // An open checkpoint (OMC_CHECKPOINT=1) holds the turn until its rewind, up to STOP_BLOCK_LIMIT times. The module loads only with the switch on.
     if (hasValidSessionId && process.env.OMC_CHECKPOINT === "1") {
+      const { checkpointFileIn, checkpointStopReason } = await import(pathToFileURL(join(__dirname, "lib", "checkpoint-rewind.mjs")).href);
       const checkpointReason = checkpointStopReason(await checkpointFileIn(directory, sessionId));
       if (checkpointReason) {
         emit({ decision: "block", reason: checkpointReason });

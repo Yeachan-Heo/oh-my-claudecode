@@ -13,7 +13,6 @@
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { checkpointFileIn, checkpointReminder } from './lib/checkpoint-rewind.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -225,8 +224,16 @@ async function main() {
       } catch { /* silent - trace is best-effort */ }
     }
 
-    // The checkpoint reminder (OMC_CHECKPOINT=1) goes in the same output while a checkpoint is open.
-    const reminder = process.env.OMC_CHECKPOINT === '1' ? checkpointReminder(await checkpointFileIn(directory, sessionId)) : '';
+    // The checkpoint reminder (OMC_CHECKPOINT=1) goes in the same output while a checkpoint is open; the module loads only with the switch on.
+    let reminder = '';
+    if (process.env.OMC_CHECKPOINT === '1') {
+      try {
+        const { checkpointFileIn, checkpointReminder } = await import('./lib/checkpoint-rewind.mjs');
+        reminder = checkpointReminder(await checkpointFileIn(directory, sessionId));
+      } catch {
+        // the reminder is optional: the skills still go out
+      }
+    }
     if (matchingSkills.length > 0 || reminder) {
       const parts = [];
       if (matchingSkills.length > 0) parts.push(formatSkillsMessage(matchingSkills, await loadContextText()));
