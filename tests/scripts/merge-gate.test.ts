@@ -2,9 +2,9 @@
  * The merge gate decides whether a pull request may be merged. GitHub, git and the verification ledger are
  * stubs: `run` answers from a table keyed by the command line, and the ledger is an array of rows.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error the merge gate is a standalone script module, not part of the typed src tree
-import { decide } from '../../skills/merge-gate/scripts/merge-gate.mjs';
+import { decide, main } from '../../skills/merge-gate/scripts/merge-gate.mjs';
 
 const SHA = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
@@ -132,6 +132,89 @@ describe('merge gate decide', () => {
       args: { pr: '12' },
     });
     expect(moved.reasons).toContain('base_moved');
+  });
+});
+
+describe('merge gate main', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // Wraps a run table and records every call, so a test can assert that no merge was attempted.
+  function recorded(run: Run) {
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const wrapped: Run = (file, args) => {
+      calls.push({ file, args });
+      return run(file, args);
+    };
+    return { run: wrapped, calls };
+  }
+  const mergeCalls = (calls: Array<{ file: string; args: string[] }>) =>
+    calls.filter((call) => call.file === 'gh' && call.args[0] === 'pr' && call.args[1] === 'merge');
+  const mergeTable = { 'gh pr merge': ok('') };
+
+  it('exits 0 and does not merge without --execute', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    expect(await main(['12'], { run, env: {}, config: {}, ledger: [VERIFIED] })).toBe(0);
+    expect(mergeCalls(calls)).toHaveLength(0);
+  });
+
+  it('refuses --execute without OMC_PR_MERGE=1 with exit 3 and no merge call', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    expect(await main(['12', '--execute'], { run, env: {}, config: {}, ledger: [VERIFIED] })).toBe(3);
+    expect(mergeCalls(calls)).toHaveLength(0);
+  });
+
+  it('merges with the head pinned when OMC_PR_MERGE=1', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    const code = await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] });
+    expect(code).toBe(0);
+    expect(mergeCalls(calls).map((call) => call.args))
+      .toEqual([['pr', 'merge', '12', '--match-head-commit', SHA, '--squash']]);
+  });
+
+  it('uses the merge method from the configuration', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: { mergeMethod: 'rebase' }, ledger: [VERIFIED] });
+    expect(mergeCalls(calls)[0].args.at(-1)).toBe('--rebase');
+  });
+
+  it('does not run the default-branch sync it prints after a merge', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] });
+    expect(calls.filter((call) => call.file === 'git' && call.args[0] !== 'rev-parse')).toHaveLength(0);
+  });
+
+  it('holds with exit 1 and does not merge when a rule fails', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [] })).toBe(1);
+    expect(mergeCalls(calls)).toHaveLength(0);
+  });
+
+  it('refuses --admin without --owner-requested before reading anything', async () => {
+    const { run, calls } = recorded(world({ table: mergeTable }));
+    expect(await main(['12', '--admin'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] })).toBe(2);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('adds --admin to the merge only with the owner request, and still requires verification', async () => {
+    const conflicting = world({ table: { ...mergeTable, 'gh pr view': ok(pullRequest({ mergeable: 'CONFLICTING' })) } });
+    const allowed = recorded(conflicting);
+    const argv = ['12', '--execute', '--admin', '--owner-requested'];
+    expect(await main(argv, { run: allowed.run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] })).toBe(0);
+    expect(mergeCalls(allowed.calls)[0].args.at(-1)).toBe('--admin');
+
+    const unverified = recorded(conflicting);
+    expect(await main(argv, { run: unverified.run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [] })).toBe(1);
+    expect(mergeCalls(unverified.calls)).toHaveLength(0);
+  });
+
+  it('exits 2 on an argument it does not know', async () => {
+    expect(await main(['12', '--squash'], { run: world(), env: {}, config: {}, ledger: [VERIFIED] })).toBe(2);
   });
 });
 
