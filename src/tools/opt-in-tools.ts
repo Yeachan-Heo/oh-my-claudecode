@@ -25,7 +25,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
-  [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read reads files under a registered host root.',
+  [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read, ssh_write, ssh_edit and ssh_search work on files under a host root.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
 };
 

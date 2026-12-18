@@ -917,6 +917,14 @@ With `expected_sha256` (the sha256 from the last read) the write is refused with
 
 Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark and its line ending style (CRLF or LF); `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`.
 
+#### `ssh_search`
+
+Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Inside a git repository the files that `.gitignore` lists are skipped; elsewhere every file is searched. `incomplete: true` means an unreadable entry was skipped. Files over 16 MiB and binary files are not searched.
+
+```
+ssh_search(host="prod", pattern="TODO", glob="*.ts")
+```
+
 ### Registry commands
 
 `omc ssh` is the only writer of both registry files.
@@ -956,7 +964,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
-| `ssh-files` | `ssh_read` |
+| `ssh-files` | `ssh_read`, `ssh_write`, `ssh_edit`, `ssh_search` |
 | `image` | `generate_image` |
 
 ## Disabling Tool Groups
