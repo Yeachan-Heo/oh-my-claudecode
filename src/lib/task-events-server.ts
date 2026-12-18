@@ -39,9 +39,14 @@ function numberIn(text: string | null, min: number, max: number): number | null 
   return n >= min && n <= max ? n : null;
 }
 
+/** The heartbeat interval: OMC_TASK_EVENTS_HEARTBEAT_MS (the tests shorten it), 20 s by default. */
+function heartbeatOf(env: NodeJS.ProcessEnv): number {
+  return numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER) ?? HEARTBEAT_MS_DEFAULT;
+}
+
 export async function startTaskEventsServer(options: TaskEventsServerOptions): Promise<TaskEventsServer> {
   const { env } = options;
-  const heartbeatMs = numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER) ?? HEARTBEAT_MS_DEFAULT;
+  const heartbeatMs = heartbeatOf(options.env);
   let streams = 0;
 
   const journalOff = (res: ServerResponse): boolean => {
@@ -68,8 +73,8 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
     const since = header !== null ? numberIn(header, 0, Number.MAX_SAFE_INTEGER) : numberIn(url.searchParams.get('since'), 0, Number.MAX_SAFE_INTEGER);
     if (since === null) return sendJson(res, 400, { code: header !== null ? 'invalid_last_event_id' : 'invalid_since' });
     if (journalOff(res)) return;
-    const window = readJournal(since, 1, env);
-    if (window.truncated) return sendJson(res, 410, { code: 'events_journal_truncated', since, floor: window.floor, head: window.head });
+    const probe = readJournal(since, 1, env);
+    if (probe.truncated) return sendJson(res, 410, { code: 'events_journal_truncated', since, floor: probe.floor, head: probe.head });
     if (streams >= STREAMS_MAX) return sendJson(res, 503, { code: 'events_watch_saturated' });
 
     streams += 1;

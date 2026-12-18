@@ -57,7 +57,7 @@ function get(port: number, path: string): Promise<Reply> {
 }
 
 /** An event stream: resolves at the response headers; text keeps growing while it is open. */
-function open(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; text: () => string }> {
+function open(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; text: () => string; close: () => void }> {
   return new Promise((resolve, reject) => {
     let text = '';
     const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res: IncomingMessage) => {
@@ -68,7 +68,7 @@ function open(port: number, path: string, headers: Record<string, string> = {}):
       opened.push(stream);
       resolve(stream);
     });
-    req.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'ECONNRESET') reject(error); });
+    req.on('error', (error) => { if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(error); });
     req.end();
   });
 }

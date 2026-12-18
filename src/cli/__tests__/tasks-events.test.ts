@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as L from '../../../scripts/lib/jev-task-list.mjs';
-import { tasksCommand } from '../commands/tasks.js';
+import { tasksCommand, type TasksOptions } from '../commands/tasks.js';
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
 const SESSION = 'events-session';
@@ -28,7 +28,7 @@ const env = (extra: Record<string, string> = {}) => ({
 const save = (n: number, processEnv = env()) =>
   L.recordListCall({ session_id: SESSION, tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `use-${n}` }, processEnv);
 
-const events = (argv: string[], options: Record<string, unknown> = {}) =>
+const events = (argv: string[], options: Partial<TasksOptions> = {}) =>
   tasksCommand(['events', ...argv], { cwd: CWD, processEnv: env(), ...options });
 
 const seqsOf = (lines: string[]) => lines.map((line) => JSON.parse(line).seq);
