@@ -938,6 +938,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WIKI_CLAIMS",
+      "class": "public"
+    },
+    {
       "name": "OMC_WIKI_GRAPH",
       "class": "public"
     },
