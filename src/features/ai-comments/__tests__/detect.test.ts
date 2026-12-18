@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectAiComments } from '../detect.js';
+import { buildAiCommentPrompt, detectAiComments } from '../detect.js';
 
 describe('detectAiComments', () => {
   it('marks a trailing AI! comment as an action', () => {
@@ -43,5 +43,26 @@ describe('detectAiComments', () => {
     expect(detectAiComments('m.py', content)).toEqual([
       { file: 'm.py', line: 3, text: 'AI!', kind: 'action' },
     ]);
+  });
+
+  it('builds a prompt with three lines of context and a skip marker', () => {
+    const content = 'l1\nl2\nl3\nl4\n# AI!\nl6\nl7\nl8\nl9\nl10';
+    const comments = detectAiComments('m.py', content);
+    expect(buildAiCommentPrompt([{ file: 'm.py', content, comments }])).toBe([
+      'The lines marked █ are AI comments in the files shared with you.',
+      '`AI!` asks for a change, `AI?` asks a question, and other AI comments are notes.',
+      'Act on them, then remove these AI comments from the code.',
+      '',
+      'm.py:',
+      '⋮...',
+      '│l2',
+      '│l3',
+      '│l4',
+      '█# AI!',
+      '│l6',
+      '│l7',
+      '│l8',
+      '⋮...',
+    ].join('\n'));
   });
 });
