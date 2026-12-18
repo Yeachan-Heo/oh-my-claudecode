@@ -9,13 +9,16 @@
  * Idea only, from clawhip (signed HTTP delivery with a stable request id) and
  * claude-mem (file queue with corrupt/ and expired/ folders). No code is copied.
  */
+import { createHmac } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
+import { secretsEnvironment } from "./secrets-helper.js";
 
 export const REQUEST_ID_HEADER = "X-Request-ID";
+export const SIGNATURE_HEADER = "X-Hub-Signature-256";
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const DRAIN_CONCURRENCY = 16;
@@ -142,19 +145,63 @@ function quarantine(file: string, bucket: "corrupt" | "expired"): void {
   }
 }
 
-async function postEntry(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Response> {
-  return fetchImpl(entry.url, {
-    method: entry.method,
-    headers: { "Content-Type": "application/json", [REQUEST_ID_HEADER]: entry.id },
-    body: JSON.stringify(entry.body),
+/** The HMAC secret named by an environment variable, or undefined when it is not set. */
+export function resolveSecret(name: string): string | undefined {
+  const value = secretsEnvironment()[name];
+  return value === undefined || value === "" ? undefined : value;
+}
+
+/** `sha256=<hex>` over the exact bytes of the body. */
+export function signBody(secret: string, rawBody: string): string {
+  return `sha256=${createHmac("sha256", secret).update(rawBody, "utf8").digest("hex")}`;
+}
+
+/**
+ * One signed POST (or PUT). The body gets sent_at, so the signed bytes carry the
+ * send time. A secret adds X-Hub-Signature-256 over those bytes.
+ */
+export async function postDelivery(input: {
+  id: string;
+  url: string;
+  method: "POST" | "PUT";
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+  secret?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<Response> {
+  const raw = JSON.stringify({ ...input.body, sent_at: new Date().toISOString() });
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...input.headers,
+    [REQUEST_ID_HEADER]: input.id,
+  };
+  if (input.secret !== undefined) headers[SIGNATURE_HEADER] = signBody(input.secret, raw);
+  return (input.fetchImpl ?? fetch)(input.url, {
+    method: input.method,
+    headers,
+    body: raw,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 }
 
 async function deliver(file: string, entry: OutboxEntry, fetchImpl: typeof fetch): Promise<keyof Omit<DrainReport, "expired">> {
+  let secret: string | undefined;
+  if (entry.secretEnv !== null) {
+    secret = resolveSecret(entry.secretEnv);
+    // Without the secret the delivery waits: a retry cannot be signed yet.
+    if (secret === undefined) return "pending";
+  }
   let response: Response;
   try {
-    response = await postEntry(entry, fetchImpl);
+    response = await postDelivery({
+      id: entry.id,
+      url: entry.url,
+      method: entry.method,
+      headers: {},
+      body: entry.body,
+      secret,
+      fetchImpl,
+    });
   } catch {
     return "pending";
   }

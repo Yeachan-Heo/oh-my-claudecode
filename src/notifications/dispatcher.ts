@@ -35,8 +35,9 @@ import {
 import {
   isAcceptedWebhookUrl,
   outboxEnabled,
+  postDelivery,
   queueDelivery,
-  REQUEST_ID_HEADER,
+  resolveSecret,
 } from "./outbox.js";
 
 /** Per-request timeout for individual platform sends */
@@ -669,6 +670,13 @@ export async function sendWebhook(
   }
 
   const outbox = outboxEnabled();
+  let secret: string | undefined;
+  if (outbox && config.secretEnv) {
+    secret = resolveSecret(config.secretEnv);
+    if (secret === undefined) {
+      return { platform: "webhook", success: false, error: "Signing secret is not set" };
+    }
+  }
   const requestId = randomUUID();
   const body = {
     event: payload.event,
@@ -690,18 +698,22 @@ export async function sendWebhook(
   };
 
   try {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...config.headers,
-    };
-    if (outbox) headers[REQUEST_ID_HEADER] = requestId;
-
-    const response = await fetch(config.url, {
-      method: config.method || "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-    });
+    const method = config.method || "POST";
+    const response = outbox
+      ? await postDelivery({
+          id: requestId,
+          url: config.url,
+          method,
+          headers: { ...config.headers },
+          body,
+          secret,
+        })
+      : await fetch(config.url, {
+          method,
+          headers: { "Content-Type": "application/json", ...config.headers },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+        });
 
     if (!response.ok) {
       if (outbox && shouldQueueWebhookStatus(response.status)) {
@@ -735,11 +747,12 @@ function queueWebhook(
   config: WebhookNotificationConfig,
   body: Record<string, unknown>,
 ): void {
+  if (config.retry === false) return;
   queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
-    secretEnv: null,
+    secretEnv: config.secretEnv ?? null,
     body,
   });
 }
