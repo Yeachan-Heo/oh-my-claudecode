@@ -25,7 +25,9 @@ import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue } from './lib/tool-output-redact.mjs';
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -1197,20 +1199,27 @@ function combineMessages(...messages) {
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
- * Composes what the hook returns beside its analysis, with OMC_REDACT_TOOL_OUTPUT=1: the message, masked with the profile of
- * the result, and the replacement of the tool result, present only when masking changed something. Each part is skipped on its
- * own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
+ * Composes what the hook returns beside its analysis: the replacement of the tool result and the message. With OMC_COMPUTER=1 the
+ * element tree of a computer-use result is cut first (computer-observe.mjs). With OMC_REDACT_TOOL_OUTPUT=1 the result and the
+ * message are masked with the profile of the result. The replacement is present only when something changed. Each part is skipped
+ * on its own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
  * `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its result and gets a notice instead.
  */
 export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') return composed;
-
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
+  const observed = computerUseEnabled()
+    ? observeComputerResult(toolName, rawResponse)
+    : { changed: false, value: rawResponse };
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
+    if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
+    return composed;
+  }
+
   const notices = [];
   try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs });
+    const result = redactToolResponse(toolName, observed.value, { budgetMs });
     if (NO_REPLACE.has(toolName)) {
       if (result.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1218,7 +1227,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       }
     } else {
       if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
-      if (result.changed) composed.updatedToolOutput = result.value;
+      if (result.changed || observed.changed) composed.updatedToolOutput = result.value;
     }
   } catch {
     notices.push(REDACT_FAILED_NOTICE);
