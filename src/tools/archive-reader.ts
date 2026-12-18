@@ -18,8 +18,14 @@ export const INFLATE_TIMEOUT_MS = 20_000;
 const ZIP_END_OF_CENTRAL_DIRECTORY = 0x06054b50;
 const ZIP_CENTRAL_DIRECTORY_FILE = 0x02014b50;
 const ZIP_LOCAL_FILE = 0x04034b50;
+const ZIP64_END_OF_CENTRAL_DIRECTORY = 0x06064b50;
+const ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR = 0x07064b50;
+const ZIP64_EXTRA_FIELD = 0x0001;
 const ZIP_MAX_COMMENT_BYTES = 0xffff;
+const ZIP_UINT16_MAX = 0xffff;
+const ZIP_UINT32_MAX = 0xffffffff;
 const ZIP_FLAG_ENCRYPTED = 0x0001;
+const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008;
 const ZIP_FLAG_UTF8_NAME = 0x0800;
 
 export type ArchiveFormat = 'zip' | 'tar' | 'tar.gz';
@@ -160,8 +166,10 @@ export async function openArchive(path: string): Promise<OpenArchive> {
 
 interface ZipRecord {
   name: string;
+  nameBytes: Buffer;
   flags: number;
   method: number;
+  crc32: number;
   compressedSize: number;
   size: number;
   localOffset: number;
@@ -169,6 +177,52 @@ interface ZipRecord {
 
 function invalidZip(): Error {
   return new Error('Invalid ZIP archive');
+}
+
+function headerMismatch(name: string): Error {
+  return new Error(`Archive entry does not match its local header: ${name.slice(0, 120)}`);
+}
+
+function readUint64(buffer: Buffer, at: number): number {
+  if (at < 0 || at + 8 > buffer.length) throw invalidZip();
+  const value = buffer.readBigUInt64LE(at);
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw invalidZip();
+  return Number(value);
+}
+
+/**
+ * The ZIP64 extra field (id 0x0001) of a central record. It holds the 64-bit values of the fields that are 0xFFFFFFFF
+ * in the record, in the order size, compressed size, offset. Other fields keep their 32-bit values.
+ */
+function resolveZip64Fields(
+  extra: Buffer,
+  values: { size: number; compressed: number; offset: number },
+): { size: number; compressed: number; offset: number } {
+  const needsSize = values.size === ZIP_UINT32_MAX;
+  const needsCompressed = values.compressed === ZIP_UINT32_MAX;
+  const needsOffset = values.offset === ZIP_UINT32_MAX;
+  if (!needsSize && !needsCompressed && !needsOffset) return values;
+  let field: Buffer | undefined;
+  for (let at = 0; at + 4 <= extra.length && field === undefined; ) {
+    const id = extra.readUInt16LE(at);
+    const length = extra.readUInt16LE(at + 2);
+    if (at + 4 + length > extra.length) throw invalidZip();
+    if (id === ZIP64_EXTRA_FIELD) field = extra.subarray(at + 4, at + 4 + length);
+    at += 4 + length;
+  }
+  if (field === undefined) throw invalidZip();
+  const resolved = { ...values };
+  let at = 0;
+  if (needsSize) {
+    resolved.size = readUint64(field, at);
+    at += 8;
+  }
+  if (needsCompressed) {
+    resolved.compressed = readUint64(field, at);
+    at += 8;
+  }
+  if (needsOffset) resolved.offset = readUint64(field, at);
+  return resolved;
 }
 
 /** Reads exactly `length` bytes at `position`; a short read means the archive is truncated. */
@@ -193,19 +247,53 @@ async function readZipDirectory(handle: FileHandle, size: number): Promise<ZipRe
 
   const diskNumber = tail.readUInt16LE(eocd + 4);
   const centralDisk = tail.readUInt16LE(eocd + 6);
-  const entriesOnDisk = tail.readUInt16LE(eocd + 8);
-  const entryCount = tail.readUInt16LE(eocd + 10);
-  const centralSize = tail.readUInt32LE(eocd + 12);
-  const centralOffset = tail.readUInt32LE(eocd + 16);
-  if (diskNumber !== 0 || centralDisk !== 0 || entriesOnDisk !== entryCount) throw invalidZip();
-  if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
-    throw new Error('ZIP64 archives are not supported yet');
+  const entriesOnDisk16 = tail.readUInt16LE(eocd + 8);
+  const entryCount16 = tail.readUInt16LE(eocd + 10);
+  const centralSize32 = tail.readUInt32LE(eocd + 12);
+  const centralOffset32 = tail.readUInt32LE(eocd + 16);
+  if (diskNumber !== 0 || centralDisk !== 0) throw invalidZip();
+  if (entriesOnDisk16 !== ZIP_UINT16_MAX && entriesOnDisk16 !== entryCount16) throw invalidZip();
+
+  const endOffset = size - tailLength + eocd;
+  const needsZip64 =
+    entryCount16 === ZIP_UINT16_MAX || centralSize32 === ZIP_UINT32_MAX || centralOffset32 === ZIP_UINT32_MAX;
+  const locator = endOffset >= 20 ? await readExact(handle, endOffset - 20, 20) : undefined;
+  const hasLocator = locator !== undefined && locator.readUInt32LE(0) === ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR;
+  if (needsZip64 && !hasLocator) throw invalidZip();
+
+  let entryCount = entryCount16;
+  let centralSize = centralSize32;
+  let centralOffset = centralOffset32;
+  let centralEnd = endOffset;
+  if (locator && hasLocator) {
+    // The ZIP64 end record sits before the locator, and the locator sits right before the 22-byte end record.
+    const locatorDisk = locator.readUInt32LE(4);
+    const zip64EndOffset = readUint64(locator, 8);
+    const totalDisks = locator.readUInt32LE(16);
+    if (locatorDisk !== 0 || totalDisks !== 1) throw invalidZip();
+    const record = await readExact(handle, zip64EndOffset, 56);
+    const recordSize = readUint64(record, 4);
+    if (record.readUInt32LE(0) !== ZIP64_END_OF_CENTRAL_DIRECTORY || recordSize < 44) throw invalidZip();
+    if (zip64EndOffset + 12 + recordSize !== endOffset - 20) throw invalidZip();
+    if (record.readUInt32LE(16) !== 0 || record.readUInt32LE(20) !== 0) throw invalidZip();
+    const entriesOnDisk = readUint64(record, 24);
+    entryCount = readUint64(record, 32);
+    centralSize = readUint64(record, 40);
+    centralOffset = readUint64(record, 48);
+    if (entriesOnDisk !== entryCount) throw invalidZip();
+    if (
+      (entryCount16 !== ZIP_UINT16_MAX && entryCount16 !== entryCount) ||
+      (centralSize32 !== ZIP_UINT32_MAX && centralSize32 !== centralSize) ||
+      (centralOffset32 !== ZIP_UINT32_MAX && centralOffset32 !== centralOffset)
+    ) {
+      throw invalidZip();
+    }
+    centralEnd = zip64EndOffset;
   }
   if (entryCount > MAX_ENTRY_COUNT) throw entryCountError();
 
-  const endOffset = size - tailLength + eocd;
-  if (centralSize > endOffset) throw invalidZip();
-  const centralStart = endOffset - centralSize;
+  if (centralSize > centralEnd) throw invalidZip();
+  const centralStart = centralEnd - centralSize;
   // Data may come before the archive (a self-extracting prefix); the directory offsets then move by this amount.
   const offsetCorrection = centralStart - centralOffset;
   if (offsetCorrection < 0) throw invalidZip();
@@ -217,25 +305,32 @@ async function readZipDirectory(handle: FileHandle, size: number): Promise<ZipRe
     if (at + 46 > central.length || central.readUInt32LE(at) !== ZIP_CENTRAL_DIRECTORY_FILE) throw invalidZip();
     const flags = central.readUInt16LE(at + 8);
     const method = central.readUInt16LE(at + 10);
-    const compressedSize = central.readUInt32LE(at + 20);
-    const uncompressedSize = central.readUInt32LE(at + 24);
+    const crc32 = central.readUInt32LE(at + 16);
+    const compressed32 = central.readUInt32LE(at + 20);
+    const uncompressed32 = central.readUInt32LE(at + 24);
     const nameLength = central.readUInt16LE(at + 28);
     const extraLength = central.readUInt16LE(at + 30);
     const commentLength = central.readUInt16LE(at + 32);
-    const localOffset = central.readUInt32LE(at + 42);
+    const disk16 = central.readUInt16LE(at + 34);
+    const localOffset32 = central.readUInt32LE(at + 42);
     const nameStart = at + 46;
+    const extraStart = nameStart + nameLength;
     const recordLength = 46 + nameLength + extraLength + commentLength;
-    if (at + recordLength > central.length) throw invalidZip();
-    const name = central
-      .subarray(nameStart, nameStart + nameLength)
-      .toString(flags & ZIP_FLAG_UTF8_NAME ? 'utf8' : 'latin1');
+    if (at + recordLength > central.length || disk16 !== 0) throw invalidZip();
+    const fields = resolveZip64Fields(central.subarray(extraStart, extraStart + extraLength), {
+      size: uncompressed32,
+      compressed: compressed32,
+      offset: localOffset32,
+    });
     records.push({
-      name,
+      name: central.subarray(nameStart, extraStart).toString(flags & ZIP_FLAG_UTF8_NAME ? 'utf8' : 'latin1'),
+      nameBytes: central.subarray(nameStart, extraStart),
       flags,
       method,
-      compressedSize,
-      size: uncompressedSize,
-      localOffset: localOffset + offsetCorrection,
+      crc32,
+      compressedSize: fields.compressed,
+      size: fields.size,
+      localOffset: fields.offset + offsetCorrection,
     });
     at += recordLength;
   }
@@ -269,6 +364,26 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
   if (local.readUInt32LE(0) !== ZIP_LOCAL_FILE) throw invalidZip();
   const nameLength = local.readUInt16LE(26);
   const extraLength = local.readUInt16LE(28);
+  const localName = await readExact(handle, record.localOffset + 30, nameLength);
+  if (
+    local.readUInt16LE(6) !== record.flags ||
+    local.readUInt16LE(8) !== record.method ||
+    !localName.equals(record.nameBytes)
+  ) {
+    throw headerMismatch(record.name);
+  }
+  // A data descriptor (flag 0x0008) lets the local header leave the CRC and sizes at zero; a zip64 writer may put
+  // 0xFFFFFFFF there and the real values in an extra field. Any other value must equal the central record.
+  const hasDescriptor = (record.flags & ZIP_FLAG_DATA_DESCRIPTOR) !== 0;
+  const agrees = (local: number, expected: number): boolean =>
+    local === expected || local === ZIP_UINT32_MAX || (hasDescriptor && local === 0);
+  if (
+    !agrees(local.readUInt32LE(14), record.crc32) ||
+    !agrees(local.readUInt32LE(18), record.compressedSize) ||
+    !agrees(local.readUInt32LE(22), record.size)
+  ) {
+    throw headerMismatch(record.name);
+  }
   const dataStart = record.localOffset + 30 + nameLength + extraLength;
   const packed = await readExact(handle, dataStart, record.compressedSize);
 
