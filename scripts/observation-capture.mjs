@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+/* global console, process */
 /**
  * PostToolUse Hook: observation capture. Stores one compact row per tool call in the observation queue (OMC_OBSERVATIONS=1), and
  * a sanitized envelope of the call in the remote spool (OMC_MEMORY_REMOTE_INGEST=1). The model is not called here; the observer
@@ -34,8 +35,9 @@ async function main() {
       const bridge = loadRecallBridge();
       if (bridge) await bridge.captureRemoteEvent({ payload, root: directory, env: process.env });
     }
-  } catch {
-    // A capture that fails leaves the tool call untouched: the hook exits 0 without output.
+  } catch (error) {
+    // A capture that fails leaves the tool call untouched: the hook exits 0 and writes to stderr only.
+    if (remoteOn) console.error(`[omc observation-capture] remote spool: ${error instanceof Error ? error.stack : String(error)}`);
   }
 }
 
