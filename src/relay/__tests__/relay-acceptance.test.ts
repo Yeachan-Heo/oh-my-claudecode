@@ -31,7 +31,7 @@ afterEach(async () => {
 
 describe("relay connector acceptance", () => {
   it("sends the idle notice without an agent-side token, and delivers the platform reply with its reply target", async () => {
-    const telegram = vi.fn(async () => ({ platform: "telegram", success: true, messageId: "77" }));
+    const telegram = vi.fn(async (_config: unknown, _message: unknown) => ({ platform: "telegram", success: true, messageId: "77" }));
     const senders = { telegram, telegramDocument: vi.fn(), discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders;
     connector = await createRelayConnector({
       platforms: { telegram: { enabled: true, botToken: BOT_TOKEN, chatId: "42" } },
