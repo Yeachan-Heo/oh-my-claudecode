@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
 import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
@@ -223,6 +224,18 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     });
     expect(decisionOf(r)).toBeNull();
     expect(readRecord(join(project, 'n.ipynb')).owner).toMatchObject({ agent_id: 'a2', session_id: 's1' });
+  });
+
+  it('denies a Bash write to a file that another live owner claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const denied = hook({
+      tool_name: 'Bash',
+      agent_id: 'a2',
+      tool_input: { command: `echo hi > ${join(project, 'src/x.ts')}` },
+    });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('src/x.ts');
   });
 
   it('lets an agent edit a file that no other agent claimed', () => {
