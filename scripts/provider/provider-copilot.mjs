@@ -13,7 +13,9 @@
 // BYOK and endpoint overrides of the SDK never reach it. OMC never reads or copies the OAuth token: the SDK keeps it.
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -216,6 +218,181 @@ async function commandModels({ env, stdout }) {
   const answer = await runAdapter({ env, dir: gatewayDir(env), request: { operation: 'models' } });
   for (const model of answer.models ?? []) stdout.write(`${model.slug}\n`);
   return EXIT.OK;
+}
+
+// --- gateway ----------------------------------------------------------------------------------------------------
+
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+
+// The client token that provider-proxy.mjs sends to this gateway (its apiKey file). Made once, mode 0600.
+export function ensureClientToken(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, 'client-token');
+  if (!existsSync(file)) writeFileSync(file, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  return readFileSync(file, 'utf8').trim();
+}
+
+const errorBody = (message, type = 'invalid_request_error') => ({ error: { message, type } });
+
+function sendJson(res, status, body) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  const text = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
+  res.end(text);
+}
+
+function sameToken(given, expected) {
+  const a = createHash('sha256').update(given).digest();
+  const b = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+function readBody(req) {
+  return new Promise((done, fail) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        fail(new GatewayError('request body too large', 413));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => done(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', fail);
+  });
+}
+
+function parseRequest(text) {
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new GatewayError('request body is not JSON', 400);
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new GatewayError('request body must be an object', 400);
+  if (typeof body.model !== 'string' || body.model.trim() === '') throw new GatewayError('model must be a non-empty string', 400);
+  if (!Array.isArray(body.messages) || body.messages.length === 0) throw new GatewayError('messages must be a non-empty array', 400);
+  return body;
+}
+
+// Function tools as the adapter takes them: a name, a description and a JSON schema. The adapter attaches no handler.
+function declarationsOf(tools) {
+  if (tools === undefined) return [];
+  if (!Array.isArray(tools)) throw new GatewayError('tools must be an array', 400);
+  return tools
+    .filter((tool) => tool && tool.type === 'function' && tool.function && typeof tool.function.name === 'string')
+    .map((tool) => ({
+      name: tool.function.name,
+      description: typeof tool.function.description === 'string' ? tool.function.description : '',
+      parameters: tool.function.parameters ?? { type: 'object', properties: {} },
+    }));
+}
+
+function finishOf(answer) {
+  if (answer.tool_calls?.length) return 'tool_calls';
+  if (answer.finish === 'length') return 'length';
+  if (answer.finish === 'content_filter') return 'content_filter';
+  return 'stop';
+}
+
+function usageOf(usage) {
+  const prompt = Number(usage?.input_tokens) || 0;
+  const completion = Number(usage?.output_tokens) || 0;
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+}
+
+function toolCallsOf(calls, indexed) {
+  return calls.map((call, index) => ({
+    ...(indexed ? { index } : {}),
+    id: String(call.id),
+    type: 'function',
+    function: { name: String(call.name), arguments: JSON.stringify(call.arguments ?? {}) },
+  }));
+}
+
+// Loopback gateway on 127.0.0.1. `dir` holds the client token and the status file; `python` overrides OMC_COPILOT_PYTHON.
+// Requests are checked in this order: Host header (DNS rebinding), client token, route. Each one is one adapter run.
+export function startGateway({ dir, port = 0, env = process.env, python }) {
+  const adapterEnvironment = python ? { ...env, OMC_COPILOT_PYTHON: python } : env;
+  const token = ensureClientToken(dir);
+
+  async function listModels(res) {
+    const answer = await runAdapter({ env: adapterEnvironment, dir, request: { operation: 'models' } });
+    const measured = readStatus(dir).models ?? {};
+    sendJson(res, 200, {
+      object: 'list',
+      data: (answer.models ?? []).map((model) => ({
+        id: model.slug,
+        object: 'model',
+        created: 0,
+        owned_by: 'github-copilot',
+        ...(measured[model.slug] ? { context_window: measured[model.slug].tokenLimit } : {}),
+      })),
+    });
+  }
+
+  async function chatCompletion(req, res) {
+    const body = parseRequest(await readBody(req));
+    const request = { operation: 'call', model: body.model, items: body.messages, tools: declarationsOf(body.tools) };
+    const answer = await runAdapter({ env: adapterEnvironment, dir, request });
+    sendJson(res, 200, {
+      id: `chatcmpl-${randomBytes(12).toString('hex')}`,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: body.model,
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: answer.text ?? '',
+          ...(answer.tool_calls?.length ? { tool_calls: toolCallsOf(answer.tool_calls, false) } : {}),
+        },
+        finish_reason: finishOf(answer),
+      }],
+      usage: usageOf(answer.usage),
+    });
+  }
+
+  async function route(req, res) {
+    const bound = server.address().port;
+    const host = req.headers.host ?? '';
+    if (host !== `127.0.0.1:${bound}` && host !== `localhost:${bound}`) {
+      throw new GatewayError('the Host header must be the loopback address of this gateway', 403);
+    }
+    const authorization = String(req.headers.authorization ?? '');
+    if (!authorization.startsWith('Bearer ') || !sameToken(authorization.slice(7).trim(), token)) {
+      throw new GatewayError('the client token is missing or wrong', 401);
+    }
+    const path = (req.url ?? '/').split('?')[0];
+    if (req.method === 'GET' && path === '/v1/models') return listModels(res);
+    if (req.method === 'POST' && path === '/v1/chat/completions') return chatCompletion(req, res);
+    throw new GatewayError('no such endpoint', 404);
+  }
+
+  const server = http.createServer((req, res) => {
+    route(req, res).catch((error) => {
+      if (error instanceof GatewayError) sendJson(res, error.status, errorBody(error.message, error.status < 500 ? 'invalid_request_error' : 'api_error'));
+      else sendJson(res, 500, errorBody('internal gateway error', 'api_error'));
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      resolve({
+        port: server.address().port,
+        token,
+        close: () => new Promise((done) => {
+          server.closeAllConnections();
+          server.close(() => done());
+        }),
+      });
+    });
+  });
 }
 
 const COMMANDS = { login: commandLogin, logout: commandLogout, status: commandStatus, models: commandModels };
