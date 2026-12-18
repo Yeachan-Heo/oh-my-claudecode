@@ -223,3 +223,35 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   }
   return entry;
 }
+
+/**
+ * Clears an escalation after a person has looked at the PR: removes
+ * omc:needs-human (a 404 is fine, the label is already gone), restores
+ * omc:takeover and starts the round counts again. The marker comments written
+ * before the rearm no longer count, so the next escalation comments again.
+ */
+export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
+  const state = readFleetState(ctx.stateDir);
+  const key = prKey(repo, pr);
+  const entry = state.prs[key];
+  if (!entry) throw new FleetError(`no fleet record for ${key}`);
+
+  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+  }
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+
+  const rearmed: FleetEntry = {
+    ...entry,
+    rounds: 0,
+    consecutiveFailures: 0,
+    takeover: true,
+    armedAt: iso(ctx.now),
+    needsHumanAt: null,
+    releasedAt: null,
+  };
+  state.prs[key] = rearmed;
+  writeFleetState(ctx.stateDir, state);
+  return rearmed;
+}

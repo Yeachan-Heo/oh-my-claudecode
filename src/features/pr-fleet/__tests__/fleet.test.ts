@@ -11,6 +11,7 @@ import {
   NEEDS_HUMAN_MARKER,
   readFleetSettings,
   readFleetState,
+  rearmFleetPr,
   recordFleetRound,
   type FleetContext,
   type FleetState,
@@ -25,7 +26,7 @@ interface FakeComment {
  * Stateful stand-in for `gh`: it keeps labels and comments per PR and answers
  * only the calls the fleet makes. Every call is recorded for assertions.
  */
-function fakeGh(): { runner: GhRunner; calls: string[][]; labels: Map<number, Set<string>>; comments: Map<number, FakeComment[]> } {
+function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: string[][]; labels: Map<number, Set<string>>; comments: Map<number, FakeComment[]> } {
   const calls: string[][] = [];
   const labels = new Map<number, Set<string>>();
   const comments = new Map<number, FakeComment[]>();
@@ -51,7 +52,7 @@ function fakeGh(): { runner: GhRunner; calls: string[][]; labels: Map<number, Se
     }
     if (cmd === 'pr' && sub === 'comment') {
       const list = comments.get(pr) ?? [];
-      list.push({ body: flag(args, '--body'), createdAt: new Date().toISOString() });
+      list.push({ body: flag(args, '--body'), createdAt: new Date(clock()).toISOString() });
       comments.set(pr, list);
       return ok();
     }
@@ -169,6 +170,71 @@ describe('PR fleet record', () => {
 
     record(fake.runner, 9, 'progress');
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+});
+
+describe('PR fleet rearm', () => {
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-rearm-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function ctxWith(gh: GhRunner, now = Date.now()): FleetContext {
+    return { stateDir, gh, settings: SETTINGS, now };
+  }
+
+  function escalate(gh: GhRunner, now: number): void {
+    for (let round = 1; round <= 8; round++) {
+      recordFleetRound(ctxWith(gh, now), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+  }
+
+  it('clears needs-human, restores takeover and resets the round counts', () => {
+    const fake = fakeGh();
+    escalate(fake.runner, Date.now());
+    const entry = rearmFleetPr(ctxWith(fake.runner), 'o/r', 12);
+
+    expect(entry).toMatchObject({ rounds: 0, consecutiveFailures: 0, takeover: true, needsHumanAt: null });
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, needsHumanAt: null, takeover: true });
+    const removes = fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes('--remove-label') && c.includes(FLEET_NEEDS_HUMAN_LABEL));
+    expect(removes).toHaveLength(1);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
+  it('tolerates a needs-human label that is already gone (404)', () => {
+    const fake = fakeGh();
+    escalate(fake.runner, Date.now());
+    const gone: GhRunner = (args) =>
+      args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? { status: 1, stdout: '', stderr: 'HTTP 404: Not Found' }
+        : fake.runner(args);
+    expect(() => rearmFleetPr(ctxWith(gone), 'o/r', 12)).not.toThrow();
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('a second escalation after a rearm posts a new comment, not the old one', () => {
+    let at = Date.now();
+    const fake = fakeGh(() => at);
+    const first = at;
+    escalate(fake.runner, first);
+    at = first + 1000;
+    rearmFleetPr(ctxWith(fake.runner, at), 'o/r', 12);
+    at = first + 2000;
+    escalate(fake.runner, at);
+
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('refuses a PR with no fleet record', () => {
+    expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
 });
 

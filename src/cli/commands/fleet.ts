@@ -14,6 +14,7 @@ import {
   FleetError,
   fleetEnabled,
   readFleetSettings,
+  rearmFleetPr,
   recordFleetRound,
   type FleetContext,
   type FleetVerdict,
@@ -74,6 +75,19 @@ export function fleetCommand(): Command {
         const entry = recordFleetRound(ctx, { repo: options.repo, pr, round, verdict });
         const stop = entry.needsHumanAt ? '; escalated to a human (omc:needs-human), stop the loop' : '';
         return `recorded round ${round} for ${options.repo}#${pr}: ${entry.rounds} rounds, ${entry.consecutiveFailures} failed in a row${stop}`;
+      });
+    });
+
+  cmd
+    .command('rearm')
+    .description('Clear a PR escalation: remove omc:needs-human, restore omc:takeover, reset the round counts')
+    .requiredOption('--repo <owner/repo>', 'repository of the PR')
+    .requiredOption('--pr <number>', 'PR number')
+    .action((options: { repo: string; pr: string }) => {
+      runFleet((ctx) => {
+        const pr = positiveInteger(options.pr, '--pr');
+        rearmFleetPr(ctx, options.repo, pr);
+        return `re-armed ${options.repo}#${pr}: omc:needs-human removed, omc:takeover restored, rounds reset to 0`;
       });
     });
 
