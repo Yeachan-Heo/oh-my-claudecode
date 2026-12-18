@@ -61,6 +61,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |

@@ -57,3 +57,4 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
+| `one-three-one` skill | idea | hermes-agent `optional-skills/communication/one-three-one-rule/SKILL.md` (MIT) | 1-3-1 brief structure (problem, three options, recommendation, DoD, plan); wording rewritten |

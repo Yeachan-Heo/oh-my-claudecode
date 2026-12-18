@@ -65,6 +65,7 @@
     "./skills/models/",
     "./skills/omc-doctor/",
     "./skills/omc-setup/",
+    "./skills/one-three-one/",
     "./skills/perf-diagnosis/",
     "./skills/personal-mode/",
     "./skills/plan/",
