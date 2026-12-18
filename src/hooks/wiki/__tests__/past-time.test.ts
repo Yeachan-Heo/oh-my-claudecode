@@ -15,16 +15,20 @@ const CREATED = '2026-01-10T09:00:00.000Z';
 const FIRST_WRITE = '2026-01-10T09:00:00.000Z';
 const SECOND_WRITE = '2026-01-20T09:00:00.000Z';
 
-type ReadArgs = { page: string; workingDirectory: string; knownAsOf?: string; asOf?: string; revision?: number };
+type ReadArgs = { page: string; knownAsOf?: string; asOf?: string; revision?: number };
 
 describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
   let tempDir: string;
+  let originalCwd: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousHistory: string | undefined;
 
   beforeEach(async () => {
     tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-past-time-'));
+    originalCwd = process.cwd();
+    // The wiki tools resolve the root from the process cwd, so run them inside the temp directory.
+    process.chdir(tempDir);
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousHistory = process.env.OMC_WIKI_HISTORY;
@@ -36,6 +40,7 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
+    process.chdir(originalCwd);
     await fsp.rm(tempDir, { recursive: true, force: true });
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
@@ -65,8 +70,8 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
     });
   }
 
-  function readTool(args: Omit<ReadArgs, 'workingDirectory'>) {
-    return wikiReadTool.handler({ ...args, workingDirectory: tempDir } as Parameters<typeof wikiReadTool.handler>[0]);
+  function readTool(args: ReadArgs) {
+    return wikiReadTool.handler(args as Parameters<typeof wikiReadTool.handler>[0]);
   }
 
   function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
