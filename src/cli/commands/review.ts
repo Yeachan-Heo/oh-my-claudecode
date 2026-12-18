@@ -3,6 +3,8 @@
  *   show <file|id>                   verdict, counts, findings with file:line, outcomes
  *   save-artifact <file|id> <report> attaches the path of a Markdown report to the saved review
  *   plan [--base REF] [--max-units N] [--json] [--out FILE] splits the change into review units (read-only, reads git)
+ *   submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run] publishes the saved review
+ *                                                    (needs OMC_ENABLE_REVIEW_SUBMIT=1) and dismisses superseded reviews
  * Exit code 0 when done; 1 when the review or the report cannot be used, or the usage is wrong.
  */
 
@@ -12,6 +14,7 @@ import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import {
   DEFAULT_MAX_UNITS,
   readReviewPlan,
+  submitReview,
   validateBase,
   type ReviewPlan,
 } from '../../features/review-plan/index.js';
@@ -33,6 +36,10 @@ Usage:
   omc review plan [--base REF] [--max-units N] [--json] [--out FILE]
                                                   Split the change into review units and report the wrapper signal
                                                   (default base HEAD: the uncommitted change; read-only)
+  omc review submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run]
+                                                  Publish the saved review with the ledger marker and dismiss your
+                                                  superseded CHANGES_REQUESTED reviews. Needs OMC_ENABLE_REVIEW_SUBMIT=1;
+                                                  the plan must be for the pull request head with no uncovered file
 
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
 Exit code: 0 on success, 1 when the review or the report cannot be used.`;
@@ -104,6 +111,50 @@ function planText(plan: ReviewPlan): string {
   return lines.join('\n');
 }
 
+function submitCommand(args: string[], cwd: string): void {
+  const [prArg, ...rest] = args;
+  if (prArg === undefined || !/^[1-9]\d*$/.test(prArg)) {
+    throw new ReviewCommandError(`submit needs a pull request number, got ${prArg ?? 'nothing'}`);
+  }
+  let repo: string | undefined;
+  let artifact: string | undefined;
+  let plan: string | undefined;
+  let round = 1;
+  let dryRun = false;
+  for (let index = 0; index < rest.length; index++) {
+    const arg = rest[index];
+    if (arg === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (arg === '--repo' || arg === '--artifact' || arg === '--plan' || arg === '--round') {
+      if (index + 1 >= rest.length) throw new ReviewCommandError(`${arg} needs a value`);
+      const value = rest[++index];
+      if (arg === '--repo') repo = value;
+      else if (arg === '--artifact') artifact = value;
+      else if (arg === '--plan') plan = value;
+      else {
+        if (!/^[1-9]\d*$/.test(value)) throw new ReviewCommandError(`--round: ${value} is not a positive whole number`);
+        round = Number(value);
+      }
+      continue;
+    }
+    throw new ReviewCommandError(`submit: unknown option ${arg}`);
+  }
+  if (repo === undefined || artifact === undefined || plan === undefined) {
+    throw new ReviewCommandError('submit needs --repo o/r, --artifact <review-id|file> and --plan <file>');
+  }
+  const result = submitReview({
+    repo,
+    pr: Number(prArg),
+    artifactFile: resolveReviewFile(artifact, cwd),
+    planFile: resolve(cwd, plan),
+    round,
+    dryRun,
+  });
+  console.log(JSON.stringify(result, null, 2));
+}
+
 function planCommand(args: string[], cwd: string): void {
   let base = 'HEAD';
   let maxUnits = DEFAULT_MAX_UNITS;
@@ -152,6 +203,10 @@ export async function reviewCommand(args: string[], cwd = process.cwd()): Promis
     }
     if (subcommand === 'plan') {
       planCommand(rest, cwd);
+      return;
+    }
+    if (subcommand === 'submit') {
+      submitCommand(rest, cwd);
       return;
     }
     console.error(REVIEW_HELP);

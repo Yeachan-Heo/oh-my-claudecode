@@ -126,6 +126,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_REVIEW_SUBMIT",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
