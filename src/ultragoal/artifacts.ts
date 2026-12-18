@@ -76,6 +76,8 @@ export interface UltragoalItem {
   evidence?: string;
   failureReason?: string;
   steeringStatus?: UltragoalSteeringStatus;
+  /** Set on goals that steering added (counted by OMC_ULTRAGOAL_MAX_STEER_GOALS). */
+  createdBySteer?: true;
   /** Replacement goals of a superseded goal, in schedule order. */
   supersededBy?: string[];
   /** The goal this one replaces, set on replacement goals. */
@@ -486,17 +488,33 @@ function maxDerivedGoalCandidates(): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
+/**
+ * Reads a ceiling from the environment: unset, empty or non-integer gives the fallback; 0 or a negative
+ * integer gives 0, which means no ceiling.
+ */
+function ceilingFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim() ?? '';
+  const parsed = raw === '' ? Number.NaN : Number(raw);
+  if (!Number.isInteger(parsed)) return fallback;
+  return parsed > 0 ? parsed : 0;
+}
+
 // Ceiling on goals left review_blocked by record-review-blockers, so that a review that never
-// comes back clean cannot keep appending blocker goals. Unset, empty or non-integer means the
-// default of 3; 0 or a negative integer means no ceiling.
+// comes back clean cannot keep appending blocker goals. The default is 3; 0 means no ceiling.
 const ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV = 'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS';
 const DEFAULT_MAX_REVIEW_BLOCKERS = 3;
 
 function maxReviewBlockers(): number {
-  const raw = process.env[ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV]?.trim() ?? '';
-  const parsed = raw === '' ? Number.NaN : Number(raw);
-  if (!Number.isInteger(parsed)) return DEFAULT_MAX_REVIEW_BLOCKERS;
-  return parsed > 0 ? parsed : 0;
+  return ceilingFromEnv(ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV, DEFAULT_MAX_REVIEW_BLOCKERS);
+}
+
+// Ceiling on goals created by steering (add_subgoal, split children, mark-blocked replacements), so that
+// steering cannot grow a plan without end. The default is 10; 0 means no ceiling.
+const ULTRAGOAL_MAX_STEER_GOALS_ENV = 'OMC_ULTRAGOAL_MAX_STEER_GOALS';
+const DEFAULT_MAX_STEER_GOALS = 10;
+
+function maxSteerGoals(): number {
+  return ceilingFromEnv(ULTRAGOAL_MAX_STEER_GOALS_ENV, DEFAULT_MAX_STEER_GOALS);
 }
 
 export function deriveGoalCandidates(brief: string): Array<{ title: string; objective: string }> {
@@ -1019,7 +1037,10 @@ function applyReplacements(plan: UltragoalPlan, target: UltragoalItem, children:
     evidence: options.evidence,
     now: options.now,
   }, now));
-  for (const replacement of replacements) replacement.supersedes = [target.id];
+  for (const replacement of replacements) {
+    replacement.supersedes = [target.id];
+    replacement.createdBySteer = true;
+  }
   const replacementIds = new Set(replacements.map((replacement) => replacement.id));
   const others = plan.goals.filter((goal) => !replacementIds.has(goal.id));
   others.splice(others.findIndex((goal) => goal.id === target.id) + 1, 0, ...replacements);
@@ -1066,11 +1087,18 @@ export async function steerUltragoal(cwd: string, options: SteerUltragoalOptions
   const kind = options.kind as UltragoalSteeringMutationKind;
   const target = options.goalId ? plan.goals.find((goal) => goal.id === options.goalId) : undefined;
   const children = options.children ?? [];
+  const addedGoals = kind === 'add_subgoal' ? 1 : (kind === 'split_subgoal' || kind === 'mark_blocked_superseded' ? children.length : 0);
+  const ceiling = maxSteerGoals();
+  const steered = plan.goals.filter((goal) => goal.createdBySteer).length;
+  if (addedGoals > 0 && ceiling > 0 && steered + addedGoals > ceiling) {
+    throw new UltragoalError(`Cannot add ${addedGoals} steering goal(s): ${steered} goals were already created by steering and the ceiling is ${ULTRAGOAL_MAX_STEER_GOALS_ENV}=${ceiling}. Hand the remaining decision to the user instead of steering further.`);
+  }
   let goal: UltragoalItem | undefined;
   // annotate_ledger only records a note, so the plan is not written.
   if (kind !== 'annotate_ledger') {
     if (kind === 'add_subgoal') {
       goal = appendGoalToPlan(plan, { title: options.title ?? '', objective: options.objective ?? '', evidence: options.evidence, now: options.now }, now);
+      goal.createdBySteer = true;
     } else if (kind === 'split_subgoal' || kind === 'mark_blocked_superseded') {
       if (target) applyReplacements(plan, target, children, options, now);
     } else if (kind === 'revise_pending_wording') {

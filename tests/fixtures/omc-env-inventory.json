@@ -882,6 +882,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
       "class": "internal"
     },
