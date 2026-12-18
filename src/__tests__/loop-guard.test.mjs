@@ -6,7 +6,7 @@
  * the output of post-tool-verifier.mjs in warn mode.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,8 +69,8 @@ function runHookAsync(script, dirs, extraEnv, input) {
   });
 }
 
-/** One PreToolUse call of the hook; the prompt id and the subagent id are optional. */
-function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, prompt = 'p1', agent = '' } = {}) {
+/** One PreToolUse call of the hook; the prompt id, the subagent id and the agent type are optional. */
+function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, prompt = 'p1', agent = '', agentType = '' } = {}) {
   const data = {
     hook_event_name: 'PreToolUse',
     tool_name: tool,
@@ -80,6 +80,7 @@ function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, promp
     cwd: dirs.cwd,
   };
   if (agent) data.agent_id = agent;
+  if (agentType) data.agent_type = agentType;
   return runHook(PRE_TOOL, dirs, env, data).out;
 }
 
@@ -220,4 +221,82 @@ describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
     expect(contextOf(outs[1])).not.toContain('[loop warning]');
     expect(contextOf(outs[2])).toContain('[loop warning]');
   }, LONG);
+});
+
+describe('loop guard per agent type (OMC_LOOP_GUARD_AGENTS=typ=mode[:warnAt[:stopAt]],...)', () => {
+  it('an entry with mode off turns the guard off for that agent type only', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '5', OMC_LOOP_GUARD_AGENTS: 'Explore=off' };
+    const explore = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    for (const out of explore) {
+      expect(contextOf(out)).toBe('');
+      expect(refused(out)).toBe(false);
+    }
+    const main = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's2'));
+    expect(contextOf(main[2])).toContain('loop guard');
+    expect(refused(main[4])).toBe(true);
+    expect(main[4].continue).toBe(false);
+  }, LONG);
+
+  it('an entry with a warn count notes that count for its agent type and never refuses in warn mode', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=warn:2' };
+    const outs = Array.from({ length: 25 }, () => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    const noted = outs.map((out, index) => (contextOf(out).includes('loop guard') ? index : -1)).filter((index) => index >= 0);
+    expect(noted).toEqual([1]);
+    expect(outs.some(refused)).toBe(false);
+  }, LONG);
+
+  it('a malformed list is ignored as a whole: the global mode applies and the journal keeps one row', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '5', OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' };
+    const outs = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    expect(contextOf(outs[2])).toContain('loop guard');
+    expect(refused(outs[4])).toBe(true);
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    const rows = readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.event === 'invalid-agent-override')).toHaveLength(1);
+  }, LONG);
+
+  it('a malformed list without the global switch behaves as no list at all', () => {
+    const dirs = lane();
+    const unset = Array.from({ length: 4 }, () => JSON.stringify(pre(dirs, {}, 's1', { agentType: 'Explore' })));
+    const malformed = Array.from({ length: 4 }, () => JSON.stringify(pre(dirs, { OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' }, 's2', { agentType: 'Explore' })));
+    expect(malformed).toEqual(unset);
+  }, LONG);
+});
+
+describe('resolveGuardSettings (scripts/lib/loop-guard.mjs)', () => {
+  it('an entry matches its agent type exactly and fills only the counts it sets', async () => {
+    const { resolveGuardSettings } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '9', OMC_LOOP_GUARD_AGENTS: 'Explore=off, oh-my-claudecode:executor=warn:5' };
+    expect(resolveGuardSettings('oh-my-claudecode:executor', env)).toMatchObject({ mode: 'warn', warnAt: 5, stopAt: 9 });
+    expect(resolveGuardSettings('Explore', env).mode).toBe('off');
+    expect(resolveGuardSettings('explore', env).mode).toBe('stop');
+    expect(resolveGuardSettings('', env).mode).toBe('stop');
+    expect(resolveGuardSettings(undefined, env).mode).toBe('stop');
+  });
+
+  it('an empty list is the same as no list', async () => {
+    const { resolveGuardSettings, loopGuardConfig } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD: 'warn', OMC_LOOP_GUARD_AGENTS: '  ' };
+    expect(resolveGuardSettings('Explore', env)).toEqual(loopGuardConfig(env));
+  });
+
+  it.each([
+    ['Explore=xyz'],
+    ['Explore='],
+    ['=warn'],
+    ['Explore'],
+    ['Explore=warn:0'],
+    ['Explore=warn:2:x'],
+    ['Explore=warn:2:3:4'],
+    ['Explore=off,'],
+    ['Explore=off,Explore=warn'],
+  ])('a malformed list (%s) is ignored as a whole', async (value) => {
+    const { resolveGuardSettings, loopGuardConfig } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '7', OMC_LOOP_GUARD_AGENTS: value };
+    expect(resolveGuardSettings('Explore', env)).toEqual(loopGuardConfig(env));
+    expect(resolveGuardSettings('Explore', env).mode).toBe('stop');
+  });
 });
