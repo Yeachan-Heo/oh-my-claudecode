@@ -19,7 +19,7 @@ describe("JSONL edits", () => {
   });
 
   it("reads and edits $first while preserving blank and sentinel-bearing malformed lines", () => {
-    const ast = parseJsonl('\nbroken __OPENCLAW_REDACTED__\n{"event":"start"}\n{"event":"end"}\n');
+    const ast = parseJsonl('\nbroken ***\n{"event":"start"}\n{"event":"end"}\n');
     const path = parseOcPath("oc://session-events/$first/event");
     expect(resolveJsonlOcPath(ast, path)).toMatchObject({
       kind: "object-entry",
@@ -27,7 +27,7 @@ describe("JSONL edits", () => {
       node: { value: { kind: "string", value: "start" } },
     });
     const r = setJsonlOcPath(ast, path, { kind: "string", value: "replaced" });
-    expect(r.raw).toBe('\nbroken __OPENCLAW_REDACTED__\n{"event":"replaced"}\n{"event":"end"}\n');
+    expect(r.raw).toBe('\nbroken ***\n{"event":"replaced"}\n{"event":"end"}\n');
   });
 
   it("keeps LF record offsets when a record contains standalone CR whitespace", () => {

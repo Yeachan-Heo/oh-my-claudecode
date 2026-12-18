@@ -110,6 +110,7 @@
     "chalk": "^5.3.0",
     "commander": "^12.1.0",
     "jsonc-parser": "^3.3.1",
+    "markdown-it": "^15.0.3",
     "safe-regex": "^2.1.1",
     "tsx": "^4.19.2",
     "vscode-languageserver-protocol": "^3.17.5",

@@ -1,10 +1,14 @@
 /**
  * Resolve and set an oc:// address on a parsed file. Ported from openclaw extensions/oc-path/src/oc-path/universal.ts
- * (MIT License): the JSON, JSONC, JSONL and YAML branches.
+ * (MIT License): the JSON, JSONC, JSONL, YAML and Markdown branches.
  */
 
 import { isMap, isSeq, type Node } from "yaml";
+import type { MdAst } from "./ast.js";
+import { setMdOcPath } from "./edit.js";
 import { OcPathEditError } from "./edit-error.js";
+import { insertMdSource } from "./emit.js";
+import { formatFrontmatterValue } from "./frontmatter-format.js";
 import type { JsoncAst, JsoncEntry, JsoncValue } from "./jsonc/ast.js";
 import { insertJsoncOcPath, setJsoncOcPath } from "./jsonc/edit.js";
 import { resolveJsoncOcPath } from "./jsonc/resolve.js";
@@ -12,12 +16,17 @@ import type { JsonlAst } from "./jsonl/ast.js";
 import { appendJsonlOcPath as appendJsonlLine, setJsonlOcPath } from "./jsonl/edit.js";
 import { resolveJsonlOcPath } from "./jsonl/resolve.js";
 import type { OcPath } from "./oc-path.js";
-import { isPattern, OcPathError, splitOcPathSlots } from "./oc-path.js";
+import { formatOcPath, isPattern, OcPathError, splitOcPathSlots } from "./oc-path.js";
+import { parseMdItemKeyValue } from "./parse.js";
+import { resolveMdOcPath } from "./resolve.js";
+import { guardSentinel } from "./sentinel.js";
+import { slugify } from "./slug.js";
+import { sourceLineOffset } from "./source.js";
 import type { YamlAst } from "./yaml/ast.js";
 import { insertYamlOcPath, setYamlOcPath } from "./yaml/edit.js";
 import { resolveYamlOcPath } from "./yaml/resolve.js";
 
-export type OcAst = JsoncAst | JsonlAst | YamlAst;
+export type OcAst = JsoncAst | JsonlAst | YamlAst | MdAst;
 
 export type OcMatch =
   | { readonly kind: "root"; readonly ast: OcAst; readonly line: number }
@@ -34,9 +43,24 @@ type InsertionMatch = Extract<OcMatch, { kind: "insertion-point" }>;
 
 type LeafType = "string" | "number" | "boolean" | "null";
 
-type NodeDescriptor = "jsonc-object" | "jsonc-array" | "jsonl-line" | "yaml-map" | "yaml-seq";
+type NodeDescriptor =
+  | "jsonc-object"
+  | "jsonc-array"
+  | "jsonl-line"
+  | "yaml-map"
+  | "yaml-seq"
+  | "md-block"
+  | "md-item";
 
-type ContainerKind = "jsonc-object" | "jsonc-array" | "jsonl-file" | "yaml-map" | "yaml-seq";
+type ContainerKind =
+  | "jsonc-object"
+  | "jsonc-array"
+  | "jsonl-file"
+  | "yaml-map"
+  | "yaml-seq"
+  | "md-file"
+  | "md-frontmatter"
+  | "md-section";
 
 interface InsertionInfo {
   readonly parentPath: OcPath;
@@ -77,12 +101,15 @@ function detectInsertion(path: OcPath, kind: OcAst["kind"]): InsertionInfo | nul
 export function resolveOcPath(ast: OcAst, path: OcPath): OcMatch | null {
   if (isPattern(path)) {
     throw new OcPathError(
-      `resolveOcPath received a wildcard pattern; use findOcPaths instead`,
+      `resolveOcPath received a wildcard pattern; use findOcPaths instead: ${formatOcPath(path)}`,
       "OC_PATH_WILDCARD_IN_RESOLVE",
     );
   }
   const insertion = detectInsertion(path, ast.kind);
   if (insertion !== null) {
+    if (ast.kind === "md") {
+      return resolveMdInsertion(ast, insertion);
+    }
     if (ast.kind === "jsonc") {
       return resolveJsoncInsertion(ast, insertion);
     }
@@ -96,6 +123,19 @@ export function resolveOcPath(ast: OcAst, path: OcPath): OcMatch | null {
     return resolveYamlInsertion(ast, insertion);
   }
 
+  if (ast.kind === "md") {
+    const m = resolveMdOcPath(ast, path);
+    if (m === null || m.kind === "root") {
+      return resolveUniversalRoot(ast, m);
+    }
+    if (m.kind === "frontmatter") {
+      return { kind: "leaf", valueText: m.node.value, leafType: "string", line: m.node.line };
+    }
+    if (m.kind === "block" || m.kind === "item") {
+      return { kind: "node", descriptor: `md-${m.kind}`, line: m.node.line };
+    }
+    return { kind: "leaf", valueText: m.value, leafType: "string", line: m.node.line };
+  }
   if (ast.kind === "jsonc") {
     const m = resolveJsoncOcPath(ast, path);
     if (m === null || m.kind === "root") {
@@ -174,6 +214,24 @@ function yamlLine(ast: YamlAst, node: Node): number {
   return range ? ast.lineCounter.linePos(range[0]).line : 1;
 }
 
+function resolveMdInsertion(ast: MdAst, info: InsertionInfo): InsertionMatch | null {
+  const p = info.parentPath;
+  if (p.section === undefined) {
+    return { kind: "insertion-point", container: "md-file", line: 1 };
+  }
+  if (p.section === "[frontmatter]" && p.item === undefined && p.field === undefined) {
+    return { kind: "insertion-point", container: "md-frontmatter", line: 1 };
+  }
+  if (p.item === undefined && p.field === undefined) {
+    const m = resolveMdOcPath(ast, p);
+    if (m === null || m.kind !== "block") {
+      return null;
+    }
+    return { kind: "insertion-point", container: "md-section", line: m.node.line };
+  }
+  return null;
+}
+
 function resolveJsoncInsertion(ast: JsoncAst, info: InsertionInfo): InsertionMatch | null {
   const m = resolveJsoncOcPath(ast, info.parentPath);
   if (m === null) {
@@ -227,6 +285,10 @@ export function setOcPath(ast: OcAst, path: OcPath, value: string): OcAst {
   }
   const insertion = detectInsertion(path, ast.kind);
   if (insertion !== null) {
+    if (ast.kind === "md") {
+      guardSentinel(value, () => formatOcPath(path));
+      return setMdInsertion(ast, insertion, value);
+    }
     if (ast.kind === "jsonc") {
       return setJsoncInsertion(ast, insertion, value);
     }
@@ -245,10 +307,117 @@ export function setOcPath(ast: OcAst, path: OcPath, value: string): OcAst {
     }
     return insertYamlOcPath(ast, insertion.parentPath, insertion.marker, parseYamlInput(value));
   }
+  if (ast.kind === "md") {
+    return setMdOcPath(ast, path, value);
+  }
   if (ast.kind === "yaml") {
     return setYamlLeaf(ast, path, value);
   }
   return setStructuredLeaf(ast, path, value);
+}
+
+function setMdInsertion(ast: MdAst, info: InsertionInfo, value: string): OcAst {
+  const p = info.parentPath;
+  if (p.section === undefined) {
+    if (info.marker !== "+") {
+      throw new OcPathEditError("not-writable", "md file-level insertion uses bare `+`");
+    }
+    const gap =
+      ast.raw.replace(/^\uFEFF/, "").length > 0 && !ast.raw.replace(/\r\n?/g, "\n").endsWith("\n\n")
+        ? "\n"
+        : "";
+    return insertMdSource(ast, ast.raw.length, `${gap}## ${value}`, (shifted, line) => ({
+      ...shifted,
+      blocks: [
+        ...shifted.blocks,
+        {
+          heading: value,
+          slug: slugify(value),
+          line: line + gap.length,
+          bodyText: "",
+          items: [],
+        },
+      ],
+    }));
+  }
+
+  if (p.section === "[frontmatter]" && p.item === undefined && p.field === undefined) {
+    if (typeof info.marker !== "object" || info.marker.kind !== "keyed") {
+      throw new OcPathEditError("not-writable", "md frontmatter insertion requires +key");
+    }
+    const key = info.marker.key;
+    if (!/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(key)) {
+      throw new OcPathEditError(
+        "not-writable",
+        "md frontmatter keys must start with an ASCII letter or underscore and contain only ASCII letters, digits, underscores, or hyphens",
+      );
+    }
+    if (ast.frontmatter.some((e) => e.key === key)) {
+      throw new OcPathEditError(
+        "type-mismatch",
+        `frontmatter key '${key}' already exists; use set, not insert`,
+      );
+    }
+    const endLine = ast.frontmatterEndLine;
+    const hasFrontmatter = endLine !== undefined;
+    const offset =
+      endLine !== undefined
+        ? sourceLineOffset(ast.raw, endLine)
+        : ast.raw.startsWith("\uFEFF")
+          ? 1
+          : 0;
+    const entry = `${key}: ${formatFrontmatterValue(value)}`;
+    return insertMdSource(
+      ast,
+      offset,
+      hasFrontmatter ? entry : `---\n${entry}\n---`,
+      (shifted, line) => ({
+        ...shifted,
+        frontmatterEndLine: hasFrontmatter ? shifted.frontmatterEndLine : line + 2,
+        frontmatter: [
+          ...shifted.frontmatter,
+          { key, value, line: line + (hasFrontmatter ? 0 : 1) },
+        ],
+      }),
+    );
+  }
+
+  if (p.item === undefined && p.field === undefined) {
+    if (info.marker !== "+") {
+      throw new OcPathEditError("not-writable", "md section insertion uses bare `+`");
+    }
+    const match = resolveMdOcPath(ast, p);
+    if (match?.kind !== "block") {
+      throw new OcPathEditError("unresolved");
+    }
+    const blockIdx = ast.blocks.indexOf(match.node);
+    const kv = parseMdItemKeyValue(value);
+    const itemLine = `- ${value}`;
+    const nextBlock = ast.blocks[blockIdx + 1];
+    const offset = nextBlock ? sourceLineOffset(ast.raw, nextBlock.line) : ast.raw.length;
+    return insertMdSource(ast, offset, itemLine, (shifted, line) => ({
+      ...shifted,
+      blocks: shifted.blocks.map((entry, index) =>
+        index !== blockIdx
+          ? entry
+          : {
+              ...entry,
+              items: [
+                ...entry.items,
+                {
+                  text: value,
+                  slug: slugify(kv?.key ?? value),
+                  line,
+                  textLine: line,
+                  ...(kv === undefined ? {} : { kv }),
+                },
+              ],
+            },
+      ),
+    }));
+  }
+
+  throw new OcPathEditError("not-writable");
 }
 
 function setJsoncInsertion(ast: JsoncAst, info: InsertionInfo, value: string): OcAst {

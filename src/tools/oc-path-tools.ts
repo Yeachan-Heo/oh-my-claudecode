@@ -13,6 +13,7 @@ import { validateToolPath } from "./ast-tools.js";
 import { parseJsonc } from "./oc-path/jsonc/parse.js";
 import { parseJsonl } from "./oc-path/jsonl/parse.js";
 import { parseYaml } from "./oc-path/yaml/parse.js";
+import { parseMd } from "./oc-path/parse.js";
 import { inferKind } from "./oc-path/dispatch.js";
 import { findOcPaths } from "./oc-path/find.js";
 import { formatOcPath, parseOcPath } from "./oc-path/oc-path.js";
@@ -42,7 +43,7 @@ interface LoadedFile {
 }
 
 /** Reads the file through a descriptor, so the identity taken here is what a later write checks the file against. */
-function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml"): LoadedFile {
+function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml" | "md"): LoadedFile {
   const filePath = resolve(file);
   validateToolPath(safeRealpath(filePath, { strict: true }));
   const fd = openSync(filePath, "r");
@@ -61,6 +62,9 @@ function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml"): LoadedFile {
   if (kind === "yaml") {
     return { filePath, raw, snapshot, ast: parseYaml(raw) };
   }
+  if (kind === "md") {
+    return { filePath, raw, snapshot, ast: parseMd(raw) };
+  }
   const ast = parseJsonc(raw);
   if (ast.oversizedInputBytes !== undefined) {
     throw new Error(`${file} is too large to edit (${ast.oversizedInputBytes} bytes)`);
@@ -73,6 +77,9 @@ function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml"): LoadedFile {
 
 /** validate: a JSON or JSONC file must parse; a JSONL file must have no line that is not a JSON value; a YAML file must have no parse error. */
 function validateFile(ast: OcAst, file: string): ToolResult {
+  if (ast.kind === "md") {
+    return text(`${file} is valid Markdown.`);
+  }
   if (ast.kind === "yaml") {
     const [first] = ast.doc.errors;
     return first === undefined ? text(`${file} is valid YAML.`) : fail(`${file}: ${first.message}`);
@@ -125,7 +132,7 @@ function findOutput(ast: OcAst, pattern: ReturnType<typeof parseOcPath>, address
 export const ocPathTool = {
   name: "oc_path",
   description:
-    "Read or edit one value in a JSON, JSONC, JSONL or YAML file by oc:// address (oc://FILE/section/item/field; in JSONL the section is the line, L3). " +
+    "Read or edit one value in a JSON, JSONC, JSONL, YAML or Markdown file by oc:// address (oc://FILE/section/item/field; in JSONL the section is the line, L3; in Markdown the frontmatter is oc://FILE/[frontmatter]/key). " +
     "Actions: resolve (the value at the address), find (every match of a pattern with *, **, {a,b}, [key=value] or $first/$last), " +
     "set (replace the value; dryRun returns the unified diff without writing; a value carrying the masking marker is refused; " +
     "on JSONL, address oc://FILE/+ appends a line), validate (the file parses). Only inside the project root when tool paths are restricted.",
@@ -147,8 +154,8 @@ export const ocPathTool = {
     try {
       const pattern = parseOcPath(input.address);
       const kind = inferKind(pattern.file);
-      if (kind === null || kind === "md") {
-        return fail(`${pattern.file}: only .json, .jsonc, .jsonl, .yaml and .yml files are supported.`);
+      if (kind === null) {
+        return fail(`${pattern.file}: only .json, .jsonc, .jsonl, .yaml, .yml and .md files are supported.`);
       }
       const loaded = loadFile(pattern.file, kind);
 

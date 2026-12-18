@@ -4,6 +4,9 @@
  */
 
 import { isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
+import type { AstBlock, AstItem, MdAst } from "./ast.js";
+import { walkMdFrontmatter } from "./find-md-frontmatter.js";
+import type { OnMatch, Slot, SlotSub, WalkContext } from "./find-types.js";
 import type { JsoncValue } from "./jsonc/ast.js";
 import { resolveJsoncPositionalSegment } from "./jsonc/resolve-value.js";
 import type { JsonlAst, JsonlLine } from "./jsonl/ast.js";
@@ -17,13 +20,16 @@ import {
   WILDCARD_SINGLE,
   evaluatePredicate,
   expectDefined,
+  isOrdinalSeg,
   isPositionalSeg,
   isPredicateSeg,
   isUnionSeg,
   parseArrayIndexSegment,
+  parseOrdinalSeg,
   parsePredicateSeg,
   parseUnionSeg,
   quoteSeg,
+  resolvePositionalSeg,
   splitOcPathSlots,
   splitRespectingBrackets,
   unquoteSeg,
@@ -37,20 +43,6 @@ export interface OcPathMatch {
   readonly match: OcMatch;
 }
 
-type Slot = "section" | "item" | "field";
-
-interface SlotSub {
-  readonly slot: Slot;
-  readonly value: string;
-}
-
-type OnMatch = (subs: readonly SlotSub[]) => void;
-
-interface WalkContext {
-  onMatch: OnMatch;
-  visited: WeakMap<object, Set<string>>;
-  kind: OcAst["kind"];
-}
 
 export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[] {
   const subs = patternSubs(pattern);
@@ -74,7 +66,9 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
     const key = JSON.stringify(
       ast.kind === "jsonc" || ast.kind === "yaml"
         ? slotSubs.map(({ value }) => unquoteSeg(value))
-        : [path.section, splitOcPathSlots(path.item, path.field).map(unquoteSeg)],
+        : ast.kind === "md"
+          ? [path.section, path.item, path.field]
+          : [path.section, splitOcPathSlots(path.item, path.field).map(unquoteSeg)],
     );
     if (!seen.has(key)) {
       seen.add(key);
@@ -90,6 +84,9 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
       break;
     case "jsonl":
       walkJsonl(ast, subs, 0, [], context);
+      break;
+    case "md":
+      walkMd({ kind: "root", ast }, subs, 0, [], context);
       break;
     case "yaml":
       if (ast.doc.contents !== null) {
@@ -143,7 +140,7 @@ function repackSlotSubs(
   runs = kind === "jsonl" ? keepOnlyLineAddressInSection(runs) : runs;
   const firstValueRun = kind === "jsonl" ? 1 : 0;
   const valueRuns = runs.slice(firstValueRun);
-  if (valueRuns.some((run) => run.length > MAX_SUB_SEGMENTS_PER_SLOT)) {
+  if (kind !== "md" && valueRuns.some((run) => run.length > MAX_SUB_SEGMENTS_PER_SLOT)) {
     const values = valueRuns.flat();
     runs = runs.slice(0, firstValueRun);
     for (let start = 0; start < values.length; start += MAX_SUB_SEGMENTS_PER_SLOT) {
@@ -197,6 +194,7 @@ function dispatchSeg<T extends object, Child extends object>(
   i: number,
   walked: readonly SlotSub[],
   context: WalkContext,
+  memoIdentity: object = node,
 ): void {
   if (i >= subs.length) {
     context.onMatch(walked);
@@ -209,7 +207,7 @@ function dispatchSeg<T extends object, Child extends object>(
       remaining.map(({ value }) => value),
       walked.map(({ value }) => unquoteSeg(value)),
     ]);
-  } else {
+  } else if (context.kind === "jsonl") {
     const firstSlot = walked[0]?.slot;
     const firstChange = walked.findIndex(({ slot }) => slot !== firstSlot);
     const boundary = firstChange < 0 ? walked.length : firstChange;
@@ -218,13 +216,15 @@ function dispatchSeg<T extends object, Child extends object>(
       walked.slice(0, boundary),
       walked.slice(boundary).map(({ value }) => unquoteSeg(value)),
     ]);
+  } else {
+    key = JSON.stringify([remaining, walked]);
   }
   const cycleKey = JSON.stringify(["active", remaining.map(({ value }) => value)]);
-  const visited = context.visited.get(node) ?? new Set<string>();
+  const visited = context.visited.get(memoIdentity) ?? new Set<string>();
   if (visited.has(key) || visited.has(cycleKey)) {
     return;
   }
-  context.visited.set(node, visited.add(key));
+  context.visited.set(memoIdentity, visited.add(key));
   const cur = expectDefined(subs[i], "dispatch index checked by walker");
 
   if (isUnionSeg(cur.value)) {
@@ -511,4 +511,189 @@ function yamlScalarToText(value: unknown): string | null {
     return scalar.toISOString();
   }
   return JSON.stringify(scalar) ?? null;
+}
+
+type MdLevel =
+  | { readonly kind: "root"; readonly ast: MdAst }
+  | { readonly kind: "block"; readonly block: AstBlock }
+  | { readonly kind: "item"; readonly item: AstItem };
+
+function walkMd(
+  level: MdLevel,
+  subs: readonly SlotSub[],
+  i: number,
+  walked: readonly SlotSub[],
+  context: WalkContext,
+): void {
+  if (i >= subs.length) {
+    context.onMatch(walked);
+    return;
+  }
+  const cur = expectDefined(subs[i], "Markdown walk index checked above");
+
+  if (level.kind === "root" && walked.length === 0 && cur.value === "[frontmatter]") {
+    walkMdFrontmatter(level.ast, subs, i, context);
+    return;
+  }
+
+  if (level.kind === "item") {
+    walkMdItemField(level.item, subs, i, walked, context);
+    return;
+  }
+
+  dispatchSeg(
+    level,
+    mdOps,
+    subs,
+    i,
+    walked,
+    context,
+    level.kind === "root" ? level.ast : level.block,
+  );
+}
+
+function walkMdItemField(
+  item: AstItem,
+  subs: readonly SlotSub[],
+  i: number,
+  walked: readonly SlotSub[],
+  context: WalkContext,
+): void {
+  if (item.kv === undefined) {
+    return;
+  }
+  const key = item.kv.key;
+  let field: SlotSub | undefined;
+  let recursive: SlotSub | undefined;
+  const alternatives: string[] = [];
+  for (let j = i; j < subs.length; j++) {
+    const sub = expectDefined(subs[j], "Markdown field index checked above");
+    alternatives.length = 0;
+    alternatives.push(sub.value);
+    let canSkip = false;
+    let matches = false;
+    for (const alternative of alternatives) {
+      if (isUnionSeg(alternative)) {
+        alternatives.push(...(parseUnionSeg(alternative) ?? []));
+      } else if (alternative === WILDCARD_RECURSIVE) {
+        canSkip = true;
+      } else if (alternative === WILDCARD_SINGLE) {
+        matches = true;
+      } else if (isPredicateSeg(alternative)) {
+        const pred = parsePredicateSeg(alternative);
+        matches ||= pred !== null && mdItemMatchesPredicate(item, pred);
+      } else {
+        matches ||= key.toLowerCase() === unquoteSeg(alternative).toLowerCase();
+      }
+    }
+    if (canSkip) {
+      recursive ??= sub;
+    } else {
+      if (field || !matches) {
+        return;
+      }
+      field = sub;
+    }
+  }
+  const selected = field ?? recursive;
+  if (selected) {
+    context.onMatch([...walked, { slot: selected.slot, value: quoteSeg(key) }]);
+  }
+}
+
+function blockSlugCounts(items: readonly AstItem[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    counts.set(item.slug, (counts.get(item.slug) ?? 0) + 1);
+  }
+  return counts;
+}
+
+const mdOps: WalkOps<MdLevel> = {
+  *enumerate(level, matches) {
+    if (level.kind === "root") {
+      for (const block of level.ast.blocks) {
+        const child = { kind: "block" as const, block };
+        if (!matches || matches(child)) {
+          yield { keySub: quoteSeg(block.slug), child };
+        }
+      }
+      return;
+    }
+    if (level.kind === "block") {
+      const counts = blockSlugCounts(level.block.items);
+      for (const [idx, item] of level.block.items.entries()) {
+        const child = { kind: "item" as const, item };
+        if (!matches || matches(child)) {
+          const seg = (counts.get(item.slug) ?? 0) > 1 ? `#${idx}` : quoteSeg(item.slug);
+          yield { keySub: seg, child };
+        }
+      }
+    }
+  },
+  lookup(level, key) {
+    if (level.kind === "root") {
+      const target = unquoteSeg(key).toLowerCase();
+      const block = level.ast.blocks.find((b) => b.slug === target);
+      return block === undefined
+        ? null
+        : { keySub: quoteSeg(block.slug), child: { kind: "block", block } };
+    }
+    if (level.kind === "block") {
+      if (isOrdinalSeg(key)) {
+        const n = parseOrdinalSeg(key);
+        if (n === null || n < 0 || n >= level.block.items.length) {
+          return null;
+        }
+        return {
+          keySub: key,
+          child: {
+            kind: "item",
+            item: expectDefined(level.block.items[n], "validated Markdown ordinal is in bounds"),
+          },
+        };
+      }
+      const target = unquoteSeg(key).toLowerCase();
+      const item = level.block.items.find((it) => it.slug === target);
+      return item === undefined
+        ? null
+        : { keySub: quoteSeg(item.slug), child: { kind: "item", item } };
+    }
+    return null;
+  },
+  positional(level, seg) {
+    if (level.kind !== "block") {
+      return null;
+    }
+    const concrete = resolvePositionalSeg(seg, {
+      indexable: true,
+      size: level.block.items.length,
+    });
+    if (concrete === null) {
+      return null;
+    }
+    const item = expectDefined(
+      level.block.items[Number(concrete)],
+      "resolved Markdown position is in bounds",
+    );
+    return { keySub: seg, child: { kind: "item", item } };
+  },
+  *predicate(level, pred) {
+    yield* mdOps.enumerate(level, (child) =>
+      child.kind === "block"
+        ? child.block.items.some((item) => mdItemMatchesPredicate(item, pred))
+        : child.kind === "item" && mdItemMatchesPredicate(child.item, pred),
+    );
+  },
+  walk: walkMd,
+};
+
+function mdItemMatchesPredicate(item: AstItem, pred: PredicateSpec): boolean {
+  if (item.kv === undefined) {
+    return false;
+  }
+  if (item.kv.key.toLowerCase() !== pred.key.toLowerCase()) {
+    return false;
+  }
+  return evaluatePredicate(item.kv.value, pred);
 }

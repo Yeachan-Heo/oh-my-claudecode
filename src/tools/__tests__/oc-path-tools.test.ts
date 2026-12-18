@@ -142,6 +142,30 @@ describe('oc_path tool', () => {
     expect(result.isError).toBe(true);
   });
 
+  it('sets the title in Markdown frontmatter and leaves the rest of the file byte for byte', async () => {
+    const md = '---\ntitle: A\n---\n\n# Heading\n\nBody text  \n';
+    writeFileSync(join(root, 'note.md'), md);
+    const result = await call({ action: 'set', address: 'oc://note.md/[frontmatter]/title', value: 'B' });
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(join(root, 'note.md'), 'utf8')).toBe(md.replace('title: A', 'title: B'));
+  });
+
+  it('set on a Markdown list item field changes only that field', async () => {
+    const md = '# Title\n\n## Tasks\n\n- owner: alice\n- owner: bob\n';
+    writeFileSync(join(root, 'plan.md'), md);
+    const result = await call({ action: 'set', address: 'oc://plan.md/tasks/alice/owner', value: 'carol' });
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(join(root, 'plan.md'), 'utf8')).toBe(md.replace('- owner: alice', '- owner: carol'));
+  });
+
+  it('refuses a Markdown value that carries the masking marker', async () => {
+    const md = '---\ntitle: A\n---\n';
+    writeFileSync(join(root, 'note.md'), md);
+    const result = await call({ action: 'set', address: 'oc://note.md/[frontmatter]/title', value: 'sk-***' });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(root, 'note.md'), 'utf8')).toBe(md);
+  });
+
   it('set on a YAML field keeps the comment on the line', async () => {
     writeFileSync(join(root, 'plan.yaml'), 'steps:\n  - id: a # c\n    cmd: x\n');
     const result = await call({ action: 'set', address: 'oc://plan.yaml/steps/0/cmd', value: 'y' });
