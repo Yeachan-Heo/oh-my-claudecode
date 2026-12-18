@@ -14,6 +14,10 @@ import { buildValidationPlan, type ValidationLane } from './validation-policy.js
 import { gitHead, recordReview } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { missingCommandReceipts } from '../../scripts/lib/finalize-verdict.mjs';
+import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
+import { readTrackingState } from '../hooks/subagent-tracker/index.js';
+import { roleOfAgentType } from '../hooks/subagent-tracker/stop-gate.js';
+import { readReviewRecords, type ReviewRecord } from './review-records.js';
 
 export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
@@ -110,6 +114,8 @@ export interface UltragoalLedgerEntry {
   claudeGoal?: unknown;
   evidence?: string;
   qualityGate?: UltragoalQualityGate;
+  /** Tree the final gate or the review blockers were judged on. */
+  boundTo?: TreeBinding;
 }
 
 export interface CreateUltragoalOptions {
@@ -145,6 +151,8 @@ export interface CheckpointOptions {
   claudeGoal?: unknown;
   qualityGate?: unknown;
   allowActiveFinalClaudeGoal?: boolean;
+  /** Strict final gate (also OMC_ULTRAGOAL_STRICT_GATE=1): refuse without review records bound to the tree. */
+  strict?: boolean;
   now?: Date;
   planId?: string;
 }
@@ -703,6 +711,45 @@ function assertFinalizeReceipts(cwd: string): void {
   throw new UltragoalError(`Final completion needs finalize receipts for HEAD: ${missing.map((entry) => entry.reason).join('; ')}. Run omc finalize run.`);
 }
 
+const STRICT_GATE_ENV = 'OMC_ULTRAGOAL_STRICT_GATE';
+
+/** Reviews the strict final gate needs: the role, and the verdict its record must carry. */
+const REQUIRED_REVIEWS: ReadonlyArray<{ role: string; verdict: string }> = [
+  { role: 'code-reviewer', verdict: 'APPROVE' },
+  { role: 'architect', verdict: 'CLEAR' },
+];
+
+export function strictGateFromEnv(): boolean {
+  return process.env[STRICT_GATE_ENV] === '1';
+}
+
+/**
+ * A record counts for the tree when it is valid, carries the verdict, names the same head and dirty hash,
+ * and its agent is still tracked as completed with the same type.
+ */
+function isBoundReviewRecord(cwd: string, record: ReviewRecord, tree: TreeBinding, role: string, verdict: string): boolean {
+  if (!record.valid || record.verdict !== verdict || record.head !== tree.head || record.dirtyHash !== tree.dirtyHash) return false;
+  if (roleOfAgentType(record.agent_type) !== role) return false;
+  return readTrackingState(cwd, record.session_id).agents.some((agent) =>
+    agent.agent_id === record.agent_id && agent.agent_type === record.agent_type && agent.status === 'completed');
+}
+
+function assertReviewRecordsBound(cwd: string, tree: TreeBinding): void {
+  if (tree.dirtyHash === null) {
+    throw new UltragoalError('Strict final gate: commit first. The tree cannot be bound to a review outside git or when git does not answer in time.');
+  }
+  const records = readReviewRecords(cwd);
+  const missing = REQUIRED_REVIEWS.filter(({ role, verdict }) =>
+    !records.some((record) => isBoundReviewRecord(cwd, record, tree, role, verdict)));
+  if (missing.length === 0) return;
+  const roles = missing.map(({ role, verdict }) => `${role} (${verdict})`).join(' and ');
+  throw new UltragoalError(
+    `Strict final gate: no valid review record for ${roles} at HEAD ${tree.head} and the current tree. `
+    + 'The SubagentStop hook writes these records when the reviewer agent stops; OMC_SKIP_HOOKS=subagent-stop and DISABLE_OMC=1 disable it. '
+    + 'If the review found blockers, use record-review-blockers. Each reviewer ends its reply with the verdict section of its role.',
+  );
+}
+
 export async function checkpointUltragoal(cwd: string, options: CheckpointOptions): Promise<UltragoalPlan> {
   const plan = await readUltragoalPlan(cwd, options.planId);
   const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
@@ -802,6 +849,9 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     const head = gitHead(cwd) as string | null;
     if (head) recordReview(getOmcRoot(cwd), { head, verdict: 'APPROVE', evidence: options.evidence, source: 'ultragoal-checkpoint' });
   }
+  // The final gate is bound to the tree it judges; the strict gate refuses without reviews bound to that tree.
+  const boundTo = qualityGate === undefined ? undefined : currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
+  if (boundTo && (options.strict === true || strictGateFromEnv())) assertReviewRecordsBound(cwd, boundTo);
   if (aggregateCompletion) {
     plan.aggregateCompletion = aggregateCompletion;
     if (plan.activeGoalId === goal.id) delete plan.activeGoalId;
@@ -815,6 +865,7 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
       evidence: options.evidence,
       claudeGoal: options.claudeGoal,
       qualityGate,
+      boundTo,
       message: 'Aggregate ultragoal plan completed via task-scoped Claude /goal snapshot; microgoal ledger progress remains independent.',
     }, plan.planId);
     return plan;
@@ -842,6 +893,7 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     evidence: options.evidence,
     claudeGoal: options.claudeGoal,
     qualityGate,
+    boundTo,
   }, plan.planId);
   return plan;
 }
@@ -885,6 +937,7 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
   if (plan.activeGoalId === goal.id) delete plan.activeGoalId;
   plan.updatedAt = now;
 
+  const boundTo = currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
   await writePlan(cwd, plan);
   await appendLedger(cwd, {
     ts: now,
@@ -893,6 +946,7 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
     status: goal.status,
     evidence: options.evidence,
     claudeGoal: options.claudeGoal,
+    boundTo,
     message: aggregateMode
       ? 'Final aggregate code-review was not clean; blocker story was appended while Claude /goal remains active.'
       : 'Final per-story code-review was not clean; blocker story was appended and may require a fresh/available Claude /goal context.',
@@ -912,6 +966,7 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
     status: goal.status,
     evidence: options.evidence,
     claudeGoal: options.claudeGoal,
+    boundTo,
   }, plan.planId);
   return { plan, blockedGoal: goal, addedGoal };
 }
@@ -1001,6 +1056,9 @@ function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoa
       : null,
     finalStory && statusOutputProof
       ? '- If the final review is clean (APPROVE + CLEAR), checkpoint with --quality-gate-json while the /goal is still active, then run `omc ultragoal status`. The /goal clears itself once that output prints the DONE line.'
+      : null,
+    finalStory && strictGateFromEnv()
+      ? '- Strict final gate (OMC_ULTRAGOAL_STRICT_GATE=1): commit the work first, then run the code-reviewer and architect agents on the committed tree, then checkpoint. A commit after the review voids its records. Each reviewer ends its reply with the verdict section of its role.'
       : null,
     `- Checkpoint this OMC story with a fresh /goal snapshot whose objective matches the aggregate payload and whose status is ${checkpointStatus}:`,
     finalStory && !statusOutputProof

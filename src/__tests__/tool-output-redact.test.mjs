@@ -1,0 +1,188 @@
+/**
+ * Masking of tool results in the PostToolUse hook (OMC_REDACT_TOOL_OUTPUT=1): redactToolResponse keeps the shape of the
+ * result, composeToolOutput returns the replacement only when something changed, and a budget that runs out withholds the
+ * part it did not scan.
+ */
+
+import { describe, expect, it, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+
+import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+import { NO_REPLACE, WITHHELD_MARKER, appendRedactRows, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
+
+const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
+const SCRIPT_PATH = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
+
+const withSwitch = (value, fn) => {
+  const previous = process.env.OMC_REDACT_TOOL_OUTPUT;
+  if (value === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT;
+  else process.env.OMC_REDACT_TOOL_OUTPUT = value;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT;
+    else process.env.OMC_REDACT_TOOL_OUTPUT = previous;
+  }
+};
+
+const bashResult = (stdout) => ({ stdout, stderr: '', interrupted: false, isImage: false });
+
+// A result of about 1.5 MB whose secret sits in its second half.
+const largeOutputWithSecret = () => {
+  const lines = Array.from({ length: 49_000 }, () => 'benign line of ordinary output\n');
+  lines[30_000] = `AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\n`;
+  return lines.join('');
+};
+
+afterEach(() => {
+  NO_REPLACE.delete('Bash');
+});
+
+describe('composeToolOutput: the replacement of a Bash result', () => {
+  it('replaces the result with the same four keys when the switch is on', () => {
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\nok`) }));
+    expect(Object.keys(out.updatedToolOutput).sort()).toEqual(['interrupted', 'isImage', 'stderr', 'stdout']);
+    expect(out.updatedToolOutput.stdout).not.toContain(AWS_SECRET);
+    expect(out.updatedToolOutput.stdout).toContain('ok');
+  });
+
+  it('returns no replacement when the switch is off', () => {
+    const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('returns no replacement for a result without a secret', () => {
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }));
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('keeps the result of a Read of a TypeScript file', () => {
+    const text = 'export const cfg = {\n  token: string;\n};\nconst maxTokens = 4096;\n';
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Read', tool_response: { type: 'text', file: { content: text } } }));
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('keeps the data of an image and every string of an object with isImage true', () => {
+    const image = { type: 'image', data: `AKIAIOSFODNN7EXAMPLE${'A'.repeat(20)}` };
+    const onlyImage = withSwitch('1', () => composeToolOutput({ tool_name: 'Read', tool_response: image }));
+    expect(onlyImage.updatedToolOutput).toBeUndefined();
+    const flagged = { isImage: true, stdout: `AWS_SECRET_ACCESS_KEY=${AWS_SECRET}` };
+    expect(redactToolResponse('Bash', flagged).value).toEqual(flagged);
+  });
+
+  it('masks the token in grep-style output and keeps the other lines', () => {
+    const grepOut = `src/a.ts:3:const token = '${GITHUB_TOKEN}';\nsrc/b.ts:1:token\n`;
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(grepOut) }));
+    expect(out.updatedToolOutput.stdout).not.toContain(GITHUB_TOKEN);
+    expect(out.updatedToolOutput.stdout).toContain('src/b.ts:1:token');
+  });
+});
+
+describe('composeToolOutput: the replacement of an MCP result', () => {
+  it('replaces it with the masked array of content blocks', () => {
+    const response = { content: [{ type: 'text', text: `found ${GITHUB_TOKEN} in src` }] };
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'mcp__plugin_oh-my-claudecode_t__ast_grep_search', tool_response: response }));
+    expect(Array.isArray(out.updatedToolOutput)).toBe(true);
+    expect(out.updatedToolOutput[0].type).toBe('text');
+    expect(out.updatedToolOutput[0].text).not.toContain(GITHUB_TOKEN);
+    expect(out.updatedToolOutput[0].text).toContain('in src');
+  });
+});
+
+describe('composeToolOutput: the message, the notices and the log rows', () => {
+  it('masks a secret in the message when the switch is on', () => {
+    const message = `note\nAWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
+    expect(out.message).toBe('note\nAWS_SECRET_ACCESS_KEY=***');
+  });
+
+  it('leaves the message as it is when the switch is off', () => {
+    const message = `hint: AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
+    const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
+    expect(out.message).toBe(message);
+  });
+
+  it('keeps the result and adds the masking notice when masking throws', () => {
+    const response = {};
+    Object.defineProperty(response, 'stdout', { enumerable: true, get() { throw new Error('boom'); } });
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: response }, 'note'));
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.message).toBe('note | [REDACT] masking failed');
+  });
+
+  it('leaves a tool the host rejects as replacement unchanged, with its notice and a log row', () => {
+    NO_REPLACE.add('Bash');
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }, ''));
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.message).toBe('[REDACT] Bash output contains a credential pattern and could not be masked');
+    expect(out.rows).toEqual([{ tool_name: 'Bash', size: expect.any(Number), reason: 'no-replace' }]);
+  });
+
+  it('withholds the part not scanned when the budget is spent, and logs its size as budget', () => {
+    const stdout = 'benign\n'.repeat(100);
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(stdout) }, '', { budgetMs: 0 }));
+    expect(out.updatedToolOutput.stdout).toBe(WITHHELD_MARKER);
+    expect(out.rows).toEqual([{ tool_name: 'Bash', size: stdout.length, reason: 'budget' }]);
+  });
+});
+
+describe('redactToolResponse', () => {
+  it('withholds every string when the budget is already spent, and counts the characters', () => {
+    const text = 'line one\nline two\n';
+    const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 0 });
+    expect(out.changed).toBe(true);
+    expect(out.value.stdout).toBe(WITHHELD_MARKER);
+    expect(out.unscanned).toBe(text.length);
+  });
+
+  it('masks a 1.5 MB result with the secret in its second half, well within the hook limit', () => {
+    const text = largeOutputWithSecret();
+    expect(text.length).toBeGreaterThan(1_400_000);
+    const started = Date.now();
+    const out = redactToolResponse('Bash', bashResult(text));
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(out.value.stdout).not.toContain(AWS_SECRET);
+    expect(out.value.stdout).toContain('benign line of ordinary output');
+  });
+});
+
+describe('appendRedactRows', () => {
+  it('appends one JSON line per row and creates the directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tool-output-redact-rows-'));
+    try {
+      const file = join(dir, 'state', 'tool-output-redact', 'redact.jsonl');
+      appendRedactRows(file, [{ tool_name: 'Bash', size: 10, reason: 'budget' }]);
+      appendRedactRows(file, [{ tool_name: 'Read', size: 3, reason: 'no-replace' }]);
+      const lines = readFileSync(file, 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
+      expect(lines.map((row) => [row.tool_name, row.reason])).toEqual([['Bash', 'budget'], ['Read', 'no-replace']]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the hook process', () => {
+  it('replaces a large Bash result within the hook limit', () => {
+    const home = mkdtempSync(join(tmpdir(), 'tool-output-redact-hook-'));
+    try {
+      const started = Date.now();
+      const out = JSON.parse(execFileSync('node', [SCRIPT_PATH], {
+        cwd: home,
+        input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'cat big.txt' }, tool_response: bashResult(largeOutputWithSecret()), session_id: 'redact-large', cwd: home }),
+        encoding: 'utf-8',
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, HOME: home, USERPROFILE: home, OMC_REDACT_TOOL_OUTPUT: '1', OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '', DISABLE_OMC: '', OMC_SKIP_HOOKS: '' },
+        timeout: 10_000,
+      }));
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(out.hookSpecificOutput.updatedToolOutput.stdout).not.toContain(AWS_SECRET);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

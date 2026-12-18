@@ -19,7 +19,9 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). |
-| `apiKey` | object with exactly one of `file`, `env`, `command` | required | `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
+| `accounts` | non-empty array of account entries | required, or `apiKey` | Pool of accounts of the profile. Each entry: `id` (1 to 64 letters, digits, `_` or `-`, unique in the profile), `label`, `type` (`api-key` or `oauth-token`), `key` (object with exactly one of `file`, `env`, `command`), and optionally `priority` (whole number), `maxUsedPercent` (0 to 100), `roles` (string[]). An unknown field in an entry is an error (exit 2). |
+| `apiKey` | object with exactly one of `file`, `env`, `command` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
+| `accountPool` | object | defaults in Notes | Account pool settings: `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
@@ -101,7 +103,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_TASK_LOG_ROTATE_BYTES` | 8 MiB | Task journal: size at which `tasks.jsonl` rotates to `tasks.jsonl.1`. |
 | `OMC_PROVIDER_PROXY_PROFILE` | none | Proxy: profile to read. |
 | `OMC_PROVIDER_PROXY_UPSTREAM` | profile `baseUrl` | Proxy: provider base URL; from the environment it must be a loopback address. |
-| `OMC_PROVIDER_PROXY_API_KEY_COMMAND`, `OMC_PROVIDER_PROXY_API_KEY_FILE`, `OMC_PROVIDER_PROXY_API_KEY_ENV` | profile `apiKey` | Proxy: key source. |
+| `OMC_PROVIDER_PROXY_API_KEY_COMMAND`, `OMC_PROVIDER_PROXY_API_KEY_FILE`, `OMC_PROVIDER_PROXY_API_KEY_ENV` | key source of the first account | Proxy: key source. |
 | `OMC_PROVIDER_PROXY_DIR` | `<profile stateDir>/proxy` | Proxy: state directory. |
 | `OMC_PROVIDER_PROXY_PORT` | `33177` | Proxy: loopback port (`0` = a free port). |
 | `OMC_PROVIDER_PROXY_MAX_CONCURRENCY` | `4` | Proxy: requests in flight to the provider. |
@@ -112,6 +114,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_PROXY_LOG_MAX_BYTES` | 8 MiB | Proxy: size at which `proxy.log` rotates. |
 | `OMC_PROVIDER_PROXY_CLIENT_TOKEN` | `auto` | Proxy: `auto`, `none` or a token of at least 8 characters. |
 | `OMC_PROVIDER_PROXY_NON_RETRYABLE_PATTERNS` | none | Proxy: JSON array of regular expressions of bodies that are not retried. |
+| `OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE` | none | Proxy: file that gets one JSON row per provider answer to `POST /v1/messages`, with the status and the retry and rate-limit headers only. |
 | `OMC_PROVIDER_PROXY_TEST_UPSTREAM` | none | Test only: upstream override, a loopback address. |
 | `OMC_PROVIDER_BASE_URL` | none | Test only: loopback base URL (`127.0.0.1`, `localhost` or `[::1]`). Requires `OMC_PROVIDER_API_KEY_FILE`. |
 | `OMC_PROVIDER_API_KEY_FILE` | none | Test only: key file read by `provider-key-helper.cjs`. Requires a loopback `OMC_PROVIDER_BASE_URL`. |
@@ -230,6 +233,7 @@ Values used in state files and output. Defined in `scripts/provider/lib/vocab.cj
 | Cause | `model`, `task_engine`, `environment`, `provider_429`, `quota`, `timeout`, `idle`, `no_access`, `needs_decision`, `check_failed`, `worker_dead`, `start_failed`, `empty_response`, `very_short_run` |
 | Failure class | `auth`, `quota`, `throttle`, `infra`, `advisor`, `other`, `integrity` |
 | Gate reason | `breaker`, `pool`, `auth`, `quota` |
+| Account response reason | `retry_after`, `body_pattern`, `unified_rejected`, `billing`, `forbidden`, `throttle_limit`, `auth_rejected` (`ACCOUNT_REASONS`; the class is a failure class) |
 | Quota level | `PAUSE`, `STOP`, `WORK` (below both thresholds; written to `QUOTA-STATE`) |
 | Worker event result | `aborted-no-key`, `aborted-quota`, `aborted-bad-config`, `aborted-no-role`, `aborted-no-slot`, `aborted-project-settings`, `end`, `integrity` |
 | Advisor status | `ok`, `empty-answer-on-zero-exit`, `no-verdict`, `no-advice`, `stale`, `invalid-citations`, `stop`, `refused-limit`, `refused-task-limit`, `refused-missing-decision`, `refused-path`, `refused-env`, `refused-event`, `queue-timeout`, `timeout`, `error`, `aborted`, `empty-question`, `bad-model`, `input-error`, `start-error`, `no-binary`, `no-role`, `json-error`, `response-error`, `from-journal`, `limit-error` |
@@ -407,9 +411,9 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 |---|---|---|
 | `--profile` | none | Profile to read. |
 | `--upstream` | profile `baseUrl` | Provider base URL. `https`, or `http` for a loopback host. A value that comes from the environment must be a loopback address, so a stray exported variable cannot redirect the key. |
-| `--api-key-command` | profile `apiKey.command` | Executable that prints the key. No shell, no arguments, 10 s limit. |
-| `--api-key-file` | profile `apiKey.file` | File that holds the key. |
-| `--api-key-env` | profile `apiKey.env` | Name of a variable in the server environment. |
+| `--api-key-command` | key of the first account (`command`) | Executable that prints the key. No shell, no arguments, 10 s limit. |
+| `--api-key-file` | key of the first account (`file`) | File that holds the key. |
+| `--api-key-env` | key of the first account (`env`) | Name of a variable in the server environment. |
 | `--state-dir` | `<profile stateDir>/proxy` | State directory (mode 0700). Required when no profile is used. |
 | `--port` | `33177` | Loopback port; `0` asks the OS for a free one. A fixed port is the default because long-lived clients cache the proxy URL. |
 | `--max-concurrency` | `4` | Requests in flight to the provider. Set it to the concurrent-request allowance of your plan. |
@@ -424,6 +428,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | `--response-header-timeout-ms` | `300000` | Time between sending a request and receiving response headers. Response bodies have no total timeout. |
 | `--stop-grace-ms` | `2000` | Time that requests in flight get when the server is told to stop. |
 | `--log-max-bytes` | 8 MiB | Size at which `proxy.log` is rotated (one previous file is kept). |
+| `--record-headers-file` | none | File that gets one JSON row per provider answer to `POST /v1/messages`: time, status, the request agent id, whether a session id was sent, and the `retry-after`, `x-should-retry` and `anthropic-ratelimit-*` headers of the answer. No other header and no secret is written. Off when unset. |
 | `--client-token` | `auto` | `auto`, `none`, or a token of at least 8 characters. See below. |
 | `--non-retryable-pattern` | none | Case-insensitive regular expression, repeatable. A 429/5xx body that matches is not retried. |
 | `--no-host-check` | host check on | Accept any `Host` header. |
