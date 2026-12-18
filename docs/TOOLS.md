@@ -890,6 +890,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `document` | `document_read` |
 
 ### Archive tools
 
@@ -903,6 +904,16 @@ A text file or a listing is paged. A page holds at most 32 KB and ends with a li
 archive_read(path="dist/build.zip")
 archive_read(path="dist/build.zip", entry="docs/readme.txt")
 archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
+```
+
+### Document tools
+
+#### `document_read`
+
+Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Each sheet of a workbook is a table under its name, and each slide is a section with its text and its notes. The text is capped at 32 KB.
+
+```
+document_read(path="reports/q4.docx")
 ```
 
 ## Disabling Tool Groups
