@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
+import { createServer, type Server } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -23,6 +24,7 @@ import { saveProjectMemory } from '../../project-memory/storage.js';
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
   'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
+  'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
 ] as const;
 
 describe('memory index: FTS5 store, folding and switch (E03-01 a)', () => {
@@ -438,5 +440,133 @@ describe('memory index: preview, citation and wiki_read by id (E03-01 d)', () =>
     expect(note.content[0].text).toContain('Use pnpm.');
     expect(missing.isError).toBe(true);
     expect(neither.isError).toBe(true);
+  });
+});
+
+describe('memory index: vectors behind OMC_EMBED_URL (E03-01 e)', () => {
+  let root: string;
+  let originalCwd: string;
+  let server: Server;
+  let url: string;
+  let requests: number;
+  let failing: boolean;
+  const saved: Record<string, string | undefined> = {};
+
+  /** Deterministic vectors: text about a rollout sits near the query word "canary"; anything else is far. */
+  function vectorFor(text: string): number[] {
+    if (/rollout/i.test(text)) return [1, 0, 0];
+    if (/canary/i.test(text)) return [0.9, 0.1, 0];
+    return [0, 1, 0];
+  }
+
+  beforeEach(async () => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    requests = 0;
+    failing = false;
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        if (failing) {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          res.end('overloaded');
+          return;
+        }
+        requests++;
+        const { input } = JSON.parse(body) as { input: string[] };
+        const data = input.map((text, index) => ({ index, embedding: vectorFor(text) }));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = url;
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-e-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+  const addPages = async () => {
+    await wikiAddIndexTool.handler({ title: 'Release plan', content: 'Gradual rollout through the regional gateway.', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Lunch menu', content: 'Soup and bread.', workingDirectory: root });
+  };
+
+  it('finds a page by a close vector when the query shares no word with it', async () => {
+    await addPages();
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+  });
+
+  it('says in the tool description that vectors are used when the endpoint is configured', () => {
+    const description = (vectors: boolean) =>
+      wikiToolsFor(false, true, vectors).find(tool => tool.name === 'wiki_query')?.description ?? '';
+
+    expect(description(true)).not.toContain('NO vector embeddings');
+    expect(description(false)).toContain('NO vector embeddings');
+  });
+
+  it('reports vector_paused after the model changes, and keyword search keeps working', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const before = requests;
+
+    process.env.OMC_EMBED_MODEL = 'model-two';
+    const paused = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(paused.content[0].text).toContain('vector_paused: true');
+    expect(requests).toBe(before);
+    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+  });
+
+  it('answers with keyword results only, and warns once per process, when the endpoint answers 500', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    failing = true;
+    await addPages();
+
+    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const vector = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+    expect(vector.content[0].text).toContain('No wiki pages match "canary".');
+    expect(vector.content[0].text).not.toContain('vector_paused');
+    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('embedding'));
+    expect(lines).toHaveLength(1);
+  });
+
+  it('uses keyword search only, with a warning, when OMC_EMBED_URL is not https or loopback', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    process.env.OMC_EMBED_URL = 'http://example.com:8080';
+    await addPages();
+
+    const result = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(titles(result.content[0].text)).toEqual(['Release plan']);
+    expect(requests).toBe(0);
+    expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes('https'))).toBe(true);
   });
 });
