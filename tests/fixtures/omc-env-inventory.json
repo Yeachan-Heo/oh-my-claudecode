@@ -870,6 +870,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TOOLS_HTTP_TOKEN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },

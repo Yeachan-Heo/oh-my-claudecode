@@ -7,6 +7,8 @@
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from 'node:http';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 
@@ -40,6 +42,13 @@ export interface InvokePolicy {
 export type InvokeOutcome =
   | { status: 200; body: { ok: true; result: ToolResult } }
   | { status: 400 | 403 | 404 | 500; body: { ok: false; error: string } };
+
+/** The token in OMC_TOOLS_HTTP_TOKEN must be at least this long, or the server does not start. */
+export const TOOLS_HTTP_MIN_TOKEN_LENGTH = 24;
+/** Larger request bodies answer 413. */
+export const TOOLS_HTTP_MAX_BODY_BYTES = 1024 * 1024;
+const INVOKE_PATH = '/tools/invoke';
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 /** The names listed in OMC_TOOLS_HTTP_ALLOW, trimmed; empty entries are ignored. */
 export function parseAllowList(value: string | undefined): Set<string> {
@@ -99,4 +108,122 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
     const message = error instanceof Error ? error.message : String(error);
     return { status: 500, body: { ok: false, error: `tool failed: ${message}` } };
   }
+}
+
+export interface ToolsHttpOptions {
+  port: number;
+  /** OMC_TOOLS_HTTP_TOKEN; the server refuses to start unless it has at least TOOLS_HTTP_MIN_TOKEN_LENGTH characters. */
+  token: string | undefined;
+  policy: InvokePolicy;
+}
+
+/**
+ * Starts POST /tools/invoke on 127.0.0.1. Requests with an Origin header, or with a Host header that is not loopback,
+ * are refused with 403, so a page open in a browser cannot reach the endpoint.
+ */
+export async function startToolsHttpServer(options: ToolsHttpOptions): Promise<Server> {
+  const token = options.token ?? '';
+  if (token.length < TOOLS_HTTP_MIN_TOKEN_LENGTH) {
+    throw new Error(`OMC_TOOLS_HTTP_TOKEN must be at least ${TOOLS_HTTP_MIN_TOKEN_LENGTH} characters`);
+  }
+  const tokenDigest = digest(token);
+  const server = createServer((req, res) => {
+    handleRequest(req, res, tokenDigest, options.policy).catch(() => {
+      if (res.headersSent) res.end();
+      else respondJson(res, 500, { ok: false, error: 'internal error' });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options.port, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  return server;
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  tokenDigest: Buffer,
+  policy: InvokePolicy,
+): Promise<void> {
+  if (req.headers.origin !== undefined || !isLoopbackHost(req.headers.host)) {
+    respondJson(res, 403, { ok: false, error: 'requests from a browser or a non-loopback host are refused' });
+    return;
+  }
+  if (req.url !== INVOKE_PATH) {
+    respondJson(res, 404, { ok: false, error: 'not found' });
+    return;
+  }
+  if (req.method !== 'POST') {
+    respondJson(res, 405, { ok: false, error: 'method not allowed' }, { allow: 'POST' });
+    return;
+  }
+  if (!authorized(req.headers.authorization, tokenDigest)) {
+    respondJson(res, 401, { ok: false, error: 'unauthorized' });
+    return;
+  }
+
+  const text = await readBody(req);
+  if (text === null) {
+    respondJson(res, 413, { ok: false, error: 'payload too large' });
+    return;
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    respondJson(res, 400, { ok: false, error: 'invalid JSON' });
+    return;
+  }
+  const outcome = await invokeTool(body, policy);
+  respondJson(res, outcome.status, outcome.body);
+}
+
+function digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+/** Compares digests, so the comparison takes the same time whatever the length of the presented token. */
+function authorized(header: string | undefined, tokenDigest: Buffer): boolean {
+  const prefix = 'Bearer ';
+  if (header === undefined || !header.startsWith(prefix)) return false;
+  return timingSafeEqual(digest(header.slice(prefix.length)), tokenDigest);
+}
+
+function isLoopbackHost(host: string | undefined): boolean {
+  if (host === undefined) return false;
+  return LOOPBACK_HOSTS.has(host.replace(/:\d+$/, '').toLowerCase());
+}
+
+/**
+ * The request body as text, or null when it is over TOOLS_HTTP_MAX_BODY_BYTES. Past the limit the rest of the body is
+ * read and dropped, so the response reaches the client before the connection closes.
+ */
+function readBody(req: IncomingMessage): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let overflow = false;
+    req.on('data', (chunk: Buffer) => {
+      if (overflow) return;
+      total += chunk.length;
+      if (total > TOOLS_HTTP_MAX_BODY_BYTES) {
+        overflow = true;
+        chunks.length = 0;
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(overflow ? null : Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function respondJson(res: ServerResponse, status: number, body: unknown, headers: OutgoingHttpHeaders = {}): void {
+  res.writeHead(status, { 'content-type': 'application/json', ...headers });
+  res.end(JSON.stringify(body));
 }

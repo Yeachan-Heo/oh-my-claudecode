@@ -1,10 +1,15 @@
 /**
  * `omc tools` - the HTTP tool invoke endpoint from the command line. `call` runs one tool through the same policy as
- * POST /tools/invoke and prints the response envelope; the tool registry is built from the same environment.
+ * POST /tools/invoke and prints the response envelope; `serve` starts that endpoint on 127.0.0.1 until interrupted.
+ * The tool registry and the policy are built from the same environment.
  */
+import type { Server } from 'node:http';
 import { Command } from 'commander';
 import { buildAllTools, type ToolDef } from '../../mcp/tool-registry.js';
-import { invokeTool, policyFromEnv } from '../../tools/http-invoke.js';
+import { invokeTool, policyFromEnv, startToolsHttpServer } from '../../tools/http-invoke.js';
+import { integerOption } from '../utils/integer-option.js';
+
+const DEFAULT_PORT = 8765;
 
 export interface ToolsCommandOptions {
   /** Environment the policy and the registry read; defaults to process.env. */
@@ -35,6 +40,37 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
       const outcome = await invokeTool({ tool: name, args }, policyFromEnv(env, tools));
       console.log(JSON.stringify(outcome.body, null, 2));
       process.exitCode = outcome.status === 200 ? 0 : 1;
+    });
+
+  cmd
+    .command('serve')
+    .description('Serve POST /tools/invoke on 127.0.0.1; the token comes from OMC_TOOLS_HTTP_TOKEN (at least 24 characters)')
+    .option('--port <n>', 'port to listen on (0 picks a free port)', integerOption(0, 65535), DEFAULT_PORT)
+    .action(async (serveOptions: { port: number }) => {
+      const env = options.env ?? process.env;
+      const tools = options.tools ?? buildAllTools(env);
+      let server: Server;
+      try {
+        server = await startToolsHttpServer({
+          port: serveOptions.port,
+          token: env.OMC_TOOLS_HTTP_TOKEN,
+          policy: policyFromEnv(env, tools),
+        });
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+        return;
+      }
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : serveOptions.port;
+      console.log(`omc tools: serving tool invoke on 127.0.0.1:${port}`);
+      await new Promise<void>((resolve) => {
+        const stop = (): void => {
+          server.close(() => resolve());
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
     });
 
   return cmd;
