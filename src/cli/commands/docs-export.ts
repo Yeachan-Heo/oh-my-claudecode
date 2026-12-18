@@ -10,7 +10,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 
 export const DOC_FORMATS = ['pptx', 'docx', 'pdf', 'md'] as const;
 export type DocFormat = (typeof DOC_FORMATS)[number];
