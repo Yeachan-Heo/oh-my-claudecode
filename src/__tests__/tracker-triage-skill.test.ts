@@ -40,3 +40,13 @@ describe('tracker-triage skill', () => {
     }
   });
 });
+
+describe('issue-create duplicate step', () => {
+  it('runs omc tracker dupcheck with OMC_TRACKER=1 and keeps the gh issue search', () => {
+    const text = readFileSync(join(REPO_ROOT, 'skills', 'issue-create', 'SKILL.md'), 'utf8');
+
+    expect(text).toContain('OMC_TRACKER=1');
+    expect(text).toContain('omc tracker dupcheck');
+    expect(text).toContain('gh issue list --repo <repo>');
+  });
+});
