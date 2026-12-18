@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { emitWatchEvent, type NotifyLike } from './emit.js';
 import type { SubscriptionConfig } from './config.js';
 import { observeGitRepos } from './git.js';
+import { DEPLOY_DRIFT_POLL_MS, observeDeployDrift } from './deploy-drift.js';
 import { GITHUB_POLL_MS, createGithubState, observeGithub } from './github.js';
 import { GITHUB_STATUS_POLL_MS, createStatusState, observeGithubStatus } from './statuspage.js';
 import { gitStateFile } from './paths.js';
@@ -24,6 +25,8 @@ export interface WatchOptions {
   githubStatus?: boolean;
   /** Websocket subscriptions from `eventWatch.subscriptions`. */
   subscriptions?: readonly SubscriptionConfig[];
+  /** Checkout compared with the cached plugin for deploy drift. */
+  deployCheckout?: string;
 }
 
 export interface WatchDeps {
@@ -98,6 +101,16 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
       everyMs: GITHUB_STATUS_POLL_MS,
       nextDueMs: 0,
       run: () => observeGithubStatus(statusState, emit, deps.fetchFn),
+    });
+  }
+
+  if (options.deployCheckout !== undefined) {
+    const checkout = resolve(options.deployCheckout);
+    collectors.push({
+      name: 'deploy-drift',
+      everyMs: DEPLOY_DRIFT_POLL_MS,
+      nextDueMs: 0,
+      run: () => observeDeployDrift(checkout, emit),
     });
   }
 

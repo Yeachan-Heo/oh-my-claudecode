@@ -83,6 +83,7 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
     subscriptions: config.subscriptions,
     github: options.gh,
     githubStatus: options.ghStatus === true,
+    deployCheckout: options.deployDrift,
   };
 }
 
