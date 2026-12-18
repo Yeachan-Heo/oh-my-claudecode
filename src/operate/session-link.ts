@@ -17,6 +17,7 @@ export const SESSION_START_WAIT_MS = 30_000;
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const PANE_ID_PATTERN = /^%\d+$/;
 const PANE_PID_PATTERN = /^\d+$/;
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
 export interface SessionLink {
   paneId: string;
@@ -119,6 +120,19 @@ export interface StartSessionOptions {
   sleep?: (ms: number) => Promise<void>;
   timeoutMs?: number;
   pollMs?: number;
+}
+
+/**
+ * Replaces the process of a dead pane with `claude --resume <session>`. The session id is checked first, because
+ * it is typed into a shell.
+ */
+export function respawnPane(paneId: string, sessionId: string): void {
+  if (!SESSION_ID_PATTERN.test(sessionId)) throw new Error(`refusing to resume session id ${JSON.stringify(sessionId)}`);
+  tmuxExec(['respawn-pane', '-k', '-t', paneId, `claude --resume ${sessionId}`], {
+    stripTmux: true,
+    stdio: 'pipe',
+    timeout: 5000,
+  });
 }
 
 function readClaudeHelp(): string {

@@ -15,7 +15,8 @@ import {
 import { classifyPane, observePane } from '../team/pane-readiness.js';
 import { classify, type PaneClass, type PaneObservation } from './classify.js';
 import { readOperateState, saveOperateState, type OperateState, type OperateStatus } from './state.js';
-import { verifySessionLink, type SessionLink } from './session-link.js';
+import { panePid, respawnPane, verifySessionLink, type SessionLink } from './session-link.js';
+import { buildRestartReceipt, writeRestartReceipt } from './receipt.js';
 import { readTranscriptSnapshot } from './transcript.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from '../../scripts/lib/finalize-verdict.mjs';
@@ -185,7 +186,34 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
     }
 
     if (cls === 'pane_dead') {
-      return finish('pane_dead', 'the pane has exited');
+      if (!state.restart) return finish('pane_dead', 'the pane has exited; start again with --restart to resume it');
+      const used = state.repairs.byClass.pane_dead ?? 0;
+      if (used >= state.maxRepairsPerClass || state.repairs.total >= state.maxRepairs) {
+        return finish('budget_exhausted', `restarts of the pane: ${used} of ${state.maxRepairsPerClass}; in total: ${state.repairs.total} of ${state.maxRepairs}`);
+      }
+      // The pid of a respawned pane changes, so only the marker is checked here.
+      const check = verifySessionLink(options.omcRoot, link, { checkPid: false });
+      if (!check.ok) return finish('blocked', check.reason);
+      // The receipt comes first: a restart replaces the process, and nothing is restarted without a receipt that reads back.
+      const receipt = writeRestartReceipt(options.omcRoot, buildRestartReceipt(state, options.cwd));
+      if (!receipt.ok) return finish('blocked', receipt.reason);
+      try {
+        respawnPane(state.paneId, state.sessionId);
+      } catch (error) {
+        return finish('blocked', `the pane could not be restarted: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      state.panePid = panePid(state.paneId) ?? state.panePid;
+      state.repairs.total += 1;
+      state.repairs.byClass.pane_dead = used + 1;
+      saveOperateState(options.omcRoot, state);
+      // Give the resumed session time to draw its prompt before the continuation is typed in.
+      await clock.sleep(pollMs);
+      const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead);
+      state.lastSend = sent;
+      if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
+      saveOperateState(options.omcRoot, state);
+      await clock.sleep(pollMs);
+      continue;
     }
 
     let text: string;
