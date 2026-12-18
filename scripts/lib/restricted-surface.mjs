@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 import { parseCodexMcpServerNames } from './codex-config-names.mjs';
 
 const RESTRICTED_SURFACE_ENV = 'OMC_RESTRICTED_SURFACE';
