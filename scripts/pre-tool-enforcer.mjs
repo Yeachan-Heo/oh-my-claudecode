@@ -33,6 +33,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3495,6 +3496,22 @@ async function main() {
         }
       } catch {
         // Notification not available, skip
+      }
+    }
+
+    // Stream Deck entry: the question waits for the operator (written only while deck.enabled is on).
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        writeDeckEntry({
+          sessionId: data.session_id || data.sessionId || '',
+          kind: 'question',
+          toolName,
+          question: questions.map(q => q?.question || '').filter(Boolean).join('; '),
+          env: process.env,
+        });
+      } catch {
+        // The entry is advisory: the question proceeds either way.
       }
     }
 
