@@ -20,7 +20,7 @@ import {
   type UserDirective,
 } from '../hooks/project-memory/index.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
-import { directiveId, listDirectives, resolveExpiry } from '../hooks/project-memory/directive-lifecycle.js';
+import { listDirectives, removeDirectiveById, resolveExpiry } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
 import { ToolDefinition } from './types.js';
 
@@ -315,11 +315,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
           };
         }
 
-        const index = memory.userDirectives.findIndex((d) => directiveId(d) === id);
-        if (index === -1) {
-          throw new Error('directive not found');
-        }
-        memory.userDirectives.splice(index, 1);
+        memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
         await saveProjectMemory(root, memory);
 
         return {

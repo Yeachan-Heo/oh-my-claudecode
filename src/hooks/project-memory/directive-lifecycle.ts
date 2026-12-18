@@ -62,6 +62,15 @@ export function activeDirectives(directives: UserDirective[], now: number): User
   return directives.filter((directive) => isDirectiveActive(directive, now));
 }
 
+/**
+ * Return the directives without the one with `id`. Throws when no directive has that id.
+ */
+export function removeDirectiveById(directives: UserDirective[], id: string): UserDirective[] {
+  const index = directives.findIndex((directive) => directiveId(directive) === id);
+  if (index === -1) throw new Error('directive not found');
+  return [...directives.slice(0, index), ...directives.slice(index + 1)];
+}
+
 export interface DirectiveEntry extends UserDirective {
   id: string;
   active: boolean;
