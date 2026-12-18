@@ -1,11 +1,26 @@
 // Local Jev decision server (`omc jev-onnx serve`): answers, the HTTP contract, the model catalog and the probe.
 // The classifier is a fake in every test: no model file, no native runtime and no network is touched.
-import { afterEach, describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { answerFor, classifiedText, instructionsText, questionLabels, JevOnnxInputError } from '../../scripts/lib/jev-onnx/answers.mjs';
+import {
+  DEFAULT_MODEL_ID,
+  MODELS,
+  downloadModel,
+  exportInstructModel,
+  findModel,
+  onnxRootOf,
+  verifyModel,
+} from '../../scripts/lib/jev-onnx/models.mjs';
 import { JEV_PATH, JevOnnxConfigError, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
+import { jevOnnxDownloadCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
 
 describe('answers of the local decision server', () => {
@@ -181,5 +196,144 @@ describe('the local decision server over HTTP', () => {
     expect(result.answers.size).toMatchObject({ type: 'choice', choice: 'small' });
     expect(headers).toHaveLength(1);
     expect(headers[0].authorization).toBeUndefined();
+  });
+});
+
+const sha256Of = (text: string): string => createHash('sha256').update(text).digest('hex');
+const REVISION = 'a'.repeat(40);
+
+/** A hub model with the given files; its pins are the bytes of the texts given. */
+function testModel(files: Array<{ name: string; text: string }>) {
+  return {
+    id: 'test-model',
+    name: 'Test model',
+    family: 'gliclass' as const,
+    maxTokens: 512,
+    source: {
+      kind: 'hub' as const,
+      repository: 'owner/test',
+      revision: REVISION,
+      files: files.map(({ name, text }) => ({
+        name,
+        path: `onnx/${name}`,
+        bytes: Buffer.byteLength(text),
+        sha256: sha256Of(text),
+      })),
+    },
+  };
+}
+
+describe('the model catalog', () => {
+  it('pins every hub file to a 40-character revision, a size and a SHA-256, with a unique id per model', () => {
+    const ids = MODELS.map((model) => model.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(DEFAULT_MODEL_ID).toBe('gliclass-edge-v3.0');
+    for (const model of MODELS) {
+      expect(model.source.revision, model.id).toMatch(/^[a-f0-9]{40}$/);
+      if (model.source.kind === 'hub') {
+        expect(model.source.files.map((file) => file.name), model.id).toContain('model.onnx');
+        for (const file of model.source.files) {
+          expect(file.sha256, `${model.id}/${file.name}`).toMatch(/^[a-f0-9]{64}$/);
+          expect(file.bytes, `${model.id}/${file.name}`).toBeGreaterThan(0);
+        }
+      }
+    }
+    expect(findModel('gliner2.5-small-v1')?.family).toBe('gliner');
+    expect(findModel('gliclass-instruct-edge-v1.0')?.source.kind).toBe('local-export');
+    expect(findModel('no-such-model')).toBeUndefined();
+  });
+});
+
+describe('model files: verify, download and export', () => {
+  let root: string;
+  let onnxRoot: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'jev-onnx-models-'));
+    onnxRoot = onnxRootOf(root);
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function placeFiles(model: ReturnType<typeof testModel>, texts: Record<string, string>): string {
+    const dir = join(onnxRoot, model.id);
+    mkdirSync(dir, { recursive: true });
+    for (const [name, text] of Object.entries(texts)) writeFileSync(join(dir, name), text);
+    return dir;
+  }
+
+  it('verifies files whose size and SHA-256 match, and names the one that differs', async () => {
+    const model = testModel([{ name: 'model.onnx', text: 'abcd' }, { name: 'tokenizer.json', text: '{}' }]);
+    const dir = placeFiles(model, { 'model.onnx': 'abcd', 'tokenizer.json': '{}' });
+    await expect(verifyModel(onnxRoot, model)).resolves.toEqual(['model.onnx', 'tokenizer.json']);
+    writeFileSync(join(dir, 'model.onnx'), 'abce');
+    await expect(verifyModel(onnxRoot, model)).rejects.toThrow(/model\.onnx does not match its pinned SHA-256/);
+  });
+
+  it('refuses a special file (a FIFO) without waiting for a writer', async () => {
+    const model = testModel([{ name: 'model.onnx', text: 'abcd' }]);
+    const dir = join(onnxRoot, model.id);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('mkfifo', [join(dir, 'model.onnx')]);
+    await expect(verifyModel(onnxRoot, model)).rejects.toThrow(/model\.onnx is not a regular file/);
+  }, 5000);
+
+  it('verify command exits 1 and names the missing file; an unknown model exits 2', async () => {
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+    expect(await jevOnnxVerifyCommand('gliclass-edge-v3.0', { omcRoot: root, io })).toBe(1);
+    expect(lines.join('\n')).toMatch(/model\.onnx is missing/);
+    expect(await jevOnnxVerifyCommand('no-such-model', { omcRoot: root, io })).toBe(2);
+  });
+
+  it('downloads each file from its pinned revision and verifies it', async () => {
+    const model = testModel([{ name: 'model.onnx', text: 'abcd' }, { name: 'tokenizer.json', text: '{}' }]);
+    const requested: string[] = [];
+    const fetchFn = (async (url: string | URL | Request) => {
+      requested.push(String(url));
+      return new Response(String(url).endsWith('model.onnx') ? 'abcd' : '{}', { status: 200 });
+    }) as typeof fetch;
+    await downloadModel(onnxRoot, model, { fetchFn });
+    expect(requested).toEqual([
+      `https://huggingface.co/owner/test/resolve/${REVISION}/onnx/model.onnx`,
+      `https://huggingface.co/owner/test/resolve/${REVISION}/onnx/tokenizer.json`,
+    ]);
+    await expect(verifyModel(onnxRoot, model)).resolves.toHaveLength(2);
+  });
+
+  it('keeps nothing when a download fails its pin, and never overwrites a file that differs', async () => {
+    const model = testModel([{ name: 'model.onnx', text: 'abcd' }]);
+    const dir = join(onnxRoot, model.id);
+    await expect(downloadModel(onnxRoot, model, { fetchFn: async () => new Response('abce') }))
+      .rejects.toThrow(/model\.onnx does not match its pinned size or SHA-256/);
+    expect(existsSync(join(dir, 'model.onnx'))).toBe(false);
+    expect(readdirSync(dir).filter((name) => name.endsWith('.partial'))).toEqual([]);
+
+    placeFiles(model, { 'model.onnx': 'zzzz' });
+    let fetched = false;
+    await expect(downloadModel(onnxRoot, model, { fetchFn: async () => { fetched = true; return new Response('abcd'); } }))
+      .rejects.toThrow(/model\.onnx does not match/);
+    expect(fetched).toBe(false);
+    expect(readFileSync(join(dir, 'model.onnx'), 'utf8')).toBe('zzzz');
+  });
+
+  it('refuses to download a local export and hands the export to the Python helper with its arguments', async () => {
+    const instruct = findModel('gliclass-instruct-edge-v1.0')!;
+    const io = { out: () => {}, err: (_line: string) => {} };
+    expect(await jevOnnxDownloadCommand('gliclass-instruct-edge-v1.0', { omcRoot: root, io })).toBe(2);
+    await expect(downloadModel(onnxRoot, instruct, { fetchFn: async () => new Response('x') })).rejects.toThrow(/local export/);
+
+    const calls: string[][] = [];
+    const spawnFn = (command: string, args: string[]) => {
+      calls.push([command, ...args]);
+      return { status: 1, stderr: 'Source model.safetensors does not match the official checkpoint' };
+    };
+    await expect(exportInstructModel(onnxRoot, instruct, { source: '/checkpoint', python: 'python3', spawnFn }))
+      .rejects.toThrow(/does not match the official checkpoint/);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].slice(0, 2)).toEqual(['python3', expect.stringMatching(/export-gliclass-instruct\.py$/)]);
+    expect(calls[0].slice(2)).toEqual(['--model', 'edge', '--source', '/checkpoint', '--output', join(onnxRoot, instruct.id)]);
   });
 });

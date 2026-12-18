@@ -51,6 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { jevOnnxDownloadCommand, jevOnnxModelsCommand, jevOnnxVerifyCommand } from './commands/jev-onnx.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1372,6 +1373,43 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+// Local decision server for the Jev judgment points: models and their files (nothing is fetched except by download).
+const jevOnnxCmd = program
+  .command('jev-onnx')
+  .description('Local ONNX decision models for the Jev judgment points');
+
+jevOnnxCmd
+  .command('models')
+  .description('List the ONNX models, their sources and whether each is present')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx models                         List the models and their state`)
+  .action(() => {
+    process.exit(jevOnnxModelsCommand());
+  });
+
+jevOnnxCmd
+  .command('download <model>')
+  .description('Download a model from its pinned revision, or create a local export with --source')
+  .option('--source <checkpoint>', 'Official GLiClass Instruct checkpoint directory (local export models only)')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx download gliclass-edge-v3.0    Download the default model
+  $ omc jev-onnx download gliclass-instruct-edge-v1.0 --source ./checkpoint`)
+  .action(async (model: string, options: { source?: string }) => {
+    process.exit(await jevOnnxDownloadCommand(model, { source: options.source }));
+  });
+
+jevOnnxCmd
+  .command('verify <model>')
+  .description('Check the size and SHA-256 of every file of a model against its pins')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx verify gliclass-edge-v3.0      Verify the default model`)
+  .action(async (model: string) => {
+    process.exit(await jevOnnxVerifyCommand(model));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
