@@ -5,6 +5,7 @@
  */
 
 import type { Database } from 'better-sqlite3';
+import { searchSemantic as runSemanticSearch, type SemanticSearchResult } from '../../features/semantic-index/search.js';
 import { enclosingDef, searchChunks, searchTerms, windowAt, type ChunkRow } from './store.js';
 
 export type Epistemic = 'name-match' | 'text';
@@ -24,6 +25,12 @@ export interface CodeItem {
 
 /** Candidates read from the FTS table before the scores are computed. */
 const CANDIDATE_POOL = 1000;
+/** Semantic hits below this cosine similarity are not results. */
+export const SEMANTIC_MIN_SCORE = 0.4;
+const SEMANTIC_HIT_LIMIT = 50;
+/** Constant of reciprocal rank fusion (RRF): an item at rank r adds 1 / (RRF_K + r). */
+const RRF_K = 60;
+export const SEMANTIC_OFF_MESSAGE = 'The semantic index is off. Set OMC_SEMANTIC_INDEX=1 and restart the MCP server.';
 
 function nameTokens(name: string | null): string[] {
   if (name === null) return [];
@@ -97,4 +104,118 @@ export function enclosingAt(db: Database, file: string, line: number): CodeItem 
   if (def !== null) return toItem(def, 0, 'name-match');
   const window = windowAt(db, file, line);
   return window === null ? null : toItem(window, 0, 'text');
+}
+
+export type SearchMode = 'lexical' | 'semantic' | 'hybrid';
+
+export interface CodeSearchInput {
+  query: string;
+  mode: SearchMode;
+  limit: number;
+  path?: string;
+}
+
+export interface CodeSearchDeps {
+  /** The semantic search; the default reads the semantic index. Tests pass a fake here. */
+  searchSemantic?: (query: string, options: { root: string; limit?: number; path?: string }) => Promise<SemanticSearchResult>;
+}
+
+export interface CodeSearchAnswer {
+  op: 'code_search';
+  scope: { query: string; mode: SearchMode; path: string | null };
+  data: CodeItem[];
+  notice?: string;
+}
+
+/**
+ * Results of a request in one of three modes. lexical: the words of the request. semantic: the chunks the semantic index
+ * ranks above 0.4, each reported as the definition that covers it. hybrid: both lists fused by reciprocal rank fusion; a
+ * disabled semantic index leaves the lexical results, with a notice. Throws in semantic mode when the index is off.
+ */
+export async function searchCode(
+  root: string,
+  db: Database,
+  input: CodeSearchInput,
+  deps: CodeSearchDeps = {},
+): Promise<CodeSearchAnswer> {
+  const search = deps.searchSemantic ?? runSemanticSearch;
+  const scope = { query: input.query, mode: input.mode, path: input.path ?? null };
+  const inPath = (item: CodeItem): boolean => input.path === undefined || item.path.startsWith(input.path);
+  const lexical =
+    input.mode === 'semantic' ? [] : lexicalSearch(db, input.query, { limit: CANDIDATE_POOL }).filter(inPath);
+  if (input.mode === 'lexical') {
+    return { op: 'code_search', scope, data: lexical.slice(0, input.limit) };
+  }
+
+  const result = await search(input.query, { root, limit: SEMANTIC_HIT_LIMIT, path: input.path });
+  if (result.state === 'disabled') {
+    if (input.mode === 'semantic') throw new Error(SEMANTIC_OFF_MESSAGE);
+    return {
+      op: 'code_search',
+      scope,
+      data: lexical.slice(0, input.limit),
+      notice: 'The semantic index is off, so these are lexical results only. Set OMC_SEMANTIC_INDEX=1 to add semantic matches.',
+    };
+  }
+  const semantic =
+    result.state === 'ok'
+      ? result.hits.filter((hit) => hit.score >= SEMANTIC_MIN_SCORE).map((hit) => semanticItem(db, hit))
+      : [];
+  return {
+    op: 'code_search',
+    scope,
+    data: fuse([lexical, semantic], input.limit),
+    notice: result.state === 'empty' ? 'The semantic index is empty. Run `omc index build` in the project first.' : undefined,
+  };
+}
+
+/** A semantic hit as the definition that covers its first line; a hit outside any definition keeps its own lines. */
+function semanticItem(db: Database, hit: { path: string; startLine: number; endLine: number; score: number }): CodeItem {
+  const owner = enclosingAt(db, hit.path, hit.startLine);
+  const base = owner !== null && owner.kind === 'def' ? owner : null;
+  return {
+    path: base?.path ?? hit.path,
+    line: base?.line ?? hit.startLine,
+    endLine: base?.endLine ?? hit.endLine,
+    kind: base?.kind ?? 'text',
+    name: base?.name ?? null,
+    parent: base?.parent ?? null,
+    signature: base?.signature ?? null,
+    score: hit.score,
+    epistemic: 'text',
+    sources: ['semantic'],
+  };
+}
+
+/** Reciprocal rank fusion of ranked lists. An item found by both lists keeps the name-match when either list has it. */
+function fuse(lists: CodeItem[][], limit: number): CodeItem[] {
+  const merged = new Map<string, { item: CodeItem; score: number }>();
+  for (const list of lists) {
+    const seen = new Set<string>();
+    list.forEach((item, index) => {
+      const key = `${item.path}:${item.line}:${item.endLine}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const contribution = 1 / (RRF_K + index + 1);
+      const entry = merged.get(key);
+      if (entry === undefined) {
+        merged.set(key, { item: { ...item, sources: [...item.sources] }, score: contribution });
+        return;
+      }
+      entry.score += contribution;
+      for (const source of item.sources) {
+        if (!entry.item.sources.includes(source)) entry.item.sources.push(source);
+      }
+      if (item.epistemic === 'name-match') entry.item.epistemic = 'name-match';
+    });
+  }
+  return [...merged.values()]
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        (a.item.path < b.item.path ? -1 : a.item.path > b.item.path ? 1 : 0) ||
+        a.item.line - b.item.line,
+    )
+    .slice(0, limit)
+    .map(({ item, score }) => ({ ...item, score: Math.round(score * 10000) / 10000 }));
 }
