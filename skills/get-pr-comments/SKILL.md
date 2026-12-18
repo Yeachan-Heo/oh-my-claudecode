@@ -34,6 +34,7 @@ Bring the review surface into one list a human (or a fix lane) can act on.
    When the `github_view` tool is available (`github` in `OMC_ENABLE_TOOLS`), take the PR view and its
    comments from it with `comments: true` instead of the `gh pr view` and `gh api` calls above; the review
    bodies (`--json reviews`) and the thread state (`isResolved`, GraphQL) are still fetched as described.
+   For a GitLab merge request (origin remote on GitLab) with the `gitlab` group enabled, `gitlab_view` with `op: "mr_discussions"` gives the discussions and their notes instead.
 2. **Dedupe into threads**: one thread per root comment, replies nested;
    an overall review body that requests changes is its own thread (state,
    author, body) even when it carries no inline comments; resolved threads

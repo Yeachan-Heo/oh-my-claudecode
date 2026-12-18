@@ -879,14 +879,62 @@ Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
 
-Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the gh credentials (`GH_TOKEN`, `GITHUB_TOKEN`, the enterprise variants and the gh `hosts.yml`), so a view read with one account is not returned for another. Without any of these, nothing is stored.
+Views are stored as files with mode `0600` in `view-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the gh credentials (`GH_TOKEN`, `GITHUB_TOKEN`, the enterprise variants and the gh `hosts.yml`), so a view read with one account is not returned for another. Without any of these, nothing is stored.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
-| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. Also used for `gitlab_view`. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). Also used for `gitlab_view`. |
+
+## GitLab
+
+Opt-in group `gitlab`, see [Enabling Tool Groups](#enabling-tool-groups). It reads and changes GitLab through the `glab` CLI, which must be installed and logged in (`glab auth status`). Without `glab`, the tools answer an error.
+
+### Tools
+
+#### `gitlab_view`
+
+Reads GitLab. `op` selects the operation:
+
+| `op` | Reads | Needs |
+|------|-------|-------|
+| `mr` | a merge request | `iid` |
+| `mr_diff` | the diff of a merge request | `iid` |
+| `mr_discussions` | the discussions of a merge request; system notes only with `include_system: true` | `iid` |
+| `issue` | an issue | `iid` |
+| `repo` | the project | |
+| `file` | a file at `ref` (default `HEAD`) | `path` |
+| `pipeline_list` | the newest pipelines of the project | |
+| `pipeline_view` | a pipeline with its jobs and trigger (bridge) jobs; every job is listed, whatever its `allow_failure` | `pipeline_id`, or `iid` for the newest pipeline of the merge request |
+| `pipeline_watch` | waits for that pipeline; `done:false` when it still runs after `timeout_s` (5 to 1800, default 100) | `pipeline_id`, or `iid` |
+| `job_log` | the end of a job trace, at most 24 KB; the whole redacted trace is kept in `.omc/artifacts/gitlab/` with mode `0600` | `job_id` |
+| `search_mrs`, `search_issues`, `search_code`, `search_commits` | a search in the project | `query` |
+| `search_projects` | a search in all projects | `query` |
+
+`project` is `group/project` (nested groups allowed); without it, the origin remote of the working directory is used. `host` names another GitLab host.
+
+`mr`, `mr_diff` and `issue` are kept in the view memory like `github_view`, with the same `OMC_GITHUB_CACHE_*` variables; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+
+When `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` is set, requests go only to gitlab.com, to the hosts of `GITLAB_HOST`, `GITLAB_URI`, `GITLAB_URL` and `GL_HOST`, to the hosts under `hosts:` in glab's `config.yml`, and to the host of the origin remote. Any other host is refused before glab runs.
+
+#### `gitlab_write`
+
+Changes GitLab, or a worktree of a merge request. `op` selects the operation:
+
+| `op` | Does | Needs |
+|------|------|-------|
+| `mr_create` | creates a merge request with `glab mr create --push=false --yes`; `body` is the description | `title` |
+| `mr_update` | updates the title, target branch, draft state or description | `iid` |
+| `mr_note` | a reply to a discussion (`discussion_id`, at least 8 characters of its id), a comment on a diff line (`path` with `line` or `old_line`), or a general note; `internal: true` for replies and general notes | `iid`, `body` |
+| `mr_discussion_resolve` | resolves the discussion, or reopens it with `resolved: false` | `iid`, `discussion_id` |
+| `job_retry` | retries a job | `job_id` |
+| `ci_lint` | lints the CI configuration in `body` | `body` |
+| `mr_checkout` | makes a git worktree of the source branch under `.omc/state/gitlab-worktrees/<host>/<project>/<iid>`; a second call for the same merge request reuses it | `iid` |
+| `mr_push` | pushes HEAD of that worktree to the source branch, only when origin's push remote is the source project of the merge request on the same host; never forced | `iid` |
+
+Text (`body`) goes to glab on stdin, never into an argument list. The result is framed as untrusted data.
 
 ## Enabling Tool Groups
 
@@ -905,6 +953,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `archive` | `archive_read` |
 | `conflict` | `conflict_list`, `conflict_resolve` |
 | `github` | `github_view` |
+| `gitlab` | `gitlab_view`, `gitlab_write` |
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
