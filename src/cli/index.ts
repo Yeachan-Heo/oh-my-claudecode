@@ -52,6 +52,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { secretCommand } from './commands/secret.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1663,6 +1664,7 @@ program.addCommand(intakeCommand());
 program.addCommand(factoryCommand());
 program.addCommand(a2aCommand());
 program.addCommand(acpCommand());
+program.addCommand(secretCommand());
 
 /**
  * Returns the fully-configured commander program.

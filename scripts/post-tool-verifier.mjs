@@ -26,7 +26,9 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { contentRulesEnabled, openContentRules, postToolContentDecision } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1197,20 +1199,46 @@ function combineMessages(...messages) {
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
- * Composes what the hook returns beside its analysis, with OMC_REDACT_TOOL_OUTPUT=1: the message, masked with the profile of
- * the result, and the replacement of the tool result, present only when masking changed something. Each part is skipped on its
- * own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
- * `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its result and gets a notice instead.
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
+ * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
+ * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
+ * tool result is present only when masking changed something. Each part is skipped on its own failure, with a notice and a log
+ * row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
+ * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
+ * once the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS } = {}) {
+// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
+// be read gives none: no value can be known from it.
+async function loadSecretLiterals() {
+  if (!process.env.OMC_ENABLE_TOOLS) return [];
+  try {
+    const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    const store = await import('./lib/secret-store.mjs');
+    const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
+    return secretMaskLiterals(store.loadEntries(store.secretsDir()));
+  } catch {
+    return [];
+  }
+}
+
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [] } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') return composed;
+  const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
+  if (contentRules?.text) contentRules.commit();
+  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
+  // secrets group is on, with the patterns off unless the switch is on.
+  const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  if (!patterns && literals.length === 0) {
+    composed.message = text;
+    return composed;
+  }
 
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
   try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs });
+    const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
     if (NO_REPLACE.has(toolName)) {
       if (result.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1226,7 +1254,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   try {
-    composed.message = maskHighConfidenceSecrets(message);
+    const masked = maskSecretLiterals(text, literals);
+    composed.message = patterns ? maskHighConfidenceSecrets(masked) : masked;
   } catch {
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
@@ -1332,6 +1361,19 @@ async function main() {
       }
     }
 
+    // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): matched on the original result here, and their text joins the
+    // message inside composeToolOutput, before the masking.
+    let contentRules = null;
+    if (contentRulesEnabled()) {
+      const contentSession = await openContentRules({
+        directory,
+        sessionId,
+        agentId: data.agent_id || data.agentId || '',
+        stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+      });
+      if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseText: toolOutput });
+    }
+
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const composed = composeToolOutput(
       data,
@@ -1345,6 +1387,7 @@ async function main() {
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
       ),
+      { contentRules, literals: await loadSecretLiterals() },
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse

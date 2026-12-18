@@ -8,7 +8,8 @@
 
 import { createHash } from 'crypto';
 import { relative } from 'path';
-import type { RuleMetadata, MatchResult } from './types.js';
+import vm from 'vm';
+import type { ContentRule, RuleMetadata, MatchResult } from './types.js';
 
 /**
  * Simple glob pattern matcher.
@@ -136,26 +137,11 @@ function matchExpandedGlob(pattern: string, filePath: string): boolean {
 }
 
 /**
- * Check if a rule should apply to the current file based on metadata.
+ * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
  */
-export function shouldApplyRule(
-  metadata: RuleMetadata,
-  currentFilePath: string,
-  projectRoot: string | null
-): MatchResult {
-  if (metadata.alwaysApply === true) {
-    return { applies: true, reason: 'alwaysApply' };
-  }
-
-  const globs = metadata.globs;
-  if (!globs) {
-    return { applies: false };
-  }
-
+function matchingGlob(globs: string | string[], currentFilePath: string, projectRoot: string | null): string | undefined {
   const patterns = Array.isArray(globs) ? globs : [globs];
-  if (patterns.length === 0) {
-    return { applies: false };
-  }
+  if (patterns.length === 0) return undefined;
 
   const relativePath = projectRoot
     ? relative(projectRoot, currentFilePath)
@@ -166,11 +152,126 @@ export function shouldApplyRule(
 
   for (const pattern of patterns) {
     if (matchGlob(pattern, normalizedPath)) {
-      return { applies: true, reason: `glob: ${pattern}` };
+      return `glob: ${pattern}`;
     }
   }
+  return undefined;
+}
 
-  return { applies: false };
+/**
+ * Check if a rule should apply to the current file based on metadata.
+ * A rule with a content `condition` is never a path rule: it is matched by matchContentRules.
+ */
+export function shouldApplyRule(
+  metadata: RuleMetadata,
+  currentFilePath: string,
+  projectRoot: string | null
+): MatchResult {
+  if (metadata.condition !== undefined) {
+    return { applies: false };
+  }
+
+  if (metadata.alwaysApply === true) {
+    return { applies: true, reason: 'alwaysApply' };
+  }
+
+  const globs = metadata.globs;
+  if (!globs) {
+    return { applies: false };
+  }
+
+  const reason = matchingGlob(globs, currentFilePath, projectRoot);
+  return reason ? { applies: true, reason } : { applies: false };
+}
+
+/** Characters of the text a content condition reads; a longer text is cut before matching. */
+export const CONTENT_TEXT_LIMIT = 65536;
+/** Time one condition may take on one text. A condition that takes longer is timed out and its rule is disabled. */
+export const CONTENT_RULE_TIMEOUT_MS = 100;
+/** Time all conditions of one call may take together. */
+export const CONTENT_CALL_TIMEOUT_MS = 500;
+
+export interface ContentMatchInput {
+  /** The text the rules read: tool input, tool output or the final assistant text */
+  on: 'tool-input' | 'tool-output' | 'final-text';
+  /** Name of the tool of the call (empty for a final-text match) */
+  toolName: string;
+  /** The file the call names (tool input `file_path`), for rules with globs */
+  filePath?: string;
+  /** The text the conditions are matched against */
+  text: string;
+}
+
+export interface ContentMatchResult {
+  /** Rules whose conditions matched, in the order given */
+  matches: ContentRule[];
+  /** Rules whose condition did not finish within CONTENT_RULE_TIMEOUT_MS */
+  timedOut: ContentRule[];
+}
+
+function toolListMatches(tools: string[] | undefined, toolName: string): boolean {
+  if (!tools) return true;
+  const name = toolName.toLowerCase();
+  return tools.some((tool) => tool.toLowerCase() === name);
+}
+
+/**
+ * 'match', 'no' or 'timeout' for one condition (a string or a list of strings: any one matches) on one text. The regular
+ * expression runs inside node:vm, so its backtracking can be cut by the timeout; `sandbox` is one context per call.
+ */
+function conditionOutcome(
+  metadata: RuleMetadata,
+  sandbox: vm.Context,
+  timeoutMs: number,
+): 'match' | 'no' | 'timeout' {
+  const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition ?? ''];
+  const flags = metadata.conditionFlags ?? 'i';
+  for (const condition of conditions) {
+    let regex: RegExp;
+    try {
+      regex = new RegExp(condition, flags);
+    } catch {
+      continue; // an invalid condition is skipped when its rule is loaded; a match cannot use it
+    }
+    sandbox.re = regex;
+    try {
+      if (vm.runInContext('re.test(text)', sandbox, { timeout: timeoutMs })) return 'match';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return 'timeout';
+      throw error;
+    }
+  }
+  return 'no';
+}
+
+/**
+ * Match content rules against the text of one call or response. A rule applies when its `on` is the given event, its
+ * `tools` list holds the tool (when it has one), its globs (when it has any) match `filePath`, and its condition matches
+ * the text. Each condition has CONTENT_RULE_TIMEOUT_MS and all of them together CONTENT_CALL_TIMEOUT_MS; a rule that
+ * times out is reported in `timedOut`, and the rules after the call budget ran out are not evaluated.
+ */
+export function matchContentRules(rules: ContentRule[], input: ContentMatchInput): ContentMatchResult {
+  const matches: ContentRule[] = [];
+  const timedOut: ContentRule[] = [];
+  const text = input.text.length > CONTENT_TEXT_LIMIT ? input.text.slice(0, CONTENT_TEXT_LIMIT) : input.text;
+  const sandbox = vm.createContext({ re: null as RegExp | null, text });
+  let spentMs = 0;
+
+  for (const rule of rules) {
+    const { metadata } = rule;
+    if ((metadata.on ?? 'tool-input') !== input.on) continue;
+    if (!toolListMatches(metadata.tools, input.toolName)) continue;
+    if (metadata.globs !== undefined && (!input.filePath || !matchingGlob(metadata.globs, input.filePath, rule.projectRoot))) continue;
+
+    const budgetMs = Math.min(CONTENT_RULE_TIMEOUT_MS, CONTENT_CALL_TIMEOUT_MS - spentMs);
+    if (budgetMs < 1) break;
+    const started = Date.now();
+    const outcome = conditionOutcome(metadata, sandbox, Math.floor(budgetMs));
+    spentMs += Math.max(Date.now() - started, 1);
+    if (outcome === 'timeout') timedOut.push(rule);
+    else if (outcome === 'match') matches.push(rule);
+  }
+  return { matches, timedOut };
 }
 
 /**
