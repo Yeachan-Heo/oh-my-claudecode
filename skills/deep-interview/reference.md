@@ -110,11 +110,13 @@ The recommended refinement path chains clarity and feasibility gates, then stops
 
 ## Integration with Ralplan Gate
 
-The ralplan pre-execution gate already redirects vague prompts to planning. Deep interview can serve as an alternative redirect target for prompts that are too vague even for ralplan:
+On the TypeScript hook bridge path, the ralplan pre-execution gate redirects vague execution prompts (ralph/autopilot/team) to planning; on plugin installs the hook gates vague ralph prompts only. Deep interview can serve as an alternative redirect target for prompts that are too vague even for ralplan:
 
 ```
 Vague prompt → ralplan gate → deep-interview (if extremely vague) → omc-plan (with clear spec) → pending approval → explicitly approved execution
 ```
+
+> **Note:** The full gate (`ralph`/`autopilot`/`team`) applies only on the TypeScript hook bridge path (`src/hooks/keyword-detector/index.ts`, `applyRalplanGate`). The plugin `UserPromptSubmit` hook (`scripts/keyword-detector.mjs`, `applyRalphRalplanGate`) gates vague `ralph` prompts only; vague `autopilot` prompts are not redirected on plugin installs.
 
 ## Brownfield vs Greenfield Weights
 
