@@ -32,6 +32,17 @@ function crashLogDir(env = process.env) {
   return env.OMC_CRASH_LOG_DIR || join(homedir(), '.omc', 'state', 'crash');
 }
 
+// owner/repo of the plugin's GitHub repository, from package.json (undefined when it is not a GitHub URL).
+function packageRepository() {
+  try {
+    const url = String(require(join(__dirname, '..', '..', 'package.json')).repository?.url || '');
+    const match = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url);
+    return match ? match[1] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function packageVersion() {
   if (cachedVersion === undefined) {
     try {
@@ -146,5 +157,6 @@ module.exports = {
   crashSignature,
   installCrashHandlers,
   normalizeFrame,
+  packageRepository,
   recordCrash,
 };

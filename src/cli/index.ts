@@ -51,7 +51,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
-import { crashListCommand, crashShowCommand } from './commands/crash.js';
+import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
@@ -1616,6 +1616,14 @@ crashCmd
   .option('--json', 'Output as JSON')
   .action((options) => {
     crashListCommand({ json: Boolean(options.json) });
+  });
+
+crashCmd
+  .command('report <signature>')
+  .description('Show the sanitized text of one crash; with --confirm, file a GitHub issue')
+  .option('--confirm <hash>', 'First 12 characters of the sha256 that the preview prints')
+  .action((signature: string, options) => {
+    process.exitCode = printCrashReport(crashReportCommand(signature, { confirm: options.confirm as string | undefined }));
   });
 
 crashCmd

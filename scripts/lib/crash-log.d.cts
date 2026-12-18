@@ -26,5 +26,6 @@ export declare function crashLogEnabled(env?: NodeJS.ProcessEnv): boolean;
 export declare function crashLogDir(env?: NodeJS.ProcessEnv): string;
 export declare function crashSignature(input: { kind: string; hook?: string; exitCode?: number | null; stack?: string }): string;
 export declare function normalizeFrame(line: string): string;
+export declare function packageRepository(): string | undefined;
 export declare function recordCrash(entry: CrashEntry, env?: NodeJS.ProcessEnv): CrashRow | undefined;
 export declare function installCrashHandlers(component: CrashComponent, env?: NodeJS.ProcessEnv): boolean;
