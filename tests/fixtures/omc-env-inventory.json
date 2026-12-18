@@ -750,6 +750,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_SIGNAL_ACCOUNT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIGNAL_BASE_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIGNAL_RECIPIENT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIGNAL_SELF_CHAT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },

@@ -5,10 +5,14 @@ import { ircAdapter } from "./irc.js";
 import { matrixAdapter } from "./matrix.js";
 import { mattermostAdapter } from "./mattermost.js";
 import { ntfyAdapter } from "./ntfy.js";
+import { signalAdapter } from "./signal.js";
+
+
 
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   ntfyAdapter,
   ircAdapter,
   mattermostAdapter,
   matrixAdapter,
+  signalAdapter,
 ];
