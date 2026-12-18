@@ -3224,6 +3224,29 @@ async function main() {
       }
     }
 
+    // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
+    // GitHub MCP write. Fail-open where git cannot answer within its time limit.
+    if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
+      const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
+      const boundaryReason = publicBoundaryDenial({
+        toolName,
+        toolInput: data.tool_input ?? data.toolInput ?? {},
+        cwd: directory,
+        configPath: join(getClaudeConfigDir(), '.omc-config.json'),
+      });
+      if (boundaryReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {

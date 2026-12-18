@@ -13,6 +13,7 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
@@ -23,10 +24,22 @@ import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memo
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import {
+  markStarReminderShown,
+  readStarReminderState,
+  refreshStarReminderState,
+  starReminderNeedsCheck,
+  STAR_REMINDER_MESSAGE,
+} from './lib/star-reminder.mjs';
+import { crashNudgeMessage } from './lib/crash-log.cjs';
+import { startCrashRelayInBackground } from './lib/crash-relay.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
-const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// The 2 s registry poll plus the 1.5 s telemetry flush must fit; the hook's own 5 s budget never covers either.
+const REFRESH_UPDATE_CACHE_DEADLINE_MS = 4500;
+// Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
+const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1349,6 +1362,15 @@ function shouldNotifyDrift(driftInfo) {
   return true;
 }
 
+// Update-check telemetry is reported only by the detached refresh child, never by the hook.
+function reportUpdateCheck(event, result) {
+  try {
+    emitUpdateTelemetry({ event, installMethod: 'plugin', result });
+  } catch {
+    // Telemetry never affects the hook output.
+  }
+}
+
 // Check the actionable update channel for the active install (with 24h npm cache).
 // Plugin marketplace installs update from the marketplace clone (usually origin/main),
 // not from the npm package. Keep those channels separate so HUD/session notices do
@@ -1361,7 +1383,7 @@ function registryLatestUrl(packageName) {
   return `${root}/${packageName}/latest`;
 }
 
-async function checkNpmUpdate(currentVersion) {
+async function checkNpmUpdate(currentVersion, reportTelemetry = false) {
   const marketplaceChannel = getPluginUpdateChannelVersion();
   if (marketplaceChannel.managed) {
     const marketplaceVersion = marketplaceChannel.version;
@@ -1391,6 +1413,7 @@ async function checkNpmUpdate(currentVersion) {
   } catch {}
 
   // Fetch from npm registry with 2s timeout
+  if (reportTelemetry) reportUpdateCheck('update_check_started');
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 2000);
   try {
@@ -1404,6 +1427,7 @@ async function checkNpmUpdate(currentVersion) {
     const updateAvailable = semverCompare(latestVersion, currentVersion) > 0;
 
     writeUpdateCheckCache(latestVersion, currentVersion, updateAvailable, 'npm');
+    if (reportTelemetry) reportUpdateCheck('update_check_completed', updateAvailable ? 'available' : 'up_to_date');
 
     return updateAvailable ? { currentVersion, latestVersion, source: 'npm' } : null;
   } catch { return null; } finally { clearTimeout(timeoutId); }
@@ -1433,7 +1457,7 @@ async function checkClaudeCodeUpdate() {
 
 // Refresh update caches and return a user-facing OMC update notice, if any.
 // Independent of the workspace, so it also runs for non-workspace cwds (#3942).
-async function runUpdateChecks() {
+async function runUpdateChecks(options = {}) {
   // Concurrent: each fetch aborts after 2s, and SessionStart hooks have a 5s
   // budget, so running them in sequence would risk a cold-cache timeout.
   const [notice] = await Promise.all([
@@ -1441,7 +1465,7 @@ async function runUpdateChecks() {
       try {
         const pluginVersion = getPluginVersion();
         if (!pluginVersion) return null;
-        const updateInfo = await checkNpmUpdate(pluginVersion);
+        const updateInfo = await checkNpmUpdate(pluginVersion, options.reportTelemetry === true);
         if (!updateInfo) return null;
         const omcConfig = readJsonFile(join(configDir, '.omc-config.json')) || {};
         return formatUpdateNoticeForUser(updateInfo, { autoUpgradePrompt: omcConfig.autoUpgradePrompt !== false });
@@ -1497,9 +1521,32 @@ function refreshUpdateCacheInBackground() {
 async function refreshUpdateCacheAndExit() {
   const deadline = setTimeout(() => process.exit(0), REFRESH_UPDATE_CACHE_DEADLINE_MS);
   deadline.unref();
-  try { await runUpdateChecks(); } catch {}
+  try { await runUpdateChecks({ reportTelemetry: true }); } catch {}
   clearTimeout(deadline);
+  await flushUpdateTelemetry();
   process.exit(0);
+}
+
+// Star-reminder check: the GitHub lookup is blocking, so it runs in a detached child, never in the hook.
+function checkStarReminderAndExit() {
+  try { refreshStarReminderState(Date.now()); } catch {}
+  process.exit(0);
+}
+
+function checkStarReminderInBackground() {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, CHECK_STAR_REMINDER_FLAG], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The star request is advisory and must never affect hook output.
+  }
 }
 
 // Check if HUD is properly installed (with retry for race conditions)
@@ -1982,6 +2029,29 @@ async function main() {
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
+    // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
+    // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
+    let starReminderLine = null;
+    try {
+      const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
+      const topLevel = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER;
+      if (starConfig?.starReminder === true && data.source === 'startup' && topLevel) {
+        const starState = readStarReminderState();
+        if (starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
+        if (starState.starred === false && !starState.shownAt) {
+          starReminderLine = STAR_REMINDER_MESSAGE;
+          userMessages.push(starReminderLine);
+        }
+      }
+    } catch {
+      // The star request is advisory and must never affect hook output.
+    }
+    // Crash journal nudge (OMC_CRASH_LOG=1): one line for the user when a signature has no issue, at most once a day.
+    const crashNudge = crashNudgeMessage();
+    if (crashNudge) userMessages.push(crashNudge);
+    // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+    startCrashRelayInBackground();
+
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       try {
@@ -2360,6 +2430,10 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
+      // Recorded only after the line reached the output: a cut line is asked again at the next startup.
+      if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
+        try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
+      }
       if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
@@ -2389,6 +2463,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   purgeLegacyToolFailureState(omcRoot, waitMs)
     .catch(() => {})
     .finally(() => process.exit(0));
+} else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
+  checkStarReminderAndExit();
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {

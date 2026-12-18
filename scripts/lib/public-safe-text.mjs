@@ -1,0 +1,172 @@
+/**
+ * Public/private text owner: recognizes credential shapes, local filesystem paths, raw remote locations and
+ * organization markers in text that is about to leave the machine (a public tool call, a push).
+ *
+ * Ported from loopx/public_safe_text.py and tests/fixtures/public_safe_text_corpus.json (Apache-2.0). The
+ * credential, local-path and remote-location patterns and the corpus follow those sources; the organization
+ * markers are not ported (loopx's own company markers): they come from the caller's configuration. The masking
+ * owner (jev-mask.mjs) is not a source here: its long-string rule reads ordinary prose such as "Bearer authentication"
+ * as a secret, which the corpus keeps as a credential word.
+ *
+ * Detection only: a hit names a category, a reason and a span. The matched text is never returned.
+ */
+
+export const CATEGORY_CREDENTIAL = 'credential';
+export const CATEGORY_CREDENTIAL_WORD = 'credential_word';
+export const CATEGORY_LOCAL_PATH = 'local_path';
+export const CATEGORY_REMOTE_LOCATION = 'remote_location';
+export const CATEGORY_ORG_MARKER = 'org_marker';
+
+export const ALL_CATEGORIES = new Set([
+  CATEGORY_CREDENTIAL,
+  CATEGORY_CREDENTIAL_WORD,
+  CATEGORY_LOCAL_PATH,
+  CATEGORY_REMOTE_LOCATION,
+  CATEGORY_ORG_MARKER,
+]);
+
+// The boundary policy: a bare credential word and a plain URL are not private here (the word names a credential,
+// it does not carry one; an https link is a public reference). Both stay recognized under ALL_CATEGORIES.
+export const PUBLIC_BOUNDARY_CATEGORIES = new Set([
+  CATEGORY_CREDENTIAL,
+  CATEGORY_LOCAL_PATH,
+  CATEGORY_ORG_MARKER,
+]);
+
+const LOCAL_ROOTS = 'Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data|workspace|workspaces';
+// Every run of non-space characters that a path or a URL can hold (a backtick is written as \x60).
+const TOKEN_RUN = String.raw`[^\s\x60'"<>]`;
+
+// Credential value shapes (loopx: CREDENTIAL_VALUE_CONNECTOR, _SHAPE_VALUE_TOKEN, _OPAQUE_VALUE_RUN).
+const LABEL = '(?:Bearer|token|password|secret)';
+const HTTP_STATUS_EXCLUSION = String.raw`(?!(?:Bearer|token)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))`;
+const CONNECTOR = String.raw`(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*`;
+const SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/=-]+`;
+const OPAQUE_VALUE_RUN = '[A-Za-z]{16,}';
+
+// URL userinfo (`scheme://user:secret@host`), anchored at the start of a scheme run (RFC 3986 section 3.1).
+const URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
+
+// Provider-issued token shapes: the issuer prefix makes them recognizable without a label.
+const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0-9_]{20,}|\b(?:akia|asia)[a-z0-9]{16}\b|\bxox[baprs]-[a-z0-9-]{10,}|\baiza[a-z0-9_-]{20,}|\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\bsk-ant-[a-z0-9_-]{20,}|\bnpm_[a-z0-9]{20,}|\bpypi-[a-z0-9_-]{20,}|\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b`;
+
+const SECRET_LIKE = new RegExp(
+  String.raw`(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|${URL_USERINFO}|` +
+    String.raw`\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*[=:]\s*["']?${TOKEN_RUN}+|` +
+    String.raw`\b(?:ak|sk)["']?\s*[=:]\s*["']?${TOKEN_RUN}+|` +
+    String.raw`(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|` +
+    `(?:${PROVIDER_TOKEN})|` +
+    String.raw`\b(?:access|refresh)[_-]?token["']?\s*[=:]\s*["']?${TOKEN_RUN}{12,}|` +
+    String.raw`\b(?:password|secret)["']?\s*[=:]\s*["']?${TOKEN_RUN}{12,}|` +
+    String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
+    String.raw`\btoken["']?\s*[=:]\s*["']?${TOKEN_RUN}{12,})`,
+  'gi',
+);
+
+const LOCAL_PATH_SURFACE = new RegExp(
+  String.raw`(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]+\\${TOKEN_RUN}+)`,
+  'gi',
+);
+const MULTI_SLASH_LOCAL_PATH = new RegExp(
+  String.raw`(?<![:/A-Za-z0-9])(?:/{2,})(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?`,
+  'gi',
+);
+const REMOTE_LOCATION = /\b(?:https?|file|s3|gs|tos|hdfs):\/\//gi;
+const CATEGORIZED_LOCAL_PATH = /\/Users\//g;
+const HTTP_URL = new RegExp(String.raw`\bhttps?://${TOKEN_RUN}+`, 'gi');
+const EXPLICIT_PATH_PREFIX_AT_END = /(?<![\w:])path:[\\/]$/i;
+
+// The ordered rules. Each reads the masked text (local paths) or the raw text. A rule without a `subject` reads the raw text.
+const CATEGORIZED_RULES = [
+  { pattern: CATEGORIZED_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'absolute home-directory path', subject: 'masked' },
+  { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a shaped value' },
+  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}["'][^"'\n]+["']`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential label carrying a quoted value' },
+  { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
+  { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
+  { pattern: /\b(?:Bearer|token|password|secret)["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
+  { pattern: /\bBearer\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'bearer auth scheme word' },
+  { pattern: /\bpassword\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'password word' },
+  { pattern: /\bsecret\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'secret word' },
+];
+
+const SHAPE_RULES = [
+  { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: 'credential-like value shape' },
+  { pattern: LOCAL_PATH_SURFACE, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
+  { pattern: MULTI_SLASH_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: 'local filesystem path', subject: 'masked' },
+  { pattern: REMOTE_LOCATION, category: CATEGORY_REMOTE_LOCATION, reason: 'raw remote location URL' },
+];
+
+/**
+ * Blanks ordinary http(s) URLs (same length) so the local-path rules do not read URL syntax as a path. A URL that
+ * follows an explicit `path:` locator is kept: the locator owns the path it introduces.
+ */
+function maskHttpUrlPaths(text) {
+  return text.replace(HTTP_URL, (match, offset) => {
+    if (EXPLICIT_PATH_PREFIX_AT_END.test(text.slice(0, offset))) return match;
+    return ' '.repeat(match.length);
+  });
+}
+
+function compileExpressions(name, expressions, flags) {
+  return expressions.map((expression, index) => {
+    if (typeof expression !== 'string' || expression === '') {
+      throw new TypeError(`${name}[${index}] must be a non-empty regular expression string`);
+    }
+    try {
+      return new RegExp(expression, flags);
+    } catch {
+      throw new TypeError(`${name}[${index}] is not a valid regular expression`);
+    }
+  });
+}
+
+// A URL the caller allows (a private documentation link) is blanked before any rule runs, so no rule reads it.
+function blankAllowedUrls(text, allowed) {
+  if (allowed.length === 0) return text;
+  return text.replace(HTTP_URL, (match) => (allowed.some((pattern) => pattern.test(match)) ? ' '.repeat(match.length) : match));
+}
+
+/**
+ * Recognizes private-looking text within the named categories.
+ *
+ * Returns the hits in rule order (categorized rules, then shape detectors): one hit per
+ * category per overlapping span, as `{ category, reason, index, length }`. The matched text is not returned. An empty
+ * array means no hit in the requested categories.
+ *
+ * @param {string} text
+ * @param {Set<string>} [categories=ALL_CATEGORIES]
+ * @param {{ orgMarkers?: string[], allowedUrls?: string[] }} [options] organization-marker expressions and allowed URL
+ *   expressions (both default: none)
+ */
+export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMarkers = [], allowedUrls = [] } = {}) {
+  const raw = typeof text === 'string' ? text : '';
+  const value = blankAllowedUrls(raw, compileExpressions('allowedUrls', allowedUrls, 'i'));
+  if (value === '') return [];
+  const masked = maskHttpUrlPaths(value);
+  const orgRules = compileExpressions('orgMarkers', orgMarkers, 'gi').map((pattern) => ({
+    pattern,
+    category: CATEGORY_ORG_MARKER,
+    reason: 'organization marker',
+  }));
+  const hits = [];
+  const record = (category, reason, index, length) => {
+    const overlaps = hits.some(
+      (hit) => hit.category === category && index < hit.index + hit.length && hit.index < index + length,
+    );
+    if (!overlaps) hits.push({ category, reason, index, length });
+  };
+  const scan = (rule) => {
+    if (!categories.has(rule.category)) return;
+    const subject = rule.subject === 'masked' ? masked : value;
+    const pattern = rule.pattern.global ? rule.pattern : new RegExp(rule.pattern.source, `${rule.pattern.flags}g`);
+    for (const match of subject.matchAll(pattern)) {
+      record(rule.category, rule.reason, match.index, match[0].length);
+    }
+  };
+  // Local paths come first among the categorized rules; the organization markers follow them, as the rule order pins.
+  CATEGORIZED_RULES.slice(0, 1).forEach(scan);
+  orgRules.forEach(scan);
+  CATEGORIZED_RULES.slice(1).forEach(scan);
+  SHAPE_RULES.forEach(scan);
+  return hits;
+}
