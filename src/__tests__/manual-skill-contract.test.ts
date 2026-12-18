@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 const SKILLS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills');
 
-// Manual-only skills of the E23a part. Sorted by name; one entry per line.
+// Manual-only skills shipped in this change. Sorted by name; one entry per line.
 // Each step that adds a manual skill appends its row here.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'api-debug', maxBytes: 7000 },
@@ -14,7 +14,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
 
 const LINK_PATTERN = /\]\(((?:references|scripts)\/[^)\s#]+)\)/g;
 
-describe('manual skill contract (E23a)', () => {
+describe('manual skill contract', () => {
   it.each(MANUAL_SKILLS)('$name is manual-only, links resolve, and it stays under its byte limit', ({ name, maxBytes }) => {
     const skillDir = join(SKILLS_DIR, name);
     const skillPath = join(skillDir, 'SKILL.md');
