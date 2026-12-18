@@ -40,7 +40,8 @@ function toolOmcRoot(): string {
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-const call = (args: Record<string, unknown>) => wishCaptureTool.handler(args) as Promise<Reply>;
+const call = (args: Record<string, unknown>) =>
+  wishCaptureTool.handler(args as Parameters<typeof wishCaptureTool.handler>[0]) as Promise<Reply>;
 
 const statusOf = (reply: Reply): string => (JSON.parse(reply.content[0].text) as { status: string }).status;
 
