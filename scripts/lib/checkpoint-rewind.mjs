@@ -88,3 +88,63 @@ export async function rewindCall($, e, next) {
   await saveState($, sessionId, { ...state, pendingRewind: report });
   return text('Rewind accepted. The exploration since the checkpoint will be collapsed into this report when the turn ends.');
 }
+
+/** Whether a rewind is accepted and waits for its collapse. */
+export async function rewindDue($) {
+  const state = await $.store.get(storeKey(await $.session.id()));
+  return state?.pendingRewind !== undefined;
+}
+
+const callsOf = (m, tool) => (m.role === 'assistant' ? (m.toolUses ?? []).filter((u) => u.tool === tool) : []);
+const resultOf = (m, id) => (m.role === 'user' ? (m.toolResults ?? []).find((r) => r.tool_use_id === id) : undefined);
+const withResult = (m, id, change) => ({ ...m, toolResults: m.toolResults.map((r) => (r.tool_use_id === id ? { ...r, text: change(r.text ?? '') } : r)) });
+
+// The last call of a tool from index `from` on: { at, id }, or undefined.
+function lastCall(messages, tool, from = 0) {
+  let found;
+  for (let i = from; i < messages.length; i++) {
+    const use = callsOf(messages[i], tool).at(-1);
+    if (use) found = { at: i, id: use.tool_use_id };
+  }
+  return found;
+}
+
+// The index of the row that answers a call between `from` and `to` (exclusive), or -1.
+function resultAt(messages, id, from, to) {
+  for (let i = from + 1; i < to; i++) if (resultOf(messages[i], id)) return i;
+  return -1;
+}
+
+/**
+ * The rows after a rewind's collapse. The rows from the result of the checkpoint call up to the result of the rewind call go; the
+ * checkpoint pair stays, and its result carries the report. Without that result (the anchor is lost) the report goes to the rewind
+ * result, marked, and no row goes.
+ */
+export function collapseRewind(messages, { goal, report }) {
+  const checkpoint = lastCall(messages, CHECKPOINT_TOOL);
+  const rewind = lastCall(messages, REWIND_TOOL, (checkpoint?.at ?? -1) + 1);
+  if (!rewind) return messages;
+  const rewindResult = resultAt(messages, rewind.id, rewind.at, messages.length);
+  if (rewindResult === -1) return messages;
+  const note = `Checkpoint report (${goal}): ${report}`;
+  const checkpointResult = checkpoint ? resultAt(messages, checkpoint.id, checkpoint.at, rewind.at) : -1;
+  if (checkpointResult === -1) {
+    return messages.map((m, i) => (i === rewindResult ? withResult(m, rewind.id, (t) => `${t}\n\n${note} [anchor lost]`) : m));
+  }
+  const kept = messages.map((m, i) => (i === checkpointResult ? withResult(m, checkpoint.id, (t) => `${t}\n\n${note}`) : m));
+  return [...kept.slice(0, checkpointResult + 1), ...kept.slice(rewindResult + 1)];
+}
+
+/**
+ * The compaction of a plugin request while a rewind is accepted: the rows of e.messages with the exploration collapsed, and the
+ * state cleared. Undefined when no rewind waits, so the compaction goes on as it would without the tools.
+ */
+export async function rewindCompact($, e) {
+  if (!Array.isArray(e.messages)) return undefined;
+  const sessionId = await $.session.id();
+  const state = await $.store.get(storeKey(sessionId));
+  if (state?.pendingRewind === undefined) return undefined;
+  const messages = collapseRewind(e.messages, { goal: state.goal, report: state.pendingRewind });
+  await clearState($, sessionId);
+  return { messages };
+}

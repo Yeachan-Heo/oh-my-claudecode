@@ -273,7 +273,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { checkpointCall, registerCheckpointTools, rewindCall } from '../scripts/lib/checkpoint-rewind.mjs';
+import { checkpointCall, registerCheckpointTools, rewindCall, rewindCompact, rewindDue } from '../scripts/lib/checkpoint-rewind.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -8641,6 +8641,14 @@ async function compact($, e, next) {
     if (e.agentId === undefined && e.trigger !== 'precompute' && !out?.skip) { session.pendingAfter = undefined; session.regret = undefined; }
     return out;
   };
+  // The collapse of an accepted rewind (OMC_CHECKPOINT) comes before the configuration is read: it is not a Jev decision and runs with the point off.
+  if (session.checkpointOn && e.trigger === 'plugin' && e.agentId === undefined) {
+    const collapsed = await rewindCompact($, e);
+    if (collapsed) {
+      session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined;
+      return collapsed;
+    }
+  }
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
   if (cfg.mode === 'off') return passThrough();
@@ -8746,9 +8754,24 @@ async function compact($, e, next) {
   }
 }
 
+// The turn that ends with an accepted rewind asks the host for a compaction, which compact answers with the rewind's report (trigger plugin).
+// A host that cannot compact here leaves the collapse to the next plugin compaction.
+async function rewindCollapse($) {
+  if (!(await rewindDue($))) return;
+  session.ownCompactInFlight = true;
+  try {
+    await $.session.compact();
+  } catch {
+    // the collapse waits for the next plugin compaction
+  } finally {
+    session.ownCompactInFlight = false;
+  }
+}
+
 async function ownThreshold($, e, next) {
   const result = await next(e);
   try {
+    if (e.agentId === undefined && session.compacting === 0 && session.checkpointOn) await rewindCollapse($);
     if (e.agentId !== undefined || session.compacting > 0 || session.hostCannot) return result;
     session.turnCount++;
     // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
