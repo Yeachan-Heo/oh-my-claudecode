@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
-import type { ToolDef } from '../tool-registry.js';
+import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tests', 'fixtures', 'skill-mcp', 'echo-server.mjs');
 
@@ -123,5 +123,53 @@ describe('skill MCP servers', () => {
     const badName = await call.handler({ skill: '../fx', server: 'echo', tool: 'echo', arguments: { text: 'x' } });
     expect(badName.isError).toBe(true);
     expect(startCount()).toBe(0);
+  });
+});
+
+describe('skill MCP tools in the registry', () => {
+  let root: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-tools-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const names = (env: Record<string, string>) => buildAllTools(env).map((tool) => tool.name);
+
+  it('registers skill_mcp_list and skill_mcp_call only with OMC_SKILL_MCP=1', () => {
+    expect(names({})).not.toContain('skill_mcp_list');
+    expect(names({})).not.toContain('skill_mcp_call');
+    expect(names({ OMC_SKILL_MCP: '1' })).toEqual(expect.arrayContaining(['skill_mcp_list', 'skill_mcp_call']));
+  });
+
+  it('sends the two tools in ListTools only with the switch, and OMC_DISABLE_TOOLS=skill-mcp removes them', () => {
+    const listed = (envValue: string | undefined, env: Record<string, string>) =>
+      buildListToolsResponse(envValue, buildAllTools(env)).tools.map((tool) => tool.name);
+    expect(listed(undefined, {})).not.toContain('skill_mcp_call');
+    expect(listed(undefined, { OMC_SKILL_MCP: '1' })).toEqual(expect.arrayContaining(['skill_mcp_list', 'skill_mcp_call']));
+    expect(listed('skill-mcp', { OMC_SKILL_MCP: '1' })).not.toContain('skill_mcp_call');
+  });
+
+  it('skill_mcp_list returns the names, descriptions and input schemas of the server tools', async () => {
+    mkdirSync(join(root, 'claude', 'skills', 'fx'), { recursive: true });
+    writeFileSync(
+      join(root, 'claude', 'skills', 'fx', 'SKILL.md'),
+      `---\nname: fx\ndescription: Test skill.\nmcp-servers: '${JSON.stringify({ echo: { command: process.execPath, args: [FIXTURE] } })}'\n---\n`,
+    );
+    const result = await toolNamed('skill_mcp_list').handler({ skill: 'fx', server: 'echo' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('Returns the text it is given.');
+    expect(textOf(result)).toContain('"text"');
   });
 });
