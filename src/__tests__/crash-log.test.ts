@@ -1,0 +1,105 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { crashSignature, normalizeFrame, recordCrash } from '../../scripts/lib/crash-log.cjs';
+
+const CRASH_LOG_PATH = join(process.cwd(), 'scripts', 'lib', 'crash-log.cjs');
+const MIB = 1024 * 1024;
+
+let directory: string;
+let logDir: string;
+
+function rowsIn(dir: string): Array<Record<string, unknown>> {
+  const file = join(dir, 'crashes.jsonl');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'omc-crash-log-'));
+  logDir = join(directory, 'crash');
+  process.env.OMC_CRASH_LOG_DIR = logDir;
+  process.env.OMC_CRASH_LOG = '1';
+});
+
+afterEach(() => {
+  delete process.env.OMC_CRASH_LOG_DIR;
+  delete process.env.OMC_CRASH_LOG;
+  rmSync(directory, { recursive: true, force: true });
+});
+
+describe('crash-log recordCrash', () => {
+  it('appends one JSON row with the fields of the crash journal to crashes.jsonl in OMC_CRASH_LOG_DIR', () => {
+    recordCrash({ component: 'hook', hook: 'post-tool-verifier.mjs', kind: 'exit-nonzero', exitCode: 3, message: 'boom' });
+    const rows = rowsIn(logDir);
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0]).sort()).toEqual(
+      ['component', 'exit_code', 'hook', 'kind', 'message', 'node', 'platform', 'signature', 'ts', 'version'].sort(),
+    );
+    expect(rows[0]).toMatchObject({ component: 'hook', hook: 'post-tool-verifier.mjs', kind: 'exit-nonzero', exit_code: 3 });
+    expect(Number.isNaN(Date.parse(String(rows[0].ts)))).toBe(false);
+    expect(String(rows[0].signature)).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('signs a row without frames as sha256 of kind, script and exit code', () => {
+    const expected = createHash('sha256').update(['exit-nonzero', 'x.mjs', '3'].join('\n')).digest('hex');
+    expect(crashSignature({ kind: 'exit-nonzero', hook: 'x.mjs', exitCode: 3, stack: '' })).toBe(expected);
+  });
+
+  it('signs the top three frames after removing absolute paths and column numbers', () => {
+    const a = crashSignature({
+      kind: 'uncaught',
+      hook: 'mcp',
+      exitCode: 1,
+      stack: 'Error: x\n    at f (/home/jan/a/run.js:10:5)\n    at g (/home/jan/a/b.js:3:1)\n    at h (C:\\Users\\jan\\c.js:7:2)\n    at i (/x/y.js:1:1)',
+    });
+    const b = crashSignature({
+      kind: 'uncaught',
+      hook: 'mcp',
+      exitCode: 1,
+      stack: 'Error: other message\n    at f (/root/z/run.js:10:9)\n    at g (/root/z/b.js:3:4)\n    at h (D:\\work\\c.js:7:8)\n    at j (/x/k.js:1:1)',
+    });
+    expect(a).toBe(b);
+    expect(normalizeFrame('    at f (/home/jan/a/run.js:10:5)')).toBe('at f (run.js:10)');
+  });
+
+  it('rotates crashes.jsonl at 2 MiB and keeps two old files', () => {
+    mkdirSync(logDir);
+    writeFileSync(join(logDir, 'crashes.jsonl'), 'x'.repeat(2 * MIB + 1));
+    writeFileSync(join(logDir, 'crashes.jsonl.1'), 'older-one\n');
+    writeFileSync(join(logDir, 'crashes.jsonl.2'), 'oldest\n');
+    recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3 });
+    expect(readFileSync(join(logDir, 'crashes.jsonl.1'), 'utf8').startsWith('x'.repeat(100))).toBe(true);
+    expect(readFileSync(join(logDir, 'crashes.jsonl.2'), 'utf8')).toBe('older-one\n');
+    expect(statSync(join(logDir, 'crashes.jsonl')).size).toBeLessThan(MIB);
+  });
+
+  it('never throws when the directory cannot be written', () => {
+    writeFileSync(join(directory, 'blocker'), 'file');
+    process.env.OMC_CRASH_LOG_DIR = join(directory, 'blocker', 'crash');
+    expect(() => recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'timeout', exitCode: 0 })).not.toThrow();
+  });
+});
+
+describe('crash-log installCrashHandlers', () => {
+  it('a forced uncaught exception in a process with the handlers writes one uncaught row and exits 1', () => {
+    const script = `require(${JSON.stringify(CRASH_LOG_PATH)}).installCrashHandlers('mcp'); setTimeout(() => { throw new Error('forced'); }, 1);`;
+    const result = spawnSync(process.execPath, ['-e', script], { env: { ...process.env }, encoding: 'utf8' });
+    expect(result.status).toBe(1);
+    const rows = rowsIn(logDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ component: 'mcp', kind: 'uncaught', exit_code: 1 });
+  });
+
+  it('without OMC_CRASH_LOG=1 the handlers are not installed', () => {
+    delete process.env.OMC_CRASH_LOG;
+    const script = `require(${JSON.stringify(CRASH_LOG_PATH)}).installCrashHandlers('cli'); setTimeout(() => { throw new Error('forced'); }, 1);`;
+    const result = spawnSync(process.execPath, ['-e', script], { env: { ...process.env }, encoding: 'utf8' });
+    expect(result.status).not.toBe(0);
+    expect(existsSync(logDir)).toBe(false);
+  });
+});
