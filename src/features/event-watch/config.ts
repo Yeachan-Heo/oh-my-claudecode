@@ -58,7 +58,7 @@ export function readEventWatchConfig(file: string = join(getClaudeConfigDir(), '
   if (!existsSync(file)) return empty;
   const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   const root: unknown = JSON.parse(text);
-  const section = isRecord(root) && isRecord(root.eventWatch) ? root.eventWatch : {};
+  const section: Record<string, unknown> = isRecord(root) && isRecord(root.eventWatch) ? root.eventWatch : {};
 
   const tmux = section.tmux === undefined ? {} : section.tmux;
   if (!isRecord(tmux)) throw new Error('eventWatch.tmux must be an object');

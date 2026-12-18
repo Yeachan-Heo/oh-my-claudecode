@@ -126,7 +126,10 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
     ? (globalThis as { WebSocket?: WsCtor }).WebSocket ?? null
     : deps.WebSocketCtor;
   const log = deps.log ?? ((line: string) => console.error(line));
-  if (ctor === null) return { state: () => 'unsupported', close: () => undefined };
+  if (ctor === null) {
+    log(`[event-watch] subscription ${config.name}: this runtime has no global WebSocket (Node 22 or later); it stays unsupported`);
+    return { state: () => 'unsupported', close: () => undefined };
+  }
   const url = deps.env[config.endpointEnv];
   if (url === undefined || url === '') {
     log(`[event-watch] subscription ${config.name}: ${config.endpointEnv} is not set`);

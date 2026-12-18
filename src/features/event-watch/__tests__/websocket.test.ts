@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo, Socket } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WatchEvent } from '../types.js';
 import { startSubscription } from '../websocket.js';
@@ -19,7 +20,7 @@ process.stdout.write(JSON.stringify({ type: 'gate', payload: { id: 1 } }));
 
 let dir: string;
 let server: Server | undefined;
-let sockets: Socket[];
+let sockets: Duplex[];
 
 function textFrame(text: string): Buffer {
   const payload = Buffer.from(text, 'utf8');
@@ -31,7 +32,7 @@ function textFrame(text: string): Buffer {
 
 function serveFrames(frames: string[]): Promise<number> {
   server = createServer();
-  server.on('upgrade', (request: IncomingMessage, socket: Socket) => {
+  server.on('upgrade', (request: IncomingMessage, socket: Duplex) => {
     sockets.push(socket);
     const key = request.headers['sec-websocket-key'] as string;
     const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
