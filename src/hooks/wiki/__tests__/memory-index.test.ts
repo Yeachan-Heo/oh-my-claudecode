@@ -1,9 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { wikiAddIndexTool, wikiAddTool, wikiLookupTool, wikiQueryIndexTool, wikiQueryTool, wikiToolsFor } from '../../../tools/wiki-tools.js';
+import {
+  wikiAddIndexTool,
+  wikiAddTool,
+  wikiLookupTool,
+  wikiQueryIndexTool,
+  wikiQueryTool,
+  wikiReadIndexTool,
+  wikiToolsFor,
+} from '../../../tools/wiki-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, writePage } from '../storage.js';
@@ -343,5 +352,91 @@ describe('memory index: freshness, origin weight and MMR ranking (E03-01 c)', ()
     expect(origin('note:1')).toBe('stated');
     expect(origin('note:2')).toBe('inferred');
     expect(origin('directive:3')).toBe('stated');
+  });
+});
+
+describe('memory index: preview, citation and wiki_read by id (E03-01 d)', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-d-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('previews a 2000-character page around a hit at its end and cites the file by its disk sha256', async () => {
+    // 1993 characters of filler, a space, then the hit: the hit starts at offset 1994 and the page is 2000 long.
+    const content = 'lorem ipsum '.repeat(200).slice(0, 1993) + ' needle';
+    expect(content).toHaveLength(2000);
+    writePage(root, {
+      filename: 'long-page.md',
+      frontmatter: {
+        title: 'Long page', tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: `\n${content}\n`,
+    });
+    const pageText = readFileSync(join(root, '.omc', 'wiki', 'long-page.md'));
+    const diskSha = createHash('sha256').update(pageText).digest('hex');
+
+    const result = await wikiQueryIndexTool.handler({ query: 'needle', workingDirectory: root });
+    const text = result.content[0].text;
+
+    expect(text).toContain('**Truncated:** true | **Full length:** 2000');
+    const preview = /\*\*Preview:\*\* (.*)/.exec(text)?.[1] ?? '';
+    expect(preview).toContain('needle');
+    expect(preview.length).toBeLessThanOrEqual(502);
+    const citation = JSON.parse(/\*\*Citation:\*\* (.*)/.exec(text)?.[1] ?? 'null');
+    expect(citation.sha256).toBe(diskSha);
+    expect(citation.path).toMatch(/long-page\.md$/);
+    expect(citation.snippet.length).toBeLessThanOrEqual(480);
+    expect(citation.snippet.startsWith('needle')).toBe(true);
+    expect(citation.offset).toBe(1994);
+  });
+
+  it('reads a wiki page by id and a project note by its note id through wiki_read', async () => {
+    await wikiAddIndexTool.handler({ title: 'Cache layer', content: 'Memoised reads.', workingDirectory: root });
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: 5, source: 'manual', category: 'env', content: 'Use pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const page = await wikiReadIndexTool.handler({ id: 'wiki:cache-layer', workingDirectory: root });
+    const note = await wikiReadIndexTool.handler({ id: 'note:5', workingDirectory: root });
+    const missing = await wikiReadIndexTool.handler({ id: 'note:999', workingDirectory: root });
+    const neither = await wikiReadIndexTool.handler({ workingDirectory: root });
+
+    expect(page.content[0].text).toContain('Memoised reads.');
+    expect(note.content[0].text).toContain('Use pnpm.');
+    expect(missing.isError).toBe(true);
+    expect(neither.isError).toBe(true);
   });
 });
