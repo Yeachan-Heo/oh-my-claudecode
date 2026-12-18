@@ -16,9 +16,14 @@
  * its arguments are validated before they reach it.
  */
 
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const SCHEMA_VERSION = 1;
 const HOUR_S = 3600;
@@ -165,6 +170,229 @@ async function start(options) {
   };
 }
 
+function readState(tag) {
+  const path = statePath(tag);
+  const shown = `.omc/release-watch/${tag}.json`;
+  if (!existsSync(path)) throw new Error(`no release watch for ${tag} here; run start first`);
+  let state;
+  try {
+    state = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new Error(`${shown} is not valid JSON`);
+  }
+  if (state === null || typeof state !== 'object' || state.schema_version !== SCHEMA_VERSION) {
+    throw new Error(`${shown} has an unknown schema version`);
+  }
+  return state;
+}
+
+function parseSweep(args) {
+  const { values, probes, positional } = parseOptions(args);
+  if (positional.length !== 1 || values.size > 0 || probes.length > 0) throw usage('sweep takes exactly one TAG');
+  if (!TAG_PATTERN.test(positional[0])) throw usage('TAG must be a release tag such as v1.2.3');
+  return positional[0];
+}
+
+const surface = (name, status, evidence) => ({ name, status, evidence });
+
+function reason(error) {
+  if (error?.code === 'ENOENT') return 'command not found';
+  const text = String(error?.stderr || error?.message || error || '');
+  const line = text
+    .split('\n')
+    .map((item) => item.trim())
+    .find(Boolean);
+  return (line ?? 'no output').slice(0, 200);
+}
+
+async function run(file, args, options = {}) {
+  const { stdout } = await execFileAsync(file, args, {
+    timeout: COMMAND_TIMEOUT_MS,
+    maxBuffer: MAX_BUFFER,
+    windowsHide: true,
+    ...options,
+  });
+  return stdout;
+}
+
+/** Source and CI: the tag must resolve, and every CI run of that commit must have succeeded. A late failure counts. */
+async function probeSourceAndCi(state) {
+  const name = 'source-ci';
+  let sha;
+  try {
+    sha = (await run('git', ['rev-parse', '--verify', '--quiet', `${state.tag}^{commit}`])).trim();
+  } catch (error) {
+    return surface(name, 'unavailable', `tag ${state.tag} does not resolve to a commit: ${reason(error)}`);
+  }
+  const short = sha.slice(0, 12);
+  let runs;
+  try {
+    runs = JSON.parse(
+      await run('gh', ['run', 'list', '--repo', state.repo, '--commit', sha, '--json', 'name,status,conclusion', '--limit', '100']),
+    );
+  } catch (error) {
+    return surface(name, 'unavailable', `gh run list failed: ${reason(error)}`);
+  }
+  if (!Array.isArray(runs)) return surface(name, 'unavailable', 'gh run list returned no run list');
+  const failed = runs.filter((item) => item.status === 'completed' && !OK_CONCLUSIONS.has(item.conclusion));
+  if (failed.length > 0) {
+    const names = failed.map((item) => `${item.name} (${item.conclusion})`).join(', ');
+    return surface(name, 'fail', `${failed.length} CI run(s) failed for ${short}: ${names}`);
+  }
+  if (runs.length === 0) return surface(name, 'pending', `no CI runs for ${short} yet`);
+  const running = runs.filter((item) => item.status !== 'completed');
+  if (running.length > 0) return surface(name, 'pending', `${running.length} CI run(s) still running for ${short}`);
+  return surface(name, 'ok', `${runs.length} CI run(s) succeeded for ${short}`);
+}
+
+function npmFailure(name, what, error) {
+  if (/\bE404\b/.test(`${error?.stderr ?? ''}${error?.message ?? ''}`)) {
+    return surface(name, 'pending', `${what} (E404: not in the registry yet)`);
+  }
+  return surface(name, 'unavailable', `${what}: ${reason(error)}`);
+}
+
+/** npm: the exact version must be visible and the latest dist-tag must point to it. */
+async function probeNpm(state) {
+  const name = 'npm';
+  const spec = `${state.package}@${state.version}`;
+  const shell = process.platform === 'win32';
+  let view;
+  try {
+    view = JSON.parse(await run('npm', ['view', spec, 'version', 'dist.integrity', '--json'], { shell }));
+  } catch (error) {
+    return npmFailure(name, `${spec} is not visible`, error);
+  }
+  if (view === null || typeof view !== 'object') {
+    return surface(name, 'unavailable', `npm view ${spec} returned no version object`);
+  }
+  if (view.version !== state.version) {
+    return surface(name, 'pending', `npm reports ${view.version ?? 'no version'} for ${spec}`);
+  }
+  let tags;
+  try {
+    tags = JSON.parse(await run('npm', ['view', state.package, 'dist-tags', '--json'], { shell }));
+  } catch (error) {
+    return npmFailure(name, `dist-tags of ${state.package} are not visible`, error);
+  }
+  if (tags === null || typeof tags !== 'object') {
+    return surface(name, 'unavailable', 'npm view dist-tags returned no object');
+  }
+  if (tags.latest !== state.version) {
+    return surface(name, 'pending', `latest dist-tag is ${tags.latest ?? 'missing'}, not ${state.version}`);
+  }
+  return surface(name, 'ok', `${spec} is published and the latest dist-tag points to it`);
+}
+
+/** Issues opened since the start: any new one is a finding to triage. */
+async function probeNewIssues(state) {
+  const name = 'new-issues';
+  const since = state.started_at.replace(/\.\d{3}Z$/, 'Z');
+  let issues;
+  try {
+    issues = JSON.parse(
+      await run('gh', [
+        'issue',
+        'list',
+        '--repo',
+        state.repo,
+        '--state',
+        'all',
+        '--search',
+        `created:>=${since}`,
+        '--json',
+        'number,url',
+        '--limit',
+        '100',
+      ]),
+    );
+  } catch (error) {
+    return surface(name, 'unavailable', `gh issue list failed: ${reason(error)}`);
+  }
+  if (!Array.isArray(issues)) return surface(name, 'unavailable', 'gh issue list returned no issue list');
+  if (issues.length === 0) return surface(name, 'ok', `no issue opened since ${since}`);
+  const numbers = issues.map((item) => `#${item.number}`).join(', ');
+  return surface(name, 'pending', `${issues.length} issue(s) opened since the start: ${numbers}`);
+}
+
+/** A custom probe: argv runs without a shell in a fresh temporary directory; its exit code is the evidence. */
+async function probeCommand(argv, name) {
+  const dir = mkdtempSync(join(tmpdir(), 'release-watch-probe-'));
+  try {
+    await execFileAsync(argv[0], argv.slice(1), {
+      cwd: dir,
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer: MAX_BUFFER,
+      windowsHide: true,
+    });
+    return surface(name, 'ok', 'exit:0');
+  } catch (error) {
+    if (typeof error.code === 'number') return surface(name, 'fail', `exit:${error.code}`);
+    if (error.killed) return surface(name, 'unavailable', 'timed out or output limit reached');
+    if (error.signal) return surface(name, 'fail', `signal:${error.signal}`);
+    return surface(name, 'unavailable', `cannot start: ${reason(error)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function probeSurfaces(state) {
+  const surfaces = [await probeSourceAndCi(state)];
+  if (state.package !== null) surfaces.push(await probeNpm(state));
+  surfaces.push(await probeNewIssues(state));
+  for (const [index, argv] of state.probes.entries()) {
+    surfaces.push(await probeCommand(argv, `probe-${index + 1}`));
+  }
+  return surfaces;
+}
+
+/**
+ * Checks that were due before this sweep and not run. A check more than one interval overdue counts as missed, and a
+ * window with a missed check is reported open, not clean.
+ */
+function countMissed(state, nowMs) {
+  if (state.next_check_at === null) return 0;
+  const lateSeconds = (nowMs - Date.parse(state.next_check_at)) / 1000;
+  return lateSeconds > state.last_delay_seconds ? Math.floor(lateSeconds / state.last_delay_seconds) : 0;
+}
+
+async function sweep(tag) {
+  const state = readState(tag);
+  const nowMs = Date.now();
+  const startedMs = Date.parse(state.started_at);
+  const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
+  const missedNow = countMissed(state, nowMs);
+  const surfaces = await probeSurfaces(state);
+  const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
+  const clean = surfaces.every((item) => item.status === 'ok');
+  const done = nowMs >= windowEndMs && clean && missedNow === 0;
+  const delaySeconds = done ? 0 : nextDelay((nowMs - startedMs) / 1000, { unsettled });
+  const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
+  const missedChecks = state.missed_checks + missedNow;
+  const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
+  writeState(tag, {
+    ...state,
+    next_check_at: nextCheckAt,
+    last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
+    missed_checks: missedChecks,
+    unsettled,
+    done,
+    history: [...state.history, { at: iso(nowMs), statuses }].slice(-HISTORY_LIMIT),
+  });
+  return {
+    tag,
+    repo: state.repo,
+    swept_at: iso(nowMs),
+    surfaces,
+    coverage_gaps: surfaces.filter((item) => item.status === 'unavailable').map((item) => item.name),
+    next_delay_seconds: delaySeconds,
+    next_check_at: nextCheckAt,
+    window_open_until: iso(windowEndMs),
+    done,
+    missed_checks: missedChecks,
+  };
+}
+
 function writeJson(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
@@ -175,6 +403,11 @@ async function main(argv) {
     if (command === 'start') {
       writeJson(await start(parseStart(args)));
       return 0;
+    }
+    if (command === 'sweep') {
+      const result = await sweep(parseSweep(args));
+      writeJson(result);
+      return result.surfaces.some((item) => item.status === 'fail') ? 1 : 0;
     }
     throw usage(command === undefined ? 'missing command' : `unknown command ${command}`);
   } catch (error) {
