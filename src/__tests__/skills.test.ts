@@ -124,6 +124,7 @@ describe('Builtin Skills', () => {
       // Surface after the 5.0.0 retirement, including debug/remember/verify
       // which were ungated in 5.0.0.
       const expectedSkills = [
+        'accounts',
         'agent-doc-discipline',
         'ai-slop-cleaner',
         'architect',
