@@ -14,18 +14,45 @@ import {
   type PolicyEvidence,
   type SettingsSource,
 } from './evidence.js';
+import { defaultOmcState, type OmcStateSource, type ReplyState } from './omc-state.js';
 import type { PolicyDocument } from './schema.js';
 import type { PolicyFinding } from './types.js';
+import type { ReplyPlatform, WorkerProfile } from './vocabulary.js';
 
 export interface CheckOptions {
   /** The effective OMC security configuration; read only when the policy requires an OMC switch. */
   security: () => SecurityConfig;
+  /** The OMC state that the team and ingress rules read; the repository's configuration by default, read only when a rule names it. */
+  omc?: OmcStateSource;
+  /** The team role that is checked: its worker profile and provider only. Without a role, every configured role's provider. */
+  role?: string;
 }
 
-type CheckContext = CheckOptions & { evidence: PolicyEvidence };
+type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSource };
 
 function finding(checkId: string, ocPath: string, message: string, fixHint: string): PolicyFinding {
   return { checkId, ocPath, message, fixHint };
+}
+
+/** The finding of a rule whose OMC state cannot be read: the rule is not passed, the reader must fix the state. */
+function unobservable(rule: string, reason: string): PolicyFinding {
+  return finding(
+    'policy/omc-state-unobservable',
+    `omc:${rule}`,
+    `the policy names ${rule}, but its evidence cannot be read: ${reason.slice(0, 200)}`,
+    'Fix the OMC configuration or environment named in the message, or remove the rule from the policy',
+  );
+}
+
+/** Runs a rule on the OMC state it reads. A state that cannot be read is one unobservable finding. */
+function withEvidence<T>(rule: string, read: () => T, check: (value: T) => PolicyFinding[]): PolicyFinding[] {
+  let value: T;
+  try {
+    value = read();
+  } catch (error) {
+    return [unobservable(rule, error instanceof Error ? error.message : String(error))];
+  }
+  return check(value);
 }
 
 /** The strings of a setting list across every source (an array-valued setting merges across sources). */
@@ -269,9 +296,81 @@ function securityRules(ctx: CheckContext, flags: string[]): PolicyFinding[] {
     ));
 }
 
+type RoleRouting = NonNullable<NonNullable<PolicyDocument['team']>['roleRouting']>;
+
+/** The provider of each role the policy checks: the role's entry, or claude where the role has none (the default). */
+function roleRoutingRules(ctx: CheckContext, section: RoleRouting, routing: Record<string, string>): PolicyFinding[] {
+  const roles = ctx.role !== undefined ? [ctx.role] : Object.keys(routing);
+  const findings: PolicyFinding[] = [];
+  for (const role of roles) {
+    const provider = routing[role] ?? 'claude';
+    const ocPath = `team.roleRouting.${role}.provider`;
+    if (section.allowProviders !== undefined && !section.allowProviders.includes(provider)) {
+      findings.push(finding(
+        'policy/team-role-provider-disallowed',
+        ocPath,
+        `the ${role} role routes to "${provider}", which the policy does not allow`,
+        `Route the ${role} role to one of: ${section.allowProviders.join(', ')}`,
+      ));
+    }
+    if (section.denyProviders?.includes(provider)) {
+      findings.push(finding(
+        'policy/team-role-provider-denied',
+        ocPath,
+        `the ${role} role routes to "${provider}", which the policy denies`,
+        `Route the ${role} role to a provider that the policy does not deny`,
+      ));
+    }
+  }
+  return findings;
+}
+
+/** The permission profile of a checked role's team worker, when the policy names the profiles it may run. */
+function workerProfileRules(allowed: string[], role: string, profile: WorkerProfile): PolicyFinding[] {
+  if (allowed.includes(profile)) return [];
+  return [finding(
+    'policy/team-worker-profile-disallowed',
+    'team.workers.allowPermissionProfiles',
+    `the ${role} worker runs the "${profile}" permission profile, which the policy does not allow`,
+    `Give the ${role} worker one of the profiles: ${allowed.join(', ')}`,
+  )];
+}
+
+function openReply(platform: ReplyPlatform, ocPath: string): PolicyFinding {
+  return finding(
+    'policy/ingress-reply-open',
+    ocPath,
+    `reply platform "${platform}" has no authorized user, so anyone who can post in it can send a reply`,
+    `Add an authorized user id for ${platform} to the OMC reply configuration`,
+  );
+}
+
+/** The reply rules of one enabled platform. Telegram keeps no user list in OMC, so its user rule cannot be observed. */
+function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>['reply']>, platform: ReplyPlatform, state: ReplyState): PolicyFinding[] {
+  const findings: PolicyFinding[] = [];
+  if (reply.allowPlatforms !== undefined && !reply.allowPlatforms.includes(platform)) {
+    findings.push(finding(
+      'policy/ingress-reply-platform-disallowed',
+      'notifications.reply.platforms',
+      `reply platform "${platform}" is enabled, but the policy does not allow it`,
+      `Disable the ${platform} reply platform or add it to ingress.reply.allowPlatforms`,
+    ));
+  }
+  if (reply.requireAuthorizedUsers === true) {
+    if (platform === 'discord-bot' && state.authorizedDiscordUserIds.length === 0) {
+      findings.push(openReply(platform, 'notifications.reply.authorizedDiscordUserIds'));
+    } else if (platform === 'slack-bot' && state.authorizedSlackUserIds.length === 0) {
+      findings.push(openReply(platform, 'notifications.reply.authorizedSlackUserIds'));
+    } else if (platform === 'telegram') {
+      findings.push(unobservable('ingress.reply', 'OMC keeps no Telegram user list to check requireAuthorizedUsers against'));
+    }
+  }
+  return findings;
+}
+
 /** Every rule the policy names, run against the evidence. Findings are sorted by check id, then by path. */
 export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, options: CheckOptions): PolicyFinding[] {
-  const ctx: CheckContext = { evidence, security: options.security };
+  const ctx: CheckContext = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd), role: options.role };
   const findings: PolicyFinding[] = [];
   if (policy.permissions) findings.push(...permissionRules(ctx, policy.permissions));
   if (policy.sandbox) findings.push(...sandboxRules(ctx, policy.sandbox));
@@ -281,6 +380,24 @@ export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, op
   if (policy.plugins) findings.push(...pluginRules(ctx, policy.plugins));
   if (policy.omc?.requireSecurity && policy.omc.requireSecurity.length > 0) {
     findings.push(...securityRules(ctx, policy.omc.requireSecurity));
+  }
+  const roleRouting = policy.team?.roleRouting;
+  if (roleRouting) {
+    findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) => roleRoutingRules(ctx, roleRouting, routing)));
+  }
+  const allowedProfiles = policy.team?.workers?.allowPermissionProfiles;
+  const role = options.role;
+  if (allowedProfiles !== undefined && role !== undefined) {
+    findings.push(...withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile)));
+  }
+  if (policy.ingress !== undefined) {
+    const reply = policy.ingress.reply;
+    if (reply) {
+      findings.push(...withEvidence('ingress.reply', () => ctx.omc.reply(), (state) => {
+        if (state === null) return [];
+        return state.platforms.flatMap((platform) => ingressRules(reply, platform, state));
+      }));
+    }
   }
   return findings.sort((a, b) => a.checkId.localeCompare(b.checkId) || a.ocPath.localeCompare(b.ocPath));
 }
