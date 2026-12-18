@@ -34,10 +34,10 @@ const bigLog = () => {
 
 const bashResult = (stdout: string) => ({ stdout, stderr: 'warn: slow', interrupted: false, isImage: false });
 
-// `git status` with 20 modified and 20 untracked files: about 2.5 KB, so the generic compressor leaves it alone.
+// `git status` with 40 modified and 40 untracked files: about 2.6 KB, so the generic compressor leaves it alone.
 const gitStatusOutput = () => {
-  const modified = Array.from({ length: 20 }, (_, i) => `\tmodified:   src/module${i % 4}/file-${i}.ts`);
-  const untracked = Array.from({ length: 20 }, (_, i) => `\tnotes/week-${i}.md`);
+  const modified = Array.from({ length: 40 }, (_, i) => `\tmodified:   src/module${i % 4}/file-${i}.ts`);
+  const untracked = Array.from({ length: 40 }, (_, i) => `\tnotes/week-${i}.md`);
   return [
     'On branch main',
     '',
@@ -178,7 +178,7 @@ describe('composeToolOutput: the command filter of a Bash result', () => {
     const data = { tool_name: 'Bash', session_id: 'sess-filter', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) };
     const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
 
-    expect(out.updatedToolOutput.stdout).toContain('modified (20):');
+    expect(out.updatedToolOutput.stdout).toContain('modified (40):');
     expect(out.updatedToolOutput.stdout).toContain('kind=filter');
     expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
     expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: false })]);
