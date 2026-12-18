@@ -5,8 +5,8 @@
  *   omc council wait --run-dir <dir> [--timeout <sec>]     block until summary.json exists (exit 2 on timeout)
  *   omc council status --run-dir <dir>                     print running|done and the round status
  *
- * Seats run read-only and never see the run's environment beyond the provider's own. Only this module reads the
- * OMC_COUNCIL_* variables; the worker receives the resolved values in request.json.
+ * Seats run read-only and never see the run's environment beyond the provider's own. readCouncilSettings is the only
+ * place that reads the OMC_COUNCIL_* variables; the worker receives the resolved values in request.json.
  */
 import { spawn, spawnSync } from 'child_process';
 import { randomBytes } from 'crypto';
@@ -53,57 +53,22 @@ function nonNegativeInt(raw: string | undefined, fallback: number): number {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-// Roster from OMC_COUNCIL_ROSTER, or the providers whose CLI answers --version when it is unset.
-function resolveRoster(spec: string | undefined, env: NodeJS.ProcessEnv): string[] | string {
-  const names = spec === undefined || spec.trim() === ''
-    ? COUNCIL_PROVIDERS.filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status === 0)
-    : spec.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
-  const unknown = names.filter((name) => !COUNCIL_PROVIDERS.includes(name));
-  if (unknown.length > 0) return `unknown council provider: ${unknown.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`;
-  if (names.length === 0) return 'no council provider found. Set OMC_COUNCIL_ROSTER or install codex, gemini or claude.';
-  return names;
+interface CouncilSettings {
+  enabled: boolean;
+  rosterSpec: string | undefined;
+  requireContext: boolean;
+  limits: { max: number; providerDefault: number; providerMax: Record<string, number> };
+  chairFallbackMax: number;
+  grounding: { quoteVerify: boolean; requireGroundedApprove: boolean; diffBase: string };
 }
 
-// Starts a round: validates, writes request.json and launches the worker detached. Returns before any seat runs.
-export function startCouncilRun(options: CouncilStartOptions): CouncilStartResult {
-  const { cwd, env, task, contextFiles, argv } = options;
-  if (env.OMC_COUNCIL !== '1') {
-    return fail(1, '[council] omc council is off. Set OMC_COUNCIL=1 to run a council round.');
-  }
-
-  const roster = resolveRoster(env.OMC_COUNCIL_ROSTER, env);
-  if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
-  if (roster.some((provider) => provider !== 'claude') && isExternalLLMDisabled()) {
-    return fail(
-      1,
-      '[council] External LLM providers are blocked by security policy (disableExternalLLM). ' +
-      'Only "claude" is allowed in the current security configuration.',
-    );
-  }
-
-  const absoluteFiles = contextFiles.map((file) => resolve(cwd, file));
-  const missing = absoluteFiles.find((file) => !existsSync(file));
-  if (missing) return fail(2, `[council] context file not found: ${missing}`);
-
-  let message = '';
-  if (ARTIFACT_PATH_PATTERN.test(task) && absoluteFiles.length === 0) {
-    if (env.OMC_COUNCIL_REQUIRE_CONTEXT === '1') {
-      return fail(2, '[council] the task names an artifact path without --context-file. Pass --context-file with the artifact.');
-    }
-    message = '[council] warning: the task names an artifact path without --context-file; seats may not see that file.';
-  }
-
+// The only function that reads the OMC_COUNCIL_* variables.
+function readCouncilSettings(env: NodeJS.ProcessEnv): CouncilSettings {
   const providerDefault = positiveInt(env.OMC_COUNCIL_PROVIDER_MAX_PARALLEL, 1);
-  const runId = `council-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(3).toString('hex')}`;
-  const runDir = join(getOmcRoot(cwd), 'state', 'council', runId);
-  mkdirSync(runDir, { recursive: true });
-  const request = {
-    runId,
-    command: argv.slice(0, 2).join(' '),
-    task,
-    roster,
-    contextFiles: absoluteFiles,
-    cwd,
+  return {
+    enabled: env.OMC_COUNCIL === '1',
+    rosterSpec: env.OMC_COUNCIL_ROSTER,
+    requireContext: env.OMC_COUNCIL_REQUIRE_CONTEXT === '1',
     limits: {
       max: positiveInt(env.OMC_COUNCIL_MAX_PARALLEL, 2),
       providerDefault,
@@ -119,6 +84,63 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
       requireGroundedApprove: env.OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE === '1',
       diffBase: env.OMC_COUNCIL_DIFF_BASE?.trim() || 'HEAD',
     },
+  };
+}
+
+// Roster from the configured spec, or the providers whose CLI answers --version when it is unset.
+function resolveRoster(spec: string | undefined, env: NodeJS.ProcessEnv): string[] | string {
+  const names = spec === undefined || spec.trim() === ''
+    ? COUNCIL_PROVIDERS.filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status === 0)
+    : spec.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
+  const unknown = names.filter((name) => !COUNCIL_PROVIDERS.includes(name));
+  if (unknown.length > 0) return `unknown council provider: ${unknown.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`;
+  if (names.length === 0) return 'no council provider found. Set OMC_COUNCIL_ROSTER or install codex, gemini or claude.';
+  return names;
+}
+
+// Starts a round: validates, writes request.json and launches the worker detached. Returns before any seat runs.
+export function startCouncilRun(options: CouncilStartOptions): CouncilStartResult {
+  const { cwd, env, task, contextFiles, argv } = options;
+  const settings = readCouncilSettings(env);
+  if (!settings.enabled) {
+    return fail(1, '[council] omc council is off. Set OMC_COUNCIL=1 to run a council round.');
+  }
+
+  const roster = resolveRoster(settings.rosterSpec, env);
+  if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
+  if (roster.some((provider) => provider !== 'claude') && isExternalLLMDisabled()) {
+    return fail(
+      1,
+      '[council] External LLM providers are blocked by security policy (disableExternalLLM). ' +
+      'Only "claude" is allowed in the current security configuration.',
+    );
+  }
+
+  const absoluteFiles = contextFiles.map((file) => resolve(cwd, file));
+  const missing = absoluteFiles.find((file) => !existsSync(file));
+  if (missing) return fail(2, `[council] context file not found: ${missing}`);
+
+  let message = '';
+  if (ARTIFACT_PATH_PATTERN.test(task) && absoluteFiles.length === 0) {
+    if (settings.requireContext) {
+      return fail(2, '[council] the task names an artifact path without --context-file. Pass --context-file with the artifact.');
+    }
+    message = '[council] warning: the task names an artifact path without --context-file; seats may not see that file.';
+  }
+
+  const runId = `council-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(3).toString('hex')}`;
+  const runDir = join(getOmcRoot(cwd), 'state', 'council', runId);
+  mkdirSync(runDir, { recursive: true });
+  const request = {
+    runId,
+    command: argv.slice(0, 2).join(' '),
+    task,
+    roster,
+    contextFiles: absoluteFiles,
+    cwd,
+    limits: settings.limits,
+    chairFallbackMax: settings.chairFallbackMax,
+    grounding: settings.grounding,
   };
   writeFileSync(join(runDir, 'request.json'), `${JSON.stringify(request, null, 2)}\n`);
 
