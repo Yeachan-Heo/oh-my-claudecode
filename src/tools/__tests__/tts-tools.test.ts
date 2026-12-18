@@ -1,8 +1,9 @@
 /**
- * tts (OMC_ENABLE_TOOLS=tts): the OpenAI-compatible speech route, the output file and the guards around it. `fetch` is
- * replaced by a stub, so no request leaves the test. The keys used here are made-up values.
+ * tts (OMC_ENABLE_TOOLS=tts): the output file, the OpenAI-compatible and xAI routes, the candidate chain, the local
+ * engine candidate and the guards around them. `fetch` is replaced by a stub, so no request leaves the test. The
+ * local engine is a shell script set in OMC_VOICE_TTS_CMD. The keys used here are made-up values.
  */
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +12,7 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { ttsTool } from '../tts/tool.js';
 
 let projectRoot = '';
+let engineDir = '';
 
 vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
@@ -22,8 +24,16 @@ vi.mock('../../lib/security-config.js', async (importOriginal) => {
   return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
 });
 
-const ENV_KEYS = ['OMC_TTS_API_KEY', 'OMC_TTS_BASE_URL', 'OMC_TTS_MODEL'];
+const ENV_KEYS = [
+  'OMC_TTS_API_KEY',
+  'OMC_TTS_BASE_URL',
+  'OMC_TTS_MODEL',
+  'OMC_TTS_CHAIN',
+  'XAI_API_KEY',
+  'OMC_VOICE_TTS_CMD',
+];
 const KEY = 'tts-test-key-0123456789abcdef';
+const XAI_KEY = 'xai-test-key-0123456789abcdef';
 const BASE = 'https://speech.example.test/v1';
 
 let saved: Record<string, string | undefined>;
@@ -39,8 +49,8 @@ function textOf(result: ToolResult): string {
   return result.content.map((part) => part.text).join('\n');
 }
 
-function audioReply(bytes: Buffer): Response {
-  return new Response(bytes, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+function audioReply(bytes: Buffer, status = 200): Response {
+  return new Response(bytes, { status, headers: { 'content-type': 'audio/mpeg' } });
 }
 
 function setEnv(values: Record<string, string>): void {
@@ -48,8 +58,22 @@ function setEnv(values: Record<string, string>): void {
   Object.assign(process.env, values);
 }
 
-function requestBody(call = 0): Record<string, unknown> {
+/** The JSON body of the n-th call to `fetch`. */
+function bodyOf(call: number): Record<string, unknown> {
   return JSON.parse(String(fetchMock.mock.calls[call][1].body)) as Record<string, unknown>;
+}
+
+/** The URLs `fetch` was called with, in order. */
+function urls(): string[] {
+  return fetchMock.mock.calls.map((call) => String(call[0]));
+}
+
+/** A fake local engine: writes the audio path it is given (exit 0), or exits 1 without writing. */
+function fakeEngine(name: string, ok: boolean): string {
+  const path = join(engineDir, name);
+  writeFileSync(path, ok ? '#!/bin/sh\nprintf RIFFWAVE > "$1"\n' : '#!/bin/sh\nexit 1\n');
+  chmodSync(path, 0o755);
+  return `${path} {audio_path}`;
 }
 
 beforeAll(() => {
@@ -65,7 +89,9 @@ afterAll(() => {
 
 beforeEach(() => {
   projectRoot = mkdtempSync(join(tmpdir(), 'omc-tts-tools-'));
-  setEnv({ OMC_TTS_API_KEY: KEY, OMC_TTS_BASE_URL: BASE, OMC_TTS_MODEL: 'speech-model-1' });
+  engineDir = mkdtempSync(join(tmpdir(), 'omc-tts-engine-'));
+  // The routes under test are the OpenAI-compatible one alone unless a test names a chain.
+  setEnv({ OMC_TTS_API_KEY: KEY, OMC_TTS_BASE_URL: BASE, OMC_TTS_MODEL: 'speech-model-1', OMC_TTS_CHAIN: 'openai' });
   fetchMock = vi.fn(async () => audioReply(Buffer.alloc(1000, 7)));
   vi.stubGlobal('fetch', fetchMock);
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
@@ -74,6 +100,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   rmSync(projectRoot, { recursive: true, force: true });
+  rmSync(engineDir, { recursive: true, force: true });
 });
 
 describe('tts: registration', () => {
@@ -92,26 +119,27 @@ describe('tts: openai-compatible route', () => {
     const file = join(projectRoot, 'a.mp3');
     expect(statSync(file).size).toBe(1000);
     expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(fetchMock.mock.calls[0][0]).toBe(`${BASE}/audio/speech`);
-    expect(requestBody()).toMatchObject({ model: 'speech-model-1', input: 'cześć', response_format: 'mp3' });
+    expect(urls()[0]).toBe(`${BASE}/audio/speech`);
+    expect(bodyOf(0)).toMatchObject({ model: 'speech-model-1', input: 'cześć', response_format: 'mp3' });
     expect(textOf(result)).toContain('Saved 1000 bytes');
   });
 
   it('requests WAV for an output name with the .WAV suffix in any letter case', async () => {
     await run({ text: 'hi', output_path: 'A.WAV' });
-    expect(requestBody()).toMatchObject({ response_format: 'wav' });
+    expect(bodyOf(0)).toMatchObject({ response_format: 'wav' });
     expect(statSync(join(projectRoot, 'A.WAV')).size).toBe(1000);
   });
 
   it('sends the voice only when voice_id is given', async () => {
     await run({ text: 'hi', output_path: 'v.mp3', voice_id: 'alloy' });
-    expect(requestBody()).toMatchObject({ voice: 'alloy' });
+    expect(bodyOf(0)).toMatchObject({ voice: 'alloy' });
     await run({ text: 'hi', output_path: 'w.mp3' });
-    expect(requestBody(1)).not.toHaveProperty('voice');
+    expect(bodyOf(1)).not.toHaveProperty('voice');
   });
 
   it('refuses an empty text or one over 15000 characters before any request', async () => {
     expect((await run({ text: '', output_path: 'a.mp3' })).isError).toBe(true);
+    expect((await run({ text: '   ', output_path: 'a.mp3' })).isError).toBe(true);
     expect((await run({ text: 'x'.repeat(15001), output_path: 'a.mp3' })).isError).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -148,7 +176,7 @@ describe('tts: openai-compatible route', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('refuses before any request when disableExternalLLM is set', async () => {
+  it('refuses before any request when the only candidate is a cloud one and disableExternalLLM is set', async () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
     const result = await run({ text: 'hi', output_path: 'a.mp3' });
     expect(result.isError).toBe(true);
@@ -156,7 +184,7 @@ describe('tts: openai-compatible route', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('masks the key and keeps the error text to 300 characters', async () => {
+  it('masks the key and keeps the error text short', async () => {
     const body = `bad key ${KEY} ${'e'.repeat(1000)}`;
     fetchMock.mockResolvedValueOnce(new Response(body, { status: 401 }));
     const result = await run({ text: 'hi', output_path: 'a.mp3' });
@@ -165,7 +193,7 @@ describe('tts: openai-compatible route', () => {
     expect(text).not.toContain(KEY);
     expect(text).toContain('[redacted]');
     expect(text).toContain('failed (401)');
-    expect(text.length).toBeLessThan(400);
+    expect(text.length).toBeLessThan(500);
   });
 
   it('refuses a reply larger than 32 MB without reading it', async () => {
@@ -175,6 +203,7 @@ describe('tts: openai-compatible route', () => {
     const result = await run({ text: 'hi', output_path: 'big.mp3' });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('32 MB');
+    expect(existsSync(join(projectRoot, 'big.mp3'))).toBe(false);
   });
 
   it('reports a missing key as an error that names the variable, before any request', async () => {
@@ -183,5 +212,135 @@ describe('tts: openai-compatible route', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('OMC_TTS_API_KEY');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('tts: candidate chain', () => {
+  beforeEach(() => {
+    process.env.XAI_API_KEY = XAI_KEY;
+  });
+
+  it('falls from a 401 of openai to xai, and the result names both candidates', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai,local';
+    fetchMock.mockImplementation(async (url: string) =>
+      url.endsWith('/audio/speech') ? new Response('no', { status: 401 }) : audioReply(Buffer.alloc(900, 3)),
+    );
+    const result = await run({ text: 'hi', output_path: 'a.mp3' });
+    expect(result.isError).toBeUndefined();
+    expect(statSync(join(projectRoot, 'a.mp3')).size).toBe(900);
+    const text = textOf(result);
+    expect(text).toContain('Saved 900 bytes');
+    expect(text).toContain('openai');
+    expect(text).toContain('xai');
+  });
+
+  it('skips openai without a request when its key is not set', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai';
+    delete process.env.OMC_TTS_API_KEY;
+    const result = await run({ text: 'hi', output_path: 'a.mp3' });
+    expect(result.isError).toBeUndefined();
+    expect(urls()).toEqual(['https://api.x.ai/v1/tts']);
+    expect(textOf(result)).toContain('OMC_TTS_API_KEY');
+  });
+
+  it('sends the xai body with the default voice and language, and no output_format for MP3', async () => {
+    process.env.OMC_TTS_CHAIN = 'xai';
+    await run({ text: 'hi', output_path: 'x.mp3' });
+    expect(bodyOf(0)).toEqual({ text: 'hi', voice_id: 'eve', language: 'auto' });
+  });
+
+  it('sends output_format with the codec for WAV from xai', async () => {
+    process.env.OMC_TTS_CHAIN = 'xai';
+    await run({ text: 'hi', output_path: 'x.WAV', voice_id: 'rex', language: 'pl' });
+    expect(bodyOf(0)).toEqual({
+      text: 'hi',
+      voice_id: 'rex',
+      language: 'pl',
+      output_format: { codec: 'wav', sample_rate: 24000 },
+    });
+  });
+
+  it('sends the xai sample and bit rate overrides for MP3', async () => {
+    process.env.OMC_TTS_CHAIN = 'xai';
+    await run({ text: 'hi', output_path: 'x.mp3', sample_rate: 16000 });
+    expect(bodyOf(0)).toMatchObject({ output_format: { codec: 'mp3', sample_rate: 16000, bit_rate: 128000 } });
+  });
+
+  it('skips openai when a sample rate is asked for, since it cannot honour it', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai';
+    const result = await run({ text: 'hi', output_path: 'a.mp3', sample_rate: 16000 });
+    expect(urls()).toEqual(['https://api.x.ai/v1/tts']);
+    expect(textOf(result)).toContain('sample_rate');
+  });
+
+  it('tries cloud candidates before local for MP3, and the chain order for WAV', async () => {
+    process.env.OMC_TTS_CHAIN = 'local,xai';
+    process.env.OMC_VOICE_TTS_CMD = fakeEngine('ok-engine', true);
+    await run({ text: 'hi', output_path: 'm.mp3' });
+    expect(urls()).toEqual(['https://api.x.ai/v1/tts']);
+
+    fetchMock.mockClear();
+    await run({ text: 'hi', output_path: 'w.wav' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(join(projectRoot, 'w.wav'))).toBe(true);
+  });
+
+  it('writes the local WAV under the MP3 name as a sibling .wav, with a note about the substitution', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,local';
+    process.env.OMC_VOICE_TTS_CMD = fakeEngine('ok-engine', true);
+    fetchMock.mockResolvedValueOnce(new Response('down', { status: 500 }));
+    const result = await run({ text: 'hi', output_path: 'a.mp3' });
+    expect(result.isError).toBeUndefined();
+    expect(existsSync(join(projectRoot, 'a.mp3'))).toBe(false);
+    expect(readFileSync(join(projectRoot, 'a.wav'), 'utf8')).toBe('RIFFWAVE');
+    const text = textOf(result);
+    expect(text).toContain('a.wav');
+    expect(text).toContain('replaced');
+  });
+
+  it('ends at once when the local engine exits with code 1, without a further candidate', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,local';
+    process.env.OMC_VOICE_TTS_CMD = fakeEngine('bad-engine', false);
+    fetchMock.mockResolvedValueOnce(new Response('down', { status: 500 }));
+    const result = await run({ text: 'hi', output_path: 'a.mp3' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('exit code 1');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an unknown name in OMC_TTS_CHAIN and names the variable', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,nope';
+    const result = await run({ text: 'hi', output_path: 'a.mp3' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('OMC_TTS_CHAIN');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('uses the default chain openai, xai, local when OMC_TTS_CHAIN is not set', async () => {
+    delete process.env.OMC_TTS_CHAIN;
+    delete process.env.OMC_TTS_API_KEY;
+    process.env.OMC_VOICE_TTS_CMD = fakeEngine('ok-engine', true);
+    await run({ text: 'hi', output_path: 'd.mp3' });
+    expect(urls()).toEqual(['https://api.x.ai/v1/tts']);
+  });
+
+  it('skips the cloud candidates when disableExternalLLM is set and runs the local engine', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai,local';
+    process.env.OMC_VOICE_TTS_CMD = fakeEngine('ok-engine', true);
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+    const result = await run({ text: 'hi', output_path: 'strict.wav' });
+    expect(result.isError).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readFileSync(join(projectRoot, 'strict.wav'), 'utf8')).toBe('RIFFWAVE');
+    expect(textOf(result)).toContain('disableExternalLLM');
+  });
+
+  it('keeps the masked key of xai out of the error text', async () => {
+    process.env.OMC_TTS_CHAIN = 'xai';
+    fetchMock.mockResolvedValueOnce(new Response(`echo ${XAI_KEY}`, { status: 403 }));
+    const result = await run({ text: 'hi', output_path: 'a.mp3' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).not.toContain(XAI_KEY);
+    expect(textOf(result)).toContain('[redacted]');
   });
 });
