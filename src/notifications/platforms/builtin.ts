@@ -5,24 +5,18 @@ import { ircAdapter } from "./irc.js";
 import { lineAdapter } from "./line.js";
 import { matrixAdapter } from "./matrix.js";
 import { mattermostAdapter } from "./mattermost.js";
-
-export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
-];
 import { ntfyAdapter } from "./ntfy.js";
 import { signalAdapter } from "./signal.js";
 import { simplexAdapter } from "./simplex.js";
 import { smsAdapter } from "./sms.js";
 
-<<<<<<< HEAD
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   ntfyAdapter,
-  ircAdapter,
-  mattermostAdapter,
-  matrixAdapter,
-  signalAdapter,
-  simplexAdapter,
-  smsAdapter,
+  lineAdapter,
 ];
 =======
-export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter, lineAdapter];
->>>>>>> fork/r3/e25a-07-10
+import { googleChatAdapter } from "./google-chat.js";
+import { ntfyAdapter } from "./ntfy.js";
+
+export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter, googleChatAdapter];
+>>>>>>> fork/r3/e25a-07-11

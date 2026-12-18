@@ -117,6 +117,7 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { platformAdapter } from "./platforms/registry.js";
 
 /**
  * High-level notification function.
