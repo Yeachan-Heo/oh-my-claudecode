@@ -19,6 +19,7 @@ import {
   rearmFleetPr,
   recordFleetRound,
   resolveFleetRepo,
+  sweepFleetPrs,
   type FleetContext,
   type FleetVerdict,
 } from '../../features/pr-fleet/index.js';
@@ -106,6 +107,19 @@ export function fleetCommand(): Command {
         if (options.json) return JSON.stringify(rows, null, 2);
         if (rows.length === 0) return `no open PR under ${FLEET_TAKEOVER_LABEL} in ${repo}`;
         return rows.map((row) => `${row.repo}#${row.pr}\t${row.state}\t${row.title}`).join('\n');
+      });
+    });
+
+  cmd
+    .command('sweep')
+    .description('Release takeovers of PRs stopped longer than OMC_FLEET_AUTO_RELEASE_DAYS (default 3); needs-human stays; at most 3 per run')
+    .option('--repo <owner/repo>', 'repository (defaults to the current one)')
+    .action((options: { repo?: string }) => {
+      runFleet((ctx) => {
+        const repo = resolveFleetRepo(ctx, options.repo);
+        const outcomes = sweepFleetPrs(ctx, repo);
+        if (outcomes.length === 0) return `no takeover to release in ${repo}`;
+        return outcomes.map((o) => `${repo}#${o.pr}\t${o.action}\t${o.reason}`).join('\n');
       });
     });
 

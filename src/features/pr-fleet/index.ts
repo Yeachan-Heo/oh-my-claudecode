@@ -20,10 +20,14 @@ import { type GhRunner } from '../../factory/map-ingest.js';
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
 export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
 export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
+export const AUTO_RELEASE_MARKER = '<!-- omc-fleet auto-release -->';
 
 const DEFAULT_MAX_ROUNDS = 8;
 const DEFAULT_AUTO_RELEASE_DAYS = 3;
 const CONSECUTIVE_FAILURE_LIMIT = 3;
+/** Takeovers released by one sweep at most. */
+export const AUTO_RELEASE_LIMIT = 3;
+const DAY_MS = 24 * 3600_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
 export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
@@ -282,6 +286,69 @@ export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
     title: pr.title,
     state: classifyFleetPr(pr, state.prs[prKey(repo, pr.number)]),
   }));
+}
+
+export interface SweepOutcome {
+  pr: number;
+  action: 'released' | 'skipped';
+  reason: string;
+}
+
+function hasFleetLabels(labels: Array<{ name: string }>): boolean {
+  const names = new Set(labels.map((label) => label.name));
+  return names.has(FLEET_TAKEOVER_LABEL) && names.has(FLEET_NEEDS_HUMAN_LABEL);
+}
+
+/**
+ * Releases the takeover of PRs that have stayed stopped longer than
+ * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
+ * once. Candidates are the open PRs carrying both labels whose escalation is
+ * older than the limit; the oldest go first, at most AUTO_RELEASE_LIMIT per
+ * run. Each candidate's labels are read again right before the change.
+ */
+export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
+  const state = readFleetState(ctx.stateDir);
+  const listed = parseJson<Array<{ number: number; labels: Array<{ name: string }> }>>(
+    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,labels']),
+    `pr list ${repo}`,
+  );
+  const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
+  const candidates: Array<{ pr: number; stoppedAt: number }> = [];
+  for (const pr of listed) {
+    const entry = state.prs[prKey(repo, pr.number)];
+    if (!hasFleetLabels(pr.labels) || !entry || entry.needsHumanAt === null) continue;
+    const stoppedAt = Date.parse(entry.needsHumanAt);
+    if (stoppedAt < cutoff) candidates.push({ pr: pr.number, stoppedAt });
+  }
+  candidates.sort((a, b) => a.stoppedAt - b.stoppedAt);
+
+  const outcomes: SweepOutcome[] = [];
+  let released = 0;
+  for (const candidate of candidates) {
+    if (released >= AUTO_RELEASE_LIMIT) break;
+    const live = parseJson<{ labels?: Array<{ name: string }> }>(
+      run(ctx, ['pr', 'view', String(candidate.pr), '--repo', repo, '--json', 'labels']),
+      `pr view ${repo}#${candidate.pr}`,
+    );
+    if (!hasFleetLabels(live.labels ?? [])) {
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
+      continue;
+    }
+    editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
+    const body = [
+      AUTO_RELEASE_MARKER,
+      '',
+      `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+    ].join('\n');
+    run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
+
+    const key = prKey(repo, candidate.pr);
+    state.prs[key] = { ...state.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+    writeFleetState(ctx.stateDir, state);
+    released++;
+    outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
+  }
+  return outcomes;
 }
 
 /**
