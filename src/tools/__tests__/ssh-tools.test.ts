@@ -127,7 +127,7 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
   });
 
   it('kills the process at the timeout and returns isError', async () => {
-    installFakeSsh('exec sleep 5');
+    installFakeSsh('for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) exit 0 ;; *) exec sleep 5 ;; esac');
     const started = Date.now();
     const result = await sshExec.handler({ host: 'prod', command: 'uptime', timeout: 1 });
     expect(result.isError).toBe(true);
@@ -190,7 +190,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
   }
 
   function hostInfoFiles(): string[] {
-    const dir = join(root, 'omc-home', 'state', 'ssh-host-info');
+    const dir = join(process.env.OMC_HOME as string, 'state', 'ssh-host-info');
     return existsSync(dir) ? readdirSync(dir) : [];
   }
 
@@ -215,7 +215,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(hostInfoFiles()).toHaveLength(1);
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
-    const stored = JSON.parse(readFileSync(join(root, 'omc-home', 'state', 'ssh-host-info', hostInfoFiles()[0]), 'utf8'));
+    const stored = JSON.parse(readFileSync(join(process.env.OMC_HOME as string, 'state', 'ssh-host-info', hostInfoFiles()[0]), 'utf8'));
     expect(stored).toEqual({ os: 'linux', shell: 'bash' });
   });
 
@@ -241,7 +241,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
 
   it('keeps the description within 4096 characters and frames the host list once', () => {
     writeUserHosts(
-      Array.from({ length: 20 }, (_, index) => ({ name: `n${index}`, host: `${'h'.repeat(250)}${index}.example.com` })),
+      Array.from({ length: 20 }, (_, index) => ({ name: `n${index}`, host: `${'h'.repeat(200)}${index}.example.com` })),
     );
     const description = sshExec.describe?.() ?? '';
     expect(description.length).toBeLessThanOrEqual(4096);

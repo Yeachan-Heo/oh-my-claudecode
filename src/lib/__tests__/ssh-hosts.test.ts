@@ -67,8 +67,8 @@ describe('validateSshHostEntry', () => {
     ['a port above 65535', { name: 'prod', host: 'example.com', port: 65536 }],
     ['a non-integer port', { name: 'prod', host: 'example.com', port: 22.5 }],
     ['a key path that is relative', { name: 'prod', host: 'example.com', key: 'id_test' }],
-    ['a key path that does not exist', { name: 'prod', host: 'example.com', key: join(root, 'missing') }],
-    ['a key path that is a directory', { name: 'prod', host: 'example.com', key: root }],
+    ['a key path that does not exist', { name: 'prod', host: 'example.com', key: '/nonexistent/ssh-hosts-key' }],
+    ['a key path that is a directory', { name: 'prod', host: 'example.com', key: tmpdir() }],
     ['a value that is not an object', 'prod'],
   ])('rejects %s', (_label, value) => {
     const result = validateSshHostEntry(value);

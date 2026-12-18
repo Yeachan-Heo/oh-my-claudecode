@@ -7,11 +7,14 @@ import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
+// The server runs in a temporary project directory, so the tsx loader is named by its absolute URL.
+const TSX_LOADER = pathToFileURL(join(PROJECT_ROOT, 'node_modules/tsx/dist/loader.mjs')).href;
 
 describe('ListTools reads describe() on each request', () => {
   it('shows the description that describe() returns at the time of the request', () => {
@@ -52,7 +55,7 @@ class ServerClient {
   private readonly messages: Message[] = [];
 
   constructor(env: Record<string, string>, cwd: string) {
-    this.child = spawn(process.execPath, ['--import', 'tsx', join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')], {
+    this.child = spawn(process.execPath, ['--import', TSX_LOADER, join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')], {
       cwd,
       env: { ...process.env, OMC_DISABLE_TOOLS: '', OMC_TASK_LIST: '', OMC_ENABLE_TOOLS: '', ...env },
       stdio: ['pipe', 'pipe', 'pipe'],

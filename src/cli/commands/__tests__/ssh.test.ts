@@ -139,7 +139,7 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
   });
 
   it('shows the fingerprint of the ed25519 key and adds one line to known_hosts after a yes', async () => {
-    const confirm = vi.fn(async () => true);
+    const confirm = vi.fn(async (_question: string) => true);
     await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(confirm.mock.calls[0][0]).toContain('SHA256:fakefingerprint');
