@@ -7,6 +7,12 @@ description: Verify that a change really works before you claim completion
 
 Use this skill when the user wants confidence that a feature, fix, or refactor actually works.
 
+## Iron Law
+
+```text
+NO COMPLETION CLAIM WITHOUT FRESH EVIDENCE ON THE CURRENT COMMIT
+```
+
 ## Goal
 Turn vague “it should work” claims into concrete evidence.
 
@@ -44,9 +50,26 @@ Record one row per scenario:
 
 A row without an artifact path is not PASS. A row reused without a commit is not PASS. Use PASS, FAIL, or INCONCLUSIVE as the verdict.
 
+## Rationalization table
+
+| Excuse | Reality |
+|--------|---------|
+| "The tests passed before my last edit" | Evidence from an earlier commit does not cover later edits. Rerun on the current commit. |
+| "I'm confident it works" | Confidence is not evidence. Run the command and keep its output. |
+| "The change is trivial, so no check is needed" | Trivial edits are where unverified claims slip through. Check it. |
+| "A typecheck passed, so the behaviour is covered" | A typecheck does not run behaviour. Name the scenario it misses. |
+| "Manual check looks fine, no artifact needed" | Without an artifact the row is INCONCLUSIVE, not PASS. |
+
 ## Output
 - What was verified
 - Which commands/tests were run
 - What passed
 - What failed or remains unverified
+
+## Terminal State
+
+```text
+This phase is complete ONLY when every evidence row has a PASS, FAIL, or INCONCLUSIVE verdict and an artifact.
+Then invoke `review` to judge the change against its intent. Do not begin new implementation from here.
+```
 
