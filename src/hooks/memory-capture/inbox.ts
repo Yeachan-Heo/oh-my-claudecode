@@ -5,10 +5,10 @@
 
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLock } from '../../lib/file-lock.js';
-import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, resolveOmcPath } from '../../lib/worktree-paths.js';
 
 export interface InboxRow {
   id: string;
@@ -21,8 +21,18 @@ export interface InboxRow {
   status: 'candidate';
 }
 
+/**
+ * The inbox file of a directory. A directory in git or in a workspace has the .omc of its repository, so one
+ * inbox.jsonl. A directory outside any repository shares the non-git state anchor with others, so its file is named
+ * by a hash of its path, as its project memory is.
+ */
+function inboxFileOf(root: string): string {
+  if (getGitTopLevel(root) || findWorkspaceRoot(root)) return 'inbox.jsonl';
+  return `inbox-${createHash('sha256').update(resolve(root)).digest('hex').slice(0, 16)}.jsonl`;
+}
+
 export function inboxPathOf(root: string): string {
-  return resolveOmcPath('memory/inbox.jsonl', root);
+  return resolveOmcPath(`memory/${inboxFileOf(root)}`, root);
 }
 
 /** Runs fn while the inbox is locked, so a capture and a review never interleave. */

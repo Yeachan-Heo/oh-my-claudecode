@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { captureMemoryCandidates } from '../capture.js';
 import { inboxPathOf, readInbox } from '../inbox.js';
 
@@ -120,14 +120,24 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
   });
 
   it('takes extra triggers from memory.captureTriggers in .omc-config.json', async () => {
-    mkdirSync(join(project, '.omc'), { recursive: true });
-    writeFileSync(join(project, '.omc', '.omc-config.json'), JSON.stringify({ memory: { captureTriggers: ['ship it'] } }));
+    mkdirSync(getOmcRoot(project), { recursive: true });
+    writeFileSync(join(getOmcRoot(project), '.omc-config.json'), JSON.stringify({ memory: { captureTriggers: ['ship it'] } }));
     writeTranscript(transcript, [userLine('we will ship it today')]);
 
     const result = await capture();
 
     expect(result.added).toBe(1);
     expect(readInbox(project)[0]).toMatchObject({ trigger: 'ship it' });
+  });
+
+  it('keeps the inbox of a directory outside git apart from the inbox of another directory', async () => {
+    const other = join(tempDir, 'other');
+    mkdirSync(other, { recursive: true });
+    writeTranscript(transcript, [userLine('zapamiętaj A')]);
+
+    expect((await capture()).added).toBe(1);
+    expect(inboxPathOf(other)).not.toBe(inboxPathOf(project));
+    expect(readInbox(other)).toEqual([]);
   });
 
   it('with OMC_MEMORY_CAPTURE_EVERY_N=2 the first turn waits and the second reads both messages', async () => {

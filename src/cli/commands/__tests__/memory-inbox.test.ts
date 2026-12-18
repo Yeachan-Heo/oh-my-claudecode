@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
@@ -63,7 +63,7 @@ describe('omc memory inbox', () => {
     clearWorktreeCache();
 
     await saveProjectMemory(project, createMemory(project));
-    mkdirSync(join(project, '.omc', 'memory'), { recursive: true });
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
     writeFileSync(inboxPathOf(project), `${JSON.stringify(CANDIDATE)}\n`);
   });
 
