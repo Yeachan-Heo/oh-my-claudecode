@@ -1,0 +1,80 @@
+/**
+ * `omc tools call` and `omc tools serve`: the local call runs the same policy as the HTTP endpoint and prints its
+ * envelope; serve refuses to start without a token of at least 24 characters. Temporary directories only.
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toolsCommand } from '../tools-serve.js';
+
+let dir: string;
+let logs: string[];
+let errors: string[];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'omc-tools-cli-'));
+  logs = [];
+  errors = [];
+  vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  });
+  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    errors.push(args.map(String).join(' '));
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  process.exitCode = undefined;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('omc tools call', () => {
+  it('prints the envelope of a read-only tool and exits 0', async () => {
+    await toolsCommand({ env: {} }).parseAsync(
+      ['call', 'notepad_read', '--args', JSON.stringify({ workingDirectory: dir })],
+      { from: 'user' },
+    );
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean };
+    expect(body.ok).toBe(true);
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('exits 1 with the 404 envelope for a tool the policy does not allow', async () => {
+    await toolsCommand({ env: {} }).parseAsync(['call', 'state_clear', '--args', '{}'], { from: 'user' });
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('honours OMC_TOOLS_HTTP_ALLOW', async () => {
+    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'state_clear' } }).parseAsync(
+      ['call', 'state_clear', '--args', JSON.stringify({ mode: 'ralph', workingDirectory: dir })],
+      { from: 'user' },
+    );
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('exits 1 with a message when --args is not JSON', async () => {
+    await toolsCommand({ env: {} }).parseAsync(['call', 'notepad_read', '--args', '{'], { from: 'user' });
+    expect(errors.join('\n')).toMatch(/--args/);
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('omc tools serve', () => {
+  it('refuses to start with a token shorter than 24 characters', async () => {
+    await toolsCommand({ env: { OMC_TOOLS_HTTP_TOKEN: 'short-token' } }).parseAsync(['serve', '--port', '0'], {
+      from: 'user',
+    });
+    expect(errors.join('\n')).toMatch(/OMC_TOOLS_HTTP_TOKEN/);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('refuses to start without a token', async () => {
+    await toolsCommand({ env: {} }).parseAsync(['serve', '--port', '0'], { from: 'user' });
+    expect(errors.join('\n')).toMatch(/OMC_TOOLS_HTTP_TOKEN/);
+    expect(process.exitCode).toBe(1);
+  });
+});
