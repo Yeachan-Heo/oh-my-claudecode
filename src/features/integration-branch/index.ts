@@ -11,7 +11,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
@@ -20,6 +21,8 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 export const PLAN_SCHEMA_VERSION = 'omc_integration_branch_plan_v0';
 const PLAN_FILE_NAME = 'integration-branch.json';
 const STATUS_SCHEMA_VERSION = 'omc_integration_branch_status_v0';
+const SYNC_SCHEMA_VERSION = 'omc_integration_branch_sync_v0';
+const ZERO_SHA = '0'.repeat(40);
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_FETCH_TIMEOUT_MS = 300_000;
 const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
@@ -165,6 +168,10 @@ function resolveCommit(repo: string, ref: string): string {
 function resolveOptionalCommit(repo: string, ref: string): string | null {
   const run = runGit(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
   return run.status === 0 ? run.stdout.trim() : null;
+}
+
+function resolveTree(repo: string, commitSha: string): string {
+  return git(repo, ['rev-parse', '--verify', `${commitSha}^{tree}`]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -536,5 +543,280 @@ export function integrationBranchStatus(options: StatusOptions): StatusPayload {
     remote_refresh: remoteRefresh,
     write_boundary:
       'remote-read-only integration inputs; optional refresh updates only configured local remote-tracking refs',
+  };
+}
+
+export interface SyncOptions {
+  repoPath: string;
+  refreshRemotes?: boolean;
+  execute?: boolean;
+}
+
+export interface SyncPayload {
+  ok: boolean;
+  schema_version: string;
+  status: 'already_in_sync' | 'preview_ready' | 'synced' | 'merge_failed';
+  executed: boolean;
+  updated: boolean;
+  candidate_sha?: string | null;
+  candidate_tree_sha?: string | null;
+  candidate_source?: CandidateSource;
+  source_ref?: string;
+  source_sha?: string;
+  error?: string;
+  conflicted_files?: string[];
+  integration_unchanged?: boolean;
+  status_packet: StatusPayload;
+  write_boundary?: string;
+}
+
+/** The inputs of one candidate: start from `start`, then merge `sources` in order. */
+interface CandidatePlan {
+  source: CandidateSource;
+  start: string;
+  sources: ResolvedRef[];
+}
+
+type CandidateBuild =
+  | { ok: true; sha: string }
+  | { ok: false; sourceRef: string; sourceSha: string; error: string; conflictedFiles: string[] };
+
+/**
+ * An incremental candidate: the integration head already holds every source except the
+ * ones that moved forward past the receipt. Null when a full rebuild is required.
+ */
+function incrementalCandidate(repo: string, plan: IntegrationPlan, resolved: ResolvedState): CandidatePlan | null {
+  const receipt = plan.last_sync;
+  const integrationSha = resolved.integration.sha;
+  if (
+    receipt === null ||
+    integrationSha === null ||
+    receipt.integration_sha !== integrationSha ||
+    receipt.base_sha !== resolved.base.sha ||
+    receipt.sources.length !== resolved.sources.length
+  ) {
+    return null;
+  }
+  const moved: ResolvedRef[] = [];
+  for (const [index, current] of resolved.sources.entries()) {
+    const previous = receipt.sources[index];
+    if (previous.ref !== current.ref) {
+      return null;
+    }
+    if (previous.sha === current.sha) {
+      continue;
+    }
+    // A source that moved forward is merged on top; one that was rewritten needs a full rebuild.
+    if (!isAncestor(repo, previous.sha, current.sha)) {
+      return null;
+    }
+    moved.push(current);
+  }
+  return moved.length === 0 ? null : { source: 'incremental', start: integrationSha, sources: moved };
+}
+
+/**
+ * Choose how the candidate is built. An upstream that holds commits the local branch
+ * lacks is reconciled into the candidate, so a rebuilt branch never drops them.
+ */
+function candidatePlan(repo: string, plan: IntegrationPlan, resolved: ResolvedState): CandidatePlan {
+  const base: ResolvedRef = { ref: resolved.base.ref, sha: resolved.base.sha };
+  const local = resolved.integration.sha;
+  const upstream = resolved.integration.upstream;
+  const upstreamSha = upstream === null ? null : upstream.sha;
+  if (upstream !== null && upstreamSha !== null && (local === null || !isAncestor(repo, upstreamSha, local))) {
+    if (local === null || isAncestor(repo, local, upstreamSha)) {
+      return { source: 'remote_reconciled', start: upstreamSha, sources: [base, ...resolved.sources] };
+    }
+    return {
+      source: 'remote_reconciled',
+      start: local,
+      sources: [{ ref: upstream.ref, sha: upstreamSha }, base, ...resolved.sources],
+    };
+  }
+  const incremental = incrementalCandidate(repo, plan, resolved);
+  if (incremental !== null) {
+    return incremental;
+  }
+  const upstreamInputs: ResolvedRef[] =
+    upstream !== null && upstreamSha !== null ? [{ ref: upstream.ref, sha: upstreamSha }] : [];
+  return { source: 'built', start: base.sha, sources: [...upstreamInputs, ...resolved.sources] };
+}
+
+function conflictedFiles(worktree: string): string[] {
+  return runGit(worktree, ['diff', '--name-only', '--diff-filter=U'])
+    .stdout.split('\n')
+    .map((name) => name.trim())
+    .filter((name) => name !== '');
+}
+
+/**
+ * Remove the candidate checkout and its registration. Best effort: this runs while an
+ * error may already be unwinding, so it never throws. A registration that cannot be
+ * dropped stays visible in `git worktree list`.
+ */
+function retireCandidate(repo: string, worktree: string, temporaryRoot: string): void {
+  try {
+    runGit(repo, ['worktree', 'remove', '--force', '--force', worktree]);
+  } catch {
+    // Removed below together with its directory.
+  }
+  try {
+    rmSync(temporaryRoot, { recursive: true, force: true });
+  } catch {
+    // Leftover temporary directory; the candidate commit is unaffected.
+  }
+}
+
+/**
+ * Merge the sources in order inside a temporary detached worktree. The worktree is
+ * removed by its own path on every outcome; the user's hooks run as in a normal merge.
+ */
+function buildCandidate(repo: string, startSha: string, sources: readonly ResolvedRef[]): CandidateBuild {
+  const temporaryRoot = realpathSync(mkdtempSync(join(tmpdir(), 'omc-integration-branch-')));
+  const worktree = join(temporaryRoot, 'candidate');
+  try {
+    git(repo, ['worktree', 'add', '--detach', '--quiet', worktree, startSha]);
+    for (const source of sources) {
+      const merge = runGit(worktree, [
+        '-c',
+        'commit.gpgSign=false',
+        'merge',
+        '--no-ff',
+        '--no-edit',
+        '--no-gpg-sign',
+        source.sha,
+      ]);
+      if (merge.status !== 0) {
+        return {
+          ok: false,
+          sourceRef: source.ref,
+          sourceSha: source.sha,
+          error: merge.stderr.trim() || merge.stdout.trim(),
+          conflictedFiles: conflictedFiles(worktree),
+        };
+      }
+    }
+    return { ok: true, sha: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']) };
+  } finally {
+    retireCandidate(repo, worktree, temporaryRoot);
+  }
+}
+
+/** Fail when a plan, base, source or upstream ref moved while the candidate was being built. */
+function assertInputsUnchanged(repo: string, planPath: string, plan: IntegrationPlan, resolved: ResolvedState): void {
+  if (!isDeepStrictEqual(readPlan(repo, planPath), plan)) {
+    throw new IntegrationBranchError('integration branch plan changed while the candidate was being built; rerun sync');
+  }
+  for (const input of [resolved.base, ...resolved.sources]) {
+    if (resolveCommit(repo, input.ref) !== input.sha) {
+      throw new IntegrationBranchError(
+        `ref \`${input.ref}\` changed while the candidate was being built; rerun sync`,
+      );
+    }
+  }
+  const upstream = resolved.integration.upstream;
+  if (upstream !== null && resolveOptionalCommit(repo, upstream.ref) !== upstream.sha) {
+    throw new IntegrationBranchError('integration upstream changed while the candidate was being built; rerun sync');
+  }
+}
+
+function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: string | null, candidateSha: string): void {
+  const ref = `refs/heads/${branch}`;
+  if (resolveOptionalCommit(repo, ref) !== expectedOldSha) {
+    throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
+  }
+  git(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
+}
+
+/**
+ * Build the candidate that merges the base and the exact source heads in order.
+ *
+ * Without `execute` the candidate is only reported. With `execute` the local integration
+ * branch moves after every merge succeeded, and the receipt is written and read back.
+ */
+export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
+  const repo = repositoryRoot(options.repoPath);
+  const status = integrationBranchStatus({ repoPath: repo, refreshRemotes: options.refreshRemotes });
+  const execute = options.execute === true;
+  if (!status.sync_required) {
+    const integrationSha = status.resolved.integration.sha;
+    return {
+      ok: true,
+      schema_version: SYNC_SCHEMA_VERSION,
+      status: 'already_in_sync',
+      executed: execute,
+      updated: false,
+      candidate_sha: integrationSha,
+      candidate_tree_sha: integrationSha === null ? null : resolveTree(repo, integrationSha),
+      status_packet: status,
+    };
+  }
+
+  const resolved = status.resolved;
+  const plan = candidatePlan(repo, status.plan, resolved);
+  const built = buildCandidate(repo, plan.start, plan.sources);
+  if (!built.ok) {
+    return {
+      ok: false,
+      schema_version: SYNC_SCHEMA_VERSION,
+      status: 'merge_failed',
+      executed: false,
+      updated: false,
+      integration_unchanged: true,
+      source_ref: built.sourceRef,
+      source_sha: built.sourceSha,
+      error: built.error,
+      conflicted_files: built.conflictedFiles,
+      status_packet: status,
+    };
+  }
+  const candidateSha = built.sha;
+  const candidateTreeSha = resolveTree(repo, candidateSha);
+  if (!execute) {
+    return {
+      ok: true,
+      schema_version: SYNC_SCHEMA_VERSION,
+      status: 'preview_ready',
+      executed: false,
+      updated: false,
+      candidate_sha: candidateSha,
+      candidate_tree_sha: candidateTreeSha,
+      candidate_source: plan.source,
+      status_packet: status,
+      write_boundary: 'candidate commit only; integration and source branches unchanged',
+    };
+  }
+
+  assertInputsUnchanged(repo, status.plan_file, status.plan, resolved);
+  const branchUpdated = candidateSha !== resolved.integration.sha;
+  if (branchUpdated) {
+    updateIntegrationBranch(repo, status.plan.integration_branch, resolved.integration.sha, candidateSha);
+  }
+  writePlan(status.plan_file, {
+    ...status.plan,
+    last_sync: {
+      base_sha: resolved.base.sha,
+      integration_sha: candidateSha,
+      candidate_tree_sha: candidateTreeSha,
+      candidate_source: plan.source,
+      sources: resolved.sources.map((source) => ({ ref: source.ref, sha: source.sha })),
+    },
+  });
+  const refreshed = integrationBranchStatus({ repoPath: repo });
+  if (refreshed.sync_required) {
+    throw new IntegrationBranchError('integration branch sync did not produce an in-sync readback');
+  }
+  return {
+    ok: true,
+    schema_version: SYNC_SCHEMA_VERSION,
+    status: 'synced',
+    executed: true,
+    updated: branchUpdated,
+    candidate_sha: candidateSha,
+    candidate_tree_sha: candidateTreeSha,
+    candidate_source: plan.source,
+    status_packet: { ...refreshed, remote_refresh: status.remote_refresh },
+    write_boundary: 'local integration branch and ignored sync receipt only; source branches and remote repositories unchanged',
   };
 }
