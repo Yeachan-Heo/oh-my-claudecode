@@ -4,6 +4,7 @@
  * reaches an external service.
  */
 import { fork, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -112,6 +113,16 @@ describe('media jobs: the job store (08.1)', () => {
     expect(findReusableJob(omcRoot, 'video', 'x', finishedAt)).toBeUndefined();
   });
 
+  it('a keyed request reuses its finished job at any age, and an unkeyed video request does not', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'k', candidates: [], idempotencyKey: 'key-1' }, 1_000);
+    updateJob(omcRoot, job.id, { status: 'succeeded', finishedAt: 1_000 });
+    const now = 1_000 + 10 * MUSIC_REUSE_WINDOW_MS;
+
+    expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-1')?.id).toBe(job.id);
+    expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-2')).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'k', now)).toBeUndefined();
+  });
+
   it('does not read a job whose id is not a UUID, so an id cannot point outside the jobs directory', () => {
     expect(readJob(omcRoot, '../../secret')).toBeNull();
     expect(readJob(omcRoot, 'not-a-uuid')).toBeNull();
@@ -160,6 +171,16 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     expect(() =>
       readMediaConfig(configDirWith({ media: { models: { video: { primary: 'nope' } } } })),
     ).toThrow(/nope/);
+  });
+
+  it('the gateway base URL follows the fal rule, and retries are an integer from 0 to 5', () => {
+    expect(() => readMediaConfig(configDirWith({ media: { gatewayBaseUrl: 'http://example.com' } }))).toThrow(/gatewayBaseUrl/);
+    expect(readMediaConfig(configDirWith({ media: { gatewayBaseUrl: 'http://127.0.0.1:9/' } })).gatewayBaseUrl).toBe(
+      'http://127.0.0.1:9',
+    );
+    expect(() => readMediaConfig(configDirWith({ media: { models: { video: { retries: 6 } } } }))).toThrow(/retries/);
+    expect(() => readMediaConfig(configDirWith({ media: { models: { video: { retries: 1.5 } } } }))).toThrow(/retries/);
+    expect(readMediaConfig(configDirWith({})).models.video.retries).toBe(0);
   });
 
   it('the chain is the requested model, then the configured primary, then the fallbacks, without repeats', () => {
@@ -231,7 +252,10 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
       if (state === 'done') break;
     }
     expect(states).toEqual(['running', 'running', 'done']);
-    expect(await ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).toEqual({ url: `${base}/out.mp4` });
+    expect(await ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).toEqual({
+      url: `${base}/out.mp4`,
+      trustedBase: base,
+    });
   });
 
   it('command: the request arrives on stdin as JSON, the output path on stdout, and a non-zero exit fails', async () => {
@@ -282,14 +306,32 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     });
     const mediaDir = join(omcRoot, 'media');
 
-    const saved = await saveDownload({ url: `${base}/small.mp4` }, join(mediaDir, 'job1'), 1024);
-    expect(saved).toBe(join(mediaDir, 'job1.mp4'));
-    expect(readFileSync(saved).length).toBe(512);
+    const saved = await saveDownload({ url: `${base}/small.mp4`, trustedBase: base }, join(mediaDir, 'job1'), 1024);
+    expect(saved.path).toBe(join(mediaDir, 'job1.mp4'));
+    expect(readFileSync(saved.path).length).toBe(512);
 
-    await expect(saveDownload({ url: `${base}/big.mp4` }, join(mediaDir, 'job2'), 1024)).rejects.toMatchObject({
+    await expect(
+      saveDownload({ url: `${base}/big.mp4`, trustedBase: base }, join(mediaDir, 'job2'), 1024),
+    ).rejects.toMatchObject({
       code: 'too_large',
     });
     expect(readdirSync(mediaDir).filter((name) => name.startsWith('job2'))).toEqual([]);
+  });
+
+  it('a download on another origin is fetched only when validateUrlForSSRF accepts it', async () => {
+    const base = await localServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'video/mp4' });
+      res.end(Buffer.alloc(8, 1));
+    });
+    const mediaDir = join(omcRoot, 'media');
+
+    await expect(
+      saveDownload({ url: `${base}/a.mp4`, trustedBase: 'https://queue.fal.run' }, join(mediaDir, 'other'), 1024),
+    ).rejects.toThrow('The output URL is not allowed.');
+    const own = await saveDownload({ url: `${base}/a.mp4`, trustedBase: base }, join(mediaDir, 'own'), 1024);
+    expect(own.path).toBe(join(mediaDir, 'own.mp4'));
+    expect(own.mimeType).toBe('video/mp4');
+    expect(own.sizeBytes).toBe(8);
   });
 });
 
@@ -417,6 +459,161 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
     await runWorker(job.id, configDir);
 
     expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'no_provider' });
+  });
+});
+
+/**
+ * A gateway on a local server. POST videos/generations answers { id: 'v1' } (or `startStatus`), GET videos/v1 answers
+ * `pollStatus` with the URL of the file, and DELETE videos/v1 answers 204. It records each request as "METHOD path" and
+ * the body of each start request.
+ */
+async function gatewayServer(options: { startStatus?: number; pollStatus?: string; fileBytes?: Buffer } = {}) {
+  const ref = { base: '' };
+  const requests: string[] = [];
+  const bodies: Array<Record<string, unknown>> = [];
+  const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 5);
+  ref.base = await localServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    let raw = '';
+    req.on('data', (chunk) => (raw += chunk));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/videos/generations') {
+        bodies.push(JSON.parse(raw));
+        if (options.startStatus) {
+          res.writeHead(options.startStatus).end('{}');
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 'v1' }));
+      } else if (req.method === 'GET' && req.url === '/videos/v1') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 'v1', status: options.pollStatus ?? 'completed', url: `${ref.base}/out.mp4` }));
+      } else if (req.method === 'DELETE' && req.url === '/videos/v1') {
+        res.writeHead(204).end();
+      } else if (req.method === 'GET' && req.url === '/out.mp4') {
+        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(fileBytes.length) });
+        res.end(fileBytes);
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+  });
+  return { base: ref.base, requests, bodies };
+}
+
+/** The worker for one job as a child process that the test can signal. */
+function spawnWorker(jobId: string, configDir: string) {
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
+  return spawn(process.execPath, [WORKER, omcRoot, jobId], { env, stdio: 'ignore' });
+}
+
+/** Waits until `condition` holds, polling every 20 ms for up to 10 s. */
+async function waitUntil(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 500; i += 1) {
+    if (condition()) return;
+    await pause(20);
+  }
+  throw new Error('the condition did not hold');
+}
+
+describe('media gateway: start, poll, download, retries and cancel (E15-09)', { timeout: 20_000 }, () => {
+  it('start, poll and download through the worker: the job records the MIME type, size and SHA-256 of the saved bytes', async () => {
+    const fileBytes = Buffer.alloc(3000, 9);
+    const gateway = await gatewayServer({ fileBytes });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    const done = readJob(omcRoot, job.id);
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'gateway', error: null });
+    expect(done?.outputPath).toBe(join(omcRoot, 'media', `${job.id}.mp4`));
+    expect(done?.artifact).toEqual({
+      mimeType: 'video/mp4',
+      sizeBytes: 3000,
+      sha256: createHash('sha256').update(fileBytes).digest('hex'),
+    });
+    expect(readFileSync(done?.outputPath as string)).toEqual(fileBytes);
+    expect(gateway.requests).toEqual(['POST /videos/generations', 'GET /videos/v1', 'GET /videos/v1', 'GET /out.mp4']);
+    expect(gateway.bodies).toEqual([{ model: 'm', prompt: 'x', idempotency_key: job.id }]);
+  });
+
+  it('a 503 on the start hands over to the backup provider after one request', async () => {
+    const gateway = await gatewayServer({ startStatus: 503 });
+    const configDir = configDirWith({
+      media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway', 'command'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([
+      { provider: 'gateway', status: 'failed', error: 'provider_error' },
+      { provider: 'command', status: 'succeeded' },
+    ]);
+  });
+
+  it('retries repeat a 503 start up to the configured count, and a 400 start is never repeated', async () => {
+    const command = writeCommandProvider();
+    const unavailable = await gatewayServer({ startStatus: 503 });
+    const retried = createJob(omcRoot, { kind: 'video', prompt: 'r', candidates: ['gateway', 'command'] });
+    await runWorker(
+      retried.id,
+      configDirWith({ media: { gatewayBaseUrl: unavailable.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
+    );
+    expect(unavailable.requests.filter((request) => request.startsWith('POST'))).toHaveLength(3);
+    expect(readJob(omcRoot, retried.id)?.attempts).toHaveLength(4);
+
+    const refused = await gatewayServer({ startStatus: 400 });
+    const rejected = createJob(omcRoot, { kind: 'video', prompt: 'b', candidates: ['gateway', 'command'] });
+    await runWorker(
+      rejected.id,
+      configDirWith({ media: { gatewayBaseUrl: refused.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
+    );
+    expect(refused.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(readJob(omcRoot, rejected.id)?.attempts).toHaveLength(2);
+  });
+
+  it('SIGTERM cancels the running request with DELETE, and the job fails with cancelled', async () => {
+    const gateway = await gatewayServer({ pollStatus: 'in_progress' });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway'] });
+    const child = spawnWorker(job.id, configDir);
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+
+    await waitUntil(() => gateway.requests.includes('GET /videos/v1'));
+    child.kill('SIGTERM');
+    await exited;
+
+    expect(gateway.requests).toContain('DELETE /videos/v1');
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'cancelled' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'cancelled' }]);
+  });
+
+});
+
+describe('media tools: idempotency key (E15-09)', { timeout: 20_000 }, () => {
+  it('two generate calls with the same idempotency_key start one provider request and answer with the same job_id', async () => {
+    const gateway = await gatewayServer();
+    useConfig({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+
+    const first = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'generate', prompt: 'x', idempotency_key: 'key-1' })));
+    const second = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'generate', prompt: 'x', idempotency_key: 'key-1' })));
+
+    expect(second.job_id).toBe(first.job_id);
+    await waitForTerminal(first.job_id);
+    expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(gateway.bodies[0]).toMatchObject({ idempotency_key: 'key-1' });
+  });
+
+  it('the idempotency_key is a non-empty string of at most 200 characters', () => {
+    const schema = z.object(videoGenerateTool.schema as z.ZodRawShape);
+
+    expect(schema.safeParse({ action: 'generate', prompt: 'x', idempotency_key: 'key' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'generate', prompt: 'x', idempotency_key: '' }).success).toBe(false);
+    expect(schema.safeParse({ action: 'generate', prompt: 'x', idempotency_key: 'k'.repeat(201) }).success).toBe(false);
   });
 });
 
