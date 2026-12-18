@@ -1228,6 +1228,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include artifacts since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to inspect all local projects')
   .option('--json', 'Output report as JSON')
+  .option('--hygiene', 'Add per-session trajectory hygiene: hook-injected context, immaterial results and repeated actions')
   .action(async (options) => {
     await sessionFrictionReportCommand({
       limit: options.limit,
@@ -1235,6 +1236,7 @@ sessionCmd
       since: options.since,
       project: options.project,
       json: options.json,
+      hygiene: options.hygiene,
       workingDirectory: process.cwd(),
     });
   });

@@ -158,6 +158,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FRICTION_HYGIENE",
+      "class": "public"
+    },
+    {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
       "class": "public"
     },

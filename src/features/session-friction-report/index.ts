@@ -8,13 +8,32 @@ import { getSessionFile, uniqueSortedTargets, type SessionFile } from '../sessio
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
-import type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
+import type { SessionFrictionHygiene, SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
 
 const DEFAULT_LIMIT = 10;
 const LARGE_MESSAGE_BYTES = 32 * 1024;
 const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
 const IDLE_GAP_WARN_MINUTES = 45;
+const HOOK_CHAR_DENSITY_WARN = 0.25;
+const HOOK_ATTACHMENT_TYPES = new Set(['hook_additional_context', 'hook_success']);
+const IMMATERIAL_RESULT_CHARS = 16;
+const ACTION_TARGET_CHARS = 60;
+const REPEATED_ACTION_MIN = 3;
+const REPEATED_ACTION_LIMIT = 5;
+
+interface MutableHygiene {
+  records: number;
+  lineBytes: number;
+  hookRecords: number;
+  hookBytes: number;
+  toolResults: number;
+  immaterialResults: number;
+  toolUses: number;
+  toolUseIds: Set<string>;
+  toolResultIds: Set<string>;
+  actionCounts: Map<string, number>;
+}
 
 interface MutableSessionStats {
   sessionId: string;
@@ -40,6 +59,7 @@ interface MutableSessionStats {
   replayAgentsFailed: number;
   replayToolCalls: number;
   replayHooksFired: number;
+  hygiene?: MutableHygiene;
 }
 
 function parseSinceSpec(since?: string): number | undefined {
@@ -257,11 +277,117 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
   }
 }
 
+function newHygiene(): MutableHygiene {
+  return {
+    records: 0,
+    lineBytes: 0,
+    hookRecords: 0,
+    hookBytes: 0,
+    toolResults: 0,
+    immaterialResults: 0,
+    toolUses: 0,
+    toolUseIds: new Set(),
+    toolResultIds: new Set(),
+    actionCounts: new Map(),
+  };
+}
+
+function isHookAttachment(record: Record<string, unknown>): boolean {
+  if (record.type !== 'attachment' || !record.attachment || typeof record.attachment !== 'object') return false;
+  const type = (record.attachment as Record<string, unknown>).type;
+  return typeof type === 'string' && HOOK_ATTACHMENT_TYPES.has(type);
+}
+
+function actionLabel(block: Record<string, unknown>): string | undefined {
+  const input = block.input;
+  if (typeof block.name !== 'string' || !input || typeof input !== 'object') return undefined;
+  const fields = input as Record<string, unknown>;
+  const target = [fields.command, fields.file_path, fields.pattern].find((value): value is string => typeof value === 'string');
+  return target === undefined ? undefined : `${block.name}:${target.slice(0, ACTION_TARGET_CHARS)}`;
+}
+
+function toolResultText(block: Record<string, unknown>): string {
+  const content = block.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      const text = part && typeof part === 'object' ? (part as Record<string, unknown>).text : undefined;
+      return typeof text === 'string' ? text : '';
+    })
+    .join('');
+}
+
+function countHygieneBlocks(record: Record<string, unknown>, counters: MutableHygiene): void {
+  const content = getMessageContent(record);
+  if (!Array.isArray(content)) return;
+  const errored = isErrorResult(record);
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    const entry = block as Record<string, unknown>;
+    if (entry.type === 'tool_use') {
+      counters.toolUses += 1;
+      if (typeof entry.id === 'string') counters.toolUseIds.add(entry.id);
+      const label = actionLabel(entry);
+      if (label !== undefined) counters.actionCounts.set(label, (counters.actionCounts.get(label) ?? 0) + 1);
+    } else if (entry.type === 'tool_result') {
+      counters.toolResults += 1;
+      if (typeof entry.tool_use_id === 'string') counters.toolResultIds.add(entry.tool_use_id);
+      if (!errored && toolResultText(entry).trim().length <= IMMATERIAL_RESULT_CHARS) counters.immaterialResults += 1;
+    }
+  }
+}
+
+function recordHygiene(stats: MutableSessionStats, record: Record<string, unknown>, lineBytes: number): void {
+  if (!stats.hygiene) stats.hygiene = newHygiene();
+  const counters = stats.hygiene;
+  counters.records += 1;
+  counters.lineBytes += lineBytes;
+  if (isHookAttachment(record)) {
+    counters.hookRecords += 1;
+    counters.hookBytes += lineBytes;
+  }
+  countHygieneBlocks(record, counters);
+}
+
+function ratio(numerator: number, denominator: number): number | null {
+  return denominator > 0 ? numerator / denominator : null;
+}
+
+function computeHygiene(counters: MutableHygiene): SessionFrictionHygiene {
+  let toolUsesWithResult = 0;
+  for (const id of counters.toolUseIds) {
+    if (counters.toolResultIds.has(id)) toolUsesWithResult += 1;
+  }
+  const repeatedActionLabels = Array.from(counters.actionCounts, ([label, count]) => ({ label, count }))
+    .filter((entry) => entry.count >= REPEATED_ACTION_MIN)
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, REPEATED_ACTION_LIMIT);
+  return {
+    records: counters.records,
+    hookRecords: counters.hookRecords,
+    hookBytes: counters.hookBytes,
+    transcriptLineBytes: counters.lineBytes,
+    hookEventDensity: ratio(counters.hookRecords, counters.records),
+    hookCharDensity: ratio(counters.hookBytes, counters.lineBytes),
+    toolResults: counters.toolResults,
+    immaterialResults: counters.immaterialResults,
+    immaterialDensity: ratio(counters.immaterialResults, counters.toolResults),
+    repeatedActionLabels,
+    toolUses: counters.toolUses,
+    toolUsesWithResult,
+    attributionCoverage: ratio(toolUsesWithResult, counters.toolUses),
+  };
+}
+
 function addSignal(signals: SessionFrictionSignal[], severity: SessionFrictionSignal['severity'], code: string, message: string, evidence: SessionFrictionSignal['evidence']): void {
   signals.push({ severity, code, message, evidence });
 }
 
-function computeSignals(stats: MutableSessionStats): { score: number; signals: SessionFrictionSignal[] } {
+function computeSignals(
+  stats: MutableSessionStats,
+  hygiene?: SessionFrictionHygiene,
+): { score: number; signals: SessionFrictionSignal[] } {
   const signals: SessionFrictionSignal[] = [];
   let score = 0;
 
@@ -303,6 +429,10 @@ function computeSignals(stats: MutableSessionStats): { score: number; signals: S
     addSignal(signals, 'info', 'hook-noise', 'Replay logs show frequent hook activity.', { replayHooksFired: stats.replayHooksFired });
   }
 
+  if (hygiene && (hygiene.hookCharDensity ?? 0) > HOOK_CHAR_DENSITY_WARN) {
+    addSignal(signals, 'warn', 'hook-context-density', 'Hook-injected context is a large share of the transcript bytes.', { hookCharDensity: hygiene.hookCharDensity });
+  }
+
   if (signals.length === 0) {
     addSignal(signals, 'info', 'no-obvious-friction', 'No obvious friction signal was detected from local metadata.', { transcriptBytes: stats.transcriptBytes, toolCalls: stats.toolCalls });
   }
@@ -315,6 +445,7 @@ interface ScanFilters {
   sinceEpoch?: number;
   projectFilter?: string;
   projectRoots?: string[];
+  hygiene?: boolean;
 }
 
 function recordSession(
@@ -383,6 +514,9 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
       stats.transcriptBytes += lineBytes + 1;
       stats.transcriptLines += 1;
       stats.maxLineBytes = Math.max(stats.maxLineBytes, lineBytes);
+      if (filters.hygiene && (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript')) {
+        recordHygiene(stats, record, lineBytes);
+      }
       stats.largestMessageBytes = Math.max(stats.largestMessageBytes, byteLength(getMessageContent(record)));
 
       const role = typeof (record.message as Record<string, unknown> | undefined)?.role === 'string'
@@ -457,6 +591,7 @@ export async function generateSessionFrictionReportWithMatchCount(
     sinceEpoch,
     projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
     projectRoots: scopeMode === 'current' ? projectRoots : undefined,
+    hygiene: rawOptions.hygiene === true || process.env.OMC_FRICTION_HYGIENE === '1',
   };
 
   // A lone JSON file needs no sorting. Only read metadata after parsing succeeds.
@@ -475,12 +610,15 @@ export async function generateSessionFrictionReportWithMatchCount(
   const matchingSessions = sessions.size;
   const sessionReports: SessionFrictionSession[] = Array.from(sessions.values()).map((stats) => {
     // With no token data, estimatedContextPercent remains null (no fallback to bytes)
-    const { score, signals } = computeSignals(stats);
+    const { hygiene: counters, ...session } = stats;
+    const hygiene = counters ? computeHygiene(counters) : undefined;
+    const { score, signals } = computeSignals(session, hygiene);
     return {
-      ...stats,
+      ...session,
       sources: Array.from(stats.sources).sort(),
       frictionScore: score,
       signals,
+      ...(hygiene ? { hygiene } : {}),
     };
   }).sort((a, b) => {
     if (a.frictionScore !== b.frictionScore) return b.frictionScore - a.frictionScore;
@@ -520,6 +658,7 @@ export async function generateSessionFrictionReportWithMatchCount(
 }
 
 export type {
+  SessionFrictionHygiene,
   SessionFrictionReport,
   SessionFrictionReportOptions,
   SessionFrictionSession,
