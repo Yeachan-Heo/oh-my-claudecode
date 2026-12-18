@@ -91,6 +91,12 @@ export class TeamReportStore {
     return { id: row.id, data: JSON.parse(row.json) as TeamReportData, summary: row.summary };
   }
 
+  /** Stores the model-written summary; returns false when the id does not exist. */
+  setSummary(id: number, summary: string): boolean {
+    const result = this.db.prepare('UPDATE reports SET summary = ? WHERE id = ?').run(summary, id);
+    return result.changes > 0;
+  }
+
   close(): void {
     this.db.close();
   }

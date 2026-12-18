@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IntakeExecResult, IntakeRunner } from '../intake.js';
@@ -122,6 +122,36 @@ describe('omc team-report', () => {
     logged = [];
     expect(await run(['generate', '--period', 'year', '--org', 'acme'])).toBe(1);
     expect(logged.join('\n')).toContain('unknown period "year"');
+  });
+
+  it('summarize puts the text above the counts; a report without one shows the template only', async () => {
+    await run(['generate', '--period', 'day', '--org', 'acme']);
+    written = [];
+    expect(await run(['show', '1'])).toBe(0);
+    expect(written.join('')).not.toContain('## Summary');
+
+    const file = join(dir, 'summary.md');
+    writeFileSync(file, 'Alice shipped two commits.\n');
+    expect(await run(['summarize', '1', '--text-file', file])).toBe(0);
+    written = [];
+    expect(await run(['show', '1'])).toBe(0);
+    const out = written.join('');
+    const at = out.indexOf('Alice shipped two commits.');
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBeLessThan(out.indexOf('## Totals'));
+  });
+
+  it('summarize refuses an unknown report id and an empty file', async () => {
+    await run(['generate', '--period', 'day', '--org', 'acme']);
+    const empty = join(dir, 'empty.md');
+    writeFileSync(empty, '  \n');
+    expect(await run(['summarize', '1', '--text-file', empty])).toBe(1);
+    expect(logged.join('\n')).toContain('summary file is empty');
+    logged = [];
+    const file = join(dir, 'summary.md');
+    writeFileSync(file, 'text');
+    expect(await run(['summarize', '99', '--text-file', file])).toBe(1);
+    expect(logged.join('\n')).toContain('no team report with id 99');
   });
 
   it('status reports the store path and the count', async () => {

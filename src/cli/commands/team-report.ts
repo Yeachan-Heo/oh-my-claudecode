@@ -9,8 +9,10 @@
  */
 
 import { Command } from 'commander';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { redactTokens } from '../../notifications/redact.js';
 import type { IntakeRunner } from './intake.js';
 import { generateTeamReport } from '../../team-report/generate.js';
 import { REPORT_PERIODS, type ReportPeriod } from '../../team-report/collect-github.js';
@@ -102,6 +104,20 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
         const stored = store.get(parseId(idText));
         if (!stored) throw new Error(`no team report with id ${idText}`);
         process.stdout.write(renderTeamReport(stored.id, stored.data, stored.summary));
+      });
+    });
+
+  cmd
+    .command('summarize <id>')
+    .description('Save a model-written summary for a stored report; show prints it above the counts')
+    .requiredOption('--text-file <file>', 'file with the summary in Markdown')
+    .action(async (idText: string, options: { textFile: string }) => {
+      await withStore(deps, (store) => {
+        const id = parseId(idText);
+        const text = readFileSync(options.textFile, 'utf8').trim();
+        if (text === '') throw new Error('summary file is empty');
+        if (!store.setSummary(id, redactTokens(text))) throw new Error(`no team report with id ${idText}`);
+        console.log(`summary saved for report ${id}`);
       });
     });
 
