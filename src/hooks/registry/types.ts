@@ -16,6 +16,7 @@ import type { FailMode, RiskClass } from '../../workflow/registry.js';
 /** Lifecycle events present in hooks/hooks.json (the installed registration). */
 export const HOOK_EVENTS = [
   'UserPromptSubmit',
+  'UserPromptExpansion',
   'SessionStart',
   'PreToolUse',
   'PermissionRequest',

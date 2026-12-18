@@ -102,6 +102,7 @@ const stop = (message: string, extra: Record<string, unknown> = {}) =>
 const SCENARIOS: Scenario[] = [
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
+  { id: 'skill-state-expansion', script: 'skill-state-expansion.mjs', payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
