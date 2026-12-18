@@ -106,6 +106,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CLICKCLACK_BOT_USER_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_WORKSPACE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -602,6 +622,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOSTR_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOSTR_PRIVATE_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOSTR_RELAYS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NOTIFY",
       "class": "internal"
     },
@@ -727,6 +759,26 @@
     },
     {
       "name": "OMC_PYTHON_LSP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_API_BASE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_CLIENT_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_TOKEN_URL",
       "class": "internal"
     },
     {
@@ -998,7 +1050,31 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAMS_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_APP_PASSWORD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAMS_AUTO_MERGE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_TENANT_ID",
       "class": "internal"
     },
     {
@@ -1216,6 +1292,26 @@
     {
       "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_TWITCH_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_NICK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_TOKEN",
+      "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
