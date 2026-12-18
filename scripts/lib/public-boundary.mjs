@@ -8,6 +8,7 @@
  */
 
 import { execFileSync } from 'child_process';
+import { Buffer } from 'buffer';
 import { closeSync, existsSync, readFileSync, readSync } from 'fs';
 import { basename, resolve } from 'path';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
