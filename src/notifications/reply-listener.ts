@@ -72,6 +72,12 @@ import {
   openIngressQueue,
   type IngressQueue,
 } from "./ingress-queue.js";
+import {
+  recordStartupFailure,
+  startupVerdict,
+  type StartupFailure,
+  type StartupPlatform,
+} from "./startup-failures.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -164,6 +170,8 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
+  startupFailures?: StartupFailure[];
 }
 
 /** Daemon configuration (written to state file) */
@@ -1202,6 +1210,41 @@ async function drainIngressQueue(
   state.errors += result.failed;
 }
 
+/** Failures are recorded only until the first poll cycle ends. */
+let startingUp = true;
+
+function noteStartupFailure(
+  state: ReplyListenerState,
+  platform: StartupPlatform,
+  reason: string,
+): void {
+  if (!channelOpsEnabled() || !startingUp) return;
+  state.startupFailures = recordStartupFailure(
+    state.startupFailures ?? [],
+    platform,
+    reason,
+  );
+}
+
+/** The platforms the poll cycle and the Slack listener act on, under the same conditions. */
+function configuredPlatforms(
+  config: ReplyListenerDaemonConfig,
+): StartupPlatform[] {
+  const platforms: StartupPlatform[] = [];
+  if (config.telegramBotToken && config.telegramChatId) platforms.push("telegram");
+  if (
+    config.discordBotToken &&
+    config.discordChannelId &&
+    config.authorizedDiscordUserIds.length > 0
+  ) {
+    platforms.push("discord");
+  }
+  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
+    platforms.push("slack");
+  }
+  return platforms;
+}
+
 // ============================================================================
 // Discord Polling
 // ============================================================================
@@ -1258,6 +1301,9 @@ async function pollDiscord(
 
     if (!response.ok) {
       log(`Discord API error: HTTP ${response.status}`);
+      if (response.status === 401 || response.status === 403) {
+        noteStartupFailure(state, "discord", `HTTP ${response.status}`);
+      }
       return;
     }
 
@@ -1620,6 +1666,10 @@ export async function pollTelegram(
       error instanceof Error ? error.message : String(error),
     );
     log(`Telegram polling error: ${state.lastError}`);
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === "HTTP 401" || message === "HTTP 403") {
+      noteStartupFailure(state, "telegram", message);
+    }
   }
 }
 
@@ -1809,9 +1859,9 @@ async function pollLoop(): Promise<void> {
         await slackSocket.start();
         log("Slack Socket Mode listener started");
       } catch (e) {
-        log(
-          `ERROR: Failed to start Slack Socket Mode: ${e instanceof Error ? e.message : String(e)}`,
-        );
+        const message = e instanceof Error ? e.message : String(e);
+        log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
+        noteStartupFailure(state, "slack", message);
         slackSocket = null;
       }
     }
@@ -1850,6 +1900,21 @@ async function pollLoop(): Promise<void> {
       await pollTelegram(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
       if (channelOpsEnabled()) await drainIngressQueue(config, state);
+
+      if (startingUp) {
+        startingUp = false;
+        const verdict = startupVerdict(
+          configuredPlatforms(config),
+          state.startupFailures ?? [],
+        );
+        if (channelOpsEnabled() && verdict === "all-failed") {
+          log("ERROR: Every configured platform refused its credentials, exiting");
+          state.isRunning = false;
+          writeDaemonState(state);
+          removePidFile();
+          process.exit(1);
+        }
+      }
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {

@@ -9,6 +9,7 @@ import { channelOpsEnabled, ingressQueuePath } from '../../notifications/channel
 import { probePlatforms, probesFailed, type PlatformProbes } from '../../notifications/channel-probe.js';
 import { openIngressQueue, type IngressState } from '../../notifications/ingress-queue.js';
 import { buildDaemonConfig, getReplyListenerStatus } from '../../notifications/reply-listener.js';
+import type { StartupFailure } from '../../notifications/startup-failures.js';
 
 const DEFAULT_SOURCES = 'inbox';
 
@@ -105,6 +106,8 @@ interface ChannelStatusReport {
     lastError: string | null;
   };
   queue: Record<IngressState, number>;
+  startupFailures: StartupFailure[];
+  partial: boolean;
   platforms: PlatformProbes;
 }
 
@@ -126,6 +129,7 @@ async function runStatus(options: StatusOptions): Promise<void> {
   const queueCounts = queue.countByState();
   queue.close();
   const config = options.probe ? await buildDaemonConfig() : null;
+  const startupFailures = daemon?.startupFailures ?? [];
   const report: ChannelStatusReport = {
     daemon: {
       running: daemon?.isRunning === true,
@@ -136,6 +140,8 @@ async function runStatus(options: StatusOptions): Promise<void> {
       lastError: daemon?.lastError ?? null,
     },
     queue: queueCounts,
+    startupFailures,
+    partial: startupFailures.length > 0,
     platforms: config ? await probePlatforms(config) : {},
   };
   if (probesFailed(report.platforms)) process.exitCode = 1;
@@ -146,6 +152,9 @@ async function runStatus(options: StatusOptions): Promise<void> {
   }
   console.log(`daemon: ${report.daemon.running ? 'running' : 'stopped'}, injected ${report.daemon.messagesInjected}, errors ${report.daemon.errors}`);
   console.log(`queue: pending ${report.queue.pending}, done ${report.queue.done}, dead ${report.queue.dead}`);
+  if (report.partial) {
+    console.log(`partial: ${report.startupFailures.map((failure) => failure.platform).join(', ')} refused at startup`);
+  }
   for (const [name, probe] of Object.entries(report.platforms)) {
     console.log(`${name}: ${probe?.ok ? 'ok' : `failed (${probe?.ok === false ? probe.reason : 'unknown'})`}`);
   }
