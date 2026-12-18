@@ -15,3 +15,8 @@ export function channelOpsEnabled(): boolean {
 export function channelStateDir(): string {
   return join(getGlobalOmcStateRoot(), "channels");
 }
+
+/** The ingress queue file shared by the reply listener and the `omc channel` commands. */
+export function ingressQueuePath(): string {
+  return join(channelStateDir(), "ingress.sqlite");
+}

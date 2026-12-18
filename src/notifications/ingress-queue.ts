@@ -10,6 +10,7 @@ import { chmodSync, mkdirSync } from "fs";
 import { createRequire } from "module";
 import { dirname } from "path";
 import type BetterSqlite3 from "better-sqlite3";
+import { redactTokens } from "./redact.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -180,7 +181,7 @@ export async function drainIngress(
     try {
       delivered = await deliver(row);
     } catch (caught) {
-      error = caught instanceof Error ? caught.message : String(caught);
+      error = redactTokens(caught instanceof Error ? caught.message : String(caught));
     }
     if (delivered) {
       queue.markDone(row.id);

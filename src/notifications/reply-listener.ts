@@ -66,7 +66,7 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
-import { channelOpsEnabled, channelStateDir } from "./channel-state.js";
+import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
   drainIngress,
   openIngressQueue,
@@ -1047,7 +1047,7 @@ let ingressQueue: IngressQueue | null = null;
 
 function ingress(): IngressQueue {
   if (!ingressQueue) {
-    ingressQueue = openIngressQueue(join(channelStateDir(), "ingress.sqlite"));
+    ingressQueue = openIngressQueue(ingressQueuePath());
   }
   return ingressQueue;
 }

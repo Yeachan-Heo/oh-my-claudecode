@@ -5,6 +5,10 @@ import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { CHANNEL_SERVER_NAME, channelServerEntry } from '../../mcp/channel-config.js';
 import { parseChannelSourceList } from '../../mcp/channel-sources.js';
+import { channelOpsEnabled, ingressQueuePath } from '../../notifications/channel-state.js';
+import { probePlatforms, probesFailed, type PlatformProbes } from '../../notifications/channel-probe.js';
+import { openIngressQueue, type IngressState } from '../../notifications/ingress-queue.js';
+import { buildDaemonConfig, getReplyListenerStatus } from '../../notifications/reply-listener.js';
 
 const DEFAULT_SOURCES = 'inbox';
 
@@ -34,6 +38,28 @@ export function channelCommand(): Command {
     .option('--sources <list>', 'comma-separated channel sources', DEFAULT_SOURCES)
     .action((options: ChannelOptions) => runPrintConfig(options));
 
+  channel
+    .command('status')
+    .description('Show the reply listener, its queue and the platforms (requires OMC_CHANNELS_OPS=1)')
+    .option('--probe', 'check each configured platform token against its API; exit 1 when one is refused')
+    .option('--json', 'print JSON')
+    .action((options: StatusOptions) => runStatus(options));
+
+  const deadLetters = channel
+    .command('dead-letters')
+    .description('Replies that failed injection five times (requires OMC_CHANNELS_OPS=1)');
+
+  deadLetters
+    .command('list')
+    .description('List dead replies without their text')
+    .option('--json', 'print JSON')
+    .action((options: { json?: boolean }) => runDeadLetterList(options));
+
+  deadLetters
+    .command('resubmit <id>')
+    .description('Put a dead reply back in the queue for one more injection')
+    .action((id: string) => runDeadLetterResubmit(id));
+
   return channel;
 }
 
@@ -62,6 +88,106 @@ function runLaunch(options: ChannelOptions, claudeArgs: string[]): void {
 function runPrintConfig(options: ChannelOptions): void {
   if (!requireChannelSwitch('omc channel print-config')) return;
   console.log(JSON.stringify(mcpConfig(options.sources), null, 2));
+}
+
+interface StatusOptions {
+  probe?: boolean;
+  json?: boolean;
+}
+
+interface ChannelStatusReport {
+  daemon: {
+    running: boolean;
+    pid: number | null;
+    lastPollAt: string | null;
+    messagesInjected: number;
+    errors: number;
+    lastError: string | null;
+  };
+  queue: Record<IngressState, number>;
+  platforms: PlatformProbes;
+}
+
+function requireOpsSwitch(command: string): boolean {
+  if (channelOpsEnabled()) return true;
+  console.error(`${command} is off. Set OMC_CHANNELS_OPS=1 to enable it.`);
+  process.exitCode = 1;
+  return false;
+}
+
+function openQueue() {
+  return openIngressQueue(ingressQueuePath());
+}
+
+async function runStatus(options: StatusOptions): Promise<void> {
+  if (!requireOpsSwitch('omc channel status')) return;
+  const daemon = getReplyListenerStatus().state;
+  const queue = openQueue();
+  const queueCounts = queue.countByState();
+  queue.close();
+  const config = options.probe ? await buildDaemonConfig() : null;
+  const report: ChannelStatusReport = {
+    daemon: {
+      running: daemon?.isRunning === true,
+      pid: daemon?.pid ?? null,
+      lastPollAt: daemon?.lastPollAt ?? null,
+      messagesInjected: daemon?.messagesInjected ?? 0,
+      errors: daemon?.errors ?? 0,
+      lastError: daemon?.lastError ?? null,
+    },
+    queue: queueCounts,
+    platforms: config ? await probePlatforms(config) : {},
+  };
+  if (probesFailed(report.platforms)) process.exitCode = 1;
+
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(`daemon: ${report.daemon.running ? 'running' : 'stopped'}, injected ${report.daemon.messagesInjected}, errors ${report.daemon.errors}`);
+  console.log(`queue: pending ${report.queue.pending}, done ${report.queue.done}, dead ${report.queue.dead}`);
+  for (const [name, probe] of Object.entries(report.platforms)) {
+    console.log(`${name}: ${probe?.ok ? 'ok' : `failed (${probe?.ok === false ? probe.reason : 'unknown'})`}`);
+  }
+}
+
+function runDeadLetterList(options: { json?: boolean }): void {
+  if (!requireOpsSwitch('omc channel dead-letters list')) return;
+  const queue = openQueue();
+  try {
+    const rows = queue.listDead().map(({ id, platform, ts, attempts, lastError }) => ({
+      id,
+      platform,
+      ts,
+      attempts,
+      lastError,
+    }));
+    if (options.json) {
+      console.log(JSON.stringify(rows, null, 2));
+      return;
+    }
+    for (const row of rows) {
+      console.log(`${row.id}\t${row.platform}\t${row.ts}\t${row.attempts}\t${row.lastError ?? ''}`);
+    }
+  } finally {
+    queue.close();
+  }
+}
+
+function runDeadLetterResubmit(id: string): void {
+  if (!requireOpsSwitch('omc channel dead-letters resubmit')) return;
+  const rowId = Number(id);
+  const queue = openQueue();
+  try {
+    if (Number.isInteger(rowId) && queue.resubmit(rowId, Date.now())) {
+      console.log(`Resubmitted ${rowId}`);
+      return;
+    }
+    console.error(`No dead reply with id ${id}`);
+    process.exitCode = 1;
+  } finally {
+    queue.close();
+  }
 }
 
 function requireChannelSwitch(command: string): boolean {
