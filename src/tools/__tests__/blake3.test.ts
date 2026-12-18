@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { blake3Hex } from '../artifact/blake3.js';
+import { cloudflarePagesAssetId } from '../artifact/cloudflare-pages.js';
 
 // Hash mode of the BLAKE3 reference test_vectors.json (first 32 bytes of each extended output). The input is the
 // repeating byte pattern 0, 1, ..., 250, 0, 1, ...
@@ -25,8 +26,6 @@ describe('blake3Hex', () => {
   });
 
   it('gives the Direct Upload asset ID of the documented hello.txt example', () => {
-    // Asset ID = first 32 hex characters of BLAKE3(base64(bytes) + extension).
-    const base64 = Buffer.from('Hello, World!').toString('base64');
-    expect(blake3Hex(Buffer.from(`${base64}txt`)).slice(0, 32)).toBe('7d210d8a1c7bde2e87e5d0e0a8d701ba');
+    expect(cloudflarePagesAssetId({ path: 'hello.txt', bytes: Buffer.from('Hello, World!') })).toBe('7d210d8a1c7bde2e87e5d0e0a8d701ba');
   });
 });

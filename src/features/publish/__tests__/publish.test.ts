@@ -91,12 +91,14 @@ describe('T2 local record without Cloudflare credentials', () => {
 describe('T3 Direct Upload with a fake Cloudflare API', () => {
   it('reads or creates the project, uploads missing assets, then deploys the manifest', async () => {
     const calls: Array<{ method: string; path: string; auth?: string; body?: unknown }> = [];
+    let manifest: Record<string, string> = {};
     const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const method = init?.method ?? 'GET';
       const path = url.pathname.replace('/client/v4', '');
       const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : init?.body;
+      if (body instanceof FormData) manifest = JSON.parse(String(body.get('manifest'))) as Record<string, string>;
       calls.push({ method, path, auth, body: body instanceof FormData ? 'form' : body });
       const json = (status: number, payload: unknown) =>
         new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
@@ -108,7 +110,7 @@ describe('T3 Direct Upload with a fake Cloudflare API', () => {
       if (path === '/pages/assets/check-missing') return json(200, { success: true, result: (body as { hashes: string[] }).hashes });
       if (path === '/pages/assets/upload' || path === '/pages/assets/upsert-hashes') return json(200, { success: true, result: {} });
       if (path === '/accounts/acc/pages/projects/omc-demo/deployments') {
-        return json(200, { success: true, result: { url: 'https://omc-demo.pages.dev' } });
+        return json(200, { success: true, result: { id: 'dep-1', url: 'https://omc-demo.pages.dev' } });
       }
       return json(500, { success: false, errors: [{ message: `unexpected ${method} ${path}` }] });
     }) as typeof fetch;
@@ -133,6 +135,8 @@ describe('T3 Direct Upload with a fake Cloudflare API', () => {
       'POST /pages/assets/upsert-hashes',
       'POST /accounts/acc/pages/projects/omc-demo/deployments',
     ]);
+    expect(Object.keys(manifest).sort()).toEqual(['/_headers', '/index.html']);
+    expect(Object.values(manifest).every((key) => /^[0-9a-f]{32}$/.test(key))).toBe(true);
     expect(calls[2]?.auth).toBe('Bearer tok-secret');
     expect(calls[4]?.auth).toBe('Bearer jwt-1');
     const receipt = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'session-abc.json'), 'utf8')) as Record<string, unknown>;
