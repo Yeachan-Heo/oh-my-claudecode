@@ -122,7 +122,8 @@
  * and the one before the module's own request to compact fill them earlier. `shadow` asks, counts and writes the verdict files but changes nothing; `active`
  * acts only while the point itself is active. OMC_JEV_COMPACT_VERDICTS=off asks no question, OMC_JEV_COMPACT_BLOCK_QUESTIONS=shared states the wording of the
  * question once per request, OMC_JEV_COMPACT_WINDOW_CHARS sets the window of Jev in bytes (8000 or more), OMC_JEV_COMPACT_FULL_INPUT=active bounds the user's
- * words in a request by that window alone, OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
+ * words in a request by that window alone and, in the scoring requests too, cuts the inputs and results of a batch to what fits the window (fitBatchTexts; the fixed
+ * lengths stand when nothing fits), OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
  * fixed lengths while the verdicts run (the agent trim stays). The record gets `blocks` (counts and levels) and, with the switch set while the blocks switch is not off, `jev_stages`; the
  * background and preflight passes write a `verdicts_fill` record. See the section "verdicts of Jev on blocks of text" below for the rules.
  *
@@ -293,8 +294,39 @@ const REQUEST_MS = 6000;
 // under it with room; a request refused as too large is asked again in half of it. OMC_JEV_COMPACT_WINDOW_CHARS (8000 or more) overrides it.
 const JEV_WINDOW_BYTES = 40000;
 const windowBytesOf = (cfg) => cfg?.windowChars ?? JEV_WINDOW_BYTES;
-// OMC_JEV_COMPACT_FULL_INPUT=active: the user's words in the header of a question about a block get a quarter of the window, bounded by it alone.
+// OMC_JEV_COMPACT_FULL_INPUT=active: the user's words in the header of a request (a question about a block or a scoring request) get a quarter of the window, bounded by it alone.
 const ownerLimitsOf = (cfg) => (cfg?.fullInput ? { chars: Math.floor(windowBytesOf(cfg) / 4), messages: Infinity } : undefined);
+// OMC_JEV_COMPACT_FULL_INPUT=active: bytes of the request body that the fitted pieces do not account for (keys, commas, the model name).
+const FULL_INPUT_SLACK_BYTES = 600;
+// OMC_JEV_COMPACT_FULL_INPUT=active: the characters each piece may take so that the pieces fit `budget` together. A piece shorter than its share stays whole and
+// leaves the rest to the longer ones.
+function fitShares(lengths, budget) {
+  const order = lengths.map((n, i) => i).sort((a, b) => lengths[a] - lengths[b]);
+  const shares = new Array(lengths.length);
+  let left = Math.max(0, budget);
+  order.forEach((i, k) => { shares[i] = Math.min(lengths[i], Math.floor(left / (order.length - k))); left -= shares[i]; });
+  return shares;
+}
+// OMC_JEV_COMPACT_FULL_INPUT=active: the inputs and the results of a batch cut to what fits the window of Jev together with the owner's words and the questions
+// (the size of the body in bytes of its JSON, measured, not estimated). `results` holds the requests' result objects; `inputs` and `texts` are the pieces in the
+// order of `keys`. A piece is cut by head and tail; a piece shorter than its share stays whole. Returns [{input, result}] in the order of `keys`, or undefined when
+// no cut fits (the fixed lengths then stand).
+function fitBatchTexts(cfg, user, keys, results, questions, inputs, texts) {
+  const frame = { task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results: Object.fromEntries(keys.map((key) => [key, { ...results[key], input: '', result: '' }])) };
+  const fixed = utf8Bytes(wellFormedBody({ model: cfg.model, state: frame, questions })) + FULL_INPUT_SLACK_BYTES;
+  const room = windowBytesOf(cfg) - fixed;
+  const pieces = [...inputs, ...texts];
+  const bytesOf = (t) => utf8Bytes(wellFormedBody(t));
+  let budget = room;
+  for (let round = 0; round < 6 && budget > 0; round += 1) {
+    const shares = fitShares(pieces.map((t) => t.length), budget);
+    const cut = pieces.map((t, i) => (t.length <= shares[i] ? t : headTail(t, Math.ceil((shares[i] * 2) / 3), Math.floor(shares[i] / 3))));
+    const bytes = cut.reduce((n, t) => n + bytesOf(t), 0);
+    if (bytes <= room) return keys.map((_, i) => ({ input: cut[i], result: cut[inputs.length + i] }));
+    budget = Math.floor(((budget * room) / bytes) * 0.95);
+  }
+  return undefined;
+}
 const TOTAL_MS = 8000;
 // Default share of the characters kept (OMC_JEV_COMPACT_TARGET, 0.1-0.9).
 const DEFAULT_TARGET = 0.5;
@@ -7997,7 +8029,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), undefined, taskStateOf(cfg)), withheld, cfg.privatePaths);
+  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), ownerLimitsOf(cfg), taskStateOf(cfg)), withheld, cfg.privatePaths);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
   const runs = [];
@@ -8017,7 +8049,18 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
       };
       questions[c.question] = scoreQuestion(c.question, cfg.questionNamed);
     });
-    const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.excerptChars);
+    // OMC_JEV_COMPACT_FULL_INPUT=active: the input and the result of each question cut to what fits the window of Jev together (fitBatchTexts); when nothing fits,
+    // the fixed lengths above stand.
+    if (cfg.fullInput) {
+      const keys = batch.map((c) => c.question);
+      const cap = windowBytesOf(cfg);
+      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, cap + MASK_SLACK_CHARS)))));
+      const texts = batch.map((c) => maskedHeadTail(c.res.text || '', Math.ceil((cap * 2) / 3), Math.floor(cap / 3), cfg.privatePaths));
+      const fit = fitBatchTexts(cfg, user, keys, results, questions, inputs, texts);
+      if (fit) keys.forEach((key, i) => { results[key].input = fit[i].input; results[key].result = fit[i].result; });
+    }
+    // With FULL_INPUT the window of Jev alone bounds the strings of the request (the cut above is what the window allows).
+    const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.fullInput ? windowBytesOf(cfg) : cfg.excerptChars);
     const admission = await admitRequest($, cfg, deadline);
     if (admission.skip) { held = admission.skip; break; }
     const t0 = Date.now();
@@ -8051,14 +8094,12 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   const pasted = cfg.pastes === 'off' || e.agentId !== undefined ? undefined : startPastes($, cfg, record, messages, api, keepFrom, deadline, queued, withheld);
   // The questions about the blocks go out next to the scoring requests (the verdict files are read when none is asked: shadow, the verdicts off, a point that is not active).
   let blocksAsk;
-  let blockUser = user;
   // The results the private paths withhold in this conversation are read once above: the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
   if (blockPlan) {
-    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), ownerLimitsOf(cfg), taskStateOf(cfg)), withheld, cfg.privatePaths) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
     blocksAsk = blockOn
-      ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra, withheld })
+      ? ensureBlockVerdicts($, cfg, blockPlan, { user, deadline, requestMs: REQUEST_MS, extra, withheld })
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
@@ -8183,12 +8224,12 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
         if (seriesCtx && !seriesCtx.reason) {
           for (const r of blockHold) seriesCtx.fixed.add(r);
           seriesRated = seriesEntries(cfg, seriesItems(cfg, currentRows(), seriesCtx, record.session_id, e.agentId !== undefined), seriesPlan.check);
-          if (seriesRated.entries.length) await askTie($, cfg, seriesRated.entries, { user: blockUser, goal: target, restNeed: first.predicted - target, deadline, rateOnly: true });
+          if (seriesRated.entries.length) await askTie($, cfg, seriesRated.entries, { user, goal: target, restNeed: first.predicted - target, deadline, rateOnly: true });
         }
         const seriesAnswered = seriesRated.entries.filter((x) => typeof x.score === 'number');
         const out = await reduceToLimit({
           entries: [...resultEntries(candidates, cfg.rates, shape), ...(blockPlan ? blockEntries(cfg, blockPlan, blockHold) : []), ...seriesAnswered], pred: first.predicted, goal: target, deadline,
-          askTie: (group, restNeed) => askTie($, cfg, group, { user: blockUser, goal: target, restNeed, deadline }),
+          askTie: (group, restNeed) => askTie($, cfg, group, { user, goal: target, restNeed, deadline }),
         });
         let executed = 0;
         const seriesKeys = new Set();
