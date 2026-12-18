@@ -7,6 +7,7 @@
 
 import { spawnSync } from 'child_process';
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from 'fs';
+import { homedir } from 'os';
 import { join } from 'path';
 
 // USER_HZ: clock ticks per second in /proc. It is 100 on every Linux architecture this runs on.
@@ -115,7 +116,8 @@ export interface CollectOptions {
   procRoot: string;
   runner: SessionRunner;
   sleep: (ms: number) => Promise<void>;
-  homeDir: string;
+  /** Where the debug log lives (`<homeDir>/.claude/debug`). Defaults to the user's home directory. */
+  homeDir?: string;
   sessionId?: string;
   sampleMs?: number;
 }
@@ -255,6 +257,6 @@ export async function collectProcessEvidence(pid: number, options: CollectOption
     samples,
     children: listChildren(options.procRoot, pid),
     connections: idle ? countConnections(options.runner, pid) : null,
-    logTail: options.sessionId === undefined ? null : readLogTail(options.homeDir, options.sessionId),
+    logTail: options.sessionId === undefined ? null : readLogTail(options.homeDir ?? homedir(), options.sessionId),
   };
 }
