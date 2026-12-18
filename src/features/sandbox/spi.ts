@@ -69,7 +69,8 @@ export type SandboxErrorCode =
   | 'resume_not_paused'
   | 'unsupported_operation'
   | 'unknown_sandbox'
-  | 'git_failed';
+  | 'git_failed'
+  | 'docker_failed';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {
@@ -145,6 +146,11 @@ export function assertResumable(handle: SandboxHandle): void {
 /** Host variables a branch may inherit. Everything else is dropped. */
 const CHILD_ENV_ALLOWLIST = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TZ'] as const;
 const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD/i;
+
+/** Whether a variable name looks like it holds a credential. */
+export function isSecretName(name: string): boolean {
+  return SECRET_NAME.test(name);
+}
 
 export interface ScrubbedEnv {
   readonly child_env: Record<string, string>;
