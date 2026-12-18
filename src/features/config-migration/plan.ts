@@ -1,4 +1,6 @@
-import type { UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import { existsSync, readFileSync } from 'fs';
+
+import { getCodexConfigPath, type UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 import { planFileItems } from './plan-files.js';
 import { planMcpItems } from './plan-mcp.js';
 import type { MigrationItem, MigrationPlan, MigrationPlanOptions } from './types.js';
@@ -29,8 +31,28 @@ export function maskEntry(entry: UnifiedMcpRegistryEntry): UnifiedMcpRegistryEnt
   };
 }
 
+/**
+ * Codex hook sections are listed, never imported: their format is not confirmed
+ * on the Codex side, so applying the plan leaves them alone.
+ */
+function planHookItems(options: MigrationPlanOptions): MigrationItem[] {
+  if (options.from !== 'codex') return [];
+  const path = getCodexConfigPath();
+  if (!existsSync(path)) return [];
+  const hasHooks = readFileSync(path, 'utf-8').split(/\r?\n/).some(line => /^\s*\[\[?\s*hooks\s*[.\]]/.test(line));
+  if (!hasHooks) return [];
+  return [{
+    kind: 'hook',
+    action: 'unsupported',
+    origin: 'codex',
+    scope: options.scope,
+    source: path,
+    reason: 'Codex hooks are not imported; their format is not confirmed',
+  }];
+}
+
 export function buildMigrationPlan(options: MigrationPlanOptions): MigrationPlan {
-  const items = [...planMcpItems(options), ...planFileItems(options)];
+  const items = [...planMcpItems(options), ...planFileItems(options), ...planHookItems(options)];
 
   const sideEffects: string[] = [];
   if (options.scope === 'user') {
