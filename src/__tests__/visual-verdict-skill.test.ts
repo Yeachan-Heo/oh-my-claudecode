@@ -25,6 +25,10 @@ describe('visual-verdict skill contract', () => {
     expect(visualVerdictSkill).toMatch(/pixelmatch/i);
   });
 
+  it('points full HIG reviews with two oracles at visual-qa', () => {
+    expect(visualVerdictSkill).toContain('visual-qa');
+  });
+
   it('uses OMC-native invocation guidance instead of OMX state-path wording', () => {
     expect(visualVerdictSkill).toContain('/oh-my-claudecode:visual-verdict');
     expect(visualVerdictSkill).not.toMatch(/\.omx\//i);
