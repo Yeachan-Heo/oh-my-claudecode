@@ -28,7 +28,7 @@ import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
-import { currentBlockerClassification, ultragoalPlanDir } from "./lib/ultragoal-plan.mjs";
+import { currentBlockerClassification, isCappedReviewRefusalCurrent, ultragoalPlanDir } from "./lib/ultragoal-plan.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -2341,6 +2341,12 @@ async function main() {
         ? ultragoal.state.session_id === sessionId
         : !ultragoal.state.session_id || ultragoal.state.session_id === sessionId;
       if (sessionMatches && !isUltragoalTerminalState(ultragoal.state, omcRoot)) {
+        // A final review round refused at the blocker ceiling: the remaining blockers are for the user, so the turn ends here
+        // whatever the progress switch below says. The ledger row written by record-review-blockers is the marker.
+        if (isCappedReviewRefusalCurrent(ultragoalPlanDir(omcRoot, ultragoal.state.plan_id))) {
+          emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the final review blocker ceiling is reached; hand the remaining blockers to the user." });
+          return;
+        }
         if (stopProgressEnabled()) {
           // Progress release (opt-in): the acknowledged blocked exit and a block
           // series with the progress condition replace the silent reinforcement
