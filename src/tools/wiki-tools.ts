@@ -23,6 +23,7 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { queryWiki } from '../hooks/wiki/query.js';
+import { memoryIndexEnabled, searchMemoryWiki } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
 import type { WikiCategory, WikiIngestResult, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
@@ -56,6 +57,17 @@ export function resolveWikiRoot(
     };
   }
   return { ok: true, root: resolution.root };
+}
+
+/** One result row, the same shape for the keyword search and the memory index. */
+interface QueryRow {
+  filename: string;
+  title: string;
+  category: string;
+  confidence: string;
+  tags: string[];
+  score: number;
+  snippet: string;
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -210,11 +222,37 @@ export const wikiQueryTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const matches = queryWiki(root, args.query, {
-        tags: args.tags,
-        category: args.category as WikiCategory | undefined,
-        limit: args.limit,
-      });
+      // With OMC_MEMORY_INDEX=1 the FTS index answers; null means it is unusable and the keyword search runs.
+      const indexed = memoryIndexEnabled()
+        ? await searchMemoryWiki(root, args.query, {
+          tags: args.tags,
+          category: args.category as WikiCategory | undefined,
+          limit: args.limit ?? 20,
+        })
+        : null;
+      const matches: QueryRow[] = indexed
+        ? indexed.map(m => ({
+          filename: basename(m.doc.path),
+          title: m.doc.title,
+          category: m.doc.category ?? '',
+          confidence: m.doc.confidence ?? '',
+          tags: m.doc.tags,
+          score: m.score,
+          snippet: m.snippet,
+        }))
+        : queryWiki(root, args.query, {
+          tags: args.tags,
+          category: args.category as WikiCategory | undefined,
+          limit: args.limit,
+        }).map(m => ({
+          filename: m.page.filename,
+          title: m.page.frontmatter.title,
+          category: m.page.frontmatter.category,
+          confidence: m.page.frontmatter.confidence,
+          tags: m.page.frontmatter.tags,
+          score: m.score,
+          snippet: m.snippet,
+        }));
 
       if (matches.length === 0) {
         return {
@@ -225,12 +263,11 @@ export const wikiQueryTool: ToolDefinition<{
         };
       }
 
-      const results = matches.map((m, i) => {
-        const fm = m.page.frontmatter;
-        return `### ${i + 1}. ${fm.title} (${fm.category}, ${fm.confidence})\n` +
-          `**File:** ${m.page.filename} | **Tags:** ${fm.tags.join(', ')} | **Score:** ${m.score}\n` +
-          `**Snippet:** ${m.snippet}`;
-      });
+      const results = matches.map((m, i) =>
+        `### ${i + 1}. ${m.title} (${m.category}, ${m.confidence})\n` +
+        `**File:** ${m.filename} | **Tags:** ${m.tags.join(', ')} | **Score:** ${m.score}\n` +
+        `**Snippet:** ${m.snippet}`,
+      );
 
       return {
         content: [{

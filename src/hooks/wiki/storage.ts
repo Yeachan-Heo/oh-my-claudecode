@@ -40,6 +40,11 @@ const ENVIRONMENT_FILE = 'environment.md';
 export const SCHEMA_FILE = 'SCHEMA.md';
 const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
 
+/** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
+export function isPageFilename(filename: string): boolean {
+  return filename.endsWith('.md') && !RESERVED_FILES.has(filename);
+}
+
 // ============================================================================
 // Path helpers
 // ============================================================================
@@ -299,7 +304,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => f.endsWith('.md') && !RESERVED_FILES.has(f))
+    .filter(isPageFilename)
     .sort();
 }
 
