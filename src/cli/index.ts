@@ -1675,6 +1675,16 @@ dream
     process.exitCode = result.code;
   });
 
+dream
+  .command('loop-template')
+  .description('Print the body of .claude/loop.md: the dry run, run only when the task list is empty')
+  .action(async () => {
+    const { dreamLoopTemplateCommand } = await import('./dream.js');
+    const result = dreamLoopTemplateCommand();
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 attention
   .command('reply <sessionId> <text...>')
   .description('Send a reply into the panel of a session that waits for you')

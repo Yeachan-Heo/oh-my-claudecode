@@ -252,6 +252,22 @@ export function dreamDecisionCommand(
   return { code: 0, stdout: `Promoted ${id}. Nothing was run. For you to act on:\n${wish.text}\n[${wish.evidence}]` };
 }
 
+const LOOP_TEMPLATE = [
+  'Dreaming check. Run it only when the task list is empty; if the task list has open items, stop here.',
+  '',
+  '1. Run `OMC_DREAM=1 omc dream dry-run --limit 20 --json` and read the proposals.',
+  '2. Print one line per proposal: its id, its classification and its text.',
+  '3. Change nothing. The proposals are advisory; the user decides which of them to keep.',
+  '',
+].join('\n');
+
+/** `omc dream loop-template`: the body of .claude/loop.md, which runs the dry run and nothing else. */
+export function dreamLoopTemplateCommand(options: DreamOptions = {}): DreamCommandResult {
+  const env = options.env ?? process.env;
+  if (env.OMC_DREAM !== '1') return { code: 1, stdout: OFF_NOTICE };
+  return { code: 0, stdout: LOOP_TEMPLATE };
+}
+
 /** `omc dream dry-run`: prints the proposals of the last `limit` commits and the .omc state. Writes nothing. */
 export function dreamDryRunCommand(args: { json?: boolean; limit?: number }, options: DreamOptions = {}): DreamCommandResult {
   const env = options.env ?? process.env;
