@@ -25,7 +25,7 @@ import {
 import { forgetHashlineView, unseenLines } from '../../scripts/lib/hashline-state.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { resolveSessionId } from '../lib/session-id.js';
-import { EXT_TO_LANG, getSgModule } from './ast-tools.js';
+import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file.
@@ -148,8 +148,9 @@ async function blockRange(path: string, text: string, line: number): Promise<{ a
   if (ext === '.md') return markdownBlock(lines, line);
   const lang = EXT_TO_LANG[ext];
   const parser = await getSgModule();
-  if (!lang || !parser) throw new EditError('parse', `${path}: block operations need a parser for this file type`);
-  const root = parser.parse(lang, text).root();
+  const native = parser && lang ? langOrNull(parser, lang) : null;
+  if (!parser || !native) throw new EditError('parse', `${path}: block operations need a parser for this file type`);
+  const root = parser.parse(native, text).root();
   const starting: Array<{ start: number; end: number }> = [];
   const visit = (node: ParsedNode): void => {
     const range = node.range();
@@ -278,7 +279,19 @@ interface ParsedNode {
   children(): ParsedNode[];
 }
 
-function hasParseError(parser: { parse(lang: string, src: string): { root(): ParsedNode } }, lang: string, content: string): boolean {
+type AstModule = typeof import('@ast-grep/napi');
+type AstLang = import('@ast-grep/napi').Lang;
+
+// The ast-grep language of a language name, or null when the loaded runtime does not provide it.
+function langOrNull(parser: AstModule, language: string): AstLang | null {
+  try {
+    return toLangEnum(parser, language);
+  } catch {
+    return null;
+  }
+}
+
+function hasParseError(parser: AstModule, lang: AstLang, content: string): boolean {
   const visit = (node: ParsedNode): boolean => node.kind() === 'ERROR' || node.children().some(visit);
   return visit(parser.parse(lang, content).root());
 }
@@ -295,7 +308,9 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
       notes.push(`parse check skipped for ${plan.path}`);
       continue;
     }
-    if (hasParseError(parser, lang, plan.before) || !hasParseError(parser, lang, plan.after)) continue;
+    const native = langOrNull(parser, lang);
+    if (native === null) continue;
+    if (hasParseError(parser, native, plan.before) || !hasParseError(parser, native, plan.after)) continue;
     const region = regionOf(plan.before, plan.after);
     throw new EditError(
       'parse',

@@ -129,7 +129,7 @@ export function validateToolPath(inputPath: string): string {
  * Convert lowercase language string to ast-grep Lang enum value
  * This provides type-safe language conversion without using 'as any'
  */
-function toLangEnum(
+export function toLangEnum(
   sg: typeof import("@ast-grep/napi"),
   language: string,
 ): import("@ast-grep/napi").Lang {
