@@ -3,6 +3,8 @@
  * that runs a job, the wake hook and the delivery at session start. Provider HTTP is a real local server; no test
  * reaches an external service.
  */
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,9 +19,18 @@ import {
   requestHashOf,
   updateJob,
 } from '../../../../scripts/lib/media-jobs.mjs';
+import {
+  ADAPTERS,
+  isAllowedMediaUrl,
+  providerChain,
+  readMediaConfig,
+  saveDownload,
+  timeoutFor,
+} from '../../../../scripts/lib/media-providers.mjs';
 
 let root = '';
 let omcRoot = '';
+let servers: Server[] = [];
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-media-'));
@@ -27,9 +38,19 @@ beforeEach(() => {
   mkdirSync(omcRoot, { recursive: true });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const server of servers) await new Promise((resolve) => server.close(resolve));
+  servers = [];
   rmSync(root, { recursive: true, force: true });
 });
+
+/** A local HTTP server for one test. It answers `handler`; the base URL is returned. */
+async function localServer(handler: Parameters<typeof createServer>[0]): Promise<string> {
+  const server = createServer(handler);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
 
 describe('media jobs: the job store (08.1)', () => {
   it('creates a queued job file under state/media-jobs with the fields of the plan', () => {
@@ -77,5 +98,172 @@ describe('media jobs: the job store (08.1)', () => {
 
     expect(listJobs(omcRoot, 'video').map((job) => job.id)).toEqual([newer.id, older.id]);
     expect(readdirSync(jobsDirOf(omcRoot)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
+/** A config directory whose .omc-config.json holds `config`. */
+function configDirWith(config: unknown): string {
+  const dir = mkdtempSync(join(root, 'config-'));
+  writeFileSync(join(dir, '.omc-config.json'), JSON.stringify(config));
+  return dir;
+}
+
+const MIB = 1024 * 1024;
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('media providers: settings, chain and adapters (08.2)', () => {
+  it('reads the defaults when the config has no media section', () => {
+    const config = readMediaConfig(configDirWith({}));
+
+    expect(config.maxBytes).toBe(16 * MIB);
+    expect(timeoutFor('video', config)).toBe(300_000);
+    expect(timeoutFor('music', config)).toBe(300_000);
+  });
+
+  it('raises a music timeout below 120 s to 120 s and leaves a video timeout as set', () => {
+    const config = readMediaConfig(
+      configDirWith({ media: { models: { music: { timeoutMs: 1000 }, video: { timeoutMs: 1000 } } } }),
+    );
+
+    expect(timeoutFor('music', config)).toBe(120_000);
+    expect(timeoutFor('video', config)).toBe(1000);
+  });
+
+  it('refuses a fal base URL that is neither https nor a loopback http address, and an unknown provider name', () => {
+    expect(() => readMediaConfig(configDirWith({ media: { falBaseUrl: 'http://example.com' } }))).toThrow(/falBaseUrl/);
+    expect(() =>
+      readMediaConfig(configDirWith({ media: { models: { video: { primary: 'nope' } } } })),
+    ).toThrow(/nope/);
+  });
+
+  it('the chain is the requested model, then the configured primary, then the fallbacks, without repeats', () => {
+    const config = readMediaConfig(
+      configDirWith({ media: { models: { video: { primary: 'command', fallbacks: ['fal', 'command'] } } } }),
+    );
+
+    expect(providerChain('video', config, {}, 'fal')).toEqual(['fal', 'command']);
+    expect(providerChain('video', config, {}, undefined)).toEqual(['command', 'fal']);
+  });
+
+  it('without a primary, autodetection keeps only the adapters that have their settings, in order fal, command', () => {
+    const config = readMediaConfig(
+      configDirWith({
+        media: { models: { video: { fal: 'fal-ai/test-model', command: [process.execPath, 'x.mjs'] } } },
+      }),
+    );
+
+    expect(providerChain('video', config, { FAL_KEY: 'key' }, undefined)).toEqual(['fal', 'command']);
+    expect(providerChain('video', config, {}, undefined)).toEqual(['command']);
+    expect(providerChain('music', config, { FAL_KEY: 'key' }, undefined)).toEqual([]);
+  });
+
+  it('accepts only https URLs and loopback http URLs', () => {
+    expect(isAllowedMediaUrl('https://v3.fal.media/a.mp4')).toBe(true);
+    expect(isAllowedMediaUrl('http://127.0.0.1:9/a.mp4')).toBe(true);
+    expect(isAllowedMediaUrl('http://localhost:9/a.mp4')).toBe(true);
+    expect(isAllowedMediaUrl('http://example.com/a.mp4')).toBe(false);
+    expect(isAllowedMediaUrl('file:///etc/passwd')).toBe(false);
+    expect(isAllowedMediaUrl('not a url')).toBe(false);
+  });
+
+  it('fal: a 500 reply fails the start with the status and without the key', async () => {
+    const base = await localServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end('{"detail":"boom"}');
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+
+    const started = ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'SECRETKEY123' } });
+    await expect(started).rejects.toThrow(/500/);
+    await expect(started).rejects.not.toThrow(/SECRETKEY123/);
+  });
+
+  it('fal: the queue runs to COMPLETED, and the output names the video URL', async () => {
+    let base = '';
+    let statusCalls = 0;
+    base = await localServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && req.url === '/fal-ai/t') {
+        res.end(JSON.stringify({ request_id: 'r1', status_url: `${base}/s`, response_url: `${base}/r` }));
+      } else if (req.url === '/s') {
+        statusCalls += 1;
+        res.end(JSON.stringify({ status: statusCalls === 1 ? 'IN_QUEUE' : statusCalls === 2 ? 'IN_PROGRESS' : 'COMPLETED' }));
+      } else if (req.url === '/r') {
+        res.end(JSON.stringify({ video: { url: `${base}/out.mp4` } }));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+    const env = { FAL_KEY: 'key' };
+
+    const handle = await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env });
+    const states: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const { state } = await ADAPTERS.fal.poll(handle, { config, env });
+      states.push(state);
+      if (state === 'done') break;
+    }
+    expect(states).toEqual(['running', 'running', 'done']);
+    expect(await ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).toEqual({ url: `${base}/out.mp4` });
+  });
+
+  it('command: the request arrives on stdin as JSON, the output path on stdout, and a non-zero exit fails', async () => {
+    const script = join(root, 'provider.mjs');
+    writeFileSync(
+      script,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "import { join } from 'node:path';",
+        "let text = '';",
+        "process.stdin.on('data', (chunk) => (text += chunk));",
+        "process.stdin.on('end', () => {",
+        '  const request = JSON.parse(text);',
+        "  if (request.prompt === 'fail') { process.stderr.write('no quota'); process.exit(3); }",
+        "  const file = join(process.env.OUT_DIR, 'out.mp4');",
+        "  writeFileSync(file, `${request.kind}:${request.prompt}`);",
+        '  process.stdout.write(JSON.stringify({ path: file }));',
+        '});',
+      ].join('\n'),
+    );
+    const config = readMediaConfig(configDirWith({ media: { models: { video: { command: [process.execPath, script] } } } }));
+    const env = { OUT_DIR: root };
+
+    const runTo = async (prompt: string) => {
+      const handle = await ADAPTERS.command.start({ kind: 'video', prompt, config, env });
+      let poll = await ADAPTERS.command.poll(handle, { config, env });
+      for (let i = 0; i < 100 && poll.state === 'running'; i += 1) {
+        await pause(20);
+        poll = await ADAPTERS.command.poll(handle, { config, env });
+      }
+      return { handle, poll };
+    };
+
+    const ok = await runTo('hello');
+    expect(ok.poll.state).toBe('done');
+    const download = await ADAPTERS.command.download(ok.handle, { config, env, kind: 'video' });
+    expect(readFileSync(download.file, 'utf8')).toBe('video:hello');
+
+    const failed = await runTo('fail');
+    expect(failed.poll).toMatchObject({ state: 'failed' });
+    expect(failed.poll.error).toMatch(/exit 3/);
+  });
+
+  it('saveDownload writes the body with its extension and refuses a body above the limit, leaving no file', async () => {
+    const base = await localServer((req, res) => {
+      const size = req.url === '/big.mp4' ? 2048 : 512;
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(size) });
+      res.end(Buffer.alloc(size, 7));
+    });
+    const mediaDir = join(omcRoot, 'media');
+
+    const saved = await saveDownload({ url: `${base}/small.mp4` }, join(mediaDir, 'job1'), 1024);
+    expect(saved).toBe(join(mediaDir, 'job1.mp4'));
+    expect(readFileSync(saved).length).toBe(512);
+
+    await expect(saveDownload({ url: `${base}/big.mp4` }, join(mediaDir, 'job2'), 1024)).rejects.toMatchObject({
+      code: 'too_large',
+    });
+    expect(readdirSync(mediaDir).filter((name) => name.startsWith('job2'))).toEqual([]);
   });
 });
