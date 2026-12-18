@@ -35,7 +35,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
-import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3111,6 +3111,24 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
+// The decision log of the TDD guard (tdd-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev): a row for a decision that runs on the
+// defaults because rules.json is not usable. Logging never breaks the hook.
+function appendTddGuardRow(data, stateDir, row) {
+  try {
+    const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
+    mkdirSync(logDir, { recursive: true });
+    const logPath = join(logDir, 'tdd-guard.jsonl');
+    rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
+    appendRegularFile(logPath, JSON.stringify({
+      ts: new Date().toISOString(),
+      point: 'tdd-guard',
+      ...jevLogContextOf(data),
+      tool_name: typeof data?.tool_name === 'string' ? data.tool_name : null,
+      ...row,
+    }) + '\n');
+  } catch { /* logging never breaks the hook */ }
+}
+
 function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
   try {
     const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
@@ -3165,7 +3183,7 @@ function evaluateGeneratedFileGuard(toolName, data, directory) {
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
-async function evaluateTddGuard(toolName, data, directory) {
+async function evaluateTddGuard(toolName, data, directory, stateDir) {
   if (!tddStateOn(process.env)) return null;
   const mode = tddGuardMode(process.env);
   const model = tddModelOn(process.env);
@@ -3179,14 +3197,16 @@ async function evaluateTddGuard(toolName, data, directory) {
     }
     if (!PLAN_WRITE_TOOLS.has(toolName)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const { rules, error: rulesError } = readTddRules(directory);
+    if (rulesError !== null) appendTddGuardRow(data, stateDir, { decision: 'rules-default', reason: rulesError });
     const rel = relativeWritePath(data, cwd);
-    if (rel === null || !isGuardedSource(rel)) return null;
+    if (rel === null || !isGuardedSource(rel, rules)) return null;
     const state = readTddState(readPath);
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);
     if (refusal === null && model) {
       // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rel, data, state });
+      refusal = await modelTddRefusal({ rel, data, state, projectDir: directory });
     }
     if (refusal === null) return null;
     return {
@@ -3294,7 +3314,7 @@ async function main() {
     }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, stateDir);
     if (tddDeny) {
       tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(tddDeny, data);

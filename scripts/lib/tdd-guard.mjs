@@ -11,8 +11,8 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
@@ -28,7 +28,6 @@ const MODES = new Map([
 ]);
 
 const WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
-const TEST_DIRS = new Set(['test', 'tests', '__tests__', 'spec', 'e2e', '__mocks__', 'fixtures']);
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp', '.swift', '.scala']);
 
 export const ORDER_REFUSAL = '[TDD GUARD] write the failing test first: no test file was edited since the last green test run. '
@@ -72,22 +71,69 @@ export function relativeWritePath(data, cwd) {
   return null;
 }
 
-/** A test file by its name or by a test directory on the path (relative path, '/' separated). */
-export function isTestPath(rel) {
-  const parts = rel.split('/');
-  const name = parts[parts.length - 1];
-  if (parts.slice(0, -1).some((part) => TEST_DIRS.has(part))) return true;
-  return name.includes('.test.') || name.includes('.spec.') || name.endsWith('_test.go') || /^test_.*\.py$/.test(name) || name.endsWith('_test.py');
+// The rules of the guard: <project>/.omc/tdd-guard/rules.json, read by every decision. A field the file has replaces the default field of
+// the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
+// sourceExt: the extensions of the guarded source files.
+export const DEFAULT_TDD_RULES = Object.freeze({
+  testPaths: ['**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**', '**/e2e/**', '**/__mocks__/**', '**/fixtures/**'],
+  sourceExt: [...SOURCE_EXTENSIONS],
+  ignore: ['**/.omc/**', '**/*.config.*', '**/*.d.ts'],
+});
+const RULE_FIELDS = new Set(Object.keys(DEFAULT_TDD_RULES));
+
+/** The regular expression of a glob of the rules (see DEFAULT_TDD_RULES). */
+function globToRegExp(glob) {
+  let out = '';
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === '*' && glob[i + 1] === '*') {
+      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
+    } else if (ch === '*') out += '[^/]*';
+    else if (ch === '?') out += '[^/]';
+    else out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${out}$`);
 }
 
-/** A source file that the order rule guards: a listed source extension, not a test, not a config file, not a declaration file, not under .omc/. */
-export function isGuardedSource(rel) {
-  const parts = rel.split('/');
-  const name = parts[parts.length - 1];
-  if (parts.includes('.omc')) return false;
-  if (!SOURCE_EXTENSIONS.has(extname(name))) return false;
-  if (name.includes('.config.') || name.endsWith('.d.ts')) return false;
-  return !isTestPath(rel);
+/** The rules of the project: the defaults with the fields of rules.json, and the reason when the file is not usable (defaults then). */
+export function readTddRules(projectDir) {
+  const path = join(projectDir, '.omc', 'tdd-guard', 'rules.json');
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    return error?.code === 'ENOENT' ? { rules: DEFAULT_TDD_RULES, error: null } : { rules: DEFAULT_TDD_RULES, error: 'rules.json cannot be read' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { rules: DEFAULT_TDD_RULES, error: 'rules.json is not valid JSON' };
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { rules: DEFAULT_TDD_RULES, error: 'rules.json is not an object' };
+  const unknown = Object.keys(parsed).find((key) => !RULE_FIELDS.has(key));
+  if (unknown !== undefined) return { rules: DEFAULT_TDD_RULES, error: `rules.json has an unknown field "${unknown.slice(0, 80)}"` };
+  const bad = Object.keys(parsed).find((key) => !Array.isArray(parsed[key]) || parsed[key].some((item) => typeof item !== 'string'));
+  if (bad !== undefined) return { rules: DEFAULT_TDD_RULES, error: `rules.json field "${bad}" is not a list of strings` };
+  return { rules: { ...DEFAULT_TDD_RULES, ...parsed }, error: null };
+}
+
+/** The compiled rules: the glob lists as regular expressions, so one decision compiles them once. */
+function compiledRules(rules) {
+  return { ...rules, testRes: rules.testPaths.map(globToRegExp), ignoreRes: rules.ignore.map(globToRegExp), exts: new Set(rules.sourceExt) };
+}
+
+/** A test file: the path (relative, '/' separated) matches a testPaths glob. */
+export function isTestPath(rel, rules = DEFAULT_TDD_RULES) {
+  return compiledRules(rules).testRes.some((re) => re.test(rel));
+}
+
+/** A source file that the order rule guards: a sourceExt extension, not ignored, not a test. */
+export function isGuardedSource(rel, rules = DEFAULT_TDD_RULES) {
+  const compiled = compiledRules(rules);
+  if (!compiled.exts.has(extname(rel.split('/').pop()))) return false;
+  if (compiled.ignoreRes.some((re) => re.test(rel))) return false;
+  return !compiled.testRes.some((re) => re.test(rel));
 }
 
 const isStamp = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -107,9 +153,9 @@ export function tddWriteRefusal(mode, state) {
 }
 
 /** The state fields that a successful Write or Edit sets: `lastTestEditAt` when the path is a test file. */
-export function tddFieldsOfWrite(data, cwd) {
+export function tddFieldsOfWrite(data, cwd, rules = DEFAULT_TDD_RULES) {
   const rel = relativeWritePath(data, cwd);
-  return rel !== null && isTestPath(rel) ? ['lastTestEditAt'] : [];
+  return rel !== null && isTestPath(rel, rules) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
@@ -170,4 +216,44 @@ export function recordTddFields(path, fields) {
   } catch {
     return false;
   }
+}
+
+/** The three rules that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
+export const DEFAULT_TDD_INSTRUCTIONS = [
+  '1. It implements behaviour that no failing test asks for yet.',
+  '2. It implements more than the failing test requires.',
+  '3. It adds more than one new test at once.',
+].join('\n') + '\n';
+
+/** The rules of the model check from <project>/.omc/tdd-guard/instructions.md, or null when the file is absent or empty. */
+export function readTddInstructions(projectDir) {
+  try {
+    const text = readFileSync(join(projectDir, '.omc', 'tdd-guard', 'instructions.md'), 'utf8').trim();
+    return text === '' ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Writes the default rules.json and instructions.md under <project>/.omc/tdd-guard (`omc tdd-guard init`). A file that exists is
+ * kept as it is. Returns one entry per file: { path, created }.
+ */
+export function writeTddGuardDefaults(projectDir) {
+  const dir = join(projectDir, '.omc', 'tdd-guard');
+  mkdirSync(dir, { recursive: true });
+  const files = [
+    ['rules.json', `${JSON.stringify(DEFAULT_TDD_RULES, null, 2)}\n`],
+    ['instructions.md', DEFAULT_TDD_INSTRUCTIONS],
+  ];
+  return files.map(([name, text]) => {
+    const path = join(dir, name);
+    try {
+      writeFileSync(path, text, { flag: 'wx' });
+      return { path, created: true };
+    } catch (error) {
+      if (error?.code === 'EEXIST') return { path, created: false };
+      throw error;
+    }
+  });
 }

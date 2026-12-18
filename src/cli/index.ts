@@ -52,6 +52,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
@@ -1283,6 +1284,25 @@ capabilitiesCmd
   .option('--lockfile <path>', 'Lockfile path (default: omc-capabilities.lock.json)')
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
+    process.exit(exitCode);
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under .omc/tdd-guard
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under .omc/tdd-guard (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
     process.exit(exitCode);
   });
 
