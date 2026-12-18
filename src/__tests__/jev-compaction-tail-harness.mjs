@@ -49,9 +49,10 @@ export function apiOf(messages) {
 }
 
 /** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork } = {}) {
+/** `model(opts, n)` answers the host's `$.model.complete` (the n-th request); without it `$.model.complete` is absent and `$.model.fork` still answers. */
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork, model } = {}) {
   const files = new Map();
-  const calls = { fetch: [], compact: 0, usage: 0, fork: [] };
+  const calls = { fetch: [], compact: 0, usage: 0, fork: [], model: [] };
   const form = api ?? apiOf(messages);
   const $ = {
     env: { get: async (name) => env[name] },
@@ -82,6 +83,7 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
     },
     model: {
       fork: async (opts) => { calls.fork.push(opts); return fork ? fork(opts) : { isAnswered: true, text: '- decision: keep the harness' }; },
+      ...(model ? { complete: async (opts) => { calls.model.push(opts); return model(opts, calls.model.length); } } : {}),
     },
     ui: { log: () => {}, toast: () => {} },
   };
