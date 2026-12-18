@@ -470,6 +470,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESERVE_DIRTY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
