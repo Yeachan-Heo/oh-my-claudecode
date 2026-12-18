@@ -1,0 +1,351 @@
+/**
+ * `omc mcp servers`, `omc mcp tools` and `omc mcp call` - list the MCP servers of
+ * the Claude config and the project .mcp.json, and call their tools from the shell.
+ *
+ * The client is the MCP TypeScript SDK. OMC keeps no OAuth tokens here: a server
+ * that answers 401 is reported with the Claude Code command that logs in.
+ * `tools` and `call` start the server or connect to it, so they need OMC_MCP_CALL=1.
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Command } from 'commander';
+import chalk from 'chalk';
+import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { getClaudeMcpConfigPath } from '../../installer/mcp-registry.js';
+import { getRuntimePackageVersion } from '../../lib/version.js';
+
+/** A usage error: printed as is, the command exits 2 and connects to nothing. */
+class McpUsageError extends Error {}
+
+interface ServerEntry {
+  type?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+}
+
+/** A server the command can run: a config entry, or an ad hoc --stdio or --url target. */
+interface ServerTarget {
+  name: string;
+  entry: ServerEntry;
+}
+
+interface ConfiguredServer extends ServerTarget {
+  source: 'user' | 'project';
+}
+
+export interface McpServersOptions {
+  json?: boolean;
+}
+
+export interface McpTargetOptions {
+  allowProjectServers?: boolean;
+  stdio?: string;
+  url?: string;
+}
+
+export interface McpToolsOptions extends McpTargetOptions {
+  json?: boolean;
+}
+
+export interface McpCallOptions extends McpToolsOptions {
+  args?: string;
+}
+
+type ResolvedTransport =
+  | { kind: 'stdio'; command: string }
+  | { kind: 'http' | 'sse'; url: string }
+  | { kind: 'ws' };
+
+const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+const ENVIRONMENT_HELP = `
+Environment:
+  OMC_MCP_CALL=1   Required for tools and call: they start the server or connect to its url`;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readMcpServers(path: string): Record<string, ServerEntry> {
+  if (!existsSync(path)) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Cannot read MCP config ${path}: ${message}`);
+  }
+  return isRecord(parsed) && isRecord(parsed.mcpServers) ? (parsed.mcpServers as Record<string, ServerEntry>) : {};
+}
+
+/** User-scope servers from the Claude config, then project servers; a project server overrides a user server of the same name, as Claude Code resolves them. */
+function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
+  const servers = new Map<string, ConfiguredServer>();
+  for (const [name, entry] of Object.entries(readMcpServers(getClaudeMcpConfigPath()))) {
+    servers.set(name, { name, entry, source: 'user' });
+  }
+  for (const [name, entry] of Object.entries(readMcpServers(join(projectDir, '.mcp.json')))) {
+    servers.set(name, { name, entry, source: 'project' });
+  }
+  return servers;
+}
+
+function resolveTransport(name: string, entry: ServerEntry): ResolvedTransport {
+  if (entry.type === 'ws') return { kind: 'ws' };
+  const kind = entry.type ?? (typeof entry.command === 'string' ? 'stdio' : 'http');
+  if (kind === 'stdio' && typeof entry.command === 'string') return { kind, command: entry.command };
+  if ((kind === 'http' || kind === 'sse') && typeof entry.url === 'string') return { kind, url: entry.url };
+  throw new McpUsageError(`Server ${name} needs a command (stdio) or a url (http or sse)`);
+}
+
+function expandVariables(name: string, value: string): string {
+  return value.replace(VARIABLE, (_match, variable: string) => {
+    const resolved = process.env[variable];
+    if (resolved === undefined) {
+      throw new McpUsageError(`Server ${name} uses \${${variable}}, which is not set`);
+    }
+    return resolved;
+  });
+}
+
+function createTransport(name: string, entry: ServerEntry): Transport {
+  const target = resolveTransport(name, entry);
+  const expand = (value: string): string => expandVariables(name, value);
+  if (target.kind === 'ws') {
+    throw new McpUsageError(`Server ${name} uses the ws transport, which omc mcp does not support; use stdio, http or sse`);
+  }
+  const headers = Object.fromEntries(Object.entries(entry.headers ?? {}).map(([key, value]) => [key, expand(value)]));
+  if (target.kind === 'stdio') {
+    const env = Object.fromEntries(Object.entries(entry.env ?? {}).map(([key, value]) => [key, expand(value)]));
+    return new StdioClientTransport({
+      command: expand(target.command),
+      args: (entry.args ?? []).map(expand),
+      env: { ...getDefaultEnvironment(), ...env },
+    });
+  }
+  const address = expand(target.url);
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new McpUsageError(`Server ${name} has an invalid url`);
+  }
+  const requestInit = { headers };
+  return target.kind === 'sse'
+    ? new SSEClientTransport(url, { requestInit })
+    : new StreamableHTTPClientTransport(url, { requestInit });
+}
+
+/** An ad hoc target from --stdio "<command line>" or --url; the command line is split on spaces. */
+function adHocTarget(name: string, options: McpTargetOptions): ServerTarget | undefined {
+  if (options.stdio !== undefined && options.url !== undefined) {
+    throw new McpUsageError('--stdio and --url cannot be combined');
+  }
+  if (options.url !== undefined) return { name, entry: { url: options.url } };
+  if (options.stdio === undefined) return undefined;
+  const [command, ...args] = options.stdio.trim().split(/\s+/);
+  if (!command) throw new McpUsageError('--stdio needs a command');
+  return { name, entry: { command, args } };
+}
+
+function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
+  const adHoc = adHocTarget(name, options);
+  if (adHoc) return adHoc;
+  const configured = configuredServers(process.cwd()).get(name);
+  if (!configured) {
+    throw new McpUsageError(`No MCP server named ${name} in the Claude config or .mcp.json; run omc mcp servers, or pass --stdio or --url`);
+  }
+  if (configured.source === 'project' && !options.allowProjectServers) {
+    throw new McpUsageError(`Server ${name} is defined in the project .mcp.json; pass --allow-project-servers to run it`);
+  }
+  return configured;
+}
+
+function requireCallSwitch(): void {
+  if (process.env.OMC_MCP_CALL !== '1') {
+    throw new McpUsageError('Connecting to MCP servers from the shell is off. Set OMC_MCP_CALL=1 to run omc mcp tools or omc mcp call.');
+  }
+}
+
+/** Values that parse as JSON keep their type (3, true, {"a":1}); anything else is text. */
+function parseValue(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Builds the tool arguments from --args (a JSON object) and key=value pairs; a key given twice is a usage error. */
+export function buildToolArguments(pairs: readonly string[], argsJson: string | undefined): Record<string, unknown> {
+  const args = new Map<string, unknown>();
+  if (argsJson !== undefined) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(argsJson);
+    } catch {
+      throw new McpUsageError('--args must be valid JSON');
+    }
+    if (!isRecord(parsed)) throw new McpUsageError('--args must be a JSON object');
+    for (const [key, value] of Object.entries(parsed)) args.set(key, value);
+  }
+  for (const pair of pairs) {
+    const separator = pair.indexOf('=');
+    if (separator <= 0) throw new McpUsageError(`Expected key=value, got "${pair}"`);
+    const key = pair.slice(0, separator);
+    if (args.has(key)) throw new McpUsageError(`Argument ${key} is given more than once`);
+    args.set(key, parseValue(pair.slice(separator + 1)));
+  }
+  return Object.fromEntries(args);
+}
+
+function isUnauthorized(error: unknown): boolean {
+  if (error instanceof UnauthorizedError) return true;
+  return error instanceof Error && 'code' in error && error.code === 401;
+}
+
+/** Prints a failure and returns its exit code: 2 for a usage error, 1 for anything that went wrong while connecting or calling. */
+function reportFailure(error: unknown, serverName?: string): number {
+  if (error instanceof McpUsageError) {
+    console.error(chalk.red(`Error: ${error.message}`));
+    return 2;
+  }
+  if (serverName !== undefined && isUnauthorized(error)) {
+    console.error(chalk.red(`Error: ${serverName} requires authorization. Run: claude mcp login ${serverName}`));
+    return 1;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(chalk.red(`Error: ${message}`));
+  return 1;
+}
+
+async function withClient<T>(target: ServerTarget, action: (client: Client) => Promise<T>): Promise<T> {
+  const client = new Client({ name: 'omc', version: getRuntimePackageVersion() });
+  try {
+    await client.connect(createTransport(target.name, target.entry));
+    return await action(client);
+  } finally {
+    await client.close();
+  }
+}
+
+async function listAllTools(client: Client): Promise<Tool[]> {
+  const tools: Tool[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+    tools.push(...page.tools);
+    cursor = page.nextCursor;
+  } while (cursor !== undefined);
+  return tools;
+}
+
+function printResult(result: unknown, json: boolean | undefined): void {
+  if (json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  const content = (result as { content?: Array<{ type?: unknown; text?: unknown }> }).content ?? [];
+  for (const item of content) {
+    console.log(item.type === 'text' && typeof item.text === 'string' ? item.text : JSON.stringify(item));
+  }
+}
+
+/** Lists the servers of the Claude config and the project .mcp.json; reads the config only, starts nothing. */
+export async function runMcpServers(options: McpServersOptions): Promise<number> {
+  try {
+    const servers = [...configuredServers(process.cwd()).values()].map((server) => ({
+      name: server.name,
+      source: server.source,
+      transport: resolveTransport(server.name, server.entry).kind,
+    }));
+    if (options.json) {
+      console.log(JSON.stringify(servers, null, 2));
+      return 0;
+    }
+    if (servers.length === 0) {
+      console.log('No MCP servers configured.');
+      return 0;
+    }
+    for (const server of servers) console.log(`${server.name}  ${server.source}  ${server.transport}`);
+    return 0;
+  } catch (error) {
+    return reportFailure(error);
+  }
+}
+
+export async function runMcpTools(name: string, options: McpToolsOptions): Promise<number> {
+  try {
+    requireCallSwitch();
+    const target = resolveTarget(name, options);
+    const tools = await withClient(target, listAllTools);
+    if (options.json) {
+      console.log(JSON.stringify(tools, null, 2));
+      return 0;
+    }
+    if (tools.length === 0) console.log('No tools.');
+    for (const tool of tools) console.log(tool.description ? `${tool.name}  ${tool.description}` : tool.name);
+    return 0;
+  } catch (error) {
+    return reportFailure(error, name);
+  }
+}
+
+export async function runMcpCall(name: string, tool: string, pairs: readonly string[], options: McpCallOptions): Promise<number> {
+  try {
+    requireCallSwitch();
+    const args = buildToolArguments(pairs, options.args);
+    const target = resolveTarget(name, options);
+    const result = await withClient(target, (client) => client.callTool({ name: tool, arguments: args }));
+    printResult(result, options.json);
+    return (result as { isError?: boolean }).isError === true ? 1 : 0;
+  } catch (error) {
+    return reportFailure(error, name);
+  }
+}
+
+/** Registers the servers, tools and call subcommands on the `omc mcp` group. */
+export function addMcpCallCommands(mcp: Command): void {
+  mcp
+    .command('servers')
+    .description('List the MCP servers in the Claude config and the project .mcp.json')
+    .option('--json', 'Print the list as JSON, without env or header values')
+    .action(async (options: McpServersOptions) => {
+      process.exitCode = await runMcpServers(options);
+    });
+
+  mcp
+    .command('tools <server>')
+    .description('List the tools of an MCP server')
+    .option('--json', 'Print the tools as JSON')
+    .option('--stdio <command>', 'Ad hoc stdio server: a command line, split on spaces; not saved')
+    .option('--url <url>', 'Ad hoc http or sse server; not saved')
+    .option('--allow-project-servers', 'Run a server defined in the project .mcp.json')
+    .addHelpText('after', ENVIRONMENT_HELP)
+    .action(async (server: string, options: McpToolsOptions) => {
+      process.exitCode = await runMcpTools(server, options);
+    });
+
+  mcp
+    .command('call <server> <tool> [arguments...]')
+    .description('Call a tool of an MCP server with key=value arguments')
+    .option('--args <json>', 'Arguments as a JSON object; a key may not also be given as key=value')
+    .option('--json', 'Print the full tool result as JSON')
+    .option('--stdio <command>', 'Ad hoc stdio server: a command line, split on spaces; not saved')
+    .option('--url <url>', 'Ad hoc http or sse server; not saved')
+    .option('--allow-project-servers', 'Run a server defined in the project .mcp.json')
+    .addHelpText('after', ENVIRONMENT_HELP)
+    .action(async (server: string, tool: string, pairs: string[] | undefined, options: McpCallOptions) => {
+      process.exitCode = await runMcpCall(server, tool, pairs ?? [], options);
+    });
+}

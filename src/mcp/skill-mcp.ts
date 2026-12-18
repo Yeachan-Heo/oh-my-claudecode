@@ -1,0 +1,322 @@
+/**
+ * MCP servers that a skill declares in its `mcp-servers` frontmatter. A server starts at its first call; the calls that
+ * follow, and the calls that arrive together with the first one, share that connection. The idea comes from
+ * oh-my-openagent's skill MCP manager; no code was copied.
+ *
+ * Declarations come from the builtin skills, from the user's skills (CLAUDE_CONFIG_DIR/skills) and from the project's
+ * skills (.omc/skills, .claude/skills). A project skill is used only with OMC_TRUST_PROJECT_TOOLS=1 and project skills
+ * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false).
+ */
+
+import { existsSync, readFileSync } from 'fs';
+import { join } from 'path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { z } from 'zod';
+import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skills/skills.js';
+import { redactTokens } from '../notifications/redact.js';
+import { AuthorizationRequired, closeOAuthSessions, oauthSessionFor } from './skill-mcp-oauth.js';
+import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
+import { trustProjectSkills } from '../hooks/learner/constants.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
+import { capToolText, frameUntrusted } from '../tools/tool-output.js';
+import type { ToolDef } from './tool-registry.js';
+
+type ToolResult = Awaited<ReturnType<ToolDef['handler']>>;
+
+const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const START_LIMIT_MS = 15_000;
+const LIST_LIMIT_MS = 15_000;
+const CALL_LIMIT_MS = 60_000;
+/** A server that no call has used for this long is closed. The next call starts it again. */
+const IDLE_LIMIT_MS = 5 * 60_000;
+/** A server is started up to this many times, with a pause between the tries. */
+const START_ATTEMPTS = 3;
+const START_RETRY_DELAY_MS = 500;
+/** A result of a skill server is cut to this many bytes, frame included. */
+const RESULT_LIMIT_BYTES = 20 * 1024;
+
+interface Connection {
+  client: Client;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const connections = new Map<string, Connection>();
+const starting = new Map<string, Promise<Client>>();
+
+function errorResult(text: string): ToolResult {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The text of an error with keys and tokens masked: each mask is shown as [REDACTED]. */
+function redactSecrets(text: string): string {
+  return redactTokens(text, { keyShapes: true }).split('****').join('[REDACTED]');
+}
+
+function failure(error: unknown): ToolResult {
+  // The authorization address is what the user needs, and it carries no secret: it is not masked.
+  if (error instanceof AuthorizationRequired) return errorResult(error.message);
+  return errorResult(redactSecrets(`Error: ${errorMessage(error)}`));
+}
+
+function invalidArgs(error: z.ZodError): ToolResult {
+  return errorResult(error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '));
+}
+
+/** The text of a result of a skill server: text parts as they are, other parts as a marker. */
+function contentText(content: unknown): string {
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part: { type?: unknown; text?: unknown }) =>
+      part.type === 'text' && typeof part.text === 'string' ? part.text : `[${String(part.type)} content]`)
+    .join('\n');
+}
+
+/** Caps and frames a result of a skill server: the frame's own bytes count against the limit. */
+function frameServerResult(text: string, tool: string): string {
+  const meta = { tool, source: 'skill-mcp' };
+  const overhead = Buffer.byteLength(frameUntrusted('', meta));
+  return frameUntrusted(capToolText(text, RESULT_LIMIT_BYTES - overhead), meta);
+}
+
+function skillFileMetadata(dir: string, skill: string): Record<string, string> | undefined {
+  const file = join(dir, skill, 'SKILL.md');
+  if (!existsSync(file)) return undefined;
+  return parseFrontmatter(readFileSync(file, 'utf-8')).metadata;
+}
+
+function userSkillsDir(): string {
+  return join(getClaudeConfigDir(), 'skills');
+}
+
+function projectSkillsDirs(cwd: string): string[] {
+  return [join(cwd, '.omc', 'skills'), join(cwd, '.claude', 'skills')];
+}
+
+/**
+ * The MCP servers that a skill declares. A project skill is skipped unless it is trusted; when only a skipped project skill
+ * has the name, the error says so.
+ */
+export function skillMcpServers(skill: string, cwd: string = process.cwd()): SkillMcpConfig {
+  const projectTrusted = process.env.OMC_TRUST_PROJECT_TOOLS === '1' && trustProjectSkills();
+  let skippedProject = false;
+  for (const dir of projectSkillsDirs(cwd)) {
+    const metadata = skillFileMetadata(dir, skill);
+    if (!metadata) continue;
+    if (!projectTrusted) {
+      if (metadata['mcp-servers']) skippedProject = true;
+      continue;
+    }
+    const servers = parseSkillMcpServers(skill, metadata['mcp-servers']);
+    if (servers) return servers;
+  }
+  const userMetadata = skillFileMetadata(userSkillsDir(), skill);
+  const userServers = parseSkillMcpServers(skill, userMetadata?.['mcp-servers']);
+  if (userServers) return userServers;
+  const builtinServers = getBuiltinSkill(skill)?.mcpConfig;
+  if (builtinServers) return builtinServers;
+  if (skippedProject) {
+    throw new Error(
+      `project skill not trusted: ${skill} (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)`,
+    );
+  }
+  throw new Error(`no skill named ${skill} declares MCP servers`);
+}
+
+function resolveServer(skill: string, server: string): SkillMcpServerConfig {
+  const config = skillMcpServers(skill)[server];
+  if (!config) throw new Error(`skill ${skill} has no MCP server ${server}`);
+  return config;
+}
+
+/** The environment of a stdio server: only PATH and HOME from this process, then the variables the skill lists. */
+function childEnvironment(extra: Record<string, string> | undefined): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of ['PATH', 'HOME']) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return { ...env, ...extra };
+}
+
+/** The SDK transport of a server: a stdio child process, or a streamable HTTP endpoint (the sse type is read as http). */
+function createTransport(config: SkillMcpServerConfig, authProvider: OAuthClientProvider | undefined): Transport {
+  if (config.type === 'stdio') {
+    return new StdioClientTransport({
+      command: config.command,
+      args: config.args ?? [],
+      env: childEnvironment(config.env),
+    });
+  }
+  return new StreamableHTTPClientTransport(new URL(config.url), {
+    requestInit: config.headers ? { headers: config.headers } : undefined,
+    authProvider,
+  });
+}
+
+async function startConnection(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  const session = config.type === 'http' ? await oauthSessionFor(key, config.url) : undefined;
+  if (session) session.provider.pendingUrl = undefined;
+  const client = new Client({ name: 'omc-skill-mcp', version: '1.0.0' });
+  const transport = createTransport(config, session?.provider);
+  try {
+    await client.connect(transport, { timeout: START_LIMIT_MS });
+  } catch (error) {
+    await client.close().catch(() => undefined);
+    if (error instanceof UnauthorizedError && session?.provider.pendingUrl) {
+      throw new AuthorizationRequired(key, session.provider.pendingUrl, session.redirect);
+    }
+    throw error;
+  }
+  return client;
+}
+
+/** Restarts the idle timer of a running server; the timer does not keep the process alive. */
+function touch(key: string): void {
+  const connection = connections.get(key);
+  if (!connection) return;
+  if (connection.idleTimer) clearTimeout(connection.idleTimer);
+  connection.idleTimer = setTimeout(() => {
+    if (connections.get(key) !== connection) return;
+    connections.delete(key);
+    connection.client.close().catch(() => undefined);
+  }, IDLE_LIMIT_MS);
+  connection.idleTimer.unref();
+}
+
+/** Starts a server, trying again after a failed start, up to START_ATTEMPTS times. */
+async function startWithRetries(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= START_ATTEMPTS; attempt += 1) {
+    try {
+      return await startConnection(key, config);
+    } catch (error) {
+      // An authorization that is pending is not retried: a new try would replace the flow the user is about to complete.
+      if (error instanceof AuthorizationRequired) throw error;
+      lastError = error;
+      if (attempt < START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS));
+    }
+  }
+  throw new Error(`MCP server ${key} did not start after ${START_ATTEMPTS} attempts: ${errorMessage(lastError)}`);
+}
+
+/** The client of a skill server: the running one, the one that is starting, or a new one. */
+function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  const existing = connections.get(key);
+  if (existing) return Promise.resolve(existing.client);
+  let pending = starting.get(key);
+  if (!pending) {
+    pending = startWithRetries(key, config)
+      .then((client) => {
+        connections.set(key, { client });
+        client.onclose = () => {
+          if (connections.get(key)?.client === client) connections.delete(key);
+        };
+        return client;
+      })
+      .finally(() => {
+        starting.delete(key);
+      });
+    starting.set(key, pending);
+  }
+  return pending;
+}
+
+/** The client of a server that a skill declares, started if it is not running. Each use restarts its idle timer. */
+async function serverClient(skill: string, server: string): Promise<Client> {
+  const key = `${skill}:${server}`;
+  const client = await connectionClient(key, resolveServer(skill, server));
+  touch(key);
+  return client;
+}
+
+async function callSkillTool(
+  skill: string,
+  server: string,
+  tool: string,
+  args: Record<string, unknown> | undefined,
+): Promise<ToolResult> {
+  const client = await serverClient(skill, server);
+  const result = await client.callTool(
+    { name: tool, arguments: args ?? {} },
+    undefined,
+    { timeout: CALL_LIMIT_MS },
+  );
+  const text = contentText((result as { content?: unknown }).content);
+  return {
+    content: [{ type: 'text', text: frameServerResult(text, tool) }],
+    ...(result.isError === true ? { isError: true } : {}),
+  };
+}
+
+const nameSchema = z.string().regex(NAME_PATTERN);
+
+const callSchema = {
+  skill: nameSchema,
+  server: nameSchema,
+  tool: z.string().min(1),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+};
+
+const skillMcpListTool: ToolDef = {
+  name: 'skill_mcp_list',
+  description: 'Lists the tools of an MCP server that a skill declares in its mcp-servers frontmatter.',
+  schema: { skill: nameSchema, server: nameSchema },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  handler: async (args) => {
+    const parsed = z.object({ skill: nameSchema, server: nameSchema }).safeParse(args);
+    if (!parsed.success) return invalidArgs(parsed.error);
+    const { skill, server } = parsed.data;
+    try {
+      const client = await serverClient(skill, server);
+      const listed = await client.listTools(undefined, { timeout: LIST_LIMIT_MS });
+      const tools = listed.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      const text = JSON.stringify({ tools }, null, 2);
+      return { content: [{ type: 'text', text: frameServerResult(text, 'skill_mcp_list') }] };
+    } catch (error) {
+      return failure(error);
+    }
+  },
+};
+
+const skillMcpCallTool: ToolDef = {
+  name: 'skill_mcp_call',
+  description:
+    'Calls a tool of an MCP server that a skill declares in its mcp-servers frontmatter. The server starts at the first call.',
+  schema: callSchema,
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  handler: async (args) => {
+    const parsed = z.object(callSchema).safeParse(args);
+    if (!parsed.success) return invalidArgs(parsed.error);
+    const { skill, server, tool, arguments: toolArgs } = parsed.data;
+    try {
+      return await callSkillTool(skill, server, tool, toolArgs);
+    } catch (error) {
+      return failure(error);
+    }
+  },
+};
+
+/** The tools of the skill MCP servers. Registered by the tool registry. */
+export const skillMcpTools: ToolDef[] = [skillMcpListTool, skillMcpCallTool];
+
+/** Closes every connection of a skill server. Called when the standalone server shuts down. */
+export async function closeAllSkillMcp(): Promise<void> {
+  const closing = [...connections.values()];
+  connections.clear();
+  await Promise.all(
+    closing.map((connection) => {
+      if (connection.idleTimer) clearTimeout(connection.idleTimer);
+      return connection.client.close().catch(() => undefined);
+    }),
+  );
+  await closeOAuthSessions();
+}

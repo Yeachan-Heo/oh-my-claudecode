@@ -120,6 +120,8 @@ Fires when the user submits a prompt.
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
 
+`skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. Any other value, or unset, keeps project skills on.
+
 The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 
 ### SessionStart
@@ -179,6 +181,15 @@ Opt-in with `OMC_JEV_HANDOFF=1` (off by default; without it the transcript size 
 - **Subagents** (hook input with `agent_id`) pass at a transcript over the limit.
 - **Counter and journal.** Handoff refusals go through the [denial counter](#denial-counter) under the guard name `handoff`, which is never released. Every event writes one row with `kind: "handoff"` to `denials.jsonl` (`action`: `warning`, `handoff-allowed`, `handoff-refused`, `handoff-subagent`, `handed-over-refused`). The state of a session is `<state root>/state/sessions/<session>/handoff.json`, with the path resolved by the same session path helper as the denial counter state (a session id it does not accept has no handoff state: the `/goal` refusal stays as it is). It holds `handoff_path`, `handoff_hash` and `handoff_before_hash` (the registered write, see Takeover), `last_warning_bytes`, `launcher_attempts` and `launcher_attempt_ts` (the launcher calls let through; whether one started a session is read from the launcher's journal) and `successor_started`. The admission of a launcher call (the read of the state, the check of the gate and the record of the attempt) runs under a lock file beside the state file (`handoff.json.lock`), so parallel launcher calls of one session are let through one at a time; when the lock is not obtained within 0.7 s the launcher call is refused as still in flight, and any other call is judged without it. A launcher call counts as in flight until the full time its launcher can run without writing its journal row has passed: the session counter (10 s), the query of Jev (`OMC_JEV_TIMEOUT_MS`, 10 s more for the resolver to start and finish), the start and the repeat of it without the flags of Jev's choice (120 s each), and a margin of 10 s; only after that (and without a start row) may it be repeated.
 
+### On-request handoff (`scripts/lib/handoff-inject.mjs`)
+
+Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOFF.md` in the working directory. This is separate from the size-triggered `OMC_JEV_HANDOFF` above, and both share the file name.
+
+- **Marker.** A successful Write or Edit of the handoff file (`post-tool-verifier.mjs`) writes `<state root>/state/handoff-pending.json`: the file path, the `sha256` of its content, the time, the source session, the host process pid (`OMC_SESSION_OWNER_PID`, or the parent process when it is unset) and the boot id.
+- **Injection.** A SessionStart with `source: "clear"` in the same host process injects the file once, when the marker is under 60 minutes old and the file still has the recorded hash. The block is `<handoff-context path="...">`: the full text up to 2500 characters (a longer file keeps its headings and its beginning), or the path with a request to read the file when the full text does not fit the start budget (`OMC_SESSION_START_CONTEXT_BUDGET`). A block is shown in the start context before advisory messages.
+- **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
+- **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -222,6 +233,34 @@ With `OMC_TASK_LIST=1`, the status prefix of PreToolUse messages (`[N active, M 
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
+
+#### Model Overlay (`scripts/model-overlay.mjs`)
+
+Set `OMC_MODEL_OVERLAY=1` to enable the model-specific behavior overlay (default: off). The overlay text comes from `templates/model-overlays/` (index in `index.json`): a `<model-overlay name="...">` block is added at SessionStart for the session model, on `startup`, `compact` and `clear`, and skipped on `resume` when the session already carries the same overlay. Subagents get the overlay for their role; the model is taken from the recent `Agent` call, or from the agent's frontmatter alias when no fresh call is recorded.
+
+A file with the same name in `~/.omc/model-overlays/` replaces the shipped text.
+
+The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2.1.251 or later. To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/model-overlay.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
 
 ### InstructionsLoaded
 
@@ -396,13 +435,17 @@ The state lives under `stopProgress` in `ultragoal-state.json`: the work-state h
 
 With the switch on, a Stop that arrives with `stop_hook_active` is also released with an explicit system message instead of silently.
 
-With the switch on, the ultragoal releases at 7 blocks without progress, at the reinforcement ceiling and on the acknowledged blocked exit also write a `release` row to `denials.jsonl` (see the journal of the [denial counter](#denial-counter); `guard` is `ultragoal-stop`, `result` is `passed`, `reason_code` is `timeout` for the release at 7 blocks and for the ceiling, and `stop_release` otherwise), followed by an `end` row that closes the series. Other releases, including the one for `stop_hook_active`, write no row. The `action` of the rows is `stop-progress-release`, `stop-step-limit` or `stop-acknowledged-exit` for a release, and `step-budget` or `blocked-with-reason` for the end. Rows go to `OMC_JEV_LOG_DIR`, or `<state root>/state/jev` when that is unset; a failed write never changes the Stop.
+With the switch on, the ultragoal releases at 7 blocks without progress, at the reinforcement ceiling and on the acknowledged blocked exit also write a `release` row to `denials.jsonl` (see the journal of the [denial counter](#denial-counter); `guard` is `ultragoal-stop`, `result` is `passed`, `reason_code` is `timeout` for the release at 7 blocks and for the ceiling, and `stop_release` otherwise), followed by an `end` row that closes the series. Other releases, including the one for `stop_hook_active`, write no row; the background-wait release writes only its `release` row. The `action` of the rows is `stop-progress-release`, `stop-step-limit` or `stop-acknowledged-exit` for a release, `stop-background-wait` for the background-wait release (no end row), and `step-budget` or `blocked-with-reason` for the end. Rows go to `OMC_JEV_LOG_DIR`, or `<state root>/state/jev` when that is unset; a failed write never changes the Stop.
 
 A provider process (`OMC_PROVIDER` is set, see [Provider workers](PROVIDER-WORKERS.md)) is not released at the 7th block. It gets a block whose reason starts with `[ULTRAGOAL: BLOCKED]` and asks for the `BLOCKED:` line, the series stays saved past the threshold, and every such block spends the reinforcement counter, so the series ends at the cap with the usual release message and the `stop-step-limit` and `step-budget` rows. An acknowledged blocked exit still releases the Stop.
+
+Two further switches apply to the ultragoal Stop block. `OMC_JEV_STOP_BACKGROUND_WAIT=1` works only inside the progress branch, so `OMC_JEV_STOP_PROGRESS=1` is needed too: a Stop whose payload waits on the session's own background work (`background_tasks` or `session_crons` is non-empty; an array, an object or a positive count are all read) is released with a system message, and the block counter is not spent. That release does not write the progress state and writes one `release` row with `action` `stop-background-wait` and no `end` row. `OMC_JEV_STOP_CONTEXT_OUTPUT=1` puts the text of the ultragoal Stop block (the reinforcement block and the `[ULTRAGOAL: BLOCKED]` block) in `hookSpecificOutput.additionalContext` with `hookEventName` `Stop`, instead of `reason`; the decision stays `block`. Without it the output is `{ "decision": "block", "reason": ... }` as before.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_JEV_STOP_PROGRESS` | (unset) | `1` enables the acknowledged blocked exit, the progress condition and the release after 6 blocks without progress for the ultragoal Stop block. Any other value leaves the Stop block unchanged. |
+| `OMC_JEV_STOP_BACKGROUND_WAIT` | (unset) | `1` releases a Stop that waits on the session's background work without spending the block counter. Needs `OMC_JEV_STOP_PROGRESS=1`. Any other value leaves the progress branch unchanged. |
+| `OMC_JEV_STOP_CONTEXT_OUTPUT` | (unset) | `1` puts the ultragoal Stop block text in `hookSpecificOutput.additionalContext` instead of `reason`. Any other value keeps `reason`. |
 
 ### Mode State Management
 

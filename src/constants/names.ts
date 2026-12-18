@@ -35,6 +35,7 @@ export const TOOL_CATEGORIES = {
   CUSTOM: 'custom',
   SANDBOX: 'sandbox',
   EXT: 'ext',
+  SKILL_MCP: 'skill-mcp',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
