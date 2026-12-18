@@ -1,0 +1,211 @@
+/**
+ * `omc dream` - the dreaming lane (opt-in: OMC_DREAM=1). It reads git history and the .omc state and proposes what to
+ * look at next. Proposals are advisory: the dry run writes nothing, and nothing runs because a proposal exists.
+ * The classifications and the advisory run record follow dreaming-exploration-lane.md from loopx (Apache-2.0).
+ */
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
+import { join } from 'node:path';
+import { getOmcRoot } from '../lib/worktree-paths.js';
+import { ultragoalLedgerPath } from '../ultragoal/artifacts.js';
+import { WISH_EVIDENCE_MAX, WISH_TEXT_MAX, openWishes } from '../../scripts/lib/wishlist.mjs';
+
+export interface DreamOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+}
+
+export interface DreamCommandResult {
+  code: number;
+  stdout: string;
+}
+
+export const DREAM_CLASSIFICATIONS = [
+  'dreaming_exploration_proposal',
+  'dreaming_memory_consolidation',
+  'dreaming_refactor_warning',
+  'dreaming_archive_suggestion',
+] as const;
+
+export type DreamClassification = (typeof DREAM_CLASSIFICATIONS)[number];
+
+export interface DreamProposal {
+  id: string;
+  classification: DreamClassification;
+  text: string;
+  evidence: string;
+}
+
+export interface DreamPreview {
+  schema_version: 'dream_run_record_preview_v0';
+  advisory: true;
+  execution_allowed: false;
+  delivery_spend_allowed: false;
+  limit: number;
+  proposals: DreamProposal[];
+}
+
+const OFF_NOTICE = 'omc dream is off: set OMC_DREAM=1 to run the dreaming lane';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_LIMIT = 20;
+/** A file counts as a refactor warning when it changed in at least this many of the commits read. */
+const REFACTOR_MIN_COMMITS = 3;
+/** A blocker text is consolidated when at least this many goal_blocked rows carry it. */
+const BLOCKER_MIN_ROWS = 2;
+const PLAN_MAX_AGE_DAYS = 30;
+/** Wishes made from proposals start with this prefix; they are not proposals again. */
+const DREAM_WISH_PREFIX = 'dream:';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Collapses whitespace and cuts the text to `max` characters, ending with `...` when it is longer. */
+function clip(text: string, max: number): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  const characters = [...compact];
+  return characters.length <= max ? compact : `${characters.slice(0, max - 3).join('')}...`;
+}
+
+function proposal(classification: DreamClassification, subject: string, text: string, evidence: string): DreamProposal {
+  return {
+    id: createHash('sha256').update(`${classification}\n${subject}`).digest('hex').slice(0, 12),
+    classification,
+    text: clip(text, WISH_TEXT_MAX),
+    evidence: clip(evidence, WISH_EVIDENCE_MAX),
+  };
+}
+
+function statOrNull(path: string): Stats | null {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** The files of the last `limit` commits, with the number of those commits each one changed in. */
+function recentCommitFiles(cwd: string, limit: number): { commits: number; files: Map<string, number> } {
+  const files = new Map<string, number>();
+  let raw: string;
+  try {
+    raw = execFileSync('git', ['log', `-n${limit}`, '--name-only', '--format=%x01'], {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return { commits: 0, files };
+  }
+  // Each commit starts with the \u0001 marker that --format prints; the lines after it are its changed files.
+  const commits = raw.split('\u0001').slice(1);
+  for (const commit of commits) {
+    const changed = new Set(commit.split('\n').map((line) => line.trim()).filter((line) => line !== ''));
+    for (const file of changed) files.set(file, (files.get(file) ?? 0) + 1);
+  }
+  return { commits: commits.length, files };
+}
+
+/** Blocker texts of the ultragoal ledger's goal_blocked rows, with how many rows carry each one. */
+function blockerCounts(cwd: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  const path = ultragoalLedgerPath(cwd);
+  if (!existsSync(path)) return counts;
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (line.trim() === '') continue;
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(row) || row.event !== 'goal_blocked' || typeof row.evidence !== 'string') continue;
+    const key = row.evidence.replace(/\s+/g, ' ').trim();
+    if (key !== '') counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** The proposals of the dry run. Reads git history and .omc only; it never creates or changes a file. */
+export function collectDreamProposals(options: { cwd: string; limit: number; now: Date }): DreamProposal[] {
+  const omcRoot = getOmcRoot(options.cwd);
+  const proposals: DreamProposal[] = [];
+
+  const { commits, files } = recentCommitFiles(options.cwd, options.limit);
+  for (const file of [...files.keys()].sort()) {
+    const changed = files.get(file) ?? 0;
+    if (changed < REFACTOR_MIN_COMMITS) continue;
+    proposals.push(
+      proposal(
+        'dreaming_refactor_warning',
+        file,
+        `${file} changed in ${changed} of the last ${commits} commits: repeated fixes here may need one refactor instead of more patches.`,
+        `git log -n${options.limit}: ${file}`,
+      ),
+    );
+  }
+
+  for (const [blocker, rows] of [...blockerCounts(options.cwd)].sort(([a], [b]) => a.localeCompare(b))) {
+    if (rows < BLOCKER_MIN_ROWS) continue;
+    proposals.push(
+      proposal(
+        'dreaming_memory_consolidation',
+        blocker,
+        `The same blocker was recorded ${rows} times in the ultragoal ledger: ${blocker}`,
+        `ultragoal ledger: ${rows} goal_blocked rows`,
+      ),
+    );
+  }
+
+  const plansDir = join(omcRoot, 'plans');
+  if (existsSync(plansDir)) {
+    const cutoff = options.now.getTime() - PLAN_MAX_AGE_DAYS * DAY_MS;
+    for (const name of readdirSync(plansDir).sort()) {
+      if (!name.endsWith('.md')) continue;
+      const stats = statOrNull(join(plansDir, name));
+      if (!stats?.isFile() || stats.mtimeMs >= cutoff) continue;
+      proposals.push(
+        proposal(
+          'dreaming_archive_suggestion',
+          name,
+          `Plan ${name} has not changed for more than ${PLAN_MAX_AGE_DAYS} days: archive it or bring it up to date.`,
+          `.omc/plans/${name}`,
+        ),
+      );
+    }
+  }
+
+  for (const wish of openWishes(omcRoot)) {
+    if (wish.wish_key.startsWith(DREAM_WISH_PREFIX)) continue;
+    proposals.push(
+      proposal('dreaming_exploration_proposal', wish.wish_key, `Open wish ${wish.wish_key}: ${wish.text}`, wish.evidence),
+    );
+  }
+
+  return proposals;
+}
+
+/** `omc dream dry-run`: prints the proposals of the last `limit` commits and the .omc state. Writes nothing. */
+export function dreamDryRunCommand(args: { json?: boolean; limit?: number }, options: DreamOptions = {}): DreamCommandResult {
+  const env = options.env ?? process.env;
+  if (env.OMC_DREAM !== '1') return { code: 1, stdout: OFF_NOTICE };
+
+  const limit = args.limit ?? DEFAULT_LIMIT;
+  const preview: DreamPreview = {
+    schema_version: 'dream_run_record_preview_v0',
+    advisory: true,
+    execution_allowed: false,
+    delivery_spend_allowed: false,
+    limit,
+    proposals: collectDreamProposals({ cwd: options.cwd ?? process.cwd(), limit, now: options.now ?? new Date() }),
+  };
+  if (args.json) return { code: 0, stdout: JSON.stringify(preview, null, 2) };
+
+  const header = 'dreaming dry-run (advisory; nothing was written)';
+  if (preview.proposals.length === 0) return { code: 0, stdout: `${header}\nno proposals` };
+  const lines = preview.proposals.map((item) => `${item.id}  ${item.classification}  ${item.text}  [${item.evidence}]`);
+  return { code: 0, stdout: [header, ...lines].join('\n') };
+}

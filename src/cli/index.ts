@@ -1618,6 +1618,22 @@ wish
     process.exitCode = result.code;
   });
 
+const dream = program
+  .command('dream')
+  .description('Advisory exploration of git history and .omc state (opt-in: OMC_DREAM=1)');
+
+dream
+  .command('dry-run')
+  .description('Print dreaming proposals; writes nothing')
+  .option('--limit <n>', 'Number of recent commits to read (1-200)', integerOption(1, 200), 20)
+  .option('--json', 'Print the preview as JSON')
+  .action(async (options) => {
+    const { dreamDryRunCommand } = await import('./dream.js');
+    const result = dreamDryRunCommand({ json: options.json ?? false, limit: options.limit });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 attention
   .command('reply <sessionId> <text...>')
   .description('Send a reply into the panel of a session that waits for you')
