@@ -20,8 +20,15 @@ import {
 import { readBundleDir } from '../index.js';
 import { tempDir, writeProjectMemory, note } from './test-helpers.js';
 
-function seedEvents(root: string): void {
+/** The events database of a project; the test fails when better-sqlite3 cannot open it. */
+function openTestEvents(root: string): NonNullable<ReturnType<typeof openEvents>> {
   const db = openEvents(getOmcRoot(root));
+  if (!db) throw new Error('the observation store cannot be opened');
+  return db;
+}
+
+function seedEvents(root: string): void {
+  const db = openTestEvents(root);
   try {
     insertObservation(db, 'session-1', Date.UTC(2026, 11, 3), {
       type: 'discovery', title: 'Found a flaky test', narrative: 'Retries hid the failure.', files: 'tests/a.test.ts', concepts: 'tests',
@@ -99,7 +106,7 @@ describe('observations in the memory bundle and the snapshots', () => {
 
     const dest = tempDir('omc-obs-import-dest-');
     expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
-    const db = openEvents(getOmcRoot(dest));
+    const db = openTestEvents(dest);
     try {
       expect(observationRows(db, 10)).toHaveLength(2);
       expect(summaryRows(db, 10)).toHaveLength(1);
