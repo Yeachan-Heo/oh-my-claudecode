@@ -17,6 +17,7 @@ import {
   type ProcessEvidence,
   type SessionRunner,
 } from '../../features/session-diagnosis/collect.js';
+import { classifyProcess, type Diagnosis } from '../../features/session-diagnosis/classify.js';
 
 export interface SessionStuckDeps {
   procRoot?: string;
@@ -31,10 +32,13 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 
 function formatEvidence(evidence: ProcessEvidence): string[] {
   const [first, second] = evidence.samples;
+  const diagnosis: Diagnosis = classifyProcess(evidence);
   const lines = [
     `pid ${evidence.pid} (parent ${evidence.ppid}): state ${first.state} then ${second.state}`,
     `  cpu: ${first.cpuPercent.toFixed(1)}% then ${second.cpuPercent.toFixed(1)}%; rss: ${second.rssKb} KB`,
     `  children: ${evidence.children.length}`,
+    `  classes: ${diagnosis.classes.join(', ') || 'none'}`,
+    ...diagnosis.proposals.map((proposal) => `  proposal: ${proposal}`),
   ];
   if (evidence.connections !== null) lines.push(`  connections: ${evidence.connections}`);
   lines.push(`  command: ${evidence.command}`);
