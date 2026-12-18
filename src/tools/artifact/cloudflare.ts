@@ -13,7 +13,6 @@
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { redactTokens } from '../../notifications/redact.js';
-import type { OptInEnv } from '../opt-in-tools.js';
 import type {
   ArtifactBinding,
   ArtifactCron,
@@ -60,7 +59,7 @@ interface Cloudflare {
 }
 
 /** The provider, or undefined without CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN. */
-export function cloudflareProvider(env: OptInEnv): ArtifactProvider | undefined {
+export function cloudflareProvider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined {
   const accountId = env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? '';
   const token = env.CLOUDFLARE_API_TOKEN?.trim() ?? '';
   if (accountId === '' || token === '') return undefined;

@@ -12,7 +12,6 @@
 import { createHash, randomBytes } from 'crypto';
 import { z } from 'zod';
 import { redactTokens } from '../../notifications/redact.js';
-import type { OptInEnv } from '../opt-in-tools.js';
 import type {
   ArtifactFile,
   ArtifactProvider,
@@ -64,7 +63,7 @@ interface CallOptions {
 type Call = <T>(method: string, path: string, options?: CallOptions) => Promise<T>;
 
 /** The provider, or undefined when VERCEL_TOKEN is not set. The token is sent only as a bearer header. */
-export function vercelProvider(env: OptInEnv): ArtifactProvider | undefined {
+export function vercelProvider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined {
   const token = env.VERCEL_TOKEN?.trim() ?? '';
   if (token === '') return undefined;
   const base = (env.OMC_ARTIFACT_VERCEL_API?.trim() || 'https://api.vercel.com').replace(/\/+$/, '');

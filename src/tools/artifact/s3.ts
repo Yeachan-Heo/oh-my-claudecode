@@ -12,7 +12,6 @@ import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { redactTokens } from '../../notifications/redact.js';
-import type { OptInEnv } from '../opt-in-tools.js';
 import type { ArtifactProvider, ArtifactPublishRequest, ArtifactPublishResult } from './core.js';
 
 interface S3Config {
@@ -39,7 +38,7 @@ interface S3Credentials {
   readonly sessionToken?: string;
 }
 
-export function s3Config(env: OptInEnv): S3Config | undefined {
+export function s3Config(env: NodeJS.ProcessEnv): S3Config | undefined {
   const bucket = env.OMC_ARTIFACT_S3_BUCKET?.trim() ?? '';
   const publicBaseUrl = env.OMC_ARTIFACT_S3_PUBLIC_BASE_URL?.trim() ?? '';
   if (bucket === '' || publicBaseUrl === '') return undefined;
@@ -81,7 +80,7 @@ function profileKeys(text: string, profile: string): Record<string, string> {
  * the AWS_PROFILE profile (default: `default`) in AWS_SHARED_CREDENTIALS_FILE (default: ~/.aws/credentials). No other
  * credential store is read.
  */
-export function readS3Credentials(env: OptInEnv): S3Credentials {
+export function readS3Credentials(env: NodeJS.ProcessEnv): S3Credentials {
   if (env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) {
     return {
       accessKeyId: env.AWS_ACCESS_KEY_ID,
@@ -179,7 +178,7 @@ async function s3Request(
  * The S3 provider, or undefined when the bucket or the public base URL is not set. Its target is pinned to the
  * endpoint host, bucket and prefix, so a receipt written against one bucket is refused against another.
  */
-export function s3Provider(env: OptInEnv): ArtifactProvider | undefined {
+export function s3Provider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined {
   const config = s3Config(env);
   if (config === undefined) return undefined;
   const objectKey = (artifactId: string, path: string): string =>
