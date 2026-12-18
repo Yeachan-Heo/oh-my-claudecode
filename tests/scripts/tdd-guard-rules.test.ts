@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -165,5 +165,57 @@ describe('TDD guard, Bash writes (OMC_TDD_GUARD=always): a write to a source fil
   it('a source write by a command passes after a test edit', () => {
     POST_EDIT_OK('src/a.test.ts');
     expect(PRE_BASH('echo x > src/a.ts').denied, 'the test edit opens the way').toBe(false);
+  });
+});
+
+/** The one tdd-guard.json that the hooks wrote in the sandbox. */
+function findStateFile(): string {
+  const found: string[] = [];
+  const walk = (path: string): void => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name === 'tdd-guard.json') found.push(child);
+    }
+  };
+  walk(dir);
+  expect(found, 'exactly one tdd-guard.json in the sandbox').toHaveLength(1);
+  return found[0];
+}
+
+describe('TDD guard state hardening (OMC_TDD_GUARD_HARDEN=1): the state and the rules change only by the hooks and omc tdd-guard', () => {
+  const HARDEN = { OMC_TDD_GUARD: 'always', OMC_TDD_GUARD_HARDEN: '1' };
+  const HARDEN_TEXT = 'changed by hooks';
+  const PRE_WRITE = (file: string, env: Record<string, string>) => runHook('pre-tool-enforcer.mjs', { tool_name: 'Write', tool_input: { file_path: file, content: '{}' } }, env);
+
+  it('a Write to the session state is refused with the hardening text', () => {
+    POST_EDIT_OK('src/a.test.ts');
+    const run = PRE_WRITE(findStateFile(), HARDEN);
+    expect(run.denied, `the state file is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it('an Edit of the rules file is refused with the hardening text', () => {
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: '.omc/tdd-guard/rules.json', old_string: 'a', new_string: 'b' } }, HARDEN);
+    expect(run.denied, `the rules file is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it('a command that writes the state file is refused', () => {
+    POST_EDIT_OK('src/a.test.ts');
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Bash', tool_input: { command: `echo {} > ${findStateFile()}` } }, HARDEN);
+    expect(run.denied, `the command is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it('a Read of the state file passes: the model must know the rule', () => {
+    POST_EDIT_OK('src/a.test.ts');
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Read', tool_input: { file_path: findStateFile() } }, HARDEN);
+    expect(run.denied, `the read is allowed; ${run.detail}`).toBe(false);
+  });
+
+  it('without OMC_TDD_GUARD_HARDEN the same Write passes', () => {
+    POST_EDIT_OK('src/a.test.ts');
+    expect(PRE_WRITE(findStateFile(), TDD_ALWAYS).denied, 'no hardening, no refusal').toBe(false);
   });
 });
