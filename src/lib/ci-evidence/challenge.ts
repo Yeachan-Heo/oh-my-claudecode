@@ -47,9 +47,8 @@ export function nonceState(omcRoot: string, nonce: string): NonceState | undefin
     } catch {
       throw new CiEvidenceError('ci evidence: the nonce journal is damaged');
     }
-    if (isRecord(entry) && entry.nonce === nonce && (entry.state === 'issued' || entry.state === 'used')) {
-      state = entry.state;
-    }
+    if (!isRecord(entry) || entry.nonce !== nonce) continue;
+    if (entry.state === 'issued' || entry.state === 'used') state = entry.state;
   }
   return state;
 }
