@@ -32,5 +32,5 @@ export function lettaSettings(env = process.env) {
 
 /** The absolute URL of a route. `path` starts with a slash, such as /v1/audio/speech. */
 export function lettaUrl(settings, path) {
-  return `${settings.baseUrl}${path}`;
+  return `${settings.baseUrl.replace(/\/+$/, '')}${path}`;
 }
