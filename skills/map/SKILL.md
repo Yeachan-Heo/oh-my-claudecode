@@ -57,6 +57,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Tests should drive the implementation | `tdd` |
 | The codebase is getting harder to change | `architecture-survey` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
+| A structural refactor needs a code map, test assessment, and checked steps | `refactor` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | An open question needs grounded answers | `research`; external docs: `external-context` |

@@ -248,6 +248,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'hud', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
   entry({ name: 'self-improve', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in learning utility.' }),
   entry({ name: 'trace', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
+  entry({ name: 'refactor', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in manual refactor procedure: intent gate, code map, test assessment, verified steps; never a default gate, never edits before the intent gate passes.' }),
 ];
 
 // ---------------------------------------------------------------------------
