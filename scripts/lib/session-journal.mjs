@@ -3,7 +3,8 @@
  * Session journal (OMC_COMPACT_STATE=1). One JSONL file per session and agent under <state root>/state/session-journal/, with
  * the prompts the user typed, the shell commands that are not git, and the events of the work-state registry (see
  * deriveCompactionEvents in jev-compaction-state.mjs). Rows are only appended: `seq` is the line number when the file is read
- * and `turn` the count of prompt rows before a row, so parallel hooks need no lock.
+ * and `turn` the count of prompt rows before a row, so parallel hooks need no lock. After a compaction journalBlock builds the
+ * block SessionStart adds: a deterministic function of the rows, with no model and no clock. session_resume reads a row back.
  *
  * Text is masked with scripts/lib/jev-mask.mjs before it is written. Every function is fail-open: an error never changes what
  * a hook outputs. The journal works without the Jev compaction point.
@@ -15,9 +16,22 @@ import { appendRegularFile, readRegularFile } from './regular-file.mjs';
 import { deriveCompactionEvents, errorKey, GIT_CHANGE, SHELL_TOOLS } from './jev-compaction-state.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 
-const COMMAND_STORE_CHARS = 200;
+export const JOURNAL_HEADER = '[OMC: work state from before the compaction, session journal]';
+// The block's budget in bytes, header included.
+export const BLOCK_MAX_BYTES = 2048;
+// A line longer than this is not written out: the block names it with a pointer that session_resume reads back.
+const LINE_MAX_BYTES = 640;
+const RESUME_MAX_BYTES = 8192;
 // A prompt is kept up to this many characters (after masking).
 const PROMPT_STORE_CHARS = 8192;
+const SECTION_MAX = 85;
+const COMMAND_STORE_CHARS = 200;
+// Weights of a candidate line: an open error, a request, an edit, an open task, a git command.
+const WEIGHT = { error: 900, request: 500, edit: 400, task: 300, git: 200 };
+// The decay of a row by its age in turns, in thousandths: 0.25 + 0.75 * 2^(-age / 4), an integer table up to age 64, then the last value.
+const DECAY_MILLI = Array.from({ length: 65 }, (_, age) => Math.round(250 + 750 * Math.pow(2, -age / 4)));
+// Each line already taken from a section costs this factor for the next one of that section (0.7 ^ k).
+const TAKEN_FACTOR = 0.7;
 
 // The text the user types is a prompt row; text that a host or a tool writes under the user's name is not. The list is the one of
 // hooks/jev-compaction.mjs (NOT_USER_PREFIXES): a copy, because the hook module is not loaded by the classic hooks.
@@ -32,8 +46,22 @@ export function journalOn(env = process.env) {
 }
 
 const safeName = (s) => String(s ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+const bytes = (text) => Buffer.byteLength(text, 'utf8');
 const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 const keyOf = (tool, key) => `${tool}\u0000${key}`;
+
+// The longest prefix of `text`, in whole characters, that holds at most `max` bytes.
+function capBytes(text, max) {
+  let size = 0;
+  let end = 0;
+  for (const char of text) {
+    const next = bytes(char);
+    if (size + next > max) break;
+    size += next;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
 
 /** The journal file of a session and agent (null: the main thread), under the state root of the project. */
 export function journalPath(stateRoot, sessionId, agentId = null) {
@@ -119,4 +147,156 @@ function openErrors(rows) {
     }
   }
   return open;
+}
+
+// The rows folded into what the block can say: the requests, the open errors and tasks, the edits per file and the git commands.
+function fold(rows) {
+  const requests = [];
+  const errorCounts = new Map();
+  const files = new Map();
+  const git = new Map();
+  let tasks = [];
+  for (const row of rows) {
+    if (row.t === 'prompt') requests.push(row);
+    else if (row.t === 'error') errorCounts.set(keyOf(row.tool, row.key), (errorCounts.get(keyOf(row.tool, row.key)) ?? 0) + 1);
+    else if (row.t === 'file') files.set(row.v, { row, count: (files.get(row.v)?.count ?? 0) + 1 });
+    else if (row.t === 'git') git.set(row.v, { row, count: (git.get(row.v)?.count ?? 0) + 1 });
+    else if (row.t === 'tasks' && Array.isArray(row.v)) tasks = row.v.map((item) => ({ row, id: null, text: item.text, status: item.status }));
+    else if (row.t === 'task+') tasks.push({ row, id: row.id ?? null, text: row.text, status: 'pending' });
+    else if (row.t === 'task~') {
+      for (const task of tasks) {
+        if (task.id !== null && task.id === row.id) {
+          task.status = row.status || task.status;
+          if (row.text) task.text = row.text;
+        }
+      }
+    }
+  }
+  return { requests, errorCounts, files, git, tasks: tasks.filter((task) => task.status !== 'completed'), errors: openErrors(rows) };
+}
+
+// 1 + floor(log2(repetitions)): a row that repeats counts more, but not in proportion.
+function bonusOf(repetitions) {
+  let bonus = 1;
+  while (2 ** bonus <= repetitions) bonus += 1;
+  return bonus;
+}
+
+const decayOf = (age) => DECAY_MILLI[Math.min(Math.max(age, 0), DECAY_MILLI.length - 1)];
+
+// The rows of one section, newest first, within `room` bytes: each step takes the candidate with the best score per byte, the score of
+// a line already taken from the section counting 0.7 ^ k times less. The title costs once, with the first line taken.
+function pick(candidates, room, titleBytes) {
+  const pool = [...candidates].sort((a, b) => b.seq - a.seq).slice(0, SECTION_MAX);
+  const taken = [];
+  let used = 0;
+  while (pool.length > 0) {
+    let best = 0;
+    let bestRatio = -1;
+    for (let i = 0; i < pool.length; i += 1) {
+      const ratio = (pool[i].score * Math.pow(TAKEN_FACTOR, taken.length)) / pool[i].bytes;
+      if (ratio > bestRatio || (ratio === bestRatio && pool[i].seq > pool[best].seq)) {
+        best = i;
+        bestRatio = ratio;
+      }
+    }
+    const [candidate] = pool.splice(best, 1);
+    const cost = candidate.bytes + 1 + (taken.length === 0 ? titleBytes : 0);
+    if (used + cost <= room) {
+      taken.push(candidate);
+      used += cost;
+    }
+  }
+  return { taken, used };
+}
+
+// The block of the rows, or '' when there are none. Its sections come in a fixed order: the last request (always), the open errors,
+// the open tasks, the changed files with their edit counts, the git commands, the earlier requests.
+function compose(rows, sessionId) {
+  const state = fold(rows);
+  const current = state.requests.length;
+  const candidate = (seq, row, body, weight, repetitions) => {
+    const text = `- ${body}`;
+    const full = bytes(text) > LINE_MAX_BYTES
+      ? `- #${seq} (${bytes(text)} B) session_resume(session_id:${JSON.stringify(sessionId)}, seq:${seq})`
+      : text;
+    return { seq, text: full, bytes: bytes(full), score: WEIGHT[weight] * decayOf(current - row.turn) * bonusOf(repetitions) };
+  };
+  const sections = [];
+  const last = state.requests.at(-1);
+  const sameText = new Map();
+  for (const request of state.requests) sameText.set(request.text, (sameText.get(request.text) ?? 0) + 1);
+  if (last) {
+    sections.push({ title: 'Last request:', pinned: true, candidates: [{ ...candidate(last.seq, last, `request: ${squash(last.text)}`, 'request', 1) }] });
+  }
+  sections.push({
+    title: 'Open errors:',
+    candidates: [...state.errors.values()].map((row) => candidate(
+      row.seq, row, `${row.tool} failed: ${row.input} -> ${row.text}`, 'error', state.errorCounts.get(keyOf(row.tool, row.key)) ?? 1,
+    )),
+  });
+  sections.push({
+    title: 'Open tasks:',
+    candidates: state.tasks.map((task) => candidate(task.row.seq, task.row, `task (${task.status}): ${squash(task.text)}`, 'task', 1)),
+  });
+  sections.push({
+    title: 'Changed files:',
+    candidates: [...state.files.entries()].map(([path, file]) => candidate(
+      file.row.seq, file.row, `${squash(path)} (${file.count} edits)`, 'edit', file.count,
+    )),
+  });
+  sections.push({
+    title: 'Git commands:',
+    candidates: [...state.git.values()].map((item) => candidate(item.row.seq, item.row, `git: ${item.row.v}`, 'git', item.count)),
+  });
+  const earlier = state.requests.slice(0, -1);
+  sections.push({
+    title: 'Earlier requests:',
+    candidates: earlier.map((request) => candidate(
+      request.seq, request, `request: ${squash(request.text)}`, 'request', sameText.get(request.text) ?? 1,
+    )),
+  });
+  const out = [JOURNAL_HEADER];
+  let used = bytes(JOURNAL_HEADER) + 1;
+  for (const section of sections) {
+    const titleBytes = bytes(section.title) + 1;
+    if (section.pinned) {
+      out.push(section.title, ...section.candidates.map((item) => item.text));
+      used += titleBytes + section.candidates.reduce((sum, item) => sum + item.bytes + 1, 0);
+      continue;
+    }
+    const { taken, used: spent } = pick(section.candidates, BLOCK_MAX_BYTES - used, titleBytes);
+    if (taken.length === 0) continue;
+    out.push(section.title, ...taken.sort((a, b) => a.seq - b.seq).map((item) => item.text));
+    used += spent;
+  }
+  return out.length > 1 ? out.join('\n') : '';
+}
+
+/**
+ * The block SessionStart adds after a compaction: '' when the session has no rows. Same rows, same bytes; at most
+ * BLOCK_MAX_BYTES bytes, header included.
+ */
+export function journalBlock(stateRoot, sessionId, agentId = null) {
+  try {
+    const rows = readRows(journalPath(stateRoot, sessionId, agentId));
+    return rows.length === 0 ? '' : compose(rows, sessionId);
+  } catch { return ''; }
+}
+
+/**
+ * session_resume: the whole masked row `seq` of a session's journal (at most RESUME_MAX_BYTES bytes), or without `seq` the block.
+ * Throws for a session that has no journal, and for a seq that is not a row of it.
+ */
+export function sessionResume(stateRoot, sessionId, seq, agentId = null) {
+  const path = journalPath(stateRoot, sessionId, agentId);
+  let text;
+  try { text = readRegularFile(path); } catch { throw new Error(`no session journal for session ${sessionId}`); }
+  if (seq === undefined) return journalBlock(stateRoot, sessionId, agentId) || 'no work state recorded for this session';
+  const row = parseRows(text).find((item) => item.seq === seq);
+  if (!row) throw new Error(`no row ${seq} in the journal of session ${sessionId}`);
+  const body = row.t === 'prompt'
+    ? `#${row.seq} request:\n${row.text}`
+    : `#${row.seq} ${JSON.stringify({ ...row, seq: undefined, turn: undefined })}`;
+  return capBytes(body, RESUME_MAX_BYTES);
 }
