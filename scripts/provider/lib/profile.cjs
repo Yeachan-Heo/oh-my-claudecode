@@ -112,6 +112,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   extraBody: Object.freeze({}),
   sessionAffinityHeader: null,
   accountPool: Object.freeze({
+    enabled: false,
     transport: 'gateway',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
@@ -384,6 +385,7 @@ const SCHEMA = {
     advisorLimit: rule.int(0),
   },
   accountPool: {
+    enabled: rule.bool,
     transport: rule.oneOf('gateway'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
@@ -621,6 +623,11 @@ function checkEndpoint(profile, chosen) {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
 }
 
+// True when the profile has a subscription account (type oauth-token): its token must never be copied into a settings file.
+function hasSubscriptionAccount(profile) {
+  return accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
 function testBaseUrl(env = process.env) {
@@ -672,6 +679,7 @@ module.exports = {
   accountsOf,
   isKeyless,
   isPrivateNetworkHost,
+  hasSubscriptionAccount,
   profilesFilePath,
   stateDirOf,
   statePath,

@@ -454,6 +454,36 @@ describe('HUD watch mode initialization', () => {
     },
   );
 
+  it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
+    const accountsDir = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
+    writeFileSync(
+      join(accountsDir, 'state.json'),
+      JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
+    );
+    process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
+    try {
+      const hud = await importHudModule({
+        config: makeConfig(true),
+        stdin: { ...makeStdin(true), session_id: 'session-1' } as ReturnType<typeof makeStdin>,
+        getUsageResult: { rateLimits: { fiveHourPercent: 90, weeklyPercent: 85, fiveHourResetsAt: null, weeklyResetsAt: null } },
+      });
+
+      await hud.main(true, false);
+
+      expect(getUsage).not.toHaveBeenCalled();
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rateLimitsResult: null,
+          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
+        }),
+        expect.anything(),
+      );
+    } finally {
+      delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      rmSync(accountsDir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps stdin values when the usage API is still on the previous window', async () => {
     const hud = await importHudModule({
       config: makeConfig(true),

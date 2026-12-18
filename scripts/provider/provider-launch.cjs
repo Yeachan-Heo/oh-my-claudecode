@@ -6,6 +6,7 @@
 // that starts with the shims (`claude` and the Bash guard hook), and starts the real `claude` with
 // the copy. The shared Claude configuration stays; only the model provider changes.
 //
+// A profile with a subscription account (oauth-token) is refused (exit 3): it starts through provider-accounts-launch.cjs and the gateway.
 // Without a key the start is aborted (exit 3) before `claude` is called: the launcher runs the key
 // helper itself (the same validation as apiKeyHelper) and keeps the key in memory only. The key goes
 // into the settings copy (0600) as ANTHROPIC_AUTH_TOKEN in the env block, so a child process that
@@ -23,7 +24,7 @@ const { chmodSync, readFileSync, writeFileSync } = require('node:fs');
 const { spawn } = require('node:child_process');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { basename, dirname, join } = require('node:path');
-const { ProfileError, loadProfile, stateDirOf } = require('./lib/profile.cjs');
+const { ProfileError, hasSubscriptionAccount, loadProfile, stateDirOf } = require('./lib/profile.cjs');
 const { startCatalogRefresh } = require('./lib/model-catalog.cjs');
 const { executorEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -56,6 +57,9 @@ if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.mo
 }
 // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start.
 startCatalogRefresh(process.env, stateDirOf(profile, process.env));
+
+// A subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
+if (!endpoint.viaProxy && hasSubscriptionAccount(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);

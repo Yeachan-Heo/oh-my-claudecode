@@ -134,9 +134,10 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(profile.accountsOf(loaded)).toEqual([{ id: 'default', label: 'default', type: 'api-key', key: { file: k3 } }]);
   });
 
-  it('accountPool takes the neutral defaults when the profile has no accountPool object', () => {
+  it('accountPool takes the neutral defaults when the profile has no accountPool object; the pool switch is off', () => {
     const { env } = writeAccounts(join(tmp.dir, 'pool-defaults'), [account('a', { file: fakeKeyFile(join(tmp.dir, 'pool-defaults', 'k')) })]);
     expect(profile.loadProfile(env).profile.accountPool).toEqual({
+      enabled: false,
       transport: 'gateway',
       quotaRetryAfterSeconds: 60,
       quotaBodyPatterns: [],

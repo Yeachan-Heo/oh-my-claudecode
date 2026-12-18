@@ -1,0 +1,447 @@
+/* global process, Buffer, setTimeout, clearTimeout */
+// Gateway with an account pool (profile accountPool.enabled). Each case starts a real detached server on port 0 whose
+// upstream is a fake provider on 127.0.0.1. The fake recognizes the account by the key the gateway sends. Account
+// ids are "alpha" and "beta"; the keys live in key files and never on a command line.
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import { makeTmp } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
+const accounts = require(join(LIB, 'accounts.cjs'));
+const { loadProfile } = require(join(LIB, 'profile.cjs'));
+const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
+const ACCOUNTS_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
+
+const HOUR = 3600_000;
+const KEYS = { alpha: 'FAKE-KEY-ALPHA-0001', beta: 'FAKE-KEY-BETA-0002' };
+const OK = { status: 200, body: '{"ok":true}' };
+const RATE_LIMIT = (retryAfter) => ({ status: 429, headers: retryAfter === undefined ? {} : { 'retry-after': retryAfter }, body: '{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}' });
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function waitFor(check, ms = 5000, step = 20) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value) return value;
+    if (Date.now() > deadline) return value;
+    await sleep(step);
+  }
+}
+
+// Server processes (command line carries `_serve`) whose command line mentions the directory.
+function serverProcesses(dir) {
+  const found = [];
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const cmdline = readFileSync(`/proc/${name}/cmdline`, 'utf8');
+      if (cmdline.includes('_serve') && cmdline.includes('provider-proxy') && cmdline.includes(dir)) found.push({ pid: Number(name), cmdline });
+    } catch { /* process gone */ }
+  }
+  return found;
+}
+
+function killServers(dir) {
+  for (const { pid } of serverProcesses(dir)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch { /* gone */ }
+  }
+}
+
+describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
+  let tmp;
+  let counter = 0;
+  const fakes = [];
+
+  beforeAll(() => {
+    tmp = makeTmp('provider-accounts-gw-');
+  });
+  afterEach(async () => {
+    killServers(tmp.dir);
+    while (fakes.length) await fakes.pop().close();
+  });
+  afterAll(() => {
+    killServers(tmp.dir);
+    expect(serverProcesses(tmp.dir)).toEqual([]);
+    tmp.cleanup();
+  });
+
+  // Fake provider. answer(record) returns a response step, or 'hold' to keep the response open until releaseHeld().
+  function makeFake() {
+    const fake = { seen: [], held: [], answer: () => OK };
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const auth = String(req.headers.authorization ?? '');
+        const account = Object.keys(KEYS).find((id) => auth === `Bearer ${KEYS[id]}`) ?? 'unknown';
+        const record = {
+          account,
+          session: req.headers['x-claude-code-session-id'] ?? null,
+          agent: req.headers['x-claude-code-agent-id'] ?? null,
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        };
+        fake.seen.push(record);
+        const step = fake.answer(record);
+        if (step === 'hold') {
+          fake.held.push(res);
+          return;
+        }
+        res.writeHead(step.status, { 'content-type': 'application/json', ...(step.headers ?? {}) });
+        res.end(step.body);
+      });
+    });
+    fake.releaseHeld = (step) => {
+      for (const res of fake.held.splice(0)) {
+        res.writeHead(step.status, { 'content-type': 'application/json' });
+        res.end(step.body);
+      }
+    };
+    fake.count = (id) => fake.seen.filter((r) => r.account === id).length;
+    return new Promise((done) => {
+      server.listen(0, '127.0.0.1', () => {
+        fake.url = `http://127.0.0.1:${server.address().port}`;
+        fake.close = () => new Promise((closed) => { server.closeAllConnections(); server.close(() => closed()); });
+        fakes.push(fake);
+        done(fake);
+      });
+    });
+  }
+
+  // A case directory with key files, a profile whose pool is switched on, and the environment that finds the profile.
+  function newCase(fake, name, accountIds = ['alpha', 'beta'], accountPool = {}) {
+    counter++;
+    const dir = join(tmp.dir, `${name}-${counter}`);
+    mkdirSync(join(dir, 'home'), { recursive: true, mode: 0o700 });
+    const c = { dir, stateDir: join(dir, 'state'), proxyDir: join(dir, 'state', 'proxy'), accountsDir: join(dir, 'state', 'accounts') };
+    c.keyFile = (id) => {
+      const file = join(dir, `key-${id}`);
+      writeFileSync(file, `${KEYS[id]}\n`, { mode: 0o600 });
+      return file;
+    };
+    c.writeProfile = (ids = accountIds, pool = accountPool) => {
+      const file = join(dir, 'providers.jsonc');
+      const doc = {
+        defaultProfile: 'acme',
+        profiles: {
+          acme: {
+            baseUrl: fake.url,
+            shimNames: [],
+            stateDir: c.stateDir,
+            models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
+            accounts: ids.map((id) => ({ id, label: `${id} label`, type: 'api-key', key: { file: c.keyFile(id) } })),
+            accountPool: { enabled: true, ...pool },
+          },
+        },
+      };
+      writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      return file;
+    };
+    c.writeProfile();
+    c.env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: join(dir, 'providers.jsonc') };
+    return c;
+  }
+
+  // Control command, asynchronous so the fake provider in this process keeps answering.
+  function run(c, args) {
+    return new Promise((done) => {
+      const child = spawn(process.execPath, [SCRIPT, ...args], { env: c.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 40000);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        done({ code, out, err });
+      });
+    });
+  }
+
+  const start = (c) => run(c, ['start', '--profile', 'acme', '--port', '0', '--client-token', 'none', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20']);
+  const proxyPort = (c) => Number(readFileSync(join(c.proxyDir, 'proxy.port'), 'utf8'));
+  const journal = (c) => {
+    const file = join(c.accountsDir, 'journal.jsonl');
+    return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+  };
+  const benchRows = (c, reason) => journal(c).filter((row) => row.reason === reason);
+
+  // Client request through the gateway.
+  function call(c, { method = 'POST', path = '/v1/messages', session = 'sess-1', agent = null, headers = {} } = {}) {
+    return new Promise((done) => {
+      const all = {
+        authorization: 'Bearer client-placeholder',
+        ...(session === null ? {} : { 'x-claude-code-session-id': session }),
+        ...(agent === null ? {} : { 'x-claude-code-agent-id': agent }),
+        ...headers,
+      };
+      for (const name of Object.keys(all)) if (all[name] === undefined) delete all[name];
+      const req = http.request({ host: '127.0.0.1', port: proxyPort(c), method, path, headers: all }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => done({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', (error) => done({ error: error.code ?? 'error' }));
+      req.end(method === 'HEAD' ? undefined : '{"model":"acme-large","messages":[]}');
+    });
+  }
+
+  it('(1) a 429 with a long retry-after benches the account; the held request goes to the other account, the client gets 200; 13 parallel requests of one session then stay on the free account', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'phases');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('251000') : OK);
+    expect((await start(c)).code).toBe(0);
+
+    const first = await call(c, { agent: 'g0' });
+    expect(first.status).toBe(200);
+    expect(fake.seen.map((r) => r.account)).toEqual(['alpha', 'beta']);
+    const rows = benchRows(c, 'retry_after');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].from).toBe('alpha');
+    expect(Math.abs(rows[0].reset - (Date.now() + 251000 * 1000))).toBeLessThan(60000);
+
+    fake.answer = (r) => (r.account === 'beta' ? 'hold' : OK);
+    const parallel = Array.from({ length: 13 }, (_, i) => call(c, { agent: `g${i + 1}` }));
+    expect(await waitFor(() => fake.held.length === 13)).toBeTruthy();
+    fake.releaseHeld(OK);
+    const results = await Promise.all(parallel);
+    expect(results.map((r) => r.status)).toEqual(Array(13).fill(200));
+    expect(fake.count('alpha')).toBe(1);
+  });
+
+  it('(2) cold start: 13 parallel requests on an empty state all get 200; the first account is called at most 13 times and records one bench', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'cold');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('251000') : OK);
+    expect((await start(c)).code).toBe(0);
+
+    const results = await Promise.all(Array.from({ length: 13 }, (_, i) => call(c, { agent: `g${i}` })));
+    expect(results.map((r) => r.status)).toEqual(Array(13).fill(200));
+    expect(fake.count('alpha')).toBeLessThanOrEqual(13);
+    expect(benchRows(c, 'retry_after')).toHaveLength(1);
+  });
+
+  it('(3) a softly pinned session whose account is benched moves to the next account, reason pinned_benched', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'pinned');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('251000') : OK);
+    expect((await start(c)).code).toBe(0);
+    const profile = loadProfile(c.env).profile;
+    accounts.pin(profile, c.env, { session: 'pinned-sess', account: 'alpha' });
+
+    const results = [await call(c, { session: 'pinned-sess' }), ...(await Promise.all(Array.from({ length: 13 }, () => call(c, { session: 'pinned-sess' }))))];
+    expect(results.map((r) => r.status)).toEqual(Array(14).fill(200));
+    expect(fake.seen.filter((r) => r.account === 'beta')).toHaveLength(14);
+    expect(benchRows(c, 'pinned_benched').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('(4) an account that answers 429 without retry-after and without a known text is called at most 3 times, then benched; the client gets 200', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'throttle');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT() : OK);
+    expect((await start(c)).code).toBe(0);
+
+    const response = await call(c);
+    expect(response.status).toBe(200);
+    expect(fake.count('alpha')).toBeLessThanOrEqual(3);
+    expect(fake.count('alpha')).toBeGreaterThanOrEqual(1);
+    expect(benchRows(c, 'throttle_limit')).toHaveLength(1);
+  });
+
+  it('(5) 401 on an account: the key is read again and the same account is tried once more, then it is benched with auth_rejected; 402 benches with billing', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'auth');
+    fake.answer = (r) => (r.account === 'alpha' ? { status: 401, body: '{"error":"invalid x-api-key"}' } : OK);
+    expect((await start(c)).code).toBe(0);
+    const unauthorized = await call(c);
+    expect(unauthorized.status).toBe(200);
+    expect(fake.count('alpha')).toBe(2);
+    expect(benchRows(c, 'auth_rejected')).toHaveLength(1);
+
+    const billing = newCase(fake, 'billing');
+    fake.seen.length = 0;
+    fake.answer = (r) => (r.account === 'alpha' ? { status: 402, body: '{"error":"payment required"}' } : OK);
+    expect((await start(billing)).code).toBe(0);
+    expect((await call(billing)).status).toBe(200);
+    expect(fake.count('alpha')).toBe(1);
+    expect(benchRows(billing, 'billing')).toHaveLength(1);
+  });
+
+  it('(6) pool exhausted on the test clock: the client gets 429 from the account with the nearest reset, without a provider request; one hour later retry-after is 3600 smaller', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'exhausted');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('251000') : RATE_LIMIT('7200'));
+    expect((await start(c)).code).toBe(0);
+
+    const first = await call(c);
+    expect(first.status).toBe(429);
+    expect(first.headers['retry-after']).toBe('7200');
+    expect(first.text).toBe(RATE_LIMIT('7200').body);
+    expect(fake.seen).toHaveLength(2);
+
+    const second = await call(c);
+    expect(second.status).toBe(429);
+    expect(Number(second.headers['retry-after'])).toBeGreaterThan(7190);
+    expect(fake.seen).toHaveLength(2);
+    expect(statSync(join(c.accountsDir, 'last-quota', 'beta.json')).mode & 0o777).toBe(0o600);
+
+    const resetAt = Date.now() + 7200 * 1000;
+    const now = Date.now();
+    const { retryAfterSecondsUntil } = await import('../../../scripts/provider/provider-proxy.mjs');
+    expect(retryAfterSecondsUntil(resetAt, now) - retryAfterSecondsUntil(resetAt, now + HOUR)).toBe(3600);
+  });
+
+  it('(7) no token appears in proxy.log, server.out or the arguments of the _serve process', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'secrets');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('251000') : OK);
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+
+    const servers = serverProcesses(c.dir);
+    expect(servers.length).toBe(1);
+    for (const key of Object.values(KEYS)) {
+      expect(servers[0].cmdline).not.toContain(key);
+      expect(readFileSync(join(c.proxyDir, 'proxy.log'), 'utf8')).not.toContain(key);
+      expect(readFileSync(join(c.proxyDir, 'server.out'), 'utf8')).not.toContain(key);
+    }
+  });
+
+  it('(8) /health without a token exposes no account id or label, and reports the rotation counter', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'health');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('251000') : OK);
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+
+    const health = await new Promise((done) => {
+      http.get({ host: '127.0.0.1', port: proxyPort(c), path: '/health' }, (res) => {
+        let text = '';
+        res.on('data', (d) => { text += d; });
+        res.on('end', () => done(text));
+      });
+    });
+    expect(health).not.toContain('alpha');
+    expect(health).not.toContain('beta');
+    expect(health).not.toContain('label');
+    expect(JSON.parse(health).rotations).toBe(1);
+  });
+
+  it('(9) a request without a session id gets the first free account and writes no session entry', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'nosession');
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { method: 'HEAD', path: '/api/hello', session: null })).status).toBe(200);
+    expect(fake.seen[0].account).toBe('alpha');
+    const state = join(c.accountsDir, 'state.json');
+    expect(existsSync(state) ? Object.keys(JSON.parse(readFileSync(state, 'utf8')).sessions) : []).toEqual([]);
+  });
+
+  it('(10) 5xx: the same account is retried twice, then one attempt on the next account without a bench, then its answer reaches the client', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'infra');
+    fake.answer = (r) => (r.account === 'alpha' ? { status: 500, body: '{}' } : OK);
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+    expect(fake.count('alpha')).toBe(3);
+    expect(fake.count('beta')).toBe(1);
+    expect(journal(c).filter((row) => row.source === 'markFailure' || row.source === 'refuse')).toEqual([]);
+
+    const both = newCase(fake, 'infra-both');
+    fake.seen.length = 0;
+    fake.answer = (r) => (r.account === 'alpha' ? { status: 500, body: '{}' } : { status: 502, body: '{}' });
+    expect((await start(both)).code).toBe(0);
+    expect((await call(both)).status).toBe(502);
+    expect(fake.count('alpha')).toBe(3);
+    expect(fake.count('beta')).toBe(1);
+  });
+
+  it('(11) 403: the first answers reach the client unchanged; the third one in a row benches the account for 10 minutes with reason forbidden', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'forbidden');
+    fake.answer = (r) => (r.account === 'alpha' ? { status: 403, body: '{}' } : OK);
+    expect((await start(c)).code).toBe(0);
+    const statuses = [];
+    for (let i = 0; i < 4; i++) statuses.push((await call(c, { session: 'f-sess' })).status);
+    expect(statuses).toEqual([403, 403, 403, 200]);
+    expect(benchRows(c, 'forbidden')).toHaveLength(1);
+  });
+
+  it('(12) start checks every account: one account without a usable key is named by id and start still succeeds; no usable key at all exits 3', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'nokey');
+    writeFileSync(join(c.dir, 'key-beta'), '   \n', { mode: 0o600 });
+    const partial = await start(c);
+    expect(partial.code).toBe(0);
+    expect(partial.err).toContain('beta');
+    expect(partial.err).not.toContain(KEYS.alpha);
+
+    const none = newCase(fake, 'nokeys');
+    writeFileSync(join(none.dir, 'key-alpha'), '', { mode: 0o600 });
+    writeFileSync(join(none.dir, 'key-beta'), '', { mode: 0o600 });
+    expect((await start(none)).code).toBe(3);
+  });
+
+  it('(13) the profile file is reloaded before the next selection: an account removed from the file is no longer called, an added one is', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'reload', ['alpha']);
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+
+    await sleep(20);
+    c.writeProfile(['beta']);
+    expect((await call(c)).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+  });
+
+  // The account command, run as a process next to the live gateway, reaches the gateway without a restart.
+  function accountsCli(c, args, extraEnv = {}) {
+    const run = spawnSync(process.execPath, [ACCOUNTS_CLI, ...args], { env: { ...c.env, ...extraEnv }, encoding: 'utf8' });
+    return { code: run.status, out: run.stdout, err: run.stderr };
+  }
+
+  it('(15) with the gateway running: reset clears a bench for the next new session, a pin sends its session to the pinned account, and a removed account gets no request', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'command');
+    expect((await start(c)).code).toBe(0);
+    const profile = loadProfile(c.env).profile;
+
+    accounts.markFailure(profile, c.env, { session: 'bench-setup', account: 'alpha', reason: 'quota', resetAt: Date.now() + HOUR });
+    expect((await call(c, { session: 'cmd-1' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+
+    expect(accountsCli(c, ['reset', 'alpha'], { CLAUDE_CODE_SESSION_ID: 'cmd-9' }).code).toBe(0);
+    expect((await call(c, { session: 'cmd-2' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+
+    expect(accountsCli(c, ['pin', 'beta'], { CLAUDE_CODE_SESSION_ID: 'cmd-3' }).code).toBe(0);
+    expect((await call(c, { session: 'cmd-3' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+
+    const seenBeforeRemove = fake.seen.length;
+    expect(accountsCli(c, ['remove', 'beta']).code).toBe(0);
+    expect((await call(c, { session: 'cmd-3' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+    expect(fake.seen.slice(seenBeforeRemove).some((r) => r.account === 'beta')).toBe(false);
+  });
+
+  it('(14) the client token may come in x-omc-accounts-token; that header is not sent to the provider', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'token-header');
+    expect((await run(c, ['start', '--profile', 'acme', '--port', '0', '--retry-base-delay-ms', '5'])).code).toBe(0);
+    const token = readFileSync(join(c.proxyDir, 'client-token'), 'utf8').trim();
+    const response = await call(c, { headers: { authorization: undefined, 'x-omc-accounts-token': token } });
+    expect(response.status).toBe(200);
+    expect(fake.seen[0].headers['x-omc-accounts-token']).toBeUndefined();
+  });
+});
