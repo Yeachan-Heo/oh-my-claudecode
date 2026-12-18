@@ -699,6 +699,32 @@ Examples:
 
 
 /**
+ * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
+ */
+program
+  .command('config-star-reminder <state>')
+  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
+  .addHelpText('after', `
+Examples:
+  $ omc config-star-reminder on
+  $ omc config-star-reminder off`)
+  .action((state: string) => {
+    if (state !== 'on' && state !== 'off') {
+      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
+      process.exit(1);
+    }
+    const config = loadConfigForUpdate();
+    config.starReminder = state === 'on';
+    try {
+      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    } catch (error) {
+      console.error(chalk.red('Failed to write configuration:'), error);
+      process.exit(1);
+    }
+    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
+  });
+
+/**
  * Info command - Show system information
  */
 program
