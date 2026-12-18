@@ -80,6 +80,8 @@ describe('omc instructions propose', () => {
     const logger = captureLogger();
 
     const first = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+    // The PR now carries the hands-off comment (the fake gh does not keep comments it is sent).
+    sandbox.setGh('view-1.json', JSON.stringify({ comments: [{ author: { login: 'owner' }, body: '<!-- omc-instructions:hands-off -->' }] }));
     const second = await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
 
     expect(first).toBe(0);

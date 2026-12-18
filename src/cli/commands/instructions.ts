@@ -13,6 +13,7 @@ import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { checkInstructionBytes, chooseInstructionTarget, InstructionsError } from '../../lib/instructions/file.js';
 import { planInstructionFile } from '../../lib/instructions/plan.js';
+import { proposeInstructions } from '../../lib/instructions/propose.js';
 import { collectRules, type InstructionRule } from '../../lib/instructions/rules.js';
 
 export interface InstructionsOptions {
@@ -82,6 +83,21 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
   }
 }
 
+/**
+ * Push the rules to the instruction branch and open or refresh its PR (see proposeInstructions).
+ */
+export async function instructionsProposeCommand(options: InstructionsOptions, logger: LoggerLike = console): Promise<number> {
+  if (!instructionsEnabled(logger)) return 2;
+  try {
+    const root = repositoryRoot(options.cwd);
+    const target = chooseInstructionTarget(root, options.target);
+    logger.log(proposeInstructions(root, target, await activeRules(root)).message);
+    return 0;
+  } catch (error) {
+    return reportError(error, logger);
+  }
+}
+
 export function instructionsCommand(): Command {
   const command = new Command('instructions')
     .description('Propose rules from project memory for AGENTS.md or CLAUDE.md as a reviewed PR (needs OMC_INSTRUCTIONS=1)');
@@ -92,6 +108,15 @@ export function instructionsCommand(): Command {
     .option('--target <file>', 'AGENTS.md or CLAUDE.md')
     .action(async (options: { target?: string }) => {
       const code = await instructionsPlanCommand({ cwd: process.cwd(), target: options.target });
+      if (code !== 0) process.exit(code);
+    });
+
+  command
+    .command('propose')
+    .description('Push the rules to the omc/instructions branch and open or refresh its PR')
+    .option('--target <file>', 'AGENTS.md or CLAUDE.md')
+    .action(async (options: { target?: string }) => {
+      const code = await instructionsProposeCommand({ cwd: process.cwd(), target: options.target });
       if (code !== 0) process.exit(code);
     });
 
