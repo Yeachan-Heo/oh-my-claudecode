@@ -18,6 +18,10 @@ const INSTRUCTIONS_FILE = 'sparkshell-instructions.md';
 const DEFAULT_MODEL = 'haiku';
 const DEFAULT_MAX_BYTES = 262144;
 const MODEL_TIMEOUT_MS = 20000;
+const SUMMARY_MAX_BYTES = 1500;
+const MATCH_LINES = 40;
+const TAIL_LINES = 30;
+const MATCH_PATTERN = /error|warn|fail|panic|Traceback/i;
 
 export const SPARKSHELL_USAGE = `Usage: omc sparkshell [--model <name>] [--max-bytes <n>] -- <command> [args...]
   Runs the command without a shell and prints its exit code and a short model summary of its output.
@@ -153,6 +157,16 @@ async function summarize(prompt: string, model: string, env: NodeJS.ProcessEnv):
   return summary === '' ? null : summary;
 }
 
+/** The text cut to at most maxBytes of UTF-8, never inside a character. */
+function capBytes(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  // A continuation byte (10xxxxxx) at the cut means the cut is inside a character: move back to its first byte.
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
 function failure(code: number, message: string): SparkshellResult {
   return { code, stdout: '', stderr: `${message}\n` };
 }
@@ -167,8 +181,14 @@ export async function runSparkshell(args: readonly string[], env: NodeJS.Process
 
   const exitLabel = outcome.code === null ? `signal ${outcome.signal}` : String(outcome.code);
   const masked = maskSecrets(outcome.output);
-  const summary = masked.trim() === '' ? null : await summarize(`exit ${exitLabel}\n${masked}`, parsed.model, env);
-  return { code: 0, stdout: `exit ${exitLabel}\n${summary ?? ''}`, stderr: '' };
+  const lines = masked.trim() === '' ? [] : masked.replace(/\n$/, '').split('\n');
+  // The part that does not depend on the model: the exit code and the first failing or warning lines, verbatim.
+  const matches = lines.filter((line) => MATCH_PATTERN.test(line)).slice(0, MATCH_LINES);
+  const summary = lines.length === 0 ? null : await summarize(`exit ${exitLabel}\n${masked}`, parsed.model, env);
+  // Without a summary (the model failed or timed out) the last lines of the output stand in for it.
+  const closing = summary === null ? lines.slice(-TAIL_LINES) : [summary];
+  const body = [`exit ${exitLabel}`, ...matches, ...closing].join('\n') + '\n';
+  return { code: 0, stdout: capBytes(body, SUMMARY_MAX_BYTES), stderr: '' };
 }
 
 /** `omc sparkshell` entry point: prints the result and returns the process exit code. */
