@@ -209,6 +209,55 @@ function findStateFile(): string {
   return found[0];
 }
 
+describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the production hook entries', () => {
+  const STRICT = { OMC_TDD_GUARD: 'always-strict' };
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const FAILED_OUTPUT = 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds\n Tests 1 failed (1)';
+  const STRICT_TEXT = 'run the test and watch it fail';
+  const editTest = () => POST_EDIT_OK('src/a.test.ts', STRICT);
+  const preEditSource = () => runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, STRICT);
+
+  it('refuses a source write after a test edit until a red run, and the refusal says to run the test without a pipe', () => {
+    editTest();
+    const run = preEditSource();
+    expect(run.denied, `no red run yet ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(STRICT_TEXT);
+    expect(run.reason).toContain('pipe');
+  });
+
+  it('a failed test run (PostToolUseFailure) after the test edit lets the source write pass', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'the red run is newer than the test edit').toBe(false);
+  });
+
+  it('a failure in the output of a PostToolUse test run is red as well', () => {
+    editTest();
+    POST_BASH('npx vitest run', FAILED_OUTPUT, STRICT);
+    expect(preEditSource().denied, 'the red run from the output is newer than the test edit').toBe(false);
+  });
+
+  it('a piped failing run is not a red run: the source write stays refused', () => {
+    editTest();
+    POST_BASH('npx vitest run | tee log', FAILED_OUTPUT, STRICT);
+    const run = preEditSource();
+    expect(run.denied, 'no red run was recorded').toBe(true);
+    expect(run.reason).toContain(STRICT_TEXT);
+  });
+
+  it('after a green run the source write is refused again until the next test edit and a red run', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'red: the source write passes').toBe(false);
+    POST_BASH('npx vitest run', PASS, STRICT);
+    expect(preEditSource().denied, 'green is newer than red: refused').toBe(true);
+    editTest();
+    expect(preEditSource().denied, 'a new test edit is not a red run yet: refused').toBe(true);
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'the new red run lets the source write pass').toBe(false);
+  });
+});
+
 describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
   it('allows an Edit of a source file while the tdd skill was not invoked', () => {
     const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
