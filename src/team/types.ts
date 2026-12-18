@@ -7,6 +7,7 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
 import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
@@ -242,7 +243,7 @@ export type RecoverDeadWorkerV2Error =
   | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed'
   | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed'
   | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable'
-  | 'stale_state_revision' | 'config_commit_failed';
+  | 'stale_state_revision' | 'config_commit_failed' | 'worker_binary_attestation_failed';
 
 export interface RecoverDeadWorkerV2OutcomeBase {
   requestId: string;
@@ -321,6 +322,8 @@ export interface WorkerLaunchDescriptor {
   model: string | null;
   binary: string;
   args: string[];
+  /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
+  binary_attestation?: WorkerBinaryAttestation;
 }
 
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
