@@ -3,8 +3,10 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { wikiAddTool, wikiQueryTool } from '../../../tools/wiki-tools.js';
+import { wikiAddIndexTool, wikiAddTool, wikiLookupTool, wikiQueryIndexTool, wikiQueryTool, wikiToolsFor } from '../../../tools/wiki-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { ingestKnowledge } from '../ingest.js';
+import { readPage, resolvePageFilename } from '../storage.js';
 
 const ENV_KEYS = ['OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR'] as const;
 
@@ -111,5 +113,108 @@ describe('memory index: FTS5 store, folding and switch (E03-01 a)', () => {
     await query('deploy');
 
     expect(existsSync(join(root, '.omc', 'state', 'index', 'memory.db'))).toBe(true);
+  });
+});
+
+describe('memory index: match modes, wiki_lookup and aliases (E03-01 b)', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-b-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+
+  it('wiki_lookup returns the page whose alias matches the name, ignoring case', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Kubernetes',
+      content: 'Cluster orchestration notes.',
+      aliases: ['k8s'],
+      workingDirectory: root,
+    });
+
+    const result = await wikiLookupTool.handler({ name: 'K8S', workingDirectory: root });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('## Kubernetes');
+    expect(result.content[0].text).toContain('Cluster orchestration notes.');
+  });
+
+  it('wiki_lookup finds a page by its exact title and reports a miss', async () => {
+    await wikiAddIndexTool.handler({ title: 'Deploy produkcja', content: 'Steps.', workingDirectory: root });
+
+    expect((await wikiLookupTool.handler({ name: 'deploy produkcja', workingDirectory: root })).content[0].text)
+      .toContain('## Deploy produkcja');
+    expect((await wikiLookupTool.handler({ name: 'nieistnieje', workingDirectory: root })).content[0].text)
+      .toContain('No wiki page matches "nieistnieje".');
+  });
+
+  it('phrase mode does not match words that sit in separate sentences; all mode does', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Restart notes',
+      content: 'Rolling restarts are slow. Every update needs approval.',
+      workingDirectory: root,
+    });
+
+    const phrase = await wikiQueryIndexTool.handler({ query: 'rolling update', mode: 'phrase', workingDirectory: root });
+    const all = await wikiQueryIndexTool.handler({ query: 'rolling update', mode: 'all', workingDirectory: root });
+
+    expect(phrase.content[0].text).toContain('No wiki pages match "rolling update".');
+    expect(titles(all.content[0].text)).toEqual(['Restart notes']);
+  });
+
+  it('any mode, the default, matches a page with either word', async () => {
+    await wikiAddIndexTool.handler({ title: 'Rolling', content: 'Only rolling here.', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Update', content: 'Only update here.', workingDirectory: root });
+
+    const result = await wikiQueryIndexTool.handler({ query: 'rolling update', workingDirectory: root });
+
+    expect(titles(result.content[0].text).sort()).toEqual(['Rolling', 'Update']);
+  });
+
+  it('keeps aliases on the page after wiki_add and after a later ingest into the same page', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Cache layer',
+      content: 'Memoised reads.',
+      aliases: ['memo'],
+      workingDirectory: root,
+    });
+    const filename = resolvePageFilename(root, 'Cache layer');
+    expect(readPage(root, filename)?.frontmatter.aliases).toEqual(['memo']);
+
+    ingestKnowledge(root, { title: 'Cache layer', content: 'More notes.', tags: [], category: 'reference' });
+
+    expect(readPage(root, filename)?.frontmatter.aliases).toEqual(['memo']);
+  });
+
+  it('registers wiki_lookup and the mode argument only when OMC_MEMORY_INDEX is on', () => {
+    const names = (memoryIndex: boolean) => wikiToolsFor(false, memoryIndex).map(tool => tool.name);
+
+    expect(names(false)).not.toContain('wiki_lookup');
+    expect(names(true)).toContain('wiki_lookup');
+    const queryTool = wikiToolsFor(false, true).find(tool => tool.name === 'wiki_query');
+    expect(Object.keys(queryTool?.schema ?? {})).toContain('mode');
+    expect(Object.keys(wikiQueryTool.schema)).not.toContain('mode');
   });
 });
