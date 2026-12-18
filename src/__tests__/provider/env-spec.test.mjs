@@ -49,7 +49,8 @@ const EXPECTED_KEYS = [
 describe.skipIf(process.platform === 'win32')('provider environment specification', () => {
   it('has exactly the specified key set', () => {
     expect(Object.keys(env.providerEnv(PROFILE)).sort()).toEqual([...EXPECTED_KEYS].sort());
-    expect([...env.PROVIDER_ENV_KEYS].sort()).toEqual([...EXPECTED_KEYS].sort());
+    // The key set also holds the catalog variable: the host may read it, so it stays denied even with the switch off.
+    expect([...env.PROVIDER_ENV_KEYS].sort()).toEqual([...EXPECTED_KEYS, 'CLAUDE_CODE_MAX_CONTEXT_TOKENS'].sort());
   });
 
   it('has the same key set when the optional haiku tier is absent', () => {

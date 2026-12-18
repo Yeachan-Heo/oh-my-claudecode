@@ -1,0 +1,246 @@
+/* global process, Response */
+// Model catalog: projection of the models.dev payload onto the catalog shape, the bundled snapshot,
+// the context window of each model tier in the session environment, the refresh (ETag, 24 h interval,
+// timeout, size limit) and the switches that keep all of it off by default.
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { makeTmp, writeProfile } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const catalog = require('../../../scripts/provider/lib/model-catalog.cjs');
+const profile = require('../../../scripts/provider/lib/profile.cjs');
+const env = require('../../../scripts/provider/lib/env.cjs');
+
+const HOUR = 3600 * 1000;
+const T0 = Date.parse('2026-12-18T08:00:00.000Z');
+const SWITCHES = { OMC_PROVIDER_MODEL_CATALOG: '1' };
+
+const model = (context, output, extra = {}) => ({
+  tool_call: true,
+  modalities: { input: ['text'], output: ['text'] },
+  limit: { context, output },
+  ...extra,
+});
+
+// models.dev shape: provider id -> { models: { id -> model } }. Only first-party providers feed the limits.
+const UPSTREAM = {
+  zai: {
+    models: {
+      'glm-5': model(1000000, 131072),
+      'glm-4.6': model(200000, 131072),
+      'glm-chat-no-tools': model(200000, 4096, { tool_call: false }),
+      'glm-image-only': model(200000, 4096, { modalities: { input: ['text'], output: ['image'] } }),
+      'glm-bad-limits': model(0, 1.5),
+    },
+  },
+  alibaba: { models: { 'glm-5': model(1000000, 131072) } },
+  anthropic: { models: { 'anthropic/Fancy-1[1m]': model(500000, 64000) } },
+  modelscope: { models: { 'glm-4.6': model(5000, 4096) } }, // a mirror: its limits must not count
+};
+
+// Two first-party providers disagree on the context window of one model id: the key is dropped.
+const CONFLICT = {
+  zai: { models: { 'fixture-conflict': model(128000, 8192) } },
+  alibaba: { models: { 'fixture-conflict': model(256000, 8192) } },
+};
+
+const fixtureCache = (models, fetchedAt = new Date().toISOString()) => ({
+  projectionVersion: catalog.PROJECTION_VERSION,
+  fetchedAt,
+  source: 'fixture',
+  models,
+});
+
+function fakeFetch(responder) {
+  const calls = [];
+  const fetchImpl = (url, init = {}) => {
+    calls.push({ url, headers: init.headers ?? {} });
+    return responder(url, init);
+  };
+  return { calls, fetchImpl };
+}
+
+const ok = (body, headers = {}) => () => Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers }));
+
+describe.skipIf(process.platform === 'win32')('model catalog', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('provider-model-catalog-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  // A profile whose state directory holds the given catalog cache (or none).
+  function fixture(name, { models, cache, extra = {} } = {}) {
+    const dir = join(tmp.dir, name);
+    const { env: base } = writeProfile(dir, { ...(models ? { models } : {}), ...extra });
+    if (cache) {
+      mkdirSync(join(dir, 'state', 'catalog'), { recursive: true });
+      writeFileSync(join(dir, 'state', 'catalog', 'models.json'), JSON.stringify(cache));
+    }
+    return base;
+  }
+
+  function sessionEnv(base, switches = SWITCHES) {
+    const { profile: p } = profile.loadProfile({ ...base, ...switches });
+    return env.providerEnv(p);
+  }
+
+  describe('projection of the models.dev payload', () => {
+    const projected = catalog.trimModelsDevCatalog(UPSTREAM, '2026-12-18T08:00:00.000Z', 'fixture');
+
+    it('records the limits of agent models from first-party providers, keyed by the normalized id', () => {
+      expect(projected.projectionVersion).toBe(catalog.PROJECTION_VERSION);
+      expect(projected.models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+      expect(projected.models['glm-4.6']).toEqual({ context: 200000, output: 131072 });
+      expect(projected.models['fancy-1']).toEqual({ context: 500000, output: 64000 });
+    });
+
+    it('keeps only models that can drive the agent loop and positive whole token limits', () => {
+      expect(projected.models).not.toHaveProperty('glm-chat-no-tools');
+      expect(projected.models).not.toHaveProperty('glm-image-only');
+      expect(projected.models).not.toHaveProperty('glm-bad-limits');
+    });
+
+    it('drops a key whose first-party providers disagree on the limits', () => {
+      const conflicting = catalog.trimModelsDevCatalog(CONFLICT, '2026-12-18T08:00:00.000Z', 'fixture');
+      expect(conflicting.models).not.toHaveProperty('fixture-conflict');
+    });
+
+    it('builds the bundled snapshot from the same projection, within 200 KiB, with a projection version', () => {
+      const snapshot = catalog.readBundledSnapshot();
+      expect(snapshot.projectionVersion).toBe(catalog.PROJECTION_VERSION);
+      expect(Object.keys(snapshot.models).length).toBeGreaterThan(0);
+      expect(statSync(catalog.SNAPSHOT_PATH).size).toBeLessThanOrEqual(200 * 1024);
+    });
+  });
+
+  describe('context window of each tier', () => {
+    it('takes the default model window from the catalog and sets both window variables from it', () => {
+      const base = fixture('glm-5', { models: { sonnet: { id: 'glm-5' }, default: 'sonnet' }, cache: fixtureCache({ 'glm-5': { context: 1000000 } }) });
+      const e = sessionEnv(base);
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('1000000');
+    });
+
+    it('keeps the compaction window at least 100000 while the model window is smaller', () => {
+      const base = fixture('64k', { models: { sonnet: { id: 'fixture-64k' }, default: 'sonnet' }, cache: fixtureCache({ 'fixture-64k': { context: 64000 } }) });
+      const e = sessionEnv(base);
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('64000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('100000');
+    });
+
+    it('lets an explicit profile contextWindow win over the catalog', () => {
+      const base = fixture('explicit', {
+        models: { sonnet: { id: 'glm-5' }, default: 'sonnet' },
+        extra: { contextWindow: 100000 },
+        cache: fixtureCache({ 'glm-5': { context: 1000000 } }),
+      });
+      const e = sessionEnv(base);
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('100000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('100000');
+    });
+
+    it('falls back to 200000 when the catalog has no entry or its entry was dropped as conflicting', () => {
+      const base = fixture('conflict', {
+        models: { sonnet: { id: 'fixture-conflict' }, default: 'sonnet' },
+        cache: catalog.trimModelsDevCatalog(CONFLICT, new Date().toISOString(), 'fixture'),
+      });
+      const e = sessionEnv(base);
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('200000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
+    });
+
+    it('describes each tier with its own window and leaves the other tiers on their own model', () => {
+      const base = fixture('tiers', {
+        models: { sonnet: { id: 'glm-5' }, haiku: { id: 'fixture-small', contextWindow: 128000 }, default: 'sonnet' },
+        cache: fixtureCache({ 'glm-5': { context: 1000000 } }),
+      });
+      const e = sessionEnv(base);
+      expect(e.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION).toContain('context 1000000 tokens');
+      expect(e.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION).toContain('context 128000 tokens');
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000');
+    });
+
+    it('ignores a cache whose projection version is older or whose stamp is not a valid time', () => {
+      const base = fixture('stale', {
+        models: { sonnet: { id: 'fixture-big' }, default: 'sonnet' },
+        cache: { ...fixtureCache({ 'fixture-big': { context: 1000000 } }), projectionVersion: 0 },
+      });
+      expect(sessionEnv(base).CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('200000');
+    });
+
+    it('with the switch off the cache is not read and the environment is unchanged', () => {
+      const base = fixture('off', {
+        models: { sonnet: { id: 'glm-5' }, default: 'sonnet' },
+        cache: fixtureCache({ 'glm-5': { context: 1000000 } }),
+      });
+      const e = sessionEnv(base, {});
+      expect(e).not.toHaveProperty('CLAUDE_CODE_MAX_CONTEXT_TOKENS');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
+      expect(e.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION).toContain('context 200000 tokens');
+    });
+
+    it('the new variable is in the deny-list of non-provider processes even with the switch off', () => {
+      expect(env.DENY_ENV).toContain('CLAUDE_CODE_MAX_CONTEXT_TOKENS');
+    });
+  });
+
+  describe('refresh of the cache', () => {
+    it('downloads without a validator, skips the request for 24 h, then revalidates with the ETag and gets 304', async () => {
+      const dir = join(tmp.dir, 'refresh');
+      mkdirSync(dir, { recursive: true });
+      const first = fakeFetch(ok(UPSTREAM, { etag: '"a"' }));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: first.fetchImpl, now: T0 })).toMatchObject({ status: 'updated' });
+      expect(first.calls).toHaveLength(1);
+      expect(first.calls[0].headers['If-None-Match']).toBeUndefined();
+
+      const within = fakeFetch(ok(UPSTREAM, { etag: '"a"' }));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: within.fetchImpl, now: T0 + 23 * HOUR })).toMatchObject({ status: 'fresh' });
+      expect(within.calls).toHaveLength(0);
+
+      const later = fakeFetch(() => Promise.resolve(new Response(null, { status: 304 })));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: later.fetchImpl, now: T0 + 25 * HOUR })).toMatchObject({ status: 'revalidated' });
+      expect(later.calls).toHaveLength(1);
+      expect(later.calls[0].headers['If-None-Match']).toBe('"a"');
+      expect(JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8')).fetchedAt).toBe(new Date(T0 + 25 * HOUR).toISOString());
+    });
+
+    it('a silent upstream ends at the timeout with status failed and leaves the cache as it was', async () => {
+      const dir = join(tmp.dir, 'silent');
+      mkdirSync(join(dir, 'catalog'), { recursive: true });
+      writeFileSync(catalog.cacheFile(dir), JSON.stringify(fixtureCache({ 'fixture-big': { context: 1000000 } }, new Date(T0).toISOString())));
+      const before = readFileSync(catalog.cacheFile(dir), 'utf8');
+      const silent = fakeFetch(() => new Promise(() => {}));
+      const started = Date.now();
+      const result = await catalog.refreshCatalog({ stateDir: dir, fetchImpl: silent.fetchImpl, now: T0 + 30 * HOUR, timeoutMs: 200 });
+      expect(result.status).toBe('failed');
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
+    });
+
+    it('an incomplete body and an oversize body are rejected before they can replace the cache', async () => {
+      const dir = join(tmp.dir, 'reject');
+      mkdirSync(join(dir, 'catalog'), { recursive: true });
+      writeFileSync(catalog.cacheFile(dir), JSON.stringify(fixtureCache({ 'fixture-big': { context: 1000000 } }, new Date(T0).toISOString())));
+      const before = readFileSync(catalog.cacheFile(dir), 'utf8');
+      const incomplete = fakeFetch(ok({}));
+      expect((await catalog.refreshCatalog({ stateDir: dir, fetchImpl: incomplete.fetchImpl, now: T0 + 30 * HOUR })).status).toBe('failed');
+      const oversize = fakeFetch(() => Promise.resolve(new Response('{}', { status: 200, headers: { 'content-length': String(17 * 1024 * 1024) } })));
+      expect((await catalog.refreshCatalog({ stateDir: dir, fetchImpl: oversize.fetchImpl, now: T0 + 30 * HOUR })).status).toBe('failed');
+      expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
+    });
+
+    it('starts nothing unless both the catalog and its refresh switch are on', () => {
+      const dir = join(tmp.dir, 'switches');
+      mkdirSync(dir, { recursive: true });
+      expect(catalog.startCatalogRefresh({}, dir)).toBe(false);
+      expect(catalog.startCatalogRefresh({ OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' }, dir)).toBe(false);
+      expect(catalog.startCatalogRefresh({ OMC_PROVIDER_MODEL_CATALOG: '1' }, dir)).toBe(false);
+      expect(existsSync(catalog.cacheFile(dir))).toBe(false);
+    });
+  });
+});
