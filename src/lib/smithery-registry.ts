@@ -6,6 +6,8 @@
  * (when given) is sent only as an Authorization Bearer header.
  */
 
+import { validatePublicHttpUrl, type AddressResolver } from '../utils/ssrf-guard.js';
+
 const SMITHERY_REGISTRY_BASE_URL = 'https://registry.smithery.ai';
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -26,7 +28,7 @@ type SmitherySearchEntry = {
   createdAt?: string;
 };
 
-type SmitheryConnection = {
+export type SmitheryConnection = {
   type?: 'http' | 'stdio';
   deploymentUrl?: string;
   configSchema?: SmitheryConfigSchema;
@@ -76,11 +78,13 @@ export interface SmitheryRequiredInput {
   sensitive: boolean;
 }
 
-/** A stdio server entry in the shape the OMC MCP registry stores. */
-export interface SmitheryServerConfig {
-  command: string;
-  args: string[];
-}
+/**
+ * A server entry in the shape the OMC MCP registry stores: a direct `http`
+ * connection, or a stdio launch through the Smithery CLI.
+ */
+export type SmitheryServerConfig =
+  | { type: 'http'; url: string }
+  | { command: string; args: string[] };
 
 export interface SmitherySearchResult {
   id: string;
@@ -108,6 +112,8 @@ export interface SmitherySearchResult {
 export interface SmitherySearchOptions {
   limit?: number;
   apiKey?: string;
+  /** Resolves host names for the public-address check of direct http deployments. */
+  resolver?: AddressResolver;
   /** Called with the identity and message of an entry whose details could not be read; the entry is skipped. */
   onDetailError?: (identity: string, message: string) => void;
 }
@@ -267,6 +273,34 @@ function createStdioConfig(qualifiedName: string): SmitheryServerConfig {
   };
 }
 
+/**
+ * A direct http entry only when the connection has no config inputs and its
+ * deployment address passes validatePublicHttpUrl; every other case is stdio.
+ */
+export async function resolveSmitheryServerConfig(
+  qualifiedName: string,
+  connection: SmitheryConnection,
+  options: { resolver?: AddressResolver } = {},
+): Promise<SmitheryServerConfig> {
+  const deploymentUrl = connection.deploymentUrl;
+  if (connection.type === 'http' && deploymentUrl && getSchemaInputs(connection.configSchema).length === 0) {
+    const checked = await validatePublicHttpUrl(deploymentUrl, { resolver: options.resolver });
+    if (checked.allowed) return { type: 'http', url: deploymentUrl };
+  }
+  return createStdioConfig(qualifiedName);
+}
+
+/** Registry name for a qualified server name: `@scope/Name x` becomes `scope-name-x`. */
+export function toConfigName(qualifiedName: string): string {
+  const normalized = qualifiedName
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return normalized.length > 0 ? normalized : 'mcp-server';
+}
+
 /** The host's JSON `error` or `message` string, passed through verbatim. */
 function hostErrorMessage(text: string): string | undefined {
   try {
@@ -351,19 +385,23 @@ async function fetchServerDetailsFromEntry(
 }
 
 /** Builds one search result, or null when the server has no usable connection. */
-export function toSearchResult(
+export async function toSearchResult(
   entry: SmitherySearchEntry & { id: string },
   details: SmitheryServerDetails,
-): SmitherySearchResult | null {
+  options: { resolver?: AddressResolver } = {},
+): Promise<SmitherySearchResult | null> {
   const qualifiedName = normalizeQualifiedName(
     details.qualifiedName ?? entry.qualifiedName ?? `${entry.namespace}/${entry.slug}`,
   );
   const connection = chooseConnection(details);
   if (!connection) return null;
 
-  const config = createStdioConfig(qualifiedName);
+  const config = await resolveSmitheryServerConfig(qualifiedName, connection, options);
   const requiredInputs = getSchemaInputs(connection.configSchema);
-  const warnings: string[] = ['Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).'];
+  const warnings: string[] = [];
+  if ('command' in config) {
+    warnings.push('Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).');
+  }
   if (requiredInputs.length > 0) {
     warnings.push('Provider requires configuration input defined by Smithery schema.');
   }
@@ -383,7 +421,7 @@ export function toSearchResult(
       useCount,
       verified: entry.verified === true,
       deployed: entry.isDeployed === true,
-      transport: 'stdio',
+      transport: 'type' in config ? config.type : 'stdio',
       connectionType,
       createdAt: toDateLabel(entry.createdAt),
       homepage: safeMetadataValue(entry.homepage),
@@ -444,7 +482,7 @@ export async function searchSmitheryRegistry(
     uniqueEntries.map(async (entry): Promise<SmitherySearchResult | null> => {
       try {
         const details = await fetchServerDetailsFromEntry(entry, apiKey);
-        return details ? toSearchResult(entry, details) : null;
+        return details ? await toSearchResult(entry, details, { resolver: options?.resolver }) : null;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         options?.onDetailError?.(getEntryIdentityKey(entry) ?? entry.id, message);
