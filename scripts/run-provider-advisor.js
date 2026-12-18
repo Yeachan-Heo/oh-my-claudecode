@@ -22,7 +22,7 @@ const PROMPT_FILE_PROVIDERS = new Set(['muse', 'grok']);
 // provider, only when the caller asked for it. Providers outside READ_ONLY_PROVIDERS
 // are not wired for read-only and fail instead of running with write access.
 const READ_ONLY_FLAG = '--read-only';
-const READ_ONLY_PROVIDERS = ['claude', 'codex', 'gemini'];
+const READ_ONLY_PROVIDERS = ['claude', 'codex', 'gemini', 'throng'];
 const SHOULD_USE_WINDOWS_SHELL = process.platform === 'win32';
 
 // Antigravity (`agy`) headless print mode has a known upstream non-TTY bug
@@ -54,6 +54,7 @@ const ANTIGRAVITY_TIMEOUT_MS = parseTimeoutMs('antigravity', 'OMC_ANTIGRAVITY_TI
 const MUSE_TIMEOUT_MS = parseTimeoutMs('muse', 'OMC_MUSE_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
 
 function shouldPipePromptViaStdin(provider, prompt) {
+  if (provider === 'throng') return true;
   if (provider === 'codex' || provider === 'gemini') {
     if (typeof prompt === 'string' && (prompt.includes('\n') || prompt.length > 500)) {
       return true;
@@ -88,8 +89,8 @@ const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
 const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
 
 function usage() {
-  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> "<prompt>"');
-  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse> <prompt...>');
+  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> "<prompt>"');
+  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse|throng> <prompt...>');
   console.error('                 or: node scripts/run-provider-advisor.js claude --print "<prompt>"');
   console.error('                 or: node scripts/run-provider-advisor.js gemini --prompt "<prompt>"');
 }
@@ -166,7 +167,7 @@ function ensureBinary(provider, binary) {
     stdio: 'ignore',
     encoding: 'utf8',
     env: buildProviderEnv(provider),
-    shell: SHOULD_USE_WINDOWS_SHELL,
+    shell: provider !== 'throng' && SHOULD_USE_WINDOWS_SHELL,
     windowsHide: true,
   });
 
@@ -182,6 +183,9 @@ function ensureBinary(provider, binary) {
     })();
 
   if ((probe.error && probe.error.code === 'ENOENT') || isMissingOnWindowsShell) {
+    if (binary === 'throng') {
+      console.error('[ask-throng] Install Throng from https://github.com/Mattbusel/throng/releases and check your model with throng doctor.');
+    }
     const verify = `${binary} --version`;
     console.error(`[ask-${binary}] Missing required local CLI binary: ${binary}`);
     console.error(`[ask-${binary}] Install/configure ${binary} CLI, then verify with: ${verify}`);
@@ -280,8 +284,12 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
 }
 
 async function main() {
-  const { provider, prompt, readOnly } = parseArgs(process.argv.slice(2));
-  const binary = PROVIDER_BINARIES[provider];
+  const viaMise = process.argv[2] === '--via-mise';
+  const { provider, prompt, readOnly } = parseArgs(process.argv.slice(viaMise ? 3 : 2));
+  if (viaMise && provider !== 'throng') {
+    throw new Error('--via-mise is only supported for Throng');
+  }
+  const binary = viaMise ? 'mise' : PROVIDER_BINARIES[provider];
 
   if (readOnly && !READ_ONLY_PROVIDERS.includes(provider)) {
     console.error(`[ask-${provider}] ${READ_ONLY_FLAG} is not supported for ${provider}; supported providers: ${READ_ONLY_PROVIDERS.join(', ')}. Pass --allow-write to omc ask to run it with write access.`);
@@ -295,7 +303,7 @@ async function main() {
   // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
   // The `-p <prompt>` format is safe as a direct argv value when spawned without
   // shell preprocessing (agy is a real executable, not a shell function or alias).
-  const useShell = provider === 'antigravity' ? false : SHOULD_USE_WINDOWS_SHELL;
+  const useShell = provider !== 'antigravity' && provider !== 'throng' && SHOULD_USE_WINDOWS_SHELL;
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
   let run;
   try {
@@ -310,6 +318,9 @@ async function main() {
       }
     }
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly });
+    if (viaMise) {
+      providerArgs.unshift('--no-config', 'x', 'aqua:Mattbusel/throng@0.5.20', '--', 'throng');
+    }
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
