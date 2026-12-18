@@ -182,7 +182,8 @@ describe('omc mcp add', () => {
 
     expect(code).toBe(0);
     expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': plainConfig });
-    expect(JSON.parse(readFileSync(claudeConfigPath(), 'utf8'))).toEqual({ mcpServers: { 'acme-plain': plainConfig } });
+    // The sync adds the launcher startup timeout that every npx-backed registry entry gets.
+    expect(JSON.parse(readFileSync(claudeConfigPath(), 'utf8'))).toEqual({ mcpServers: { 'acme-plain': { ...plainConfig, timeout: 15 } } });
     expect(readFileSync(join(root, '.codex', 'config.toml'), 'utf8')).toContain('[mcp_servers.acme-plain]');
     expect(claudeCalls()).toEqual([]);
   });

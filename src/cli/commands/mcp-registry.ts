@@ -1,18 +1,51 @@
 /**
- * `omc mcp` - find MCP servers in the Smithery registry.
+ * `omc mcp` - find MCP servers in the Smithery registry and add them.
  *
- * Thin CLI adapter: the registry client lives in src/lib/smithery-registry.ts.
+ * Thin CLI adapter: the registry client lives in src/lib/smithery-registry.ts,
+ * the OMC registry write in src/installer/mcp-registry.ts.
  */
 
-import { Command } from 'commander';
+import { execFile } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
+import { Command, Option } from 'commander';
 import chalk from 'chalk';
-import { searchSmitheryRegistry, type SmitherySearchResult } from '../../lib/smithery-registry.js';
+import {
+  buildSmitheryStdioConfig,
+  getSmitheryServer,
+  searchSmitheryRegistry,
+  toConfigName,
+  type SmitheryRequiredInput,
+  type SmitheryServerConfig,
+  type SmitherySearchResult,
+} from '../../lib/smithery-registry.js';
+import { isRemoteMcpDisabled } from '../../lib/security-config.js';
+import { addUnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface McpSearchOptions {
   json?: boolean;
   limit?: number;
 }
+
+export interface McpAddOptions {
+  scope?: 'user' | 'project';
+  input?: string[];
+  yes?: boolean;
+}
+
+export interface McpAddIo {
+  confirm?: (question: string) => Promise<boolean>;
+}
+
+type InputValue = string | number | boolean;
+
+/** A user-facing failure: printed as is, the command exits 1 and writes nothing. */
+class McpCommandError extends Error {}
+
+const QUALIFIED_NAME = /^@?[^/\s]+\/[^/\s]+$/;
 
 function readSmitheryApiKey(): string | undefined {
   return process.env.OMC_SMITHERY_API_KEY?.trim() || undefined;
@@ -63,8 +96,165 @@ export async function runMcpSearch(keyword: string, options: McpSearchOptions): 
   return 0;
 }
 
+function convertInputValue(input: SmitheryRequiredInput, text: string): InputValue {
+  if (input.type === 'number') {
+    const value = Number(text);
+    if (text.trim() === '' || !Number.isFinite(value)) {
+      throw new McpCommandError(`Input ${input.key} must be a number`);
+    }
+    return value;
+  }
+  if (input.type === 'boolean') {
+    if (text !== 'true' && text !== 'false') {
+      throw new McpCommandError(`Input ${input.key} must be true or false`);
+    }
+    return text === 'true';
+  }
+  return text;
+}
+
+/** Parses repeated `--input key=value` entries against the server's declared inputs. */
+function collectInputValues(server: SmitherySearchResult, entries: readonly string[]): Record<string, InputValue> {
+  const declared = new Map(server.requiredInputs.map((input) => [input.key, input]));
+  const raw = new Map<string, string>();
+  for (const entry of entries) {
+    const separator = entry.indexOf('=');
+    if (separator <= 0) {
+      throw new McpCommandError(`--input expects key=value, got "${entry}"`);
+    }
+    const key = entry.slice(0, separator);
+    if (!declared.has(key)) {
+      const known = [...declared.keys()].join(', ') || '(none)';
+      throw new McpCommandError(`Unknown input "${key}". Declared inputs: ${known}`);
+    }
+    raw.set(key, entry.slice(separator + 1));
+  }
+
+  const missing = server.requiredInputs.filter((input) => input.required && !raw.has(input.key)).map((input) => input.key);
+  if (missing.length > 0) {
+    throw new McpCommandError(`Missing required input: ${missing.join(', ')}. Pass each as --input key=value.`);
+  }
+
+  const values: Record<string, InputValue> = {};
+  for (const [key, text] of raw) {
+    const input = declared.get(key);
+    if (input) values[key] = convertInputValue(input, text);
+  }
+  return values;
+}
+
+/** The config as shown to the user: sensitive input values are replaced, never printed. */
+function describeConfig(
+  config: SmitheryServerConfig,
+  values: Record<string, InputValue>,
+  sensitiveKeys: ReadonlySet<string>,
+): SmitheryServerConfig {
+  if ('url' in config) return config;
+  const shown = Object.fromEntries(
+    Object.entries(values).map(([key, value]) => [key, sensitiveKeys.has(key) ? '<redacted>' : value]),
+  );
+  return {
+    ...config,
+    args: config.args.map((arg, index) => (config.args[index - 1] === '--config' ? JSON.stringify(shown) : arg)),
+  };
+}
+
+function askConfirm(question: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    let answered = false;
+    rl.on('close', () => {
+      if (!answered) resolve(false);
+    });
+    rl.question(question, (answer) => {
+      answered = true;
+      rl.close();
+      resolve(/^y(es)?$/i.test(answer.trim()));
+    });
+  });
+}
+
+/** Replaces every sensitive value in text, so a host or CLI message cannot echo a secret. */
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  return secrets.filter((secret) => secret.length > 0).reduce((out, secret) => out.split(secret).join('<redacted>'), text);
+}
+
+async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig, secrets: readonly string[]): Promise<void> {
+  try {
+    await execFileAsync('claude', ['mcp', 'add-json', '--scope', 'project', name, JSON.stringify(config)]);
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    if (failure.code === 'ENOENT') {
+      throw new McpCommandError('claude CLI was not found on PATH; nothing was added.');
+    }
+    const stderr = redactSecrets((failure.stderr ?? '').trim(), secrets);
+    throw new McpCommandError(`claude mcp add-json failed${stderr ? `: ${stderr}` : '.'}`);
+  }
+}
+
+/** Adds a Smithery server to the user scope (OMC registry) or the project scope (Claude Code); returns the exit code. */
+export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, io: McpAddIo = {}): Promise<number> {
+  const scope = options.scope ?? 'user';
+  try {
+    if (isRemoteMcpDisabled()) {
+      throw new McpCommandError('Remote MCP servers are disabled (disableRemoteMcp); nothing was added.');
+    }
+    const trimmed = qualifiedName.trim();
+    if (!QUALIFIED_NAME.test(trimmed)) {
+      throw new McpCommandError(`Expected a qualified server name like @owner/server, got "${qualifiedName}".`);
+    }
+
+    const server = await getSmitheryServer(trimmed, { apiKey: readSmitheryApiKey() });
+    if (!server) {
+      throw new McpCommandError(`Smithery has no usable server named ${trimmed}; nothing was added.`);
+    }
+
+    const values = collectInputValues(server, options.input ?? []);
+    const sensitiveKeys = new Set(server.requiredInputs.filter((input) => input.sensitive).map((input) => input.key));
+    const secrets = Object.entries(values)
+      .filter(([key, value]) => sensitiveKeys.has(key) && typeof value === 'string')
+      .map(([, value]) => String(value));
+    const config = server.requiredInputs.length === 0
+      ? server.config
+      : buildSmitheryStdioConfig(server.name, values);
+    const name = toConfigName(server.name);
+
+    console.log(`Server: ${server.name} (${server.display.displayName})`);
+    console.log(`Scope: ${scope}`);
+    console.log(`Config: ${JSON.stringify(describeConfig(config, values, sensitiveKeys))}`);
+    for (const input of server.requiredInputs) {
+      const flags = [input.required ? 'required' : 'optional', input.sensitive ? 'sensitive' : null].filter(Boolean);
+      console.log(`Input ${input.key}: ${flags.join(', ')}`);
+    }
+    for (const warning of server.warnings) {
+      console.log(chalk.yellow(`Warning: ${warning}`));
+    }
+
+    if (!options.yes) {
+      const confirmed = await (io.confirm ?? askConfirm)(`Add ${name} with this configuration? [y/N] `);
+      if (!confirmed) {
+        console.log('Not added.');
+        return 1;
+      }
+    }
+
+    if (scope === 'project') {
+      await addToClaudeProjectScope(name, config, secrets);
+      console.log(`Added ${name} to the Claude Code project scope.`);
+    } else {
+      const sync = addUnifiedMcpRegistryEntry(name, config);
+      console.log(`Added ${name} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
+    }
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(chalk.red(`Error: ${message}`));
+    return 1;
+  }
+}
+
 export function mcpCommand(): Command {
-  const mcp = new Command('mcp').description('Find MCP servers in the Smithery registry');
+  const mcp = new Command('mcp').description('Find and add MCP servers from the Smithery registry');
 
   mcp
     .command('search <keyword>')
@@ -76,6 +266,20 @@ Environment:
   OMC_SMITHERY_API_KEY   Optional Smithery API key, sent as a Bearer token`)
     .action(async (keyword: string, options: McpSearchOptions) => {
       process.exitCode = await runMcpSearch(keyword, options);
+    });
+
+  mcp
+    .command('add <qualifiedName>')
+    .description('Add a Smithery server (for example @owner/server) after showing its configuration')
+    .addOption(new Option('--scope <scope>', 'user: OMC MCP registry, synced to Claude and Codex; project: Claude Code project scope').choices(['user', 'project']).default('user'))
+    .option('--input <key=value>', 'Value for a server input; repeat for each input', (value: string, previous: string[] = []) => [...previous, value])
+    .option('--yes', 'Add without asking for confirmation')
+    .addHelpText('after', `
+Required inputs declared by the server must be given with --input; sensitive values are never printed.
+Environment:
+  OMC_SMITHERY_API_KEY   Optional Smithery API key, sent as a Bearer token`)
+    .action(async (qualifiedName: string, options: McpAddOptions) => {
+      process.exitCode = await runMcpAdd(qualifiedName, options);
     });
 
   return mcp;

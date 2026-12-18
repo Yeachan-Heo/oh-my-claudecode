@@ -266,11 +266,19 @@ function chooseConnection(details: SmitheryServerDetails): SmitheryConnection | 
   return connections.find((connection) => connection.type === 'stdio') ?? httpConnection ?? null;
 }
 
-function createStdioConfig(qualifiedName: string): SmitheryServerConfig {
+function createStdioConfig(qualifiedName: string, configJson = '{}'): SmitheryServerConfig {
   return {
     command: 'npx',
-    args: ['-y', '@smithery/cli', 'run', normalizeQualifiedName(qualifiedName), '--config', '{}'],
+    args: ['-y', '@smithery/cli', 'run', normalizeQualifiedName(qualifiedName), '--config', configJson],
   };
+}
+
+/** Stdio entry that passes the given input values to the Smithery CLI as its --config JSON. */
+export function buildSmitheryStdioConfig(
+  qualifiedName: string,
+  configValues: Record<string, string | number | boolean>,
+): SmitheryServerConfig {
+  return createStdioConfig(qualifiedName, JSON.stringify(configValues));
 }
 
 /**
@@ -432,6 +440,17 @@ export async function toSearchResult(
     warnings,
     requiredInputs,
   };
+}
+
+/** One server by its qualified name (`@owner/server`), or null when the registry has no usable server under it. */
+export async function getSmitheryServer(
+  qualifiedName: string,
+  options: { apiKey?: string; resolver?: AddressResolver } = {},
+): Promise<SmitherySearchResult | null> {
+  const name = normalizeQualifiedName(qualifiedName.trim());
+  const details = await fetchServerDetails(name.replace(/^@/, ''), options.apiKey);
+  if (!details) return null;
+  return toSearchResult({ id: name, qualifiedName: name }, details, options);
 }
 
 /** Keyword search over up to three result pages, sorted by useCount (highest first). */
