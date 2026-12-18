@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +28,8 @@ describe('omc memory palace', () => {
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'palace-command-'));
+    // A repository keeps its state under the directory itself; a plain directory shares one state anchor.
+    execFileSync('git', ['init', '-q'], { cwd: tempDir });
     savedSwitch = process.env.OMC_MEMORY_PALACE;
     ingestKnowledge(tempDir, { title: TITLE, content: 'Billing runs on the first day.', tags: [], category: 'reference' });
   });

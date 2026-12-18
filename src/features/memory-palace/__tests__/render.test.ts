@@ -32,12 +32,12 @@ function fixture(title: string): PalaceData {
   };
 }
 
-/** The text between the two tags that open with `open` and close at the next `</script>`. */
-function blockAfter(html: string, open: string): string {
+/** The text between the first `open` tag and the next `close` tag. */
+function blockAfter(html: string, open: string, close: string): string {
   const start = html.indexOf(open);
   expect(start).toBeGreaterThanOrEqual(0);
   const from = start + open.length;
-  return html.slice(from, html.indexOf('</script>', from));
+  return html.slice(from, html.indexOf(close, from));
 }
 
 function sha256Base64(text: string): string {
@@ -56,7 +56,7 @@ describe('renderPalaceHtml', () => {
   it('keeps the data block lossless: it parses back to the same page title', () => {
     const title = `a\u2028b\u2029 & <tag> ${HOSTILE_TITLE}`;
     const html = renderPalaceHtml(fixture(title));
-    const block = blockAfter(html, '<script type="application/json" id="palace-data">');
+    const block = blockAfter(html, '<script type="application/json" id="palace-data">', '</script>');
 
     expect(block).not.toContain('\u2028');
     expect(block).not.toContain('\u2029');
@@ -68,8 +68,8 @@ describe('renderPalaceHtml', () => {
 
   it('allows the inline script and style only by their hashes in the policy', () => {
     const html = renderPalaceHtml(fixture('Deploy'));
-    const script = blockAfter(html, '<script>');
-    const style = blockAfter(html, '<style>');
+    const script = blockAfter(html, '<script>', '</script>');
+    const style = blockAfter(html, '<style>', '</style>');
     const policy = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]*)">/)?.[1] ?? '';
 
     expect(policy).toContain("default-src 'none'");
@@ -86,7 +86,7 @@ describe('renderPalaceHtml', () => {
 
   it('writes memory text to the DOM only through textContent', () => {
     const html = renderPalaceHtml(fixture('Deploy'));
-    const script = blockAfter(html, '<script>');
+    const script = blockAfter(html, '<script>', '</script>');
 
     expect(script).not.toContain('innerHTML');
     expect(script).not.toContain('outerHTML');

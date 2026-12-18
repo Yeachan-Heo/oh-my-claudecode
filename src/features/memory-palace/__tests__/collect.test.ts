@@ -11,7 +11,6 @@ import { flagWikiPage } from '../../../lib/memory-guard/guard.js';
 
 /** A repository with `count` commits on main, written by fast-import in one pass. */
 function seedHistory(dir: string, count: number): void {
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
   let stream = '';
   for (let i = 0; i < count; i++) {
     const message = `commit ${i}`;
@@ -33,6 +32,8 @@ describe('collectPalaceData', () => {
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'palace-collect-'));
+    // A repository keeps its state under the directory itself; a plain directory shares one state anchor.
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tempDir });
     savedCapture = process.env.OMC_MEMORY_CAPTURE;
     delete process.env.OMC_MEMORY_CAPTURE;
   });
