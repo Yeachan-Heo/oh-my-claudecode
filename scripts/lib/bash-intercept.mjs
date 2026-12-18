@@ -13,6 +13,7 @@
 // Exports: BASH_INTERCEPT_RULES; bashInterceptRules(env) -> { rules, conflict }; interceptCoveredCommands(rules) -> Set of command names;
 // denyBashCommand(command, rules) -> { reason } | null; rewriteBashCommand(command, rules) -> { command, note } | null.
 
+import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
 import { tokenizeBash } from './shell-parse.mjs';
