@@ -5,6 +5,7 @@
  *   plan [--base REF] [--max-units N] [--json] [--out FILE] splits the change into review units (read-only, reads git)
  *   submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run] publishes the saved review
  *                                                    (needs OMC_ENABLE_REVIEW_SUBMIT=1) and dismisses superseded reviews
+ *   rounds record|status                             numbers the review rounds of a pull request (needs OMC_REVIEW_ROUNDS=1)
  * Exit code 0 when done; 1 when the review or the report cannot be used, or the usage is wrong.
  */
 
@@ -18,6 +19,8 @@ import {
   validateBase,
   type ReviewPlan,
 } from '../../features/review-plan/index.js';
+import { readRoundsState, recordRound, roundsEnabled } from '../../features/review-rounds/index.js';
+import { parseFloorOption } from '../../features/review-rounds/floor.js';
 import {
   REVIEW_ID_PATTERN,
   REVIEW_OUTCOMES,
@@ -41,7 +44,12 @@ Usage:
                                                   superseded CHANGES_REQUESTED reviews. Needs OMC_ENABLE_REVIEW_SUBMIT=1;
                                                   the plan must be for the pull request head with no uncovered file
 
+  omc review rounds record --pr <n> --artifact <review-id|file> --src-lines <n> [--severity-floor auto|suggestion|critical]
+                                                  Number this round, print the findings to publish and to defer (needs OMC_REVIEW_ROUNDS=1)
+  omc review rounds status --pr <n> [--json]       Print the last recorded round of the pull request
+
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
+With OMC_REVIEW_ROUNDS unset, the rounds commands print disabled and exit 0.
 Exit code: 0 on success, 1 when the review or the report cannot be used.`;
 
 class ReviewCommandError extends Error {}
@@ -155,6 +163,41 @@ function submitCommand(args: string[], cwd: string): void {
   console.log(JSON.stringify(result, null, 2));
 }
 
+/** Valued options take the next argument; flags stand alone. Anything else is an error. */
+function parseOptions(
+  args: string[],
+  valued: readonly string[],
+  flags: readonly string[],
+): { values: Map<string, string>; flags: Set<string> } {
+  const values = new Map<string, string>();
+  const found = new Set<string>();
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (flags.includes(arg)) {
+      found.add(arg);
+      continue;
+    }
+    if (valued.includes(arg)) {
+      if (index + 1 >= args.length) throw new ReviewCommandError(`${arg} needs a value`);
+      values.set(arg, args[++index]);
+      continue;
+    }
+    throw new ReviewCommandError(`rounds: unknown option ${arg}`);
+  }
+  return { values, flags: found };
+}
+
+function requireOption(values: Map<string, string>, name: string): string {
+  const value = values.get(name);
+  if (value === undefined) throw new ReviewCommandError(`${name} is required`);
+  return value;
+}
+
+function wholeNumber(value: string, name: string, min: number): number {
+  if (!/^\d+$/.test(value) || Number(value) < min) throw new ReviewCommandError(`${name}: ${value} is not a whole number from ${min}`);
+  return Number(value);
+}
+
 function planCommand(args: string[], cwd: string): void {
   let base = 'HEAD';
   let maxUnits = DEFAULT_MAX_UNITS;
@@ -190,6 +233,43 @@ function planCommand(args: string[], cwd: string): void {
   console.log(json ? JSON.stringify(plan, null, 2) : planText(plan));
 }
 
+function roundsRecord(args: string[], cwd: string): void {
+  const { values } = parseOptions(args, ['--pr', '--artifact', '--src-lines', '--severity-floor'], []);
+  const pr = wholeNumber(requireOption(values, '--pr'), '--pr', 1);
+  const artifact = requireOption(values, '--artifact');
+  const srcLines = wholeNumber(requireOption(values, '--src-lines'), '--src-lines', 0);
+  const floor = parseFloorOption(values.get('--severity-floor') ?? 'auto');
+  if (!roundsEnabled()) {
+    console.log('disabled');
+    return;
+  }
+  const result = recordRound({ pr, artifactFile: resolveReviewFile(artifact, cwd), srcLines, floor, cwd });
+  console.log(JSON.stringify(result, null, 2));
+}
+
+function roundsStatus(args: string[], cwd: string): void {
+  const { values, flags } = parseOptions(args, ['--pr'], ['--json']);
+  const pr = wholeNumber(requireOption(values, '--pr'), '--pr', 1);
+  if (!roundsEnabled()) {
+    console.log('disabled');
+    return;
+  }
+  const state = readRoundsState(pr, cwd);
+  if (flags.has('--json')) {
+    console.log(JSON.stringify({ pr, round: state.round, flatRounds: state.flatRounds, latched: state.latched, rounds: state.rounds }, null, 2));
+    return;
+  }
+  const latched = state.latched ? ', floor critical (signaled)' : '';
+  console.log(`PR ${pr}: round ${state.round}, flat rounds ${state.flatRounds}${latched}`);
+}
+
+function roundsCommand(args: string[], cwd: string): void {
+  const [subcommand, ...rest] = args;
+  if (subcommand === 'record') return roundsRecord(rest, cwd);
+  if (subcommand === 'status') return roundsStatus(rest, cwd);
+  throw new ReviewCommandError('rounds needs record or status');
+}
+
 export async function reviewCommand(args: string[], cwd = process.cwd()): Promise<void> {
   const [subcommand, ...rest] = args;
   try {
@@ -207,6 +287,10 @@ export async function reviewCommand(args: string[], cwd = process.cwd()): Promis
     }
     if (subcommand === 'submit') {
       submitCommand(rest, cwd);
+      return;
+    }
+    if (subcommand === 'rounds') {
+      roundsCommand(rest, cwd);
       return;
     }
     console.error(REVIEW_HELP);
