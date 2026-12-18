@@ -13,6 +13,9 @@ import { senderAllowed } from "../../platforms/inbound.js";
 import type { PlatformAdapter } from "../../platforms/registry.js";
 import type { NotificationPayload } from "../../types.js";
 
+const HOUR_MS = 60 * 60 * 1000;
+const T0 = 1_800_000_000_000;
+
 describe("pairing", () => {
   let dir: string;
   let paths: PairingPaths;
@@ -59,6 +62,38 @@ describe("pairing", () => {
     expect(result.ok).toBe(false);
     expect(existsSync(paths.allowFile)).toBe(false);
     expect(senderAllowed("fake-chat", "carol", {}, paths.allowFile)).toBe(false);
+  });
+
+  it("caps pending codes at ten per platform until one expires", () => {
+    for (let i = 0; i < 10; i++) {
+      expect(issuePairingCode("fake-chat", `s${i}`, paths, T0)?.created).toBe(true);
+    }
+    expect(issuePairingCode("fake-chat", "s10", paths, T0)).toBeNull();
+    expect(issuePairingCode("fake-chat", "s10", paths, T0 + HOUR_MS)?.created).toBe(true);
+  });
+
+  it("expires a code after one hour and refuses to approve it", () => {
+    const { code } = issuePairingCode("fake-chat", "erin", paths, T0);
+    expect(approvePairing("fake-chat", code, paths, T0 + HOUR_MS).ok).toBe(false);
+    expect(senderAllowed("fake-chat", "erin", {}, paths.allowFile)).toBe(false);
+  });
+
+  it("sends at most one pairing message per sender per hour, also after an approval", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    await requestPairing(adapter, "frank", paths, T0);
+    const { code } = issuePairingCode("fake-chat", "frank", paths, T0);
+    expect(approvePairing("fake-chat", code, paths, T0 + 10 * 60 * 1000).ok).toBe(true);
+    expect(await requestPairing(adapter, "frank", paths, T0 + 20 * 60 * 1000)).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the sender id in the owner message as printable characters only", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    await requestPairing({ id: "fake-chat", send }, "eve\n`x`<b>", paths, T0);
+    const message = send.mock.calls[0][0].message;
+    expect(message).toContain("sender eve??x??b?:");
+    expect(message).not.toMatch(/[\n`<>]/);
   });
 
   it("sends the code to the owner once per unknown sender", async () => {

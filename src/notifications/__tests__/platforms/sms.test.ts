@@ -204,6 +204,21 @@ describe("sms webhook", () => {
     expect(logged).not.toContain(OWN_NUMBER);
   });
 
+  it("refuses the insecure mode unless the webhook listens on loopback", async () => {
+    const outcome = await startSmsWebhook({
+      settings: settingsFor({ webhookUrl: undefined, insecureNoSignature: true, webhookHost: "0.0.0.0" }),
+      onMessage: vi.fn(),
+      log: vi.fn(),
+    }).then(
+      async (hook) => {
+        await hook.close();
+        return "started";
+      },
+      (error: Error) => error.message,
+    );
+    expect(outcome).toMatch(/loopback/);
+  });
+
   it("accepts an unsigned POST only in the insecure development mode", async () => {
     const onMessage = vi.fn();
     const hook = await startSmsWebhook({

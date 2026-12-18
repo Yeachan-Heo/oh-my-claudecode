@@ -164,6 +164,27 @@ describe("irc inbound", () => {
     expect(decisions).toEqual(["bob:drop", "alice:none"]);
   });
 
+  it("gives a repeated line the same message id, so the dedup window drops a redelivery", async () => {
+    const stub = await startIrcStub();
+    const controller = new AbortController();
+    const ids: string[] = [];
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: (message) => {
+        ids.push(message.messageId);
+        if (ids.length === 2) controller.abort();
+      },
+      signal: controller.signal,
+      log: vi.fn(),
+    });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    stub.push(":alice!a@h PRIVMSG #omc :continue");
+    stub.push(":alice!a@h PRIVMSG #omc :continue");
+    await run;
+    await stub.close();
+    expect(ids[0]).toBe(ids[1]);
+  });
+
   it("reconnects after a failed connection with the first backoff pause", async () => {
     const stub = await startIrcStub();
     const port = stub.port;

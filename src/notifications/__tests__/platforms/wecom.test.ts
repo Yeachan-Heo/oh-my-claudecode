@@ -1,6 +1,13 @@
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
-import { createWecomAdapter, handleWecomCallback, splitUtf8, WECOM_TEXT_LIMIT_BYTES, WecomCrypto } from "../../platforms/wecom.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createWecomAdapter,
+  handleWecomCallback,
+  splitUtf8,
+  WECOM_TEXT_LIMIT_BYTES,
+  WecomCrypto,
+  wecomSettings,
+} from "../../platforms/wecom.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 
@@ -48,6 +55,32 @@ function callbackQuery(timestamp: string, nonce: string, encrypt: string, sig = 
 const crypto = new WecomCrypto(TOKEN, AES_KEY, CORP_ID);
 
 describe("WeCom callback", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(1700000001_000));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rejects a signed POST whose timestamp is more than five minutes old, so a captured callback cannot be replayed", () => {
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "replay", MsgId: "9" }));
+    const received: InboundMessage[] = [];
+    const response = handleWecomCallback(
+      {
+        method: "POST",
+        query: callbackQuery("1699999000", "n3", encrypt),
+        body: `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+      },
+      crypto,
+      (message) => received.push(message),
+      () => {},
+    );
+    expect(response.status).toBe(403);
+    expect(received).toHaveLength(0);
+  });
+
   it("answers the URL verification GET with the decrypted echostr", () => {
     const echo = encryptForTest("echo-me");
     const response = handleWecomCallback(
@@ -148,6 +181,15 @@ describe("WeCom callback", () => {
     );
     expect(response.status).toBe(200);
     expect(received).toHaveLength(0);
+  });
+});
+
+describe("WeCom settings", () => {
+  const base = { OMC_WECOM_CORP_ID: CORP_ID, OMC_WECOM_AGENT_ID: "1000002", OMC_WECOM_SECRET: "app-secret" };
+
+  it("binds the callback listener to 127.0.0.1 unless OMC_WECOM_HOST names another address", () => {
+    expect(wecomSettings({ ...base, OMC_WECOM_PORT: "8443" })?.host).toBe("127.0.0.1");
+    expect(wecomSettings({ ...base, OMC_WECOM_PORT: "8443", OMC_WECOM_HOST: "10.0.0.5" })?.host).toBe("10.0.0.5");
   });
 });
 
