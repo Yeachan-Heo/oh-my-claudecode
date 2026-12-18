@@ -1,6 +1,6 @@
 /**
  * The units of a document: the paragraphs, table rows, slides and chapters that document_read reads, and the Markdown
- * they make. A part of a table repeats the header row of its sheet, so every part of a table reads as a table.
+ * they make. A page that holds rows of a table repeats the header row of its sheet, so every page reads as a table.
  */
 
 /** The most units one document may have. A document with more is refused. */
