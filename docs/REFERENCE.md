@@ -753,7 +753,7 @@ omc memory backup run | list | status
 omc memory restore <snapshot>
 ```
 
-- A snapshot is an E11-06 archive of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
+- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
 - Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
 - With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals.
 - `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot.

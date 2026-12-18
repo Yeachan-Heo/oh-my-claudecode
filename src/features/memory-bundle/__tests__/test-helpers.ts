@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,8 +10,14 @@ import type { ProjectMemory, CustomNote, UserDirective } from '../../../hooks/pr
 /** The suite runs only where the fake child is a POSIX shell script. */
 export const describeIfPosix = process.platform === 'win32' ? describe.skip : describe;
 
+/**
+ * A fresh directory that is a git repository. OMC keeps the state of a non-git directory in one shared location, so every fixture
+ * project must be a repository to have its own memory set.
+ */
 export function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  execFileSync('git', ['init', '-q', dir], { stdio: 'ignore' });
+  return dir;
 }
 
 export function writeText(path: string, content: string | Buffer): void {

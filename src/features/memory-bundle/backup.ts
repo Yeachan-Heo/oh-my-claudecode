@@ -1,6 +1,6 @@
 /**
  * Memory snapshots: the memory set of a project (project memory, notepad, wiki pages, project skills and the events database) written
- * as an E11-06 archive (features/backup) under `<omcRoot>/backups/memory/`. Snapshots are kept per count, listed with their
+ * as a backup archive (features/backup) under `<omcRoot>/backups/memory/`. Snapshots are kept per count, listed with their
  * verification, restored with a pre-restore snapshot first, and their age decides when a session start takes a new one.
  */
 import { randomUUID } from 'node:crypto';
