@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { appendObservation, observationId } from '../../lib/memory-utility/observations.js';
+import { rebuildProjection } from '../../lib/memory-utility/projection.js';
 import { OBSERVATION_SCHEMA } from '../../lib/memory-utility/types.js';
 import { ensureSessionStateDir, getSessionStateDir } from '../../lib/worktree-paths.js';
 import { isUserPrompt } from '../memory-recall/gate.js';
@@ -143,6 +144,7 @@ export async function recordPostTool(root: string, event: PostToolEvent): Promis
             evidence: 'deterministic_effect',
             created_at: new Date().toISOString(),
           });
+          rebuildProjection(root);
           state.recalled = [];
         }
       }
@@ -167,8 +169,8 @@ function pointsAt(prompt: string, id: string): boolean {
 export function recordOwnerCorrection(root: string, input: { sessionId: string; prompt: string }): void {
   if (!isUserPrompt(input.prompt) || !CORRECTION.test(input.prompt)) return;
   const recall = readRecallState(root, input.sessionId);
-  for (const id of Object.keys(recall.injected)) {
-    if (!pointsAt(input.prompt, id)) continue;
+  const pointed = Object.keys(recall.injected).filter(id => pointsAt(input.prompt, id));
+  for (const id of pointed) {
     appendObservation(root, {
       schema: OBSERVATION_SCHEMA,
       observation_id: observationId([input.sessionId, recall.turn, id, 'correction']),
@@ -179,6 +181,7 @@ export function recordOwnerCorrection(root: string, input: { sessionId: string; 
       created_at: new Date().toISOString(),
     });
   }
+  if (pointed.length > 0) rebuildProjection(root);
 }
 
 /** The owner's verdict on one memory item, from memory_feedback. `outdated` counts as harmful. */
@@ -195,4 +198,5 @@ export function recordFeedback(root: string, feedback: { id: string; verdict: Fe
     evidence: 'owner_correction',
     created_at: new Date().toISOString(),
   });
+  rebuildProjection(root);
 }
