@@ -10,9 +10,15 @@ import { fileURLToPath } from 'node:url';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { buildOptInTools } from '../../opt-in-tools.js';
+import { isExternalLLMDisabled } from '../../../lib/security-config.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { musicGenerateTool, videoGenerateTool } from '../tool.js';
 import {
   MUSIC_REUSE_WINDOW_MS,
+  TERMINAL_STATES,
   createJob,
   findReusableJob,
   jobsDirOf,
@@ -35,6 +41,17 @@ const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', imp
 let root = '';
 let omcRoot = '';
 let servers: Server[] = [];
+let projectRoot = '';
+
+vi.mock('../../../lib/worktree-paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/worktree-paths.js')>();
+  return { ...actual, validateWorkingDirectory: () => projectRoot };
+});
+
+vi.mock('../../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/security-config.js')>();
+  return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-media-'));
@@ -396,5 +413,124 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
     await runWorker(job.id, configDir);
 
     expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'no_provider' });
+  });
+});
+
+function names(tools: Array<{ name: string }>): string[] {
+  return tools.map((tool) => tool.name);
+}
+
+function textOf(result: { content: Array<{ type: 'text'; text: string }> }): string {
+  return result.content.map((part) => part.text).join('\n');
+}
+
+/** The config dir and FAL_KEY of the tool calls; the worker inherits them, so the environment is restored after each test. */
+const SAVED_ENV = ['CLAUDE_CONFIG_DIR', 'FAL_KEY'] as const;
+let savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  savedEnv = Object.fromEntries(SAVED_ENV.map((key) => [key, process.env[key]]));
+  projectRoot = root;
+  vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+});
+
+afterEach(() => {
+  for (const key of SAVED_ENV) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+});
+
+function useConfig(config: unknown, falKey: string | undefined = 'test-key'): void {
+  process.env.CLAUDE_CONFIG_DIR = configDirWith(config);
+  if (falKey === undefined) delete process.env.FAL_KEY;
+  else process.env.FAL_KEY = falKey;
+}
+
+async function waitForTerminal(id: string): Promise<{ status: string }> {
+  for (let i = 0; i < 300; i += 1) {
+    const job = readJob(getOmcRoot(projectRoot), id);
+    if (job && TERMINAL_STATES.includes(job.status)) return job;
+    await pause(50);
+  }
+  throw new Error(`job ${id} did not finish`);
+}
+
+describe('media tools: registration and input (08.4)', () => {
+  it('registers the two tools only with the media group and a provider for that kind', () => {
+    useConfig({ media: { models: { video: { fal: 'fal-ai/t' } } } });
+
+    expect(names(buildOptInTools({ OMC_ENABLE_TOOLS: 'media', FAL_KEY: 'key' }))).toEqual(['video_generate']);
+    expect(names(buildOptInTools({ OMC_ENABLE_TOOLS: 'media' }))).toEqual([]);
+    expect(names(buildOptInTools({ FAL_KEY: 'key' }))).toEqual([]);
+    expect(names(buildOptInTools({ OMC_ENABLE_TOOLS: 'media', OMC_DISABLE_TOOLS: 'media', FAL_KEY: 'key' }))).toEqual([]);
+  });
+
+  it('takes the three actions and rejects any other', () => {
+    const schema = z.object(videoGenerateTool.schema as z.ZodRawShape);
+
+    expect(schema.safeParse({ action: 'generate', prompt: 'x' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'status', job_id: 'x' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'list' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'cancel' }).success).toBe(false);
+  });
+});
+
+describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
+  it('generate answers at once with a queued job, and the same request while it runs answers with the same id', async () => {
+    const base = await falQueueServer({ statuses: ['IN_PROGRESS'] });
+    useConfig({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', timeoutMs: 1000 } } } });
+
+    const started = Date.now();
+    const first = await videoGenerateTool.handler({ action: 'generate', prompt: 'x' });
+    expect(Date.now() - started).toBeLessThan(500);
+    const second = await videoGenerateTool.handler({ action: 'generate', prompt: 'x' });
+
+    const job = JSON.parse(textOf(first));
+    expect(job).toMatchObject({ status: 'queued' });
+    expect(JSON.parse(textOf(second)).job_id).toBe(job.job_id);
+    await waitForTerminal(job.job_id);
+  });
+
+  it('status of a finished job returns succeeded with its outputPath, and marks the job delivered', async () => {
+    const base = await falQueueServer({ statuses: ['COMPLETED'] });
+    useConfig({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const { job_id } = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'generate', prompt: 'y' })));
+    await waitForTerminal(job_id);
+
+    const status = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'status', job_id })));
+    expect(status).toMatchObject({ job_id, status: 'succeeded', delivered: true });
+    expect(existsSync(status.outputPath)).toBe(true);
+    expect(readJob(getOmcRoot(projectRoot), job_id)?.delivered).toBe(true);
+  });
+
+  it('list returns the jobs of this kind only', async () => {
+    useConfig({});
+    const omc = getOmcRoot(projectRoot);
+    const video = createJob(omc, { kind: 'video', prompt: 'a', candidates: [] });
+    createJob(omc, { kind: 'music', prompt: 'b', candidates: [] });
+
+    const listed = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'list' })));
+    expect(listed.jobs.map((job: { job_id: string }) => job.job_id)).toEqual([video.id]);
+  });
+
+  it('generate without a provider answers with an error that names the settings it needs', async () => {
+    useConfig({}, undefined);
+
+    const result = await musicGenerateTool.handler({ action: 'generate', prompt: 'x' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/media\.models\.music/);
+  });
+
+  it('generate is refused when disableExternalLLM is set, and an unknown job id is an error', async () => {
+    useConfig({ media: { models: { video: { fal: 'fal-ai/t' } } } });
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+
+    expect((await videoGenerateTool.handler({ action: 'generate', prompt: 'x' })).isError).toBe(true);
+
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    const unknown = await videoGenerateTool.handler({ action: 'status', job_id: '00000000-0000-4000-8000-000000000000' });
+    expect(unknown.isError).toBe(true);
   });
 });
