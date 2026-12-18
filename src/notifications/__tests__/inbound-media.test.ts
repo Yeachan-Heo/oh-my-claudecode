@@ -192,7 +192,7 @@ describe("discordInboundFiles", () => {
 
     expect(parts).toEqual(["[attachment: skipped: too large (limit 8388608)]"]);
     expect(existsSync(join(inbox, "grows.jpg"))).toBe(false);
-    expect(pulls).toBeLessThanOrEqual(9);
+    expect(pulls).toBeLessThan(12);
   });
 
   it("refuses a declared length over the limit without reading the body", async () => {

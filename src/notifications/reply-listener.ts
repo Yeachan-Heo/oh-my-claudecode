@@ -99,6 +99,8 @@ import {
   type TelegramLocationParts,
 } from "./inbound-location.js";
 import {
+  ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
+  attachmentPlaceholder,
   channelMediaEnabled,
   discordInboundFiles,
   mediaLimitBytes,
@@ -1947,14 +1949,15 @@ export async function discordMessageText(
 ): Promise<string> {
   if (!mapping.projectPath) {
     log(`Discord files of message ${message.id} dropped: the session has no project path`);
-    return message.content;
+    return attachmentPlaceholder(message.content, message.attachments?.length ?? 0);
   }
-  const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
+  const files = discordInboundFiles(message.attachments ?? []);
+  const parts = await renderInboundParts(files, {
     inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
-  return [message.content, ...parts].filter((part) => part !== "").join(" ");
+  return [attachmentPlaceholder(message.content, files.length), ...parts].filter((part) => part !== "").join(" ");
 }
 
 /**
@@ -1969,14 +1972,15 @@ export async function slackMessageText(
 ): Promise<string> {
   if (!mapping?.projectPath) {
     log(`Slack files of message ${event.ts} dropped: the session has no project path`);
-    return event.text;
+    return attachmentPlaceholder(event.text, event.files?.length ?? 0);
   }
-  const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
+  const files = slackInboundFiles(event.files ?? [], botToken);
+  const parts = await renderInboundParts(files, {
     inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
-  return [event.text, ...parts].filter((part) => part !== "").join(" ");
+  return [attachmentPlaceholder(event.text, files.length), ...parts].filter((part) => part !== "").join(" ");
 }
 
 /** The parts of a Telegram message this module reads. */
@@ -2003,7 +2007,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
     files.push({
       name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
       size: photo.file_size,
-      download: (dest, maxBytes) => downloadTelegramFile(botToken, photo.file_id, dest, maxBytes),
+      download: (dest, maxBytes) =>
+        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
     });
   }
   const document = message.document;
@@ -2012,7 +2017,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
       name: document.file_name ?? document.file_unique_id ?? document.file_id,
       mime: document.mime_type,
       size: document.file_size,
-      download: (dest, maxBytes) => downloadTelegramFile(botToken, document.file_id, dest, maxBytes),
+      download: (dest, maxBytes) =>
+        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
     });
   }
   return files;
@@ -2044,8 +2050,9 @@ async function handleTelegramMedia(
   state.telegramLastUpdateId = lastUpdateId;
   writeDaemonState(state);
 
-  const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
+  const rawCaption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
   const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
+  const caption = attachmentPlaceholder(rawCaption, files.length);
   let parts: string[] = [];
   if (files.length > 0) {
     if (!mapping.projectPath) {
