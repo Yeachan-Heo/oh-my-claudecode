@@ -213,7 +213,7 @@ class AcpAgentServer {
       mcpServers,
       ...(conversation ?? {}),
       ...(this.readsFiles ? { readEditorFile: (path: string) => this.readEditorFile(record.id, path) } : {}),
-        onSessionId: (sdkSessionId) => {
+      onSessionId: (sdkSessionId) => {
         record.sdkSessionId = sdkSessionId;
         record.updatedAt = new Date().toISOString();
         saveAgentSession(record);
