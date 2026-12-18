@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (85 Total)](#skills-85-total)
+|- [Skills (86 Total)](#skills-86-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -985,7 +985,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (85 Total)
+## Skills (86 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1056,6 +1056,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |
 | `reflect`                  | Transcript mining for durable learnings, routed to concrete skill edits        | `/oh-my-claudecode:reflect`                 |
 | `recall`                  | Reconstruct working context from artifacts in trust order                      | `/oh-my-claudecode:recall`                  |
+| `refine`                  | Point-and-fix rounds scored against a rubric frozen before the baseline (plan, code, prose, visual, PRD) | `/oh-my-claudecode:refine` |
 | `reframe`                 | Teach the expert words for what the user is building, then rewrite the description with them | `/oh-my-claudecode:reframe`                 |
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
@@ -1150,6 +1151,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ralph <task>`                         | Persistence loop until task completion (`--critic=architect \| critic \| codex`)             |
 | `/oh-my-claudecode:ralplan <description>`                | Iterative planning with consensus structured deliberation                                     |
 | `/oh-my-claudecode:recall`                               | Reconstruct working context from artifacts in trust order                                     |
+| `/oh-my-claudecode:refine <artifact> [--profile P] [--max-rounds N]` | Point-and-fix rounds scored against a rubric frozen before the baseline |
 | `/oh-my-claudecode:reframe <description>`                | Teach the expert words for what the user is building, then rewrite the description with them  |
 | `/oh-my-claudecode:sharpen <brief>`                      | Aim a task at its real objective: consumer, expert lens, done-check, non-goals                |
 | `/oh-my-claudecode:show-me-your-work`                    | Start (or read) the append-only decision trail                                                |
