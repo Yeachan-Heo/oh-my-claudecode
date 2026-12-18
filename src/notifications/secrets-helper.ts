@@ -20,7 +20,7 @@ const HOOK_BUDGET_MS = 1000;
 const DEFAULT_HELPER_TIMEOUT_SECONDS = 3;
 
 /** The only variables the helper may provide: notification tokens and URLs, plus the factory HMAC secret. */
-const HELPER_NAMES: ReadonlySet<string> = new Set([
+const HELPER_NAMES = [
   "OMC_DISCORD_NOTIFIER_BOT_TOKEN",
   "OMC_DISCORD_WEBHOOK_URL",
   "OMC_TELEGRAM_BOT_TOKEN",
@@ -29,7 +29,7 @@ const HELPER_NAMES: ReadonlySet<string> = new Set([
   "OMC_SLACK_BOT_TOKEN",
   "OMC_SLACK_APP_TOKEN",
   "OMC_FACTORY_HMAC_SECRET",
-]);
+] as const;
 
 export type SecretsHelperStatus =
   | "disabled"
@@ -116,7 +116,7 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
 
   const values: Record<string, string> = {};
   for (const [name, value] of Object.entries(readEnvLines(run.stdout))) {
-    if (HELPER_NAMES.has(name)) values[name] = value;
+    if ((HELPER_NAMES as readonly string[]).includes(name)) values[name] = value;
   }
   memo = { status: "ok", values, overrideExisting: settings.overrideExisting };
   return memo;
@@ -131,8 +131,9 @@ export function secretsEnvironment(): NodeJS.ProcessEnv {
   const helper = loadSecretsHelper();
   if (helper.status !== "ok") return process.env;
   const merged: NodeJS.ProcessEnv = { ...process.env };
-  for (const [name, value] of Object.entries(helper.values)) {
-    if (helper.overrideExisting || !merged[name]) merged[name] = value;
+  for (const name of HELPER_NAMES) {
+    const value = helper.values[name];
+    if (value !== undefined && (helper.overrideExisting || !process.env[name])) merged[name] = value;
   }
   return merged;
 }
