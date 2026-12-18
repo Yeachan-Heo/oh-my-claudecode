@@ -110,7 +110,11 @@ async function main() {
   }
   if (marker !== null) {
     for (const { key } of fresh) notified.add(key);
-    atomicWriteFileSync(marker, `${JSON.stringify([...notified], null, 2)}\n`);
+    try {
+      atomicWriteFileSync(marker, `${JSON.stringify([...notified], null, 2)}\n`);
+    } catch {
+      // Without the marker the warning may repeat next turn; it is still shown now.
+    }
   }
   console.log(JSON.stringify({
     continue: true,
