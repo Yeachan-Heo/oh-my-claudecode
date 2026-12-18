@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+
+/**
+ * Auto lint and test with a fix report (hooks/hooks.json: PostToolUse Write|Edit|MultiEdit, and Stop with the `stop` argument).
+ *
+ * Off unless OMC_AUTO_CHECK=1: the hook then exits at once and starts no child process.
+ *
+ * PostToolUse: runs the lint command of the edited file's extension (autoCheck.lint or a preset, see auto-check-config.mjs).
+ * A failure gives additionalContext with the last 40 lines of its output and a request to fix them. After maxFixRounds failures
+ * of one file a single note says the fix rounds stop there; a passing run clears the count. Without a lint command the syntax
+ * report of scripts/lib/syntax-context.mjs is given instead.
+ *
+ * The fix loop follows the idea of aider's linting docs (Apache-2.0); the code is written here.
+ */
+
+import { spawnSync } from 'child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { dirname, join, relative, resolve } from 'path';
+import { readStdin } from './lib/stdin.mjs';
+import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
+import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+
+const LINT_OUTPUT_LINES = 40;
+const CONTEXT_BYTES = 1800;
+
+function emit(output) {
+  console.log(JSON.stringify(output));
+}
+
+function emitContinue() {
+  emit({ continue: true, suppressOutput: true });
+}
+
+function emitContext(text) {
+  emit({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
+}
+
+// The text is cut at a byte count; a character cut in two is written as the replacement character.
+function boundedBytes(text, bytes) {
+  const buffer = Buffer.from(text, 'utf-8');
+  return buffer.length <= bytes ? text : `${buffer.subarray(0, bytes).toString('utf-8')} ...`;
+}
+
+function lastLines(text, count) {
+  return text.replace(/\s+$/, '').split('\n').slice(-count).join('\n');
+}
+
+// Runs an argv without a shell. A command that cannot start, is killed or exits non-zero has failed.
+function runArgv(argv, cwd, timeout) {
+  const result = spawnSync(argv[0], argv.slice(1), {
+    cwd,
+    encoding: 'utf-8',
+    timeout,
+    maxBuffer: 8 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (result.error?.code === 'ENOENT') return { failed: true, output: `command not found: ${argv[0]}` };
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+  if (result.error) return { failed: true, output: `${output}\n${result.error.message}` };
+  return { failed: result.status !== 0, output };
+}
+
+function readState(path) {
+  let parsed = {};
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8')) ?? {};
+  } catch {
+    // No state yet, or an unreadable file: start from an empty state.
+  }
+  return {
+    files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
+    dirty: parsed.dirty === true,
+    testFailures: Number.isInteger(parsed.testFailures) ? parsed.testFailures : 0,
+  };
+}
+
+function writeState(path, state) {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(state));
+  } catch {
+    // The state is best effort: a lost count only makes the next round a fresh one.
+  }
+}
+
+async function stateFileFor(cwd, sessionId) {
+  const { writePath } = await resolveSessionStatePathsForHook(cwd, 'auto-check', sessionId, { fileName: 'auto-check.json' });
+  return writePath;
+}
+
+async function postToolUse(data) {
+  const toolInput = data.tool_input || data.toolInput || {};
+  const rawPath = toolInput.file_path || toolInput.filePath;
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') return emitContinue();
+
+  const cwd = data.cwd || process.cwd();
+  const file = resolve(cwd, rawPath);
+  const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
+  const state = readState(statePath);
+  state.dirty = true;
+
+  const config = readAutoCheckConfig(cwd);
+  const argv = lintArgvFor(config, file);
+  if (!argv) {
+    writeState(statePath, state);
+    return emitContinue();
+  }
+
+  const name = relative(cwd, file) || file;
+  const lint = runArgv(argv, cwd, LINT_TIMEOUT_MS);
+  if (!lint.failed) {
+    delete state.files[file];
+    writeState(statePath, state);
+    return emitContinue();
+  }
+
+  const rounds = (state.files[file] ?? 0) + 1;
+  state.files[file] = rounds;
+  writeState(statePath, state);
+  if (rounds > config.maxFixRounds + 1) return emitContinue();
+  if (rounds === config.maxFixRounds + 1) {
+    return emitContext(`[AUTO CHECK] ${name} still fails lint after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining problems.`);
+  }
+  const text = `[AUTO CHECK] Lint failed for ${name} (fix round ${rounds} of ${config.maxFixRounds}). Fix the problems below, then edit the file again.\n${lastLines(lint.output, LINT_OUTPUT_LINES)}`;
+  return emitContext(boundedBytes(text, CONTEXT_BYTES));
+}
+
+async function main() {
+  if (process.env.OMC_AUTO_CHECK !== '1') {
+    emit({ continue: true });
+    return;
+  }
+  try {
+    const input = await readStdin();
+    let data = {};
+    try {
+      data = JSON.parse(input);
+    } catch {
+      return emitContinue();
+    }
+    await postToolUse(data);
+  } catch {
+    // A failing check never blocks the edit: the hook continues.
+    emitContinue();
+  }
+}
+
+main();
