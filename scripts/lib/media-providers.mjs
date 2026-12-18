@@ -352,11 +352,13 @@ function fileTypeOf(contentType, name) {
 }
 
 /**
- * A URL output is fetched when the adapter's own origin serves it (the fal or gateway base the operator configured), or when
- * validateUrlForSSRF (src/utils/ssrf-guard.ts) accepts it. The guard is loaded from dist/ when a download needs it.
+ * A URL output is fetched when the adapter's own origin serves it (the fal or gateway base the operator configured). Any other
+ * output must be an https URL that validateUrlForSSRF (src/utils/ssrf-guard.ts) accepts. The guard is loaded from dist/ when
+ * a download needs it.
  */
 async function isDownloadAllowed(url, trustedBase) {
   if (trustedBase !== undefined && sameOrigin(url, trustedBase)) return true;
+  if (!isAllowedMediaUrl(url) || new URL(url).protocol !== 'https:') return false;
   const { validateUrlForSSRF } = await import(SSRF_GUARD_URL);
   return validateUrlForSSRF(url).allowed;
 }
