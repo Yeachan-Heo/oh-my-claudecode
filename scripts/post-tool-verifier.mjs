@@ -27,7 +27,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, storeOriginal } from './lib/tool-output-compress.mjs';
+import { compressToolOutput, compressedMarker, indexOriginal, storeOriginal } from './lib/tool-output-compress.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
@@ -1254,11 +1254,15 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
   const result = compressToolOutput({ toolName, text: shape.text, store: { stateRoot, session } });
   if (!result) return;
   let text = result.text;
+  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
+  const sha12 = process.env.OMC_OUTPUT_INDEX === '1'
+    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
+    : null;
   // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
   if (result.kind !== 'json') {
     const { path } = storeOriginal(stateRoot, session, shape.text);
     const compressedBytes = Buffer.byteLength(text, 'utf8');
-    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind: result.kind, path })}`;
+    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind: result.kind, path, sha12 })}`;
   }
   composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
   composed.savings.push(saving(result.kind, Buffer.byteLength(text, 'utf8')));

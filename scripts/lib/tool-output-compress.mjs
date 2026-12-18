@@ -18,11 +18,15 @@ import { join } from 'node:path';
 import process from 'node:process';
 
 import { compressJson, parseJsonDocument } from './tool-output-compress-json.mjs';
+import { add, closeStore, openStore } from './fts-store.mjs';
 
 export const COMPRESS_MIN_INPUT_BYTES = 4096;
 export const COMPRESS_MIN_SAVED_BYTES = 1024;
 export const COMPRESS_MIN_SAVED_RATIO = 0.2;
 export const COMPRESS_BUDGET_MS = 2000;
+/** The index of the originals (output_search, output_fetch) and its retention in days. */
+export const OUTPUT_INDEX_NAME = 'output';
+export const OUTPUT_RETENTION_DAYS = 7;
 
 const NEVER_COMPRESSED = new Set(['Read', 'Edit', 'Write', 'NotebookEdit']);
 const MARKER_PREFIX = '[omc-compressed: ';
@@ -102,14 +106,42 @@ export function storeOriginal(stateRoot, session, text) {
   return { path, sha12 };
 }
 
-/** The marker that ends a compressed result, with the sizes and the path of the stored original. */
-export function compressedMarker({ originalBytes, compressedBytes, kind, path }) {
-  return `${MARKER_PREFIX}${originalBytes}→${compressedBytes} B, kind=${kind}, original: ${path}]`;
+/**
+ * The marker that ends a compressed result, with the sizes and the path of the stored original. With `sha12` (the original is
+ * in the output index) it also names the call that reads the original back.
+ */
+export function compressedMarker({ originalBytes, compressedBytes, kind, path, sha12 = null }) {
+  const hint = sha12 === null ? '' : `, output_fetch {sha: ${sha12}}`;
+  return `${MARKER_PREFIX}${originalBytes}→${compressedBytes} B, kind=${kind}, original: ${path}${hint}]`;
 }
 
 /** True when the text already carries the marker, so it is never compressed a second time. */
 export function isCompressedOutput(text) {
   return text.includes(MARKER_PREFIX);
+}
+
+/**
+ * Indexes the original text of a compressed result in the `output` index, so output_fetch can read it by its sha12. Returns the
+ * sha12, or null when the index is unavailable or the write fails: the result is compressed either way.
+ */
+export function indexOriginal(stateRoot, { session, agent, toolName, text }) {
+  let store = null;
+  try {
+    store = openStore(OUTPUT_INDEX_NAME, { stateRoot, retentionDays: OUTPUT_RETENTION_DAYS });
+    const added = add(store, {
+      sourceKey: `${session}:${sha256(text)}`,
+      kind: `tool:${toolName}`,
+      session,
+      agent,
+      tool: toolName,
+      text,
+    });
+    return added ? added.sha : null;
+  } catch {
+    return null;
+  } finally {
+    closeStore(store);
+  }
 }
 
 const safeSegment = (session) => String(session ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'session';

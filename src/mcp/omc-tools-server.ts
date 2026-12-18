@@ -29,7 +29,7 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST and OMC_OUTPUT_INDEX opt-ins, come first.
 const allTools: ToolDef[] = [
   ...(registryTools as unknown as ToolDef[]),
   ...interopTools,
@@ -92,6 +92,7 @@ interface ToolNameFilterOptions {
   includeDeepinit?: boolean;
   includeWiki?: boolean;
   includeTaskList?: boolean;
+  includeOutput?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -109,6 +110,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeDeepinit = true,
     includeWiki = true,
     includeTaskList = true,
+    includeOutput = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -125,6 +127,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeDeepinit) excludedCategories.add(TOOL_CATEGORIES.DEEPINIT);
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
+  if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   return excludedCategories;
 }
 
