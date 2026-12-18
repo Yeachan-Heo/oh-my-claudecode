@@ -1,0 +1,155 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { basename, join, resolve } from 'path';
+import { applyPatch, writeChange, type ApplyPatchOptions, type PatchWriter } from '../apply.js';
+import { PatchError } from '../parser.js';
+import type { PatchTargetResolver } from '../plan.js';
+
+const BEGIN = '*** Begin Patch';
+const END = '*** End Patch';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+let root: string;
+let undoDir: string;
+let stateBase: string;
+
+beforeEach(() => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-apply-')));
+  stateBase = base;
+  root = join(base, 'project');
+  undoDir = join(base, 'state', 'patch-undo');
+  mkdirSync(join(root, 'src'), { recursive: true });
+  writeFileSync(join(root, 'src', 'app.py'), 'import os\nprint("Hi")\n');
+  writeFileSync(join(root, 'old.txt'), 'gone\n');
+});
+
+afterEach(() => {
+  rmSync(stateBase, { recursive: true, force: true });
+});
+
+const resolver: PatchTargetResolver = (file, mustExist) => {
+  const path = resolve(root, file);
+  const exists = existsSync(path);
+  if (mustExist && !exists) throw new PatchError(`no such file: ${file}`);
+  return { path, exists };
+};
+
+function options(write?: PatchWriter): ApplyPatchOptions {
+  return { root, undoDir, resolve: resolver, ...(write ? { write } : {}) };
+}
+
+function patch(lines: string[]): string {
+  return [BEGIN, ...lines, END].join('\n');
+}
+
+describe('applyPatch', () => {
+  it('applies add, move with an edit, and delete, and reports three operations', () => {
+    const result = applyPatch(
+      patch([
+        '*** Add File: a.txt',
+        '+hello',
+        '*** Update File: src/app.py',
+        '*** Move to: src/main.py',
+        '@@',
+        '-print("Hi")',
+        '+print("Hello")',
+        '*** Delete File: old.txt',
+      ]),
+      options(),
+    );
+    expect(result.operations).toBe(3);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('hello\n');
+    expect(readFileSync(join(root, 'src', 'main.py'), 'utf8')).toBe('import os\nprint("Hello")\n');
+    expect(existsSync(join(root, 'src', 'app.py'))).toBe(false);
+    expect(existsSync(join(root, 'old.txt'))).toBe(false);
+    expect(result.id).toMatch(UUID);
+  });
+
+  it('leaves every file as it was when a hunk of a later file does not match', () => {
+    const before = readFileSync(join(root, 'src', 'app.py'));
+    expect(() =>
+      applyPatch(
+        patch([
+          '*** Update File: src/app.py',
+          '@@',
+          '-import os',
+          '+import sys',
+          '*** Update File: old.txt',
+          '@@',
+          '-nope',
+          '+here',
+        ]),
+        options(),
+      ),
+    ).toThrow('Failed to find context for hunk 1 in old.txt');
+    expect(readFileSync(join(root, 'src', 'app.py')).equals(before)).toBe(true);
+    expect(existsSync(undoDir)).toBe(false);
+  });
+
+  it('restores the first two files and removes the added one when the write of the third fails', () => {
+    const appBefore = readFileSync(join(root, 'src', 'app.py'));
+    const oldBefore = readFileSync(join(root, 'old.txt'));
+    const failOnNew: PatchWriter = (path, content) => {
+      if (basename(path) === 'new.txt') throw new Error('disk full');
+      writeChange(path, content);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch([
+          '*** Update File: src/app.py',
+          '@@',
+          '-import os',
+          '+import sys',
+          '*** Delete File: old.txt',
+          '*** Add File: new.txt',
+          '+x',
+        ]),
+        options(failOnNew),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    expect((caught as Error).message).toContain('apply_patch failed at new.txt: disk full');
+    expect((caught as Error).message).toContain('No file was changed.');
+    expect(readFileSync(join(root, 'src', 'app.py')).equals(appBefore)).toBe(true);
+    expect(readFileSync(join(root, 'old.txt')).equals(oldBefore)).toBe(true);
+    expect(existsSync(join(root, 'new.txt'))).toBe(false);
+  });
+
+  it('removes the undo record of a patch that was rolled back', () => {
+    const failOnNew: PatchWriter = (path, content) => {
+      if (basename(path) === 'new.txt') throw new Error('disk full');
+      writeChange(path, content);
+    };
+    expect(() =>
+      applyPatch(patch(['*** Delete File: old.txt', '*** Add File: new.txt', '+x']), options(failOnNew)),
+    ).toThrow(PatchError);
+    expect(readdirSync(undoDir)).toHaveLength(0);
+  });
+
+  it('does nothing and returns no id when the patch changes no content', () => {
+    const result = applyPatch(patch(['*** Update File: old.txt', '@@', '-gone', '+gone']), options());
+    expect(result.id).toBeNull();
+    expect(result.changes).toEqual([]);
+    expect(existsSync(undoDir)).toBe(false);
+  });
+
+  it('stores the original bytes of each changed file in its undo record', () => {
+    const result = applyPatch(patch(['*** Update File: src/app.py', '@@', '-import os', '+import sys']), options());
+    const recordDir = join(undoDir, result.id ?? '');
+    const manifest = JSON.parse(readFileSync(join(recordDir, 'manifest.json'), 'utf8')) as {
+      files: Array<{ path: string; copy: string | null }>;
+    };
+    expect(manifest.files).toEqual([{ path: join('src', 'app.py'), copy: '0.bin' }]);
+    expect(readFileSync(join(recordDir, '0.bin'), 'utf8')).toBe('import os\nprint("Hi")\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the mode of an updated file', () => {
+    chmodSync(join(root, 'old.txt'), 0o755);
+    applyPatch(patch(['*** Update File: old.txt', '@@', '-gone', '+here']), options());
+    expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o755);
+  });
+});
