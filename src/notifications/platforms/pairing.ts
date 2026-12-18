@@ -4,13 +4,13 @@
  * the platform's allow file (0600) and drops the code. A wrong code changes nothing.
  */
 
-import { randomInt, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { randomInt } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationResult } from "../types.js";
 import { allowFilePath } from "./inbound.js";
 import type { PlatformAdapter } from "./registry.js";
+import { writeSecureJson } from "./secure-json.js";
 
 export const PAIRING_CODE_LENGTH = 6;
 /** Upper-case letters and digits without the look-alikes 0, O, 1, I and L. */
@@ -45,14 +45,6 @@ function readPending(file: string): PendingFile {
   } catch {
     return { codes: {} };
   }
-}
-
-/** Write a JSON file that only its owner can read: a temporary file with mode 0600, renamed into place. */
-function writeSecureJson(file: string, value: unknown): void {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-  renameSync(temporary, file);
 }
 
 function randomCode(): string {

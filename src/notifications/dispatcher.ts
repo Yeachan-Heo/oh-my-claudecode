@@ -33,6 +33,7 @@ import {
   validateSlackChannel,
   validateSlackUsername,
 } from "./config.js";
+import { handoffAllows } from "./platforms/handoff.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
@@ -950,9 +951,10 @@ export async function dispatchNotifications(
     promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
   }
 
-  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload.
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
+  // holds it (the screen is unlocked, or locked for less than the idle time).
   for (const adapter of platformAdapters()) {
-    if (!isAdapterActivated(adapter.id)) continue;
+    if (!isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
