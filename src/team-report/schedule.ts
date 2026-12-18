@@ -1,5 +1,5 @@
 /**
- * Schedules a team report through `omc cron` (E12-01): writes the job script
+ * Schedules a team report through `omc cron`: writes the job script
  * into .omc/cron-scripts and registers it with the host scheduler. Output is
  * saved locally (deliver local) because no notification platform is implied.
  */
