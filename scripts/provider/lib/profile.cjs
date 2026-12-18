@@ -164,6 +164,7 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
 };
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
