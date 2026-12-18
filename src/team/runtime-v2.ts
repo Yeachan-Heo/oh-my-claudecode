@@ -870,7 +870,7 @@ export async function reconcileCommittedTeamServices(
  * Resolve the leader's current branch via `git branch --show-current` from cwd.
  * Throws if not a git repo or HEAD is detached.
  */
-function resolveLeaderBranch(cwd: string): string {
+export function resolveLeaderBranch(cwd: string): string {
   const out = execFileSync("git", ["branch", "--show-current"], {
     cwd,
     encoding: "utf-8",
@@ -6567,6 +6567,13 @@ export interface TeamStartupPlanDeps {
   resolveLeaderBranch: (cwd: string) => string;
 }
 
+/** One task-to-worker startup allocation; `taskIndex` is the zero-based index into `config.tasks`. */
+export interface StartupAllocation {
+  workerName: string;
+  taskIndex: number;
+  reason: string;
+}
+
 interface StartupAssignment {
   agentType: CliAgentType;
   model?: string;
@@ -6585,6 +6592,7 @@ export interface TeamStartupPlan {
   workspaceMode: "single" | "worktree";
   workerNames: string[];
   dependencyByIndex: Map<number, string[]>;
+  startupAllocations: StartupAllocation[];
   startupByWorker: Map<string, number>;
   startupAssignments: Map<string, StartupAssignment>;
   resolvedBinaryPaths: Partial<Record<CliAgentType, string>>;
@@ -6698,15 +6706,18 @@ export function resolveTeamStartupPlan(
   // Resolve the exact startup allocation before any side effects so preflight
   // covers only providers that can actually be launched. Explicit owners win;
   // the remaining tasks use the same role-aware allocator as startup below.
-  const startupAllocations: Array<{ workerName: string; taskIndex: number }> =
-    [];
+  const startupAllocations: StartupAllocation[] = [];
   const unownedTaskIndices: number[] = [];
   for (let i = 0; i < config.tasks.length; i++) {
     const dependencies = dependencyByIndex.get(i) ?? [];
     if (dependencies.length > 0) continue;
     const owner = config.tasks[i]?.owner;
     if (typeof owner === "string" && workerNameSet.has(owner)) {
-      startupAllocations.push({ workerName: owner, taskIndex: i });
+      startupAllocations.push({
+        workerName: owner,
+        taskIndex: i,
+        reason: "explicit owner",
+      });
     } else {
       unownedTaskIndices.push(i);
     }
@@ -6738,6 +6749,7 @@ export function resolveTeamStartupPlan(
       startupAllocations.push({
         workerName: r.workerName,
         taskIndex: Number(r.taskId),
+        reason: r.reason,
       });
     }
   }
@@ -6815,6 +6827,7 @@ export function resolveTeamStartupPlan(
     workspaceMode,
     workerNames,
     dependencyByIndex,
+    startupAllocations,
     startupByWorker,
     startupAssignments,
     resolvedBinaryPaths,
