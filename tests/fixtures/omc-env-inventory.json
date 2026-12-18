@@ -858,6 +858,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TUNER_DAILY_CALLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },

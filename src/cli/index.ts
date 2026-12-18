@@ -56,6 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { runTuneCommand } from './commands/tune.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1306,6 +1307,16 @@ memorySkillsCmd
     const args = ['skills', 'promote', name];
     if (options.force) args.push('--force');
     process.exit(runAutoMemoryCommand(args));
+  });
+
+/**
+ * Offline tuners (off by default): switch, run, review of the corrections and revert.
+ */
+program
+  .command('tune [words...]')
+  .description('Offline tuners of learned skills and user preferences (off until `omc tune on`)')
+  .action(async (words: string[]) => {
+    process.exit(await runTuneCommand(words));
   });
 
 /**
