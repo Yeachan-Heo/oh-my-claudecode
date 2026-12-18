@@ -35,10 +35,17 @@ afterEach(() => {
 
 describe('docs/TOOLS.md', () => {
   it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1 and every opt-in group enabled', async () => {
-    const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','));
-    const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
-    const registered = registry.allTools.map((t) => t.name).sort();
-    expect(documented).toEqual(registered);
+    // The switch-gated tools with headings here (output index, recall, wiki graph) are registered only with their switches.
+    const switches = { OMC_OUTPUT_INDEX: '1', OMC_RECALL_SEARCH: '1', OMC_WIKI_GRAPH: '1' };
+    Object.assign(process.env, switches);
+    try {
+      const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','));
+      const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
+      const registered = registry.allTools.map((t) => t.name).sort();
+      expect(documented).toEqual(registered);
+    } finally {
+      for (const name of Object.keys(switches)) delete process.env[name];
+    }
   });
 
   it('states that OMC_TASK_LIST=1 adds exactly the task-list tool to the default set', async () => {

@@ -3,11 +3,11 @@ import { omcToolsServer, omcToolNames, getOmcToolNames, _getAllToolNamesForTests
 import { allTools as registryTools, buildListToolsResponse } from '../mcp/tool-registry.js';
 
 const interopEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1';
-const totalTools = interopEnabled ? 58 : 50;
-const withoutLsp = interopEnabled ? 46 : 38;
-const withoutAst = interopEnabled ? 56 : 48;
-const withoutPython = interopEnabled ? 57 : 49;
-const withoutSkills = interopEnabled ? 55 : 47;
+const totalTools = interopEnabled ? 59 : 51;
+const withoutLsp = interopEnabled ? 47 : 39;
+const withoutAst = interopEnabled ? 57 : 49;
+const withoutPython = interopEnabled ? 58 : 50;
+const withoutSkills = interopEnabled ? 56 : 48;
 
 describe('omc-tools-server', () => {
   describe('omcToolNames', () => {
