@@ -9,7 +9,7 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { cacheMinutes, getCached, putCached } from './web-search/cache.js';
 import { frameWebSearch } from './web-search/wrap.js';
 import { webSearch } from './web-search/select.js';
-import { WebSearchError, type FetchLike, type WebProviderId, type WebRow, type WebSearchRequest } from './web-search/types.js';
+import { WebSearchError, type FetchLike, type WebProviderId, type WebSearchRequest } from './web-search/types.js';
 
 const DEFAULT_COUNT = 10;
 
