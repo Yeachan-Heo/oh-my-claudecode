@@ -341,3 +341,16 @@ describe('pr-program monitor-state', () => {
     expect(() => parseInterval('30w')).toThrow('invalid interval');
   });
 });
+
+describe('pr-program skill text', () => {
+  const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+
+  it('prints a /loop prompt that re-reads the installed SKILL.md', () => {
+    expect(skillText).toContain('${CLAUDE_SKILL_DIR}/SKILL.md');
+    expect(skillText).toContain('/loop');
+  });
+
+  it('is manual-only', () => {
+    expect(skillText).toMatch(/^disable-model-invocation: true$/m);
+  });
+});
