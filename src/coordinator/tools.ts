@@ -4,6 +4,7 @@ import { readEvents, watchEvents } from './events.js';
 import { readTail, readTurn, registerSession, sendPrompt, waitTurn } from './turns.js';
 import { decidePermission, listPermissionRequests, listQuestions, submitAnswer } from './gates.js';
 import { readArtifacts, reportStatus } from './artifacts.js';
+import { delegateExecute, delegatePlan } from './delegate.js';
 import { isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError, failResult, failureFrom, okResult, type CoordinatorResult } from './envelope.js';
 import { findEntry, readRegistry, type RegistryEntry } from './registry.js';
@@ -300,6 +301,40 @@ const SPECS: Record<string, ToolSpec> = {
       inputSchema: { type: 'object', properties: { session: SESSION_PROP, note: { type: 'string' } }, required: ['session', 'note'] },
     },
     handler: (args) => reportStatus(requireString(args, 'session'), args.note),
+  },
+  delegate_plan: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_delegate_plan',
+      description: 'Start a session that plans a task with the ralplan command (its first prompt is /oh-my-claudecode:ralplan <task>).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string', description: 'Absolute directory under an allowed root' },
+          task: { type: 'string', description: 'What to plan' },
+          permission_mode: { type: 'string', enum: ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] },
+        },
+        required: ['cwd', 'task'],
+      },
+    },
+    handler: (args, env) => delegatePlan(args, env),
+  },
+  delegate_execute: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_delegate_execute',
+      description: 'Start a session that carries out a plan file (relative to its artifacts or plans directory).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string', description: 'Absolute directory under an allowed root' },
+          plan_path: { type: 'string', description: 'For example plans/cache.md' },
+          permission_mode: { type: 'string', enum: ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] },
+        },
+        required: ['cwd', 'plan_path'],
+      },
+    },
+    handler: (args, env) => delegateExecute(args, env),
   },
 };
 
