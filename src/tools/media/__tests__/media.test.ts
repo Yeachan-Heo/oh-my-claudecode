@@ -3,8 +3,10 @@
  * that runs a job, the wake hook and the delivery at session start. Provider HTTP is a real local server; no test
  * reaches an external service.
  */
+import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +29,8 @@ import {
   saveDownload,
   timeoutFor,
 } from '../../../../scripts/lib/media-providers.mjs';
+
+const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', import.meta.url));
 
 let root = '';
 let omcRoot = '';
@@ -265,5 +269,132 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
       code: 'too_large',
     });
     expect(readdirSync(mediaDir).filter((name) => name.startsWith('job2'))).toEqual([]);
+  });
+});
+
+/** A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`. */
+async function falQueueServer(options: { startStatus?: number; statuses?: string[]; fileBytes?: Buffer }): Promise<string> {
+  const ref = { base: '' };
+  const statuses = options.statuses ?? ['IN_QUEUE', 'IN_PROGRESS', 'COMPLETED'];
+  const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 1);
+  let polls = 0;
+  ref.base = await localServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'POST' && req.url === '/fal-ai/t') {
+      if (options.startStatus) {
+        res.writeHead(options.startStatus).end('{}');
+        return;
+      }
+      res.end(JSON.stringify({ status_url: `${ref.base}/s`, response_url: `${ref.base}/r` }));
+    } else if (req.url === '/s') {
+      res.end(JSON.stringify({ status: statuses[Math.min(polls, statuses.length - 1)] }));
+      polls += 1;
+    } else if (req.url === '/r') {
+      res.end(JSON.stringify({ video: { url: `${ref.base}/out.mp4` } }));
+    } else if (req.url === '/out.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(fileBytes.length) });
+      res.end(fileBytes);
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  return ref.base;
+}
+
+/** A command provider: reads the request from stdin and writes out.mp4 to OUT_DIR, then prints its path. */
+function writeCommandProvider(): string[] {
+  const script = join(root, 'provider.mjs');
+  writeFileSync(
+    script,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "let text = '';",
+      "process.stdin.on('data', (chunk) => (text += chunk));",
+      "process.stdin.on('end', () => {",
+      "  const file = join(process.env.OUT_DIR, 'out.mp4');",
+      "  writeFileSync(file, Buffer.alloc(2048, 2));",
+      '  process.stdout.write(JSON.stringify({ path: file }));',
+      '});',
+    ].join('\n'),
+  );
+  return [process.execPath, script];
+}
+
+/** Runs the worker for one job as a child process, as the tool does detached, and resolves with its exit code. */
+function runWorker(jobId: string, configDir: string): Promise<number | null> {
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir, FAL_KEY: 'test-key', OUT_DIR: root };
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [WORKER, omcRoot, jobId], { env, stdio: 'ignore' });
+    child.once('exit', (code) => resolve(code));
+  });
+}
+
+describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
+  it('queued, running, succeeded: the output lands in .omc/media and the job records it', async () => {
+    const base = await falQueueServer({});
+    const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    const done = readJob(omcRoot, job.id);
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'fal', error: null, delivered: false });
+    expect(done?.outputPath).toBe(join(omcRoot, 'media', `${job.id}.mp4`));
+    expect(readFileSync(done?.outputPath as string).length).toBe(1024);
+    expect(done?.attempts).toMatchObject([{ provider: 'fal', status: 'succeeded' }]);
+  });
+
+  it('a first provider that fails to start hands over to the second, and the job records both attempts', async () => {
+    const base = await falQueueServer({ startStatus: 500 });
+    const command = writeCommandProvider();
+    const configDir = configDirWith({
+      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal', 'command'] });
+
+    await runWorker(job.id, configDir);
+
+    const done = readJob(omcRoot, job.id);
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'command' });
+    expect(done?.attempts).toMatchObject([
+      { provider: 'fal', status: 'failed', error: 'provider_error' },
+      { provider: 'command', status: 'succeeded' },
+    ]);
+  });
+
+  it('an output of 17 MiB with the 16 MiB limit fails with too_large and leaves no file', async () => {
+    const base = await falQueueServer({ fileBytes: Buffer.alloc(17 * MIB, 3) });
+    const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'too_large', outputPath: null });
+    const mediaDir = join(omcRoot, 'media');
+    expect(existsSync(mediaDir) ? readdirSync(mediaDir).filter((name) => name.startsWith(job.id)) : []).toEqual([]);
+  });
+
+  it('a job that runs past its timeout fails with timeout and the provider request is not waited for', async () => {
+    const base = await falQueueServer({ statuses: ['IN_PROGRESS'] });
+    const configDir = configDirWith({
+      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', timeoutMs: 1000 } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    const started = Date.now();
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  it('a job with no provider in its chain fails with no_provider', async () => {
+    const configDir = configDirWith({});
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: [] });
+
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'no_provider' });
   });
 });
