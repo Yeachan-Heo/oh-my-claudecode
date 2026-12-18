@@ -90,6 +90,7 @@ export async function runChannelAction(request: ChannelActionRequest, deps: Chan
   }
 
   if (request.target === undefined) throw new Error(EXACTLY_ONE);
+  if (request.action === 'send-rich' && request.channel !== 'telegram') throw new Error('send-rich is Telegram only');
   const chat = configuredChat(deps.config, request.channel, request.target);
   switch (request.channel) {
     case 'telegram':
@@ -211,6 +212,11 @@ async function telegramAction(request: ChannelActionRequest, http: HttpClient, c
       );
       if (!result.success) throw new Error(`telegram upload failed: ${result.error ?? 'unknown error'}`);
       return `uploaded ${name}`;
+    }
+    case 'send-rich': {
+      // sendRichMessage takes the markdown as is: no parse_mode and no conversion here.
+      await call('sendRichMessage', { chat_id: chat.chat, rich_message: { markdown: requireText(request.message, Number.POSITIVE_INFINITY) } });
+      return 'sent rich';
     }
     default:
       return unsupported(request);
