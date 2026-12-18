@@ -7,7 +7,7 @@ allowed-tools: Bash(omc tune *)
 
 # Tune
 
-Run `omc tune $ARGUMENTS` with the Bash tool and show the output exactly as it was printed.
+Run `omc tune $ARGUMENTS` with the Bash tool. Show the output exactly as it was printed.
 
 - Without arguments, run `omc tune status`.
 - `on` and `off` switch the tuners. A run needs `on`. Before `on`, say that each run makes model calls that cost money, and limited by `OMC_TUNER_DAILY_CALLS` per tuner per day.
