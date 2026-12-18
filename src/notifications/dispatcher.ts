@@ -880,8 +880,12 @@ export async function dispatchNotifications(
   event: NotificationEvent,
   payload: NotificationPayload,
   platformMessages?: Map<NotificationPlatform, string>,
+  only?: string[],
 ): Promise<DispatchResult> {
   const promises: Promise<NotificationResult>[] = [];
+
+  /** Whether a platform takes part: every platform, unless the `only` list names some. */
+  const selected = (platform: NotificationPlatform): boolean => !only || only.includes(platform);
 
   /** Get payload for a platform, using per-platform message if available. */
   const payloadFor = (platform: NotificationPlatform): NotificationPayload =>
@@ -895,7 +899,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (discordConfig?.enabled) {
+  if (discordConfig?.enabled && selected("discord")) {
     promises.push(sendDiscord(discordConfig, payloadFor("discord")));
   }
 
@@ -905,7 +909,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (telegramConfig?.enabled) {
+  if (telegramConfig?.enabled && selected("telegram")) {
     promises.push(sendTelegram(telegramConfig, payloadFor("telegram")));
   }
 
@@ -915,7 +919,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (slackConfig?.enabled) {
+  if (slackConfig?.enabled && selected("slack")) {
     promises.push(sendSlack(slackConfig, payloadFor("slack")));
   }
 
@@ -925,7 +929,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (webhookConfig?.enabled) {
+  if (webhookConfig?.enabled && selected("webhook")) {
     promises.push(sendWebhook(webhookConfig, payloadFor("webhook")));
   }
 
@@ -936,7 +940,7 @@ export async function dispatchNotifications(
       config,
       event,
     );
-  if (discordBotConfig?.enabled) {
+  if (discordBotConfig?.enabled && selected("discord-bot")) {
     promises.push(sendDiscordBot(discordBotConfig, payloadFor("discord-bot")));
   }
 
@@ -947,14 +951,14 @@ export async function dispatchNotifications(
       config,
       event,
     );
-  if (slackBotConfig?.enabled) {
+  if (slackBotConfig?.enabled && selected("slack-bot")) {
     promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
   // holds it (the screen is unlocked, or locked for less than the idle time).
   for (const adapter of platformAdapters()) {
-    if (!isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (!selected(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     promises.push(adapter.send(payloadFor(adapter.id)));
   }
 

@@ -422,6 +422,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+  "script-message",
 ]);
 
 /**
