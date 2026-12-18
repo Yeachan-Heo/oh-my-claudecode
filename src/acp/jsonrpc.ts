@@ -110,6 +110,7 @@ export class JsonRpcPeer {
     this.chunkBytes = 0;
     for (const entry of this.pending.values()) entry.reject(error);
     this.pending.clear();
+    this.handlers.onFatal(error);
   }
 
   private write(message: unknown): void {
