@@ -1,0 +1,100 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readEventWatchConfig } from '../config.js';
+import type { WatchEvent } from '../types.js';
+import { createTmuxState, observeTmuxPanes } from '../tmux.js';
+
+const MINUTE = 60_000;
+const options = { staleMs: 10 * MINUTE, keywords: ['deploy'] };
+
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-tmux-'));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<unknown> } {
+  const events: WatchEvent[] = [];
+  return { events, emit: async (event) => { events.push(event); return true; } };
+}
+
+describe('event-watch tmux observer', () => {
+  it('reports one tmux-stale when the same tail comes back three times across the stale window', async () => {
+    const state = createTmuxState();
+    const { events, emit } = collector();
+    const panes = [{ id: '%1', content: 'idle prompt' }];
+    await observeTmuxPanes(state, panes, 0, options, emit);
+    await observeTmuxPanes(state, panes, 11 * MINUTE, options, emit);
+    await observeTmuxPanes(state, panes, 22 * MINUTE, options, emit);
+
+    const stale = events.filter((event) => event.event === 'tmux-stale');
+    expect(stale).toHaveLength(1);
+    expect(stale[0].eventId).toMatch(/^tmux:%1:stale:/);
+  });
+
+  it('reports a new tail line that matches a keyword, with token values masked', async () => {
+    const state = createTmuxState();
+    const { events, emit } = collector();
+    await observeTmuxPanes(state, [{ id: '%2', content: 'ready' }], 0, options, emit);
+    await observeTmuxPanes(
+      state,
+      [{ id: '%2', content: 'ready\ndeploy failed with ghp_abcdefghijklmnop1234' }],
+      15_000,
+      options,
+      emit,
+    );
+
+    const keyword = events.filter((event) => event.event === 'tmux-keyword');
+    expect(keyword).toHaveLength(1);
+    expect(keyword[0].detail).toContain('ghp_****');
+    expect(keyword[0].detail).not.toContain('abcdefghijklmnop1234');
+  });
+
+  it('reports nothing for a keyword that is already in the first tail seen', async () => {
+    const state = createTmuxState();
+    const { events, emit } = collector();
+    await observeTmuxPanes(state, [{ id: '%3', content: 'deploy done' }], 0, options, emit);
+    expect(events).toEqual([]);
+  });
+});
+
+describe('event-watch config', () => {
+  it('reads tmux keywords and subscriptions from the eventWatch section', () => {
+    const file = join(dir, '.omc-config.json');
+    writeFileSync(file, JSON.stringify({
+      eventWatch: {
+        tmux: { keywords: ['deploy'] },
+        subscriptions: [{
+          name: 'gate',
+          endpointEnv: 'GATE_WS_URL',
+          filter: { pointer: '/type', value: 'gate' },
+          projection: ['/id'],
+          adapter: ['node', 'adapter.mjs'],
+        }],
+      },
+    }));
+    expect(readEventWatchConfig(file)).toEqual({
+      tmuxKeywords: ['deploy'],
+      subscriptions: [{
+        name: 'gate',
+        endpointEnv: 'GATE_WS_URL',
+        filter: { pointer: '/type', value: 'gate' },
+        projection: ['/id'],
+        adapter: ['node', 'adapter.mjs'],
+      }],
+    });
+  });
+
+  it('returns empty settings when the file is missing and rejects a malformed keyword list', () => {
+    expect(readEventWatchConfig(join(dir, 'missing.json'))).toEqual({ tmuxKeywords: [], subscriptions: [] });
+    const file = join(dir, 'bad.json');
+    writeFileSync(file, JSON.stringify({ eventWatch: { tmux: { keywords: 'deploy' } } }));
+    expect(() => readEventWatchConfig(file)).toThrow(/keywords/);
+  });
+});
