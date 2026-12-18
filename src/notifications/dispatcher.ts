@@ -453,6 +453,7 @@ export async function sendDiscordBot(
 export async function sendTelegram(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
+  options: { replyMarkup?: unknown } = {},
 ): Promise<NotificationResult> {
   if (!config.enabled || !config.botToken || !config.chatId) {
     return { platform: "telegram", success: false, error: "Not configured" };
@@ -471,6 +472,7 @@ export async function sendTelegram(
       chat_id: config.chatId,
       text: payload.message,
       parse_mode: config.parseMode || "Markdown",
+      ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
     });
 
     const result = await new Promise<NotificationResult>((resolve) => {

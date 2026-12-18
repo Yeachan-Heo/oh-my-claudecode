@@ -4,9 +4,14 @@
  * sets process.exitCode from it.
  */
 import { Command } from "commander";
+import { readFileSync, statSync } from "node:fs";
 import { integerOption } from "../utils/integer-option.js";
+import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import { drainOutbox, outboxStatus } from "../../notifications/outbox.js";
 import { createRelayServer, RELAY_DEFAULT_PORT } from "../../relay/server.js";
+import { createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
+import { enrollRelay } from "../../relay/enroll.js";
+import { relaySecretFile } from "../../relay/secret-file.js";
 
 export interface RelayServeOptions {
   host?: string;
@@ -62,6 +67,92 @@ export async function relayFlushCommand(): Promise<number> {
   return 0;
 }
 
+export interface RelayEnrollOptions {
+  url: string;
+  token: string;
+  secretFile?: string;
+}
+
+/** Trades the connector's one-time token for the secret and stores it in the 0600 secret file. */
+export async function relayEnrollCommand(options: RelayEnrollOptions): Promise<number> {
+  try {
+    const result = await enrollRelay({
+      url: options.url,
+      token: options.token,
+      secretFile: options.secretFile ?? relaySecretFile(),
+    });
+    if (!result.enrolled) {
+      console.error(`relay enroll: refused by the connector (HTTP ${result.status})`);
+      return 1;
+    }
+    console.log("relay enroll: the secret is stored in the 0600 relay secret file");
+    return 0;
+  } catch (error) {
+    console.error(`relay enroll: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+export interface ConnectorServeOptions {
+  /** 0600 JSON file with the platform configs under the names of .omc-config.json: telegram, discord-bot, slack-bot */
+  config: string;
+  host?: string;
+  port?: number;
+  stateDir?: string;
+  /** Name of the environment variable that holds the one-time enrollment token */
+  enrollTokenEnv?: string;
+}
+
+/** Reads the connector's platform configs. The file must not be readable by anyone but its owner. */
+export function readConnectorPlatforms(file: string): ConnectorPlatforms {
+  const mode = statSync(file).mode & 0o777;
+  if ((mode & 0o077) !== 0) {
+    throw new Error(`${file} must be readable only by its owner (mode 0600)`);
+  }
+  const raw = JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
+  return {
+    telegram: raw.telegram as ConnectorPlatforms["telegram"],
+    discord: raw["discord-bot"] as ConnectorPlatforms["discord"],
+    slack: raw["slack-bot"] as ConnectorPlatforms["slack"],
+  };
+}
+
+/** Serves until SIGINT or SIGTERM, and polls the platforms into the connector buffer while it runs. */
+export async function connectorServeCommand(options: ConnectorServeOptions, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  let platforms: ConnectorPlatforms;
+  try {
+    platforms = readConnectorPlatforms(options.config);
+  } catch (error) {
+    console.error(`relay connector serve: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  const enrollToken = options.enrollTokenEnv ? env[options.enrollTokenEnv] : undefined;
+  const connector = await createRelayConnector({
+    platforms,
+    stateDir: options.stateDir ?? getGlobalOmcStatePath("relay-connector"),
+    enrollToken,
+  });
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? RELAY_DEFAULT_PORT;
+  try {
+    await connector.listen(host, port);
+  } catch (error) {
+    console.error(`relay connector serve: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  const controller = new AbortController();
+  const stop = (): void => {
+    controller.abort();
+    connector.server.closeAllConnections();
+    connector.server.close();
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  console.log(`relay connector serve: listening on ${host}:${port}`);
+  await connector.startSources(controller.signal, (message) => console.error(message));
+  return 0;
+}
+
 export function relayCommand(): Command {
   const relay = new Command("relay");
   relay.description("Signed webhook relay: serve deliveries, show the outbox, flush it");
@@ -88,6 +179,28 @@ export function relayCommand(): Command {
     .description("Send the queued deliveries now")
     .action(async () => {
       process.exitCode = await relayFlushCommand();
+    });
+
+  relay
+    .command("enroll")
+    .description("Exchange the connector's one-time token for the secret, stored in the 0600 relay secret file")
+    .requiredOption("--url <url>", "connector base URL (https, or http on loopback)")
+    .requiredOption("--token <token>", "the one-time token the connector was started with")
+    .action(async (options: { url: string; token: string }) => {
+      process.exitCode = await relayEnrollCommand(options);
+    });
+
+  const connector = relay.command("connector").description("Run the connector on the machine that holds the platform tokens");
+  connector
+    .command("serve")
+    .description("Serve the relay API and poll the platforms; platform tokens are read from the 0600 config file")
+    .requiredOption("--config <file>", "0600 JSON file with telegram, discord-bot and slack-bot configs")
+    .option("--host <addr>", "address to bind", "127.0.0.1")
+    .option("--port <n>", "port to bind", integerOption(0, 65535), RELAY_DEFAULT_PORT)
+    .option("--state-dir <dir>", "directory for the connector secret and buffer")
+    .option("--enroll-token-env <name>", "name of the environment variable that holds the one-time enrollment token")
+    .action(async (options: ConnectorServeOptions) => {
+      process.exitCode = await connectorServeCommand(options);
     });
 
   return relay;
