@@ -56,9 +56,7 @@ export class ChatObserver {
 
   /** Hand over every open window, for a clean shutdown. */
   drain(): void {
-    const now = this.clock();
-    this.lastSeen = now;
-    this.enqueue(this.collector.drain(), now);
+    this.enqueue(this.collector.drain(), this.lastSeen);
   }
 
   /** Resolves once the queue is empty and no window is being handled. */
