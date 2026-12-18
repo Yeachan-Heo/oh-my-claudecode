@@ -48,4 +48,21 @@ describe('streamdeck-cmux skill', () => {
     expect(SKILL).toContain('docs/STREAMDECK.md');
     expect(DOC).toContain('Probe status');
   });
+
+  it('documents the scope, the five reply checks in order, the coordinator route and the hook timing', () => {
+    expect(DOC).toContain('## Scope');
+    expect(DOC).toContain('## Reply checks');
+    expect(DOC).toContain('## Coordinator sessions');
+    expect(DOC).toContain('reachable');
+    expect(DOC).toContain('submit_answer');
+    expect(DOC).toContain('decide_permission');
+    expect(DOC).toContain('AskUserQuestion');
+    expect(DOC).toContain('idle_prompt');
+    expect(DOC).toContain('hooks.md:2687');
+    expect(DOC).toContain('hooks.md:2712');
+    const checks = ['--id', 'CMUX_WORKSPACE_ID', 'host process', 'claude agents --json', 'cmuxCaptureSurface'];
+    const positions = checks.map((check) => DOC.indexOf(check));
+    expect(positions.every((position) => position >= 0)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
 });
