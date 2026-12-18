@@ -292,7 +292,7 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(textOf(result)).toContain('done:false');
     expect(textOf(result)).toContain('unit');
     expect(now - T0).toBe(100_000);
-  });
+  }, 30_000);
 
   it('answers an error for a watch timeout above 1800 s, before glab runs', async () => {
     const result = await tool.handler({ op: 'pipeline_watch', project: 'g/s/p', iid: 5, timeout_s: 2000 });

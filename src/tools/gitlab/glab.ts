@@ -185,8 +185,14 @@ export function credentialParts(): string[] | undefined {
   return found ? parts : undefined;
 }
 
-/** Checks the project and host of a request and resolves what is missing from the origin remote. */
-export async function resolveTarget(input: { project?: string; host?: string }): Promise<GitlabTarget> {
+/**
+ * Checks the project and host of a request and resolves what is missing from the origin remote. `needProject` false lets
+ * a request without any project through (a search over all projects); its project is then empty.
+ */
+export async function resolveTarget(
+  input: { project?: string; host?: string },
+  options: { needProject?: boolean } = {},
+): Promise<GitlabTarget> {
   if (input.project !== undefined && !PROJECT_PATTERN.test(input.project)) {
     throw new Error('project must be a group path with at least one slash, for example group/project');
   }
@@ -194,7 +200,7 @@ export async function resolveTarget(input: { project?: string; host?: string }):
     throw new Error('host must be a host name such as gitlab.com');
   }
   const remote = input.project === undefined ? await originRemote() : undefined;
-  if (input.project === undefined && remote === undefined) {
+  if (input.project === undefined && remote === undefined && options.needProject !== false) {
     throw new Error('project is not given and the origin remote is not a GitLab project; pass project as group/project');
   }
   const project = input.project ?? remote?.project ?? '';

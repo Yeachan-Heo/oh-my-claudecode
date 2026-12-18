@@ -1,9 +1,61 @@
 /**
- * The read operations of gitlab_view: a merge request, its diff, an issue, the project, and a file at a ref. Each one
- * returns plain text built from the GitLab API reply; the caller caps and frames it.
+ * The read operations of gitlab_view: merge requests, their diffs and discussions, issues, the project, files at a ref,
+ * pipelines with a watch that waits for them, job traces, and search. Each one returns plain text built from the GitLab
+ * API reply; the caller caps and frames it.
  */
 
-import { glabJson, projectEndpoint, type GitlabTarget } from './glab.js';
+import { redactTokens } from '../../notifications/redact.js';
+import { glabApi, glabJson, projectEndpoint, type GitlabTarget } from './glab.js';
+import { keepTail, saveJobTrace } from './trace.js';
+
+export type ViewOp =
+  | 'mr'
+  | 'mr_diff'
+  | 'issue'
+  | 'repo'
+  | 'file'
+  | 'mr_discussions'
+  | 'pipeline_list'
+  | 'pipeline_view'
+  | 'pipeline_watch'
+  | 'job_log'
+  | 'search_mrs'
+  | 'search_issues'
+  | 'search_code'
+  | 'search_commits'
+  | 'search_projects';
+
+export interface ViewInput {
+  iid?: number;
+  path?: string;
+  ref?: string;
+  pipeline_id?: number;
+  job_id?: number;
+  query?: string;
+  timeout_s?: number;
+  include_system?: boolean;
+}
+
+/** The time the watch reads and waits on; the tests put a fake one in place. */
+export interface Clock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+export const SYSTEM_CLOCK: Clock = {
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+/** pipeline_watch waits this long when timeout_s is not given, then answers with done:false if the pipeline runs on. */
+export const DEFAULT_WATCH_SEC = 100;
+const WATCH_POLL_MS = 10_000;
+// A pipeline that stops in one of these states is done; manual waits for a person, so it is not polled further.
+const DONE_STATUSES = new Set(['success', 'failed', 'canceled', 'skipped', 'manual']);
+/** The most bytes of a job log answer, the frame included. */
+export const JOB_LOG_MAX_BYTES = 24 * 1024;
+/** Room for the path line of a saved trace and for the untrusted frame around the answer. */
+const TRACE_FRAME_RESERVE_BYTES = 512;
 
 interface MergeRequest {
   iid?: number;
@@ -37,7 +89,49 @@ interface RepositoryFile {
   content?: string;
 }
 
+interface Pipeline {
+  id: number;
+  status?: string;
+  ref?: string;
+  sha?: string;
+  created_at?: string;
+}
+
+interface Job {
+  id?: number;
+  name?: string;
+  stage?: string;
+  status?: string;
+}
+
+interface Note {
+  body?: string | null;
+  system?: boolean;
+  author?: { username?: string };
+}
+
+interface Discussion {
+  id: string;
+  notes?: Note[];
+  position?: { new_path?: string; new_line?: number | null; old_line?: number | null };
+}
+
+interface SearchItem {
+  iid?: number;
+  title?: string;
+  state?: string;
+  path?: string;
+  startline?: number;
+  data?: string;
+  short_id?: string;
+  author_name?: string;
+  path_with_namespace?: string;
+  web_url?: string;
+}
+
 const text = (value: unknown): string => (value === undefined || value === null ? '' : String(value));
+/** A text in one line: the line breaks of a note or a snippet become spaces. */
+const oneLine = (value: unknown): string => text(value).replace(/\s*\n\s*/g, ' ');
 
 function requireIid(iid: number | undefined, op: string): number {
   if (iid === undefined) throw new Error(`iid is required for ${op}`);
@@ -64,6 +158,27 @@ export async function fetchMergeRequestDiff(target: GitlabTarget, iid: number): 
   return (reply.changes ?? [])
     .map((change) => `--- a/${text(change.old_path)}\n+++ b/${text(change.new_path)}\n${text(change.diff)}`)
     .join('\n');
+}
+
+/** The discussions of a merge request. System notes (changes made by GitLab) are left out unless asked for. */
+export async function fetchMergeRequestDiscussions(
+  target: GitlabTarget,
+  iid: number,
+  includeSystem: boolean,
+): Promise<string> {
+  const discussions = await glabJson<Discussion[]>(
+    target,
+    `${projectEndpoint(target.project)}/merge_requests/${iid}/discussions?per_page=100`,
+  );
+  const lines: string[] = [];
+  for (const discussion of discussions) {
+    const notes = (discussion.notes ?? []).filter((note) => includeSystem || note.system !== true);
+    if (notes.length === 0) continue;
+    const where = discussion.position ? ` ${text(discussion.position.new_path)}:${text(discussion.position.new_line ?? discussion.position.old_line)}` : '';
+    lines.push(`[${discussion.id.slice(0, 8)}]${where}`);
+    for (const note of notes) lines.push(`  ${text(note.author?.username)}: ${oneLine(note.body)}`);
+  }
+  return lines.join('\n');
 }
 
 export async function fetchIssue(target: GitlabTarget, iid: number): Promise<string> {
@@ -98,17 +213,117 @@ export async function fetchFile(target: GitlabTarget, path: string, ref: string)
   return file.encoding === 'base64' ? Buffer.from(content, 'base64').toString('utf8') : content;
 }
 
-/** The text of one read operation. The operations that need a number or a path refuse a request without it. */
-export async function viewText(
-  op: 'mr' | 'mr_diff' | 'issue' | 'repo' | 'file',
-  target: GitlabTarget,
-  input: { iid?: number; path?: string; ref?: string },
-): Promise<string> {
+function pipelineLine(pipeline: Pipeline): string {
+  return `#${pipeline.id} [${text(pipeline.status)}] ${text(pipeline.ref)} ${text(pipeline.sha).slice(0, 8)} ${text(pipeline.created_at)}`;
+}
+
+export async function fetchPipelineList(target: GitlabTarget): Promise<string> {
+  const pipelines = await glabJson<Pipeline[]>(target, `${projectEndpoint(target.project)}/pipelines?per_page=20`);
+  return pipelines.map(pipelineLine).join('\n');
+}
+
+/** The pipeline of a merge request: its newest one, unless a pipeline id is named. */
+async function pipelineId(target: GitlabTarget, input: ViewInput): Promise<number> {
+  if (input.pipeline_id !== undefined) return input.pipeline_id;
+  if (input.iid === undefined) throw new Error('pipeline_id, or iid of the merge request, is required');
+  const pipelines = await glabJson<Array<{ id: number }>>(
+    target,
+    `${projectEndpoint(target.project)}/merge_requests/${input.iid}/pipelines?per_page=1`,
+  );
+  if (pipelines.length === 0) throw new Error(`merge request ${input.iid} has no pipeline`);
+  return pipelines[0].id;
+}
+
+/** The status and the text of a pipeline: its jobs and its trigger (bridge) jobs, every job whatever its allow_failure. */
+async function pipelineState(target: GitlabTarget, id: number): Promise<{ status: string; text: string }> {
+  const base = `${projectEndpoint(target.project)}/pipelines/${id}`;
+  const pipeline = await glabJson<Pipeline>(target, base);
+  const jobs = await glabJson<Job[]>(target, `${base}/jobs?per_page=100`);
+  const bridges = await glabJson<Job[]>(target, `${base}/bridges?per_page=100`);
+  const status = text(pipeline.status);
+  const lines = [pipelineLine(pipeline)];
+  for (const job of [...jobs, ...bridges]) {
+    lines.push(`  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`);
+  }
+  return { status, text: lines.join('\n') };
+}
+
+export async function fetchPipelineView(target: GitlabTarget, input: ViewInput): Promise<string> {
+  const id = await pipelineId(target, input);
+  return (await pipelineState(target, id)).text;
+}
+
+/**
+ * Waits for the pipeline until it is done or the timeout passes. The answer starts with `done:true` or `done:false`;
+ * with done:false the pipeline still runs at the timeout, and the caller may watch it again.
+ */
+export async function watchPipeline(target: GitlabTarget, input: ViewInput, clock: Clock): Promise<string> {
+  const id = await pipelineId(target, input);
+  const deadline = clock.now() + (input.timeout_s ?? DEFAULT_WATCH_SEC) * 1000;
+  for (;;) {
+    const state = await pipelineState(target, id);
+    if (DONE_STATUSES.has(state.status)) return `done:true\n${state.text}`;
+    const remaining = deadline - clock.now();
+    if (remaining <= 0) return `done:false (the pipeline is still ${state.status} at the timeout)\n${state.text}`;
+    await clock.sleep(Math.min(WATCH_POLL_MS, remaining));
+  }
+}
+
+/**
+ * The end of a job trace, redacted. The whole trace is kept in a file, whose path is the first line of the answer; the
+ * answer itself stays within JOB_LOG_MAX_BYTES with the frame the caller adds.
+ */
+export async function fetchJobLog(target: GitlabTarget, jobId: number): Promise<string> {
+  // The trace is plain text, not JSON, so it is read with the raw glab api call.
+  const raw = await glabApi(`${projectEndpoint(target.project)}/jobs/${jobId}/trace`, { host: target.namedHost });
+  const trace = redactTokens(raw);
+  const saved = saveJobTrace(target, jobId, trace);
+  return `full trace: ${saved}\n${keepTail(trace, JOB_LOG_MAX_BYTES - TRACE_FRAME_RESERVE_BYTES)}`;
+}
+
+const SEARCH_SCOPES = {
+  search_mrs: 'merge_requests',
+  search_issues: 'issues',
+  search_code: 'blobs',
+  search_commits: 'commits',
+} as const;
+
+function searchLine(scope: string, item: SearchItem): string {
+  switch (scope) {
+    case 'merge_requests':
+      return `!${text(item.iid)} [${text(item.state)}] ${oneLine(item.title)}`;
+    case 'issues':
+      return `#${text(item.iid)} [${text(item.state)}] ${oneLine(item.title)}`;
+    case 'blobs':
+      return `${text(item.path)}:${text(item.startline)} ${oneLine(item.data)}`;
+    case 'commits':
+      return `${text(item.short_id)} ${text(item.author_name)}: ${oneLine(item.title)}`;
+    default:
+      return `${text(item.path_with_namespace)} ${text(item.web_url)}`;
+  }
+}
+
+/** A search over the project (the merge requests, issues, code or commits of it) or, for search_projects, over all projects. */
+export async function fetchSearch(op: keyof typeof SEARCH_SCOPES | 'search_projects', target: GitlabTarget, query: string): Promise<string> {
+  const q = encodeURIComponent(query);
+  if (op === 'search_projects') {
+    const projects = await glabJson<SearchItem[]>(target, `projects?search=${q}&simple=true&per_page=20`);
+    return projects.map((project) => searchLine('projects', project)).join('\n');
+  }
+  const scope = SEARCH_SCOPES[op];
+  const items = await glabJson<SearchItem[]>(target, `${projectEndpoint(target.project)}/search?scope=${scope}&search=${q}`);
+  return items.map((item) => searchLine(scope, item)).join('\n');
+}
+
+/** The text of one read operation. The operations that need a number, a path or a query refuse a request without it. */
+export async function viewText(op: ViewOp, target: GitlabTarget, input: ViewInput, clock: Clock = SYSTEM_CLOCK): Promise<string> {
   switch (op) {
     case 'mr':
       return fetchMergeRequest(target, requireIid(input.iid, op));
     case 'mr_diff':
       return fetchMergeRequestDiff(target, requireIid(input.iid, op));
+    case 'mr_discussions':
+      return fetchMergeRequestDiscussions(target, requireIid(input.iid, op), input.include_system === true);
     case 'issue':
       return fetchIssue(target, requireIid(input.iid, op));
     case 'repo':
@@ -116,5 +331,17 @@ export async function viewText(
     case 'file':
       if (input.path === undefined) throw new Error('path is required for file');
       return fetchFile(target, input.path, input.ref ?? 'HEAD');
+    case 'pipeline_list':
+      return fetchPipelineList(target);
+    case 'pipeline_view':
+      return fetchPipelineView(target, input);
+    case 'pipeline_watch':
+      return watchPipeline(target, input, clock);
+    case 'job_log':
+      if (input.job_id === undefined) throw new Error('job_id is required for job_log');
+      return fetchJobLog(target, input.job_id);
+    default:
+      if (input.query === undefined) throw new Error(`query is required for ${op}`);
+      return fetchSearch(op, target, input.query);
   }
 }
