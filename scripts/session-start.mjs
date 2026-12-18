@@ -14,6 +14,7 @@ import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1654,7 +1655,8 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
-// off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
+// off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan. The quota
+// horizon (OMC_QUOTA_HORIZON=1) is read from the quota state at this point and is empty unless the quota is tight.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
@@ -1662,7 +1664,8 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
   ]);
-  return [wiki, summary, ...(await runs)].filter(Boolean);
+  const quota = quotaHorizonNote({ omcRoot, sessionId });
+  return [wiki, summary, quota, ...(await runs)].filter(Boolean);
 }
 
 function settledStep(step) {

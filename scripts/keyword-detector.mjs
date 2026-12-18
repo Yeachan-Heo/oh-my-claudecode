@@ -33,6 +33,7 @@ import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, is
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -2699,8 +2700,10 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      const idleQuotaNote = quotaHorizonNote({ omcRoot, sessionId });
+      const notes = idleQuotaNote ? `${idleQuotaNote}\n\n${taskSizeNotes.join('')}` : taskSizeNotes.join('');
+      console.log(JSON.stringify(notes.length > 0
+        ? createHookOutput(notes)
         : { continue: true, suppressOutput: true }));
       return;
     }
@@ -2755,7 +2758,9 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes];
+    // The quota horizon goes first; it is recorded as sent only here, where the context is answered.
+    const quotaNote = quotaHorizonNote({ omcRoot, sessionId });
+    const additionalContextParts = quotaNote ? [`${quotaNote}\n\n`, ...taskSizeNotes] : [...taskSizeNotes];
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

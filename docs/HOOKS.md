@@ -407,6 +407,7 @@ A provider process (`OMC_PROVIDER` is set, see [Provider workers](PROVIDER-WORKE
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_JEV_STOP_PROGRESS` | (unset) | `1` enables the acknowledged blocked exit, the progress condition and the release after 6 blocks without progress for the ultragoal Stop block. Any other value leaves the Stop block unchanged. |
+| `OMC_QUOTA_HORIZON` | (unset) | `1` adds a short `[QUOTA HORIZON]` recommendation (core goal, up to five next goals, quota state) to the session start and the prompt context while the 5 hour or weekly quota is tight. It is sent once per change of posture or goals, reads only the HUD statusline cache or the usage cache (sources older than 15 minutes are ignored), and is silent otherwise. `omc ultragoal start-next <id> --basis <basis>` refuses a basis that is not current (`stale_basis`, exit 1) and writes `.omc/ultragoal/horizon-recovery.json`. |
 
 ### Mode State Management
 
