@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { speechText, toSpeech } from "../speech-text";
+import { speechText, toSpeech } from "../speech-text.js";
 
 describe("toSpeech", () => {
   it("turns paths, links, code blocks and list items into spoken sentences", () => {
