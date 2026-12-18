@@ -115,3 +115,104 @@ export function listDesignRevisions(omcRoot) {
     a.created.localeCompare(b.created) || a.seq - b.seq || a.name.localeCompare(b.name)
   ));
 }
+
+export const ISSUES_FILE = 'ISSUES.md';
+export const ISSUE_SEVERITIES = ['critical', 'high', 'medium', 'low'];
+export const ISSUE_ID = /^ISS-\d{8}-\d{3}$/;
+export const ISSUE_CATEGORY = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+export const PATTERN_THRESHOLD = 3;
+const OPEN_COLUMNS = ['ID', 'Added', 'Severity', 'Category', 'Phase', 'Description'];
+const RESOLVED_COLUMNS = ['ID', 'Added', 'Resolved', 'Severity', 'Category', 'Phase', 'Description', 'Note'];
+
+export function issuesPath(omcRoot) {
+  return join(omcRoot, ISSUES_FILE);
+}
+
+// Open and resolved rows of ISSUES.md in file order. A row is a table line whose first cell is an issue ID and whose cell
+// count matches its section's columns; headers and separators are skipped.
+export function parseIssues(text) {
+  const register = { open: [], resolved: [] };
+  let section = '';
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith('## ')) {
+      section = line.slice(3).trim();
+      continue;
+    }
+    if (!line.startsWith('|')) continue;
+    const cells = line.split('|').slice(1, -1).map((cell) => cell.trim());
+    if (!ISSUE_ID.test(cells[0] ?? '')) continue;
+    if (section === 'Open' && cells.length === OPEN_COLUMNS.length) {
+      const [id, added, severity, category, phase, description] = cells;
+      register.open.push({ id, added, severity, category, phase, description });
+    } else if (section === 'Resolved' && cells.length === RESOLVED_COLUMNS.length) {
+      const [id, added, resolved, severity, category, phase, description, note] = cells;
+      register.resolved.push({ id, added, resolved, severity, category, phase, description, note });
+    }
+  }
+  return register;
+}
+
+export function readIssues(omcRoot) {
+  try {
+    return parseIssues(readFileSync(issuesPath(omcRoot), 'utf8'));
+  } catch {
+    return { open: [], resolved: [] };
+  }
+}
+
+export function renderIssues(register) {
+  const row = (cells) => `| ${cells.join(' | ')} |`;
+  return [
+    '# Issues',
+    '',
+    '## Open',
+    '',
+    row(OPEN_COLUMNS),
+    row(OPEN_COLUMNS.map(() => '---')),
+    ...register.open.map((issue) => row([issue.id, issue.added, issue.severity, issue.category, issue.phase, issue.description])),
+    '',
+    '## Resolved',
+    '',
+    row(RESOLVED_COLUMNS),
+    row(RESOLVED_COLUMNS.map(() => '---')),
+    ...register.resolved.map((issue) => row([
+      issue.id, issue.added, issue.resolved, issue.severity, issue.category, issue.phase, issue.description, issue.note,
+    ])),
+    '',
+  ].join('\n');
+}
+
+// The next ID of the day: one above the highest number already used that day, so IDs stay unique after a resolve.
+export function nextIssueId(register, day) {
+  const prefix = `ISS-${day}-`;
+  const numbers = [...register.open, ...register.resolved]
+    .filter((issue) => issue.id.startsWith(prefix))
+    .map((issue) => Number(issue.id.slice(prefix.length)));
+  return `${prefix}${String(Math.max(0, ...numbers) + 1).padStart(3, '0')}`;
+}
+
+// The phase from <omcRoot>/STATE.md when that file has a `phase:` line, otherwise `-`.
+export function currentPhase(omcRoot) {
+  let text;
+  try {
+    text = readFileSync(join(omcRoot, 'STATE.md'), 'utf8');
+  } catch {
+    return '-';
+  }
+  const match = /^\s*(?:current_)?phase\s*[:=]\s*(.+?)\s*$/im.exec(text);
+  return match ? cellValue(match[1]) : '-';
+}
+
+// A table cell holds one line without the column separator.
+export function cellValue(value) {
+  return value.replace(/[|\r\n]/g, '/').trim().slice(0, 40) || '-';
+}
+
+// One warning line per category that has PATTERN_THRESHOLD or more open issues.
+export function categoryPatterns(open) {
+  const counts = new Map();
+  for (const issue of open) counts.set(issue.category, (counts.get(issue.category) ?? 0) + 1);
+  return [...counts]
+    .filter(([, count]) => count >= PATTERN_THRESHOLD)
+    .map(([category, count]) => `Pattern detected: ${count} open issues in category "${category}"`);
+}
