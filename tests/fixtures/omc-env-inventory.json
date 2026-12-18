@@ -394,6 +394,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_MATRIX_E2EE_MODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATRIX_HOMESERVER_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATRIX_ROOM_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATRIX_TOKEN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_MATTERMOST_CHANNEL",
       "class": "internal"
     },

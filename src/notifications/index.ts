@@ -10,6 +10,8 @@
  *   await notify('session-start', { sessionId, projectPath, ... });
  */
 
+import { platformAdapter } from "./platforms/registry.js";
+
 export type {
   NotificationEvent,
   NotificationPlatform,
@@ -289,7 +291,7 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || platformAdapter(r.platform) !== undefined)
           ) {
             registerMessage({
               platform: r.platform,
