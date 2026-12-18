@@ -1,0 +1,111 @@
+import { describe, expect, it } from 'vitest';
+import {
+  evaluateResearchLedger,
+  validateResearchEvidenceEntry,
+  validateResearchPlanItem,
+  type ResearchEvidenceEntry,
+  type ResearchPlanItem,
+} from '../research-ledger.js';
+
+const item = (overrides: Partial<ResearchPlanItem> = {}): ResearchPlanItem => ({
+  claim: 'The cache is invalidated on write',
+  confidence: 'medium',
+  unknowns: [],
+  evidenceNeeded: ['cache code'],
+  counterexampleQueries: ['cache stale after write'],
+  sourceConflictPolicy: 'accept majority',
+  dropCondition: 'x',
+  verifierChecks: ['read the write path'],
+  ...overrides,
+});
+
+const entry = (verdict: ResearchEvidenceEntry['verdict'], source: string): ResearchEvidenceEntry => ({
+  source,
+  confidence: 'high',
+  verdict,
+});
+
+describe('evaluateResearchLedger', () => {
+  it('accepts a claim with two supporting entries', () => {
+    const verdict = evaluateResearchLedger(item(), [entry('support', 'a'), entry('support', 'b')]);
+    expect(verdict.finalVerdict).toBe('accepted');
+    expect(verdict.survivingSources).toEqual(['a', 'b']);
+  });
+
+  it('leaves a claim without entries uncertain with the reason', () => {
+    const verdict = evaluateResearchLedger(item(), []);
+    expect(verdict.finalVerdict).toBe('uncertain');
+    expect(verdict.reason).toBe('no evidence collected for claim');
+  });
+
+  it('rejects a claim that only a counterexample contradicts, whatever the drop condition says', () => {
+    const verdict = evaluateResearchLedger(item({ dropCondition: 'x' }), [entry('contradict', 'c')]);
+    expect(verdict.finalVerdict).toBe('rejected');
+    expect(verdict.reason).toBe('claim contradicted by counterexample with no supporting evidence: c');
+  });
+
+  it('rejects a support/contradiction conflict under the reject policy', () => {
+    const verdict = evaluateResearchLedger(item({ sourceConflictPolicy: 'reject on conflict' }), [
+      entry('support', 'a'),
+      entry('contradict', 'c'),
+    ]);
+    expect(verdict.finalVerdict).toBe('rejected');
+    expect(verdict.reason).toContain('sourceConflictPolicy rejected mixed support/contradiction');
+  });
+
+  it('rejects a support/contradiction conflict under accept majority with the unresolved-conflict reason', () => {
+    const verdict = evaluateResearchLedger(item({ sourceConflictPolicy: 'accept majority' }), [
+      entry('support', 'a'),
+      entry('contradict', 'c'),
+    ]);
+    expect(verdict.finalVerdict).toBe('rejected');
+    expect(verdict.reason).toBe('source conflict remains unresolved');
+  });
+
+  it('keeps a claim uncertain while one of its entries is uncertain', () => {
+    const verdict = evaluateResearchLedger(item(), [entry('support', 'a'), entry('uncertain', 'b')]);
+    expect(verdict.finalVerdict).toBe('uncertain');
+    expect(verdict.reason).toBe('unresolved uncertainty remains');
+  });
+
+  it('rejects a claim whose drop condition matches a contradicting source', () => {
+    const verdict = evaluateResearchLedger(item({ dropCondition: 'drop on counterexample' }), [
+      entry('support', 'a'),
+      entry('contradict', 'c'),
+    ]);
+    expect(verdict.finalVerdict).toBe('rejected');
+    expect(verdict.reason).toBe('dropCondition matched by contradictory source: c');
+  });
+});
+
+describe('validateResearchPlanItem', () => {
+  it('accepts a complete item', () => {
+    expect(validateResearchPlanItem(item())).toEqual({ valid: true, errors: [] });
+  });
+
+  it('requires at least one counterexample query', () => {
+    const result = validateResearchPlanItem(item({ counterexampleQueries: [] }));
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain('counterexampleQueries must contain at least 1 item(s)');
+  });
+
+  it('rejects an unknown confidence', () => {
+    const result = validateResearchPlanItem(item({ confidence: 'certain' as ResearchPlanItem['confidence'] }));
+    expect(result.errors).toContain('confidence must be one of: low, medium, high');
+  });
+});
+
+describe('validateResearchEvidenceEntry', () => {
+  it('rejects an unknown verdict and an empty source', () => {
+    const result = validateResearchEvidenceEntry({
+      source: ' ',
+      confidence: 'high',
+      verdict: 'maybe' as ResearchEvidenceEntry['verdict'],
+    });
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([
+      'source must be a non-empty string',
+      'verdict must be one of: support, contradict, uncertain',
+    ]);
+  });
+});

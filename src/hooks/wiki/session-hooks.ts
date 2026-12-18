@@ -29,6 +29,10 @@ import {
 } from './storage.js';
 import { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
 import type { WikiConfig } from './types.js';
+import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
+import { openConflicts } from '../../lib/memory-guard/conflicts.js';
+import { recallMode } from '../memory-recall/gate.js';
+import { capLabelIndex } from '../memory-recall/format.js';
 
 export interface WikiSessionEndCaptureIntent {
   kind: 'wiki-session-end-capture';
@@ -224,12 +228,15 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
     const index = readIndex(root);
     if (!index || pages.length === 0) return {};
 
+    const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
+      ...(conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : []),
       '',
       'Use wiki_query to search, wiki_list to browse, wiki_read to view pages.',
       '',
-      index.split('\n').slice(0, 30).join('\n'), // First 30 lines of index
+      // First 30 lines of index; with the recall hook on, also at most 4000 characters
+      recallMode() === 'off' ? index.split('\n').slice(0, 30).join('\n') : capLabelIndex(index.split('\n').slice(0, 30).join('\n')),
     ].join('\n');
 
     return { additionalContext: summary };
