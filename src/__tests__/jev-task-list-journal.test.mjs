@@ -67,6 +67,8 @@ function listCall(sessionId, n, toolInput) {
   };
 }
 
+// An agent's append changes nothing (only the user's edits append), so each call sends the whole list, one task more than the last.
+const itemsTo = (n, label) => Array.from({ length: n }, (_, i) => ({ content: `${label} task ${i + 1}`, status: 'pending' }));
 const journalDir = (c) => join(c.logs, 'journal');
 const recordNames = (c) => (existsSync(journalDir(c)) ? readdirSync(journalDir(c)).filter((n) => RECORD.test(n)).sort() : []);
 const recordOf = (c, n) => JSON.parse(readFileSync(join(journalDir(c), `${String(n).padStart(12, '0')}.json`), 'utf8'));
@@ -98,7 +100,7 @@ describe('event journal of the task lists', () => {
     const c = fresh();
     const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
     const session = async (sid) => {
-      for (let n = 1; n <= 20; n += 1) await hook(c, listCall(sid, n, { append: [`${sid} task ${n}`] }), environment);
+      for (let n = 1; n <= 20; n += 1) await hook(c, listCall(sid, n, { items: itemsTo(n, sid) }), environment);
     };
     await Promise.all([session('parallel-a'), session('parallel-b')]);
 
@@ -114,7 +116,7 @@ describe('retention of the event journal', () => {
   it('keeps the newest RETAIN_ROWS records and removes the older ones on prune', async () => {
     const c = fresh();
     const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '5', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
-    for (let n = 1; n <= 8; n += 1) await hook(c, listCall('retain-rows', n, { append: [`task ${n}`] }), environment);
+    for (let n = 1; n <= 8; n += 1) await hook(c, listCall('retain-rows', n, { items: itemsTo(n, 'rows') }), environment);
     expect(recordNames(c)).toHaveLength(8);
 
     L.pruneJournal(environment);
@@ -125,7 +127,7 @@ describe('retention of the event journal', () => {
   it('keeps every fresh record while RETAIN_DAYS protects them, even past RETAIN_ROWS', async () => {
     const c = fresh();
     const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '5', OMC_TASK_JOURNAL_RETAIN_DAYS: '7' });
-    for (let n = 1; n <= 8; n += 1) await hook(c, listCall('retain-days', n, { append: [`task ${n}`] }), environment);
+    for (let n = 1; n <= 8; n += 1) await hook(c, listCall('retain-days', n, { items: itemsTo(n, 'days') }), environment);
 
     L.pruneJournal(environment);
 
@@ -135,7 +137,7 @@ describe('retention of the event journal', () => {
   it('removes the records older than RETAIN_DAYS when no row floor protects them', async () => {
     const c = fresh();
     const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '7' });
-    for (let n = 1; n <= 3; n += 1) await hook(c, listCall('retain-age', n, { append: [`task ${n}`] }), environment);
+    for (let n = 1; n <= 3; n += 1) await hook(c, listCall('retain-age', n, { items: itemsTo(n, 'age') }), environment);
 
     L.pruneJournal(environment, Date.now() + 8 * DAY);
 

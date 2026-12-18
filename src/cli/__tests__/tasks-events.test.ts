@@ -24,9 +24,9 @@ const env = (extra: Record<string, string> = {}) => ({
   ...extra,
 });
 
-/** One list change of the session, as the PostToolUse hook saves it. */
+/** One list change of the session, as the PostToolUse hook saves it: the list of n tasks (an agent's append changes nothing). */
 const save = (n: number, processEnv = env()) =>
-  L.recordListCall({ session_id: SESSION, tool_name: LIST_TOOL, tool_input: { append: [`task ${n}`] }, tool_use_id: `use-${n}` }, processEnv);
+  L.recordListCall({ session_id: SESSION, tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `use-${n}` }, processEnv);
 
 const events = (argv: string[], options: Record<string, unknown> = {}) =>
   tasksCommand(['events', ...argv], { cwd: CWD, processEnv: env(), ...options });
