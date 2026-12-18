@@ -64,6 +64,8 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_PROFILES_FILE` | `$XDG_CONFIG_HOME/claude-omc/providers.jsonc`, else `$HOME/.config/claude-omc/providers.jsonc` | All tools: path of the profiles file. |
 | `OMC_PROVIDER_PROFILE` | `defaultProfile`, else the only profile | All tools: name of the profile. |
 | `OMC_PROVIDER_IMPORT` | unset (off) | `provider-import` only: `1` turns the import command on. See "Importing a provider". |
+| `OMC_COPILOT_GATEWAY` | unset (off) | `provider-copilot.mjs` only: `1` turns the GitHub Copilot gateway on. See "GitHub Copilot account". |
+| `OMC_COPILOT_PYTHON` | `python3` | `provider-copilot.mjs` only: the interpreter that has `microsoft-copilot-sdk`. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |
 | `OMC_PROVIDER_SETTINGS_FILE` | unset | Set by the session settings: the `--settings` copy of the session. |
 | `OMC_PROVIDER_STATE_DIR` | `stateDir` of the profile | All tools: state directory. Copied into the settings env block for the hooks. |
@@ -222,6 +224,16 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 - `--target endpoints` writes an `openai-chat` profile to `endpoints.jsonc` (the endpoint registry); it takes only `openai_chat_completions` and `--key-slot`.
 - Addresses must be https and must resolve only to public addresses. The preview lists the fields it does not import (icon, source, account usage).
 - Without a terminal and without `--yes` the command prints the preview and exits 3. On a terminal it asks first. Writing keeps the comments of the file and a `.bak` copy; a profile that does not load is rolled back.
+
+## GitHub Copilot account
+
+`node scripts/provider/provider-copilot.mjs login --allow-plaintext` signs in with a GitHub account that has a Copilot subscription, by the device-code page (`https://github.com/login/device`), and writes the `copilot` profile. `start` runs a loopback gateway on 127.0.0.1 (default port 33178) and then `provider-proxy.mjs start --profile copilot`; the profile sends Chat Completions to the gateway (`wireApi: chat-completions`).
+
+- Off unless `OMC_COPILOT_GATEWAY=1`. `OMC_COPILOT_PYTHON` names the Python 3.11 or newer interpreter that has `microsoft-copilot-sdk==2.0.6`.
+- Commands: `login [--opus M] [--sonnet M] [--haiku M]` (a model defaults to `auto`), `logout`, `status`, `models`, `start`.
+- Without a terminal `login` needs `--allow-plaintext`: the SDK may keep the sign-in in a file under the gateway state directory, and only with your consent. OMC never reads or copies the OAuth token.
+- Each answered request is one premium request on the account. `status` prints the number of calls and warns when the profile `contextWindow` is larger than the window Copilot reports for a model.
+- The adapter (`scripts/provider/copilot/adapter.py`) is a port of FreeHand's Copilot adapter (MIT). Only the SDK's `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` reach it; BYOK and endpoint overrides do not.
 
 ## Exit codes
 
