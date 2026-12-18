@@ -162,8 +162,9 @@ describe("review-notify", () => {
 
   it("honours a deny decision from beforeSend and fails open when the command breaks", async () => {
     const lark = installLark();
+    const withPolicy = { ...config, before_send: ["policy-check"] };
     const denied = await sendReviewRequest(
-      env({ runBeforeSend: () => '{"decision":"deny"}' }),
+      env({ config: withPolicy, runBeforeSend: () => '{"decision":"deny"}' }),
       verified,
       "Checks the parser change.",
     );
@@ -172,6 +173,7 @@ describe("review-notify", () => {
 
     const broken = await sendReviewRequest(
       env({
+        config: withPolicy,
         runBeforeSend: () => {
           throw new Error("exit 1");
         },
