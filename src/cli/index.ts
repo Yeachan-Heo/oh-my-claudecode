@@ -54,6 +54,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerVoiceCommand } from './commands/voice.js';
+import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
@@ -224,6 +225,7 @@ Requirements:
   });
 
 registerVoiceCommand(program);
+registerMediaMemoryCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)

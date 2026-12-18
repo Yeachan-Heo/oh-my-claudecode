@@ -51,12 +51,13 @@ export function recallMedia(args: {
   includeHistory?: boolean;
 }): { ok: true; text: string } | { ok: false; error: string };
 
-/** One media file end to end: FileRecognized, then the policies of its kind. */
+/** One media file end to end: FileRecognized, then the policies of its kind, then the side read when asked. */
 export function addMediaFile(args: {
   omcRoot: string;
   sessionId: string;
   filePath: string;
-  deps?: { transcribe?: Transcribe | null };
+  deps?: { transcribe?: Transcribe | null; select?: Select | null };
+  side?: boolean;
 }): Promise<
   | { recognized: false }
   | {
@@ -65,6 +66,7 @@ export function addMediaFile(args: {
       created: boolean;
       entry: MediaEntry;
       policy: { ok: true; published: number } | { ok: false; error: string };
+      related: { ok: true; handles: string[] } | { ok: false; reason: string } | null;
     }
 >;
 

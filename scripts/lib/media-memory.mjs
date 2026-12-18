@@ -14,7 +14,9 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { basename, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 
@@ -29,6 +31,7 @@ const TOOL_TIMEOUT_MS = 20_000;
 const UNAVAILABLE = Symbol('unavailable');
 
 const sha256Text = (text) => createHash('sha256').update(text).digest('hex');
+const require = createRequire(import.meta.url);
 
 /** The store directory of one session under the omc root. The session id is a path part, so it is checked. */
 export function mediaStoreDir(omcRoot, sessionId) {
@@ -359,10 +362,24 @@ function policyOutputsFor(kind, { omcRoot, deps }) {
 }
 
 /**
- * One media file end to end: FileRecognized, then the policies of its kind. A policy whose output is already recorded with
- * text is not run again for the same bytes. `deps.transcribe` is the speech function for audio, when there is one.
+ * The side selection after a new file version (OMC_MEDIA_RECALL=side): the selector picks, from the entries of other files
+ * of this session, those that concern the file just read. Only stored entries can come back: the selector rejects the whole
+ * answer when it names any other identifier. Without a selector the answer says so.
  */
-export async function addMediaFile({ omcRoot, sessionId, filePath, deps = {} }) {
+export async function selectRelated({ dir, file, select }) {
+  if (!select) return { ok: false, reason: 'selector-unavailable' };
+  const pool = readMediaEntries(dir)
+    .filter((entry) => entry.fileId !== file.fileId && entry.coverage === 'complete' && entry.text !== '')
+    .map((entry) => ({ id: entry.entryId, title: `${entry.name} ${entry.kind}`, text: entry.text, sha256: entry.sha256 }));
+  return select(`Which of the notes below describe the same content as the file ${file.name}?`, pool);
+}
+
+/**
+ * One media file end to end: FileRecognized, then the policies of its kind. A policy whose output is already recorded with
+ * text is not run again for the same bytes. `deps.transcribe` is the speech function for audio, `deps.select` the selector
+ * of the side read; each one is null when it is not available. The side read runs only for a new file version.
+ */
+export async function addMediaFile({ omcRoot, sessionId, filePath, deps = {}, side = false }) {
   const rec = recognizeMediaFile(filePath);
   if (!rec) return { recognized: false };
   const dir = mediaStoreDir(omcRoot, sessionId);
@@ -375,7 +392,84 @@ export async function addMediaFile({ omcRoot, sessionId, filePath, deps = {} }) 
   const policy = outputs.length > 0
     ? await runPolicy({ dir, invocationId: randomUUID(), file, outputs })
     : { ok: true, published: 0 };
-  return { recognized: true, rec, created, entry, policy };
+  let related = null;
+  if (side && created) {
+    const picked = await selectRelated({ dir, file, select: deps.select ?? null });
+    related = picked.ok ? { ok: true, handles: handlesOf(readMediaEntries(dir), picked.ids) } : picked;
+  }
+  return { recognized: true, rec, created, entry, policy, related };
+}
+
+// The media handles of the files that hold the picked entries, so the model can recall them.
+function handlesOf(entries, ids) {
+  const handles = ids
+    .map((id) => entries.find((entry) => entry.entryId === id))
+    .filter(Boolean)
+    .map((entry) => `media:${entry.sha256.slice(0, 8)}`);
+  return [...new Set(handles)];
+}
+
+const SELECTOR_MODEL = 'haiku';
+const SELECTOR_TIMEOUT_MS = 30_000;
+const SELECTOR_ROLE = 'You select stored notes that answer a question. Reply only with the JSON object that the schema asks for.';
+const SELECTOR_SCHEMA = {
+  type: 'object',
+  properties: { ids: { type: 'array', items: { type: 'string' } } },
+  required: ['ids'],
+};
+
+// The text of the model's answer, or null: read the same way as the recall worker (scripts/lib/memory-recall-worker.mjs).
+function answerText(result) {
+  if (!result || result.error || result.timedOut || result.code !== 0) return null;
+  const last = String(result.stdout || '').trim().split('\n').pop() ?? '';
+  let parsed;
+  try {
+    parsed = JSON.parse(last);
+  } catch {
+    return null;
+  }
+  if (!parsed || parsed.is_error) return null;
+  if (parsed.structured_output && typeof parsed.structured_output === 'object') return JSON.stringify(parsed.structured_output);
+  return typeof parsed.result === 'string' && parsed.result.trim() !== '' ? parsed.result : null;
+}
+
+async function runSelectorModel(prompt) {
+  const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+  const result = await runClaudeChild({
+    env: process.env,
+    role: SELECTOR_ROLE,
+    model: SELECTOR_MODEL,
+    prompt,
+    timeoutMs: SELECTOR_TIMEOUT_MS,
+    maxTurns: 1,
+    jsonSchema: SELECTOR_SCHEMA,
+  });
+  return answerText(result);
+}
+
+/**
+ * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
+ * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
+ */
+export async function loadMediaDeps(env = process.env) {
+  const distRoot = fileURLToPath(new URL('../../dist/', import.meta.url));
+  let transcribe = null;
+  let select = null;
+  if (env.OMC_VOICE_STT_CMD?.trim() || env.OMC_VOICE_STT_URL?.trim()) {
+    try {
+      const stt = await import(pathToFileURL(join(distRoot, 'voice', 'stt.js')).href);
+      transcribe = (audioPath, options) => stt.transcribe(audioPath, { ...options, env });
+    } catch {
+      transcribe = null;
+    }
+  }
+  try {
+    const selector = await import(pathToFileURL(join(distRoot, 'hooks', 'memory-recall', 'selector.js')).href);
+    select = (question, pool) => selector.selectWithModel(question, pool, runSelectorModel);
+  } catch {
+    select = null;
+  }
+  return { transcribe, select };
 }
 
 const HANDLE = /^media:([0-9a-f]{8})$/;

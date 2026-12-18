@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 
 /**
  * PostToolUse hook for Read (OMC_MEDIA_MEMORY=1, default off). When Read opens an image, the file is recognised and its
@@ -9,7 +10,7 @@
 import { resolve } from 'node:path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { addMediaFile } from './lib/media-memory.mjs';
+import { addMediaFile, loadMediaDeps } from './lib/media-memory.mjs';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 
@@ -38,16 +39,22 @@ async function main() {
   const payloadId = typeof data.session_id === 'string' ? data.session_id.trim() : '';
   const sessionId = payloadId || process.env.OMC_SESSION_ID?.trim() || 'unknown';
 
+  const side = process.env.OMC_MEDIA_RECALL === 'side';
   const result = await addMediaFile({
     omcRoot: await resolveOmcStateRoot(cwd),
     sessionId,
     filePath: resolve(cwd, filePath),
+    deps: side ? await loadMediaDeps(process.env) : {},
+    side,
   });
   if (!result.recognized) return console.log(SILENT);
   if (!result.policy.ok) process.stderr.write(`media-memory: ${result.policy.error}\n`);
+  const lines = [handleLine(result.rec)];
+  if (result.related?.ok && result.related.handles.length > 0) lines.push(`media-related: ${result.related.handles.join(' ')}`);
+  if (result.related && !result.related.ok) process.stderr.write(`media-memory: side read gave no answer (${result.related.reason})\n`);
   console.log(JSON.stringify({
     continue: true,
-    hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: handleLine(result.rec) },
+    hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: lines.join('\n') },
   }));
 }
 
