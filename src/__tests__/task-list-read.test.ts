@@ -1,0 +1,170 @@
+/**
+ * The HUD's reader of the task list of an agent (src/lib/task-list-read.ts) over the storage the hooks write
+ * (scripts/lib/jev-task-list.mjs). Every case uses a temporary log directory and Claude Code configuration directory.
+ */
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as L from '../../scripts/lib/jev-task-list.mjs';
+import { renderTodosWithCurrent } from '../hud/elements/todos.js';
+import {
+  hudTodos,
+  listSessionKeys,
+  newestListSession,
+  openListItems,
+  readAgentList,
+  taskListEnv,
+} from '../lib/task-list-read.js';
+
+const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+const ANSI = /\x1b\[[0-9;]*m/g;
+
+let TMP: string;
+let LOGS: string;
+let CONFIG: string;
+let CWD: string;
+let counter = 0;
+
+/** The environment the list hook writes with: the switch on, the log directory in the temporary directory. */
+const writerEnv = () => ({ OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+const session = () => `task-list-read-${process.pid}-${++counter}`;
+
+function saveList(sid: string, items: Array<{ content: string; status: string }>, agentId?: string) {
+  return L.recordListCall(
+    { session_id: sid, tool_name: LIST_TOOL, tool_input: { items }, ...(agentId ? { agent_id: agentId } : {}) },
+    writerEnv(),
+  );
+}
+
+beforeAll(() => {
+  TMP = mkdtempSync(join(tmpdir(), 'omc-task-list-read-'));
+});
+
+afterAll(() => {
+  rmSync(TMP, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  const dir = join(TMP, `case-${++counter}`);
+  LOGS = join(dir, 'logs');
+  CONFIG = join(dir, 'config');
+  CWD = join(dir, 'project');
+  mkdirSync(CONFIG, { recursive: true });
+  mkdirSync(CWD, { recursive: true });
+  vi.stubEnv('CLAUDE_CONFIG_DIR', CONFIG);
+  vi.stubEnv('CLAUDE_CODE_TASK_LIST_ID', '');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('readAgentList', () => {
+  it('reads the list a list call saved, and the HUD renders it with the working item', async () => {
+    const sid = session();
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'in_progress' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+
+    const record = await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+
+    expect(record?.items).toHaveLength(3);
+    expect(renderTodosWithCurrent(record?.items ?? [])?.replace(ANSI, '')).toBe('todos:1/3 (working: Beta)');
+  });
+
+  it('returns null without the switch, and does not read the list', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+    expect(L.readList(sid, 'main', { OMC_TASK_LIST_LOG_DIR: LOGS })).not.toBeNull();
+
+    expect(await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST_LOG_DIR: LOGS })).toBeNull();
+    expect(await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '0', OMC_TASK_LIST_LOG_DIR: LOGS })).toBeNull();
+  });
+
+  it('finds the log directory and the switch in the env block of settings.json when the process sets neither', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'From settings', status: 'pending' }]);
+    writeFileSync(join(CONFIG, 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS } }));
+
+    const env = taskListEnv(CWD, {});
+
+    expect(env.OMC_TASK_LIST).toBe('1');
+    expect(env.OMC_TASK_LIST_LOG_DIR).toBe(LOGS);
+    expect((await readAgentList(CWD, sid, 'main', env))?.items.map((item) => item.content)).toEqual(['From settings']);
+  });
+
+  it('keeps the process value over the settings value when both are set', () => {
+    writeFileSync(join(CONFIG, 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST_LOG_DIR: join(TMP, 'other') } }));
+
+    expect(taskListEnv(CWD, { OMC_TASK_LIST_LOG_DIR: LOGS }).OMC_TASK_LIST_LOG_DIR).toBe(LOGS);
+  });
+
+  it('resolves the default log directory the way the hooks do', async () => {
+    execFileSync('git', ['init', '-q', CWD]);
+    const processEnv = { OMC_TASK_LIST: '1' };
+
+    const hookEnv = await L.hookEnv({ cwd: CWD }, processEnv);
+
+    expect(hookEnv.OMC_TASK_LIST_LOG_DIR).toEqual(expect.any(String));
+    expect(taskListEnv(CWD, processEnv).OMC_TASK_LIST_LOG_DIR).toBe(hookEnv.OMC_TASK_LIST_LOG_DIR);
+  });
+});
+
+describe('hudTodos', () => {
+  it('uses the transcript todos when there are some, and the list only when there are none', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'From list', status: 'pending' }]);
+    const processEnv = { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS };
+
+    const fromTranscript = [{ content: 'From transcript', status: 'in_progress' as const }];
+    expect(await hudTodos(fromTranscript, CWD, sid, null, processEnv)).toEqual(fromTranscript);
+    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'pending' }]);
+    expect(await hudTodos([], CWD, null, null, processEnv)).toEqual([]);
+  });
+});
+
+describe('openListItems', () => {
+  it('keeps the items without a task id that are pending or in progress, and the items with one only while the task is incomplete', () => {
+    const sid = session();
+    const tasks = join(CONFIG, 'tasks', sid);
+    mkdirSync(tasks, { recursive: true });
+    writeFileSync(join(tasks, '1.json'), JSON.stringify({ id: '1', subject: 'Open task', status: 'pending' }));
+    writeFileSync(join(tasks, '2.json'), JSON.stringify({ id: '2', subject: 'Done task', status: 'completed' }));
+
+    const record = {
+      items: [
+        { content: 'Done', status: 'completed' as const },
+        { content: 'Plain pending', status: 'pending' as const },
+        { content: 'Plain working', status: 'in_progress' as const },
+        { id: '1', content: 'Open task', status: 'in_progress' as const },
+        { id: '2', content: 'Done task', status: 'pending' as const },
+        { id: '3', content: 'Deleted task', status: 'pending' as const },
+      ],
+    };
+
+    expect(openListItems(record, sid).map((item) => item.content)).toEqual(['Plain pending', 'Plain working', 'Open task']);
+    expect(openListItems(null, sid)).toEqual([]);
+  });
+});
+
+describe('listSessionKeys and newestListSession', () => {
+  it('lists the keys of the lists of a session, and names the session whose list changed last', async () => {
+    const older = session();
+    const newer = session();
+    saveList(older, [{ content: 'Old', status: 'pending' }]);
+    const past = new Date('2020-01-01T00:00:00Z');
+    utimesSync(join(LOGS, 'lists', older, 'main.json'), past, past);
+    saveList(newer, [{ content: 'Main', status: 'pending' }]);
+    saveList(newer, [{ content: 'Worker', status: 'pending' }], 'worker-1');
+
+    expect((await listSessionKeys(newer, writerEnv())).sort()).toEqual(['main', 'worker-1']);
+    expect(await listSessionKeys('no-such-session', writerEnv())).toEqual([]);
+    expect(await listSessionKeys('../escape', writerEnv())).toEqual([]);
+    expect(await newestListSession(writerEnv())).toBe(newer);
+    expect(await newestListSession({ OMC_TASK_LIST_LOG_DIR: join(LOGS, 'empty') })).toBeNull();
+  });
+});
