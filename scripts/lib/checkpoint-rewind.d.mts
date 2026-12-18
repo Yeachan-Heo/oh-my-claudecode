@@ -61,3 +61,5 @@ export declare function rewindCompact(
 ): Promise<{ messages: CheckpointRow[] } | undefined>;
 export declare function checkpointStopReason(path: string): string | undefined;
 export declare function checkpointReminder(path: string): string;
+export declare function openCheckpoint(messages: CheckpointRow[]): { goal: string } | undefined;
+export declare function restoreCheckpoint(host: CheckpointHost): Promise<void>;

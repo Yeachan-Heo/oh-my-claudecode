@@ -273,7 +273,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { checkpointCall, registerCheckpointTools, rewindCall, rewindCompact, rewindDue } from '../scripts/lib/checkpoint-rewind.mjs';
+import { checkpointCall, registerCheckpointTools, restoreCheckpoint, rewindCall, rewindCompact, rewindDue } from '../scripts/lib/checkpoint-rewind.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -4512,11 +4512,13 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
-// session.start: keeps the directory the session starts in; the first one is kept. The checkpoint tools are registered when OMC_CHECKPOINT=1.
+// session.start: keeps the directory the session starts in; the first one is kept. With OMC_CHECKPOINT=1 the checkpoint tools are registered and an
+// open checkpoint of the conversation is restored (a resumed session keeps it).
 async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
   try {
     session.checkpointOn = await registerCheckpointTools($);
+    if (session.checkpointOn) await restoreCheckpoint($);
   } catch { /* the checkpoint tools never break a session start */ }
   return next(e);
 }

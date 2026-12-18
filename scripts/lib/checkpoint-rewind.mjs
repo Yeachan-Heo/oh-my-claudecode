@@ -126,6 +126,35 @@ export function checkpointReminder(path) {
   return openState(path) ? REMINDER : '';
 }
 
+/**
+ * The goal of the checkpoint that is still open in the rows: its result is no error, it does not carry a collapsed report, and no rewind
+ * call follows it. Undefined when there is none.
+ */
+export function openCheckpoint(messages) {
+  const checkpoint = lastCall(messages, CHECKPOINT_TOOL);
+  if (!checkpoint) return undefined;
+  const at = resultAt(messages, checkpoint.id, checkpoint.at, messages.length);
+  if (at === -1) return undefined;
+  const answer = resultOf(messages[at], checkpoint.id);
+  if (answer.isError || (answer.text ?? '').includes(REPORT_PREFIX)) return undefined;
+  if (lastCall(messages, REWIND_TOOL, checkpoint.at + 1)) return undefined;
+  const goal = typeof checkpoint.input?.goal === 'string' ? checkpoint.input.goal.trim() : '';
+  return goal ? { goal } : undefined;
+}
+
+/**
+ * session.start: an open checkpoint of the conversation is restored from its rows, so `--resume` keeps it; a checkpoint that is no longer
+ * open in the rows is cleared.
+ */
+export async function restoreCheckpoint($) {
+  const messages = await $.session.messages();
+  if (!Array.isArray(messages)) return;
+  const sessionId = await $.session.id();
+  const open = openCheckpoint(messages);
+  if (open) await saveState($, sessionId, { goal: open.goal, startedAt: new Date().toISOString() });
+  else if (await $.store.get(storeKey(sessionId))) await clearState($, sessionId);
+}
+
 /** Whether a rewind is accepted and waits for its collapse. */
 export async function rewindDue($) {
   const state = await $.store.get(storeKey(await $.session.id()));
@@ -135,13 +164,15 @@ export async function rewindDue($) {
 const callsOf = (m, tool) => (m.role === 'assistant' ? (m.toolUses ?? []).filter((u) => u.tool === tool) : []);
 const resultOf = (m, id) => (m.role === 'user' ? (m.toolResults ?? []).find((r) => r.tool_use_id === id) : undefined);
 const withResult = (m, id, change) => ({ ...m, toolResults: m.toolResults.map((r) => (r.tool_use_id === id ? { ...r, text: change(r.text ?? '') } : r)) });
+// The text a collapsed checkpoint result carries: the report of its rewind.
+const REPORT_PREFIX = 'Checkpoint report (';
 
-// The last call of a tool from index `from` on: { at, id }, or undefined.
+// The last call of a tool from index `from` on: { at, id, input }, or undefined.
 function lastCall(messages, tool, from = 0) {
   let found;
   for (let i = from; i < messages.length; i++) {
     const use = callsOf(messages[i], tool).at(-1);
-    if (use) found = { at: i, id: use.tool_use_id };
+    if (use) found = { at: i, id: use.tool_use_id, input: use.input };
   }
   return found;
 }
@@ -163,7 +194,7 @@ export function collapseRewind(messages, { goal, report }) {
   if (!rewind) return messages;
   const rewindResult = resultAt(messages, rewind.id, rewind.at, messages.length);
   if (rewindResult === -1) return messages;
-  const note = `Checkpoint report (${goal}): ${report}`;
+  const note = `${REPORT_PREFIX}${goal}): ${report}`;
   const checkpointResult = checkpoint ? resultAt(messages, checkpoint.id, checkpoint.at, rewind.at) : -1;
   if (checkpointResult === -1) {
     return messages.map((m, i) => (i === rewindResult ? withResult(m, rewind.id, (t) => `${t}\n\n${note} [anchor lost]`) : m));
