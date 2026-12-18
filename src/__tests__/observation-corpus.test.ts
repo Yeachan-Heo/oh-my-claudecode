@@ -91,8 +91,8 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('lists corpora with their row count and primed state', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { limit: 50 } });
-    buildCorpus({ omcRoot, name: 'cache', filters: { limit: 50 } });
+    buildCorpus({ omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 } });
+    buildCorpus({ omcRoot, name: 'cache', filters: { query: 'cache', limit: 50 } });
     await primeCorpus({ omcRoot, name: 'auth', runModel: async () => reply('ok'), sessionId: '11111111-2222-4333-8444-555555555555' });
 
     expect(listCorpora(omcRoot)).toEqual([
@@ -102,7 +102,7 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('rebuilds the file and primes a new session', async () => {
-    const first = await rebuildCorpus({ omcRoot, name: 'auth', filters: { limit: 50 }, runModel: async () => reply('ok') });
+    const first = await rebuildCorpus({ omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 }, runModel: async () => reply('ok') });
 
     expect(first.count).toBe(2);
     expect(existsSync(join(omcRoot, 'corpora', 'auth', 'metadata.json'))).toBe(true);

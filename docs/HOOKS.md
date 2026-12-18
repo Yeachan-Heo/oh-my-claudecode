@@ -748,6 +748,23 @@ Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` befo
 
 The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes.
 
+## Observations (`OMC_OBSERVATIONS`)
+
+Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observations of the project. Nothing is recorded without it.
+
+- `observation-capture.mjs` (PostToolUse) stores one compact row per tool call in `<omcRoot>/state/observations/events.db`: the tool, the paths, the command cut to 300 characters, the exit code and the last 300 characters of the result. Private blocks are removed and credentials are masked first. A session in off-record mode records nothing. The hook never blocks the call.
+- `observer.mjs` runs detached from SessionEnd and from SessionStart (for the sessions before the current one). It sends batches of 20 calls to one model call each (no tools, no session history kept) and stores the observations and a summary. A summary is kept only when one of its fields has text. A project has one observer at a time (a lease of 10 minutes).
+- `memory-bridge-pretool.mjs` (PreToolUse) adds the observation index to a call that reads Claude Code's native memory folder or calls another server's memory tool. OMC's own memory tools are left out.
+- SessionStart adds an `[OBSERVATION INDEX]` block with the 30 newest observations, at most 2000 bytes, inside the untrusted content envelope.
+- `omc memory corpus build|list|prime|query|rebuild|reprime` answers questions from filtered sets of observations (the knowledge agent skill).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
+| `OMC_OBSERVER_MAX_CALLS` | `10` | Model calls the observer may make for one session. Events beyond the limit wait in the queue. |
+
+The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.

@@ -56,6 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1297,6 +1298,8 @@ memorySkillsCmd
   .action(() => {
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
+
+registerMemoryCorpusCommand(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')
