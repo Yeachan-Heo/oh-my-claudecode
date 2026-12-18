@@ -568,6 +568,18 @@ Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable fil
 
 Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
 
+#### Public Boundary Lock (`OMC_PUBLIC_BOUNDARY_LOCK`)
+
+An opt-in lock of the public boundary rules for one session. It is off unless `OMC_PUBLIC_BOUNDARY_LOCK=1`, and it works only with `OMC_PUBLIC_BOUNDARY=1`.
+
+- `OMC_PUBLIC_BOUNDARY_CONFIG=<absolute path>` names an external rules file: a JSON object with the lists `orgMarkers` and `privatePaths` (regular expressions). Its organization markers add to `publicBoundary.orgMarkers`; its private paths are reported as `local_path`. The file must lie outside the project directory. A missing, unreadable or invalid file (an unknown key or an expression that does not compile included) denies every checked send, and `omc public-check` exits with code 2.
+- SessionStart stores in the session state (`public-boundary-rules.json`) a sha256 of the external file, of the `publicBoundary` section of the configuration file and of `scripts/lib/public-safe-text.mjs`. A checked send whose rules differ from that snapshot is denied with `rules-changed`; a session without a snapshot is denied too.
+- A Write, Edit, MultiEdit or NotebookEdit call, and a Bash command whose write target is the external file, the configuration file or `scripts/lib/public-safe-text.mjs`, is denied. Reading stays allowed.
+- A `gh` body file that cannot be read (`--body-file` or `-F`, `-F -` included) denies the write.
+- A deliberate change reaches the running sessions with `omc public-check --accept-rules` run from a terminal with the same `OMC_PUBLIC_BOUNDARY_LOCK` and `OMC_PUBLIC_BOUNDARY_CONFIG` as the sessions; a new session takes the rules as they are.
+
+`omc public-check --root <dir>` scans every file under a directory, and `--file <path>` scans one file, with the same rules and without a git repository.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
