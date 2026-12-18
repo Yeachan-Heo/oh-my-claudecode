@@ -1,0 +1,212 @@
+/**
+ * The codegraph tool: the CLI arguments per operation, the input checks that run before the CLI, the rendering of the
+ * CLI output inside the untrusted frame, the index and binary advice, the output cap and the time limit. The CLI is a
+ * fake executable that records its arguments, so no real index is needed.
+ */
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { codegraphTool, runCodegraphCli } from '../codegraph-tools.js';
+
+let projectRoot = '';
+
+vi.mock('../../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual('../../lib/worktree-paths.js');
+  return {
+    ...actual,
+    validateWorkingDirectory: vi.fn(() => projectRoot),
+  };
+});
+
+const POSIX = process.platform !== 'win32';
+
+let dir: string;
+let savedBin: string | undefined;
+let savedPath: string | undefined;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'omc-codegraph-tools-'));
+  projectRoot = join(dir, 'project');
+  mkdirSync(projectRoot);
+  savedBin = process.env.OMC_CODEGRAPH_BIN;
+  savedPath = process.env.PATH;
+  delete process.env.OMC_CODEGRAPH_BIN;
+});
+
+afterEach(() => {
+  if (savedBin === undefined) delete process.env.OMC_CODEGRAPH_BIN;
+  else process.env.OMC_CODEGRAPH_BIN = savedBin;
+  process.env.PATH = savedPath;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function run(args: Record<string, unknown>) {
+  return codegraphTool.handler(args) as Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+}
+
+/** A fake CLI: records its arguments as a JSON array in argv.json, then prints stdout/stderr and exits with code. */
+function fakeCli(options: { stdout?: string; stderr?: string; code?: number; sleepMs?: number } = {}): string {
+  const file = join(dir, 'codegraph-fake');
+  const argvFile = join(dir, 'argv.json');
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+const finish = () => {
+  process.stdout.write(${JSON.stringify(options.stdout ?? '')});
+  process.stderr.write(${JSON.stringify(options.stderr ?? '')});
+  process.exitCode = ${options.code ?? 0};
+};
+if (${options.sleepMs ?? 0} > 0) setTimeout(finish, ${options.sleepMs ?? 0}); else finish();
+`,
+  );
+  chmodSync(file, 0o755);
+  process.env.OMC_CODEGRAPH_BIN = file;
+  return argvFile;
+}
+
+function calledWith(argvFile: string): string[] | undefined {
+  return existsSync(argvFile) ? (JSON.parse(readFileSync(argvFile, 'utf8')) as string[]) : undefined;
+}
+
+describe('codegraph tool registration', () => {
+  it('is read-only', () => {
+    expect(codegraphTool.annotations).toEqual({ readOnlyHint: true });
+  });
+
+  it('has the operations of the CLI in its schema', () => {
+    const op = codegraphTool.schema.op as { options: string[] };
+    expect(op.options).toEqual(['explore', 'search', 'callers', 'callees', 'impact', 'status']);
+  });
+});
+
+describe('codegraph input checks run before the CLI', () => {
+  it('refuses search with a limit above 100', async () => {
+    const result = await run({ op: 'search', target: 'x', limit: 500 });
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses impact without a target', async () => {
+    const result = await run({ op: 'impact' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('target');
+  });
+
+  it('refuses an operation outside the list', async () => {
+    const result = await run({ op: 'delete', target: 'x' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses a target that starts with a dash, so it cannot be read as a CLI option', async () => {
+    const result = await run({ op: 'callers', target: '--path=/etc' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses a relative OMC_CODEGRAPH_BIN', async () => {
+    process.env.OMC_CODEGRAPH_BIN = 'bin/codegraph';
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('OMC_CODEGRAPH_BIN');
+  });
+
+  it('refuses an OMC_CODEGRAPH_BIN that is a missing file', async () => {
+    process.env.OMC_CODEGRAPH_BIN = join(dir, 'no-such-codegraph');
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('OMC_CODEGRAPH_BIN');
+  });
+});
+
+describe.skipIf(!POSIX)('codegraph CLI calls', () => {
+  it('runs callers with the CLI arguments and frames the rendered answer as untrusted data', async () => {
+    const argvFile = fakeCli({
+      stdout: JSON.stringify({ symbol: 'foo', callers: [{ name: 'bar', kind: 'function', file: 'a.ts', line: 3 }] }),
+    });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(calledWith(argvFile)).toEqual(['callers', 'foo', '--json', '--path', projectRoot]);
+    expect(result.isError).toBeUndefined();
+    const text = result.content[0].text;
+    const start = text.indexOf('--- UNTRUSTED CLI RESPONSE (codegraph:callers) ---');
+    const end = text.indexOf('--- END UNTRUSTED CLI RESPONSE ---');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf('caller(s) of')).toBeGreaterThan(start);
+    expect(text.indexOf('bar')).toBeGreaterThan(start);
+    expect(text.indexOf('bar')).toBeLessThan(end);
+  });
+
+  it('passes the default search limit of 10', async () => {
+    const argvFile = fakeCli({ stdout: '[]' });
+    await run({ op: 'search', target: 'needle' });
+    expect(calledWith(argvFile)).toEqual(['query', 'needle', '--json', '--limit', '10', '--path', projectRoot]);
+  });
+
+  it('passes a target with shell metacharacters as one argument and runs no shell', async () => {
+    const marker = join(projectRoot, 'marker');
+    writeFileSync(marker, 'keep');
+    const argvFile = fakeCli({ stdout: JSON.stringify({ symbol: 'x', callers: [] }) });
+    const result = await run({ op: 'callers', target: 'a; rm -rf .' });
+    expect(calledWith(argvFile)?.[1]).toBe('a; rm -rf .');
+    expect(result.isError).toBeUndefined();
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it('does not call the CLI when the input is refused', async () => {
+    const argvFile = fakeCli({ stdout: '{}' });
+    const result = await run({ op: 'impact' });
+    expect(result.isError).toBe(true);
+    expect(calledWith(argvFile)).toBeUndefined();
+  });
+
+  it('tells the user to run codegraph init when the CLI reports a missing index', async () => {
+    fakeCli({ code: 1, stderr: 'project not initialized' });
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('codegraph init');
+  });
+
+  it('reports an error when a JSON operation gets output that is not JSON', async () => {
+    fakeCli({ stdout: 'plain text, not JSON' });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('returns the explore text as it is, inside the untrusted frame', async () => {
+    const argvFile = fakeCli({ stdout: 'context for the query\n' });
+    const result = await run({ op: 'explore', target: 'how is auth checked', maxFiles: 4 });
+    expect(calledWith(argvFile)).toEqual(['explore', 'how is auth checked', '--path', projectRoot, '--max-files', '4']);
+    expect(result.content[0].text).toContain('context for the query');
+    expect(result.content[0].text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:explore) ---');
+  });
+
+  it('renders the status of an index', async () => {
+    const argvFile = fakeCli({
+      stdout: JSON.stringify({ initialized: true, projectPath: '/p', fileCount: 3, nodeCount: 4, edgeCount: 5 }),
+    });
+    const result = await run({ op: 'status' });
+    expect(calledWith(argvFile)).toEqual(['status', projectRoot, '--json']);
+    expect(result.content[0].text).toContain('files: 3, nodes: 4, edges: 5');
+  });
+
+  it('caps the answer, frame included, to 24 KB', async () => {
+    fakeCli({ stdout: 'x'.repeat(100 * 1024) });
+    const result = await run({ op: 'explore', target: 'large' });
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(24 * 1024);
+    expect(result.content[0].text).toContain('bytes cut');
+  });
+
+  it('reports an error with install advice when the CLI cannot be found', async () => {
+    process.env.PATH = dir;
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('npm i -g @colbymchenry/codegraph');
+  });
+
+  it('stops a CLI that runs past the time limit', async () => {
+    const file = join(dir, 'slow-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nsetTimeout(() => {}, 10000);\n');
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir, 200)).rejects.toThrow(/timed out/);
+  });
+});
