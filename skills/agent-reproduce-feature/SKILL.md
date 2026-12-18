@@ -125,6 +125,12 @@ Capture reference-agent state before and after a run:
 Use `--agent claude-code` to snapshot Claude Code's state directory instead of `~/.codex`. That directory is `${CLAUDE_CONFIG_DIR:-~/.claude}`.
 Use `--root PATH` only for a custom state directory or tests.
 
+## Source Rules
+
+- Compare the contract of the reference agent, not its literal text. Copy the minimum behavior, schema, or test that the feature needs.
+- Treat captured traces and state diffs as sensitive local artifacts. Redact tokens and account data before any excerpt goes into a tracked file.
+- When a capture has no traffic, first check that the mitm CA is trusted by the CLI (see `references/capture-workflow.md`, Certificate Trust). Only then read the empty capture as product behavior.
+
 ## Implementation Rules
 
 - Do not copy all captured prompt text into the project. Convert it into the minimum behavior, schema, or test needed.

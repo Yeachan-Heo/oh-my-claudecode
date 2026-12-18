@@ -103,6 +103,16 @@ The script sets:
 
 The default CA path is `~/.mitmproxy/mitmproxy-ca-cert.pem`. Some CLIs ignore one or more of these variables; if `http.jsonl` is empty, verify proxy support before changing project code.
 
+## Certificate Trust
+
+mitmproxy intercepts TLS with its own CA. The wrapped CLI must trust that CA; otherwise it refuses the connection and the capture stays empty.
+
+1. Create the CA once: run `mitmdump` a single time and stop it. It writes `~/.mitmproxy/mitmproxy-ca-cert.pem`.
+2. Set `MITMPROXY_CA_FILE` when the PEM lives elsewhere. `run_with_mitm.sh` passes that file as `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `REQUESTS_CA_BUNDLE`.
+3. If the CLI still fails the TLS handshake, use its own CA setting for the runtime it is built on.
+4. Do not turn off certificate verification in the CLI under test to make a capture work. Trust the CA instead.
+5. Read the trace as product behavior only after the handshake succeeds and requests appear in `http.jsonl`.
+
 ## Terminal Capture
 
 Run:
