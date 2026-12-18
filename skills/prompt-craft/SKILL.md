@@ -53,7 +53,7 @@ Apply these rules when you write or edit a prompt the model reads. Each sentence
 - Each rule has a verification path or a positive alternative.
 - Critical rules sit at both edges.
 
-For a tool description, read `references/tool-prompts.md` first.
+For a tool description, read [tool-prompts.md](references/tool-prompts.md) first.
 
 ## Probe
 
