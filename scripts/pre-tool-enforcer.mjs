@@ -3192,6 +3192,13 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(data.session_id, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
 
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
