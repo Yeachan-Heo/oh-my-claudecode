@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pivotCandidates, recoverPage } from '../../scripts/recover-page.mjs';
@@ -272,6 +273,18 @@ describe('pivotCandidates', () => {
     expect(candidates.filter((url) => !url.startsWith('https://ex.com/'))).toEqual([]);
     expect(new Set(candidates).size).toBe(candidates.length);
     expect(candidates.filter((url) => url === 'https://ex.com/feed')).toHaveLength(1);
+  });
+});
+
+describe('blocked-page-recovery skill', () => {
+  const skillDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'blocked-page-recovery');
+
+  it('ships the browser-tier reference, and SKILL.md points at it and at --pivot', () => {
+    const skill = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+
+    expect(existsSync(join(skillDir, 'references', 'browser-tier.md'))).toBe(true);
+    expect(skill).toContain('references/browser-tier.md');
+    expect(skill).toContain('--pivot');
   });
 });
 
