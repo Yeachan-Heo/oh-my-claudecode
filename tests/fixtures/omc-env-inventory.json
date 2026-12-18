@@ -386,6 +386,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_NOTION_AUTO_CREATE_PROPERTIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_DATABASE_ID",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
