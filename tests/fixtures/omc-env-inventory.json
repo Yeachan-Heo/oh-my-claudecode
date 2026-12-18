@@ -782,6 +782,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAMS_CHAT_ID",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAMS_DELIVERY_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAMS_WEBHOOK_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_ALLOW_KILL_CURRENT_SESSION",
       "class": "internal"
     },

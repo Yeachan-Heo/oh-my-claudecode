@@ -19,8 +19,9 @@ export function messageChannelTool(deps: MessageChannelDeps): ChannelToolDefinit
   return {
     name: 'message_channel',
     description:
-      'Send, react to, or upload a file to a chat. channel is telegram, discord-bot, slack-bot, a chat adapter, or a source ' +
-      'that emitted the chat. For a configured chat pass target (the chat id from the notification config). For a reply ' +
+      'Send, react to, or upload a file to a chat. channel is telegram, discord-bot, slack-bot, teams (send only, to the ' +
+      'destination set in OMC_TEAMS_*), a chat adapter, or a source that emitted the chat. For a configured chat pass ' +
+      'target (the chat id from the notification config). For a reply ' +
       'to a source chat pass chat_id (the id from the event meta). Tokens come from the notification config.',
     inputSchema: {
       type: 'object',
