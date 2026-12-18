@@ -889,6 +889,20 @@ The first call to a host runs a short probe that records its system and shell. T
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
+### File tools
+
+The file tools work under the root that a host has in the registry, on the host itself. They need python3 and a POSIX shell there and install nothing. They are registered only when `OMC_ENABLE_TOOLS` names `ssh-files`. A host without a root is refused with the advice to add one.
+
+#### `ssh_read`
+
+Reads a text file under the host root. Lines are numbered from 1. A read returns at most 50 KB; `more: use start=N` in the output gives the next window. Files over 16 MiB are refused.
+
+```
+ssh_read(host="prod", path="app/main.ts", start=1, lines=200)
+```
+
+Paths are relative to the root. A `..` or a link that leaves the root is refused with `outside_root`. The output is untrusted data.
+
 ### Registry commands
 
 `omc ssh` is the only writer of both registry files.
@@ -896,12 +910,13 @@ This tool does not stop the model from running `ssh` through the Bash tool. The 
 ```bash
 omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
 omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add app example.com --root /srv/app     # the file tools work under /srv/app
 omc ssh add staging staging.example.com --scope project
 omc ssh list
 omc ssh remove prod
 ```
 
-`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+`add` refuses a name that is already in the same registry. `--root` must be an absolute path; the command resolves it on the host with `cd` and `pwd -P` and stores the canonical path. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
 ---
 
@@ -927,6 +942,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
+| `ssh-files` | `ssh_read` |
 | `image` | `generate_image` |
 
 ## Disabling Tool Groups
