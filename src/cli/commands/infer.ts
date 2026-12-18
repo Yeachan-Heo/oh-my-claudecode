@@ -24,7 +24,14 @@ import { startGeneration } from '../../tools/media/tool.js';
 import { describeEngine } from '../../voice/tts.js';
 import { listVoices } from '../../voice/voices.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
-import { TERMINAL_STATES, readJob, type MediaJob, type MediaKind, type MediaRequestOptions } from '../../../scripts/lib/media-jobs.mjs';
+import {
+  TERMINAL_STATES,
+  readJob,
+  updateJob,
+  type MediaJob,
+  type MediaKind,
+  type MediaRequestOptions,
+} from '../../../scripts/lib/media-jobs.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv } from '../../../scripts/lib/provider-args.mjs';
 
@@ -318,8 +325,11 @@ function callProvider(
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    let stdout = '';
-    let stderr = '';
+    // Chunks are kept as bytes and decoded once: a multi-byte character can be split between two chunks.
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
     const finish = (action: () => void): void => {
       if (settled) return;
@@ -340,10 +350,16 @@ function callProvider(
       }),
     );
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdout.length < OUTPUT_LIMIT_BYTES) stdout += chunk.toString('utf8');
+      if (stdoutBytes < OUTPUT_LIMIT_BYTES) {
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
+      }
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < ERROR_EXCERPT_CHARS) stderr += chunk.toString('utf8');
+      if (stderrBytes < ERROR_EXCERPT_CHARS) {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      }
     });
     child.stdin.on('error', () => undefined);
     child.on('error', (error: NodeJS.ErrnoException) =>
@@ -358,8 +374,13 @@ function callProvider(
     child.on('close', (code: number | null) =>
       finish(() =>
         code === 0
-          ? resolveCall(stdout)
-          : rejectCall(new InferError('provider_failed', `${binary} exited with code ${code}: ${excerpt(stderr)}`)),
+          ? resolveCall(Buffer.concat(stdoutChunks).toString('utf8'))
+          : rejectCall(
+              new InferError(
+                'provider_failed',
+                `${binary} exited with code ${code}: ${excerpt(Buffer.concat(stderrChunks).toString('utf8'))}`,
+              ),
+            ),
       ),
     );
     child.stdin.end(prompt);
@@ -428,6 +449,11 @@ function mediaOptions(flags: MediaFlags): MediaRequestOptions {
   return options;
 }
 
+/** The result of a finished job is delivered once it is read here, as the media tool does, so no notice repeats it. */
+function markDelivered(omcRoot: string, job: MediaJob): MediaJob {
+  return job.delivered ? job : (updateJob(omcRoot, job.id, { delivered: true }) ?? job);
+}
+
 function mediaView(job: MediaJob) {
   return {
     job_id: job.id,
@@ -467,7 +493,10 @@ async function generateMedia(kind: MediaKind, flags: MediaFlags): Promise<Done> 
     const code = started.error.code === 'no_provider' ? 'unavailable' : started.error.code === 'config_error' ? 'failed' : started.error.code;
     throw new InferError(code, started.error.message);
   }
-  const job = await interruptible((interrupted) => waitForJob(omcRoot, kind, started.job.id, timeoutMs, interrupted));
+  const job = markDelivered(
+    omcRoot,
+    await interruptible((interrupted) => waitForJob(omcRoot, kind, started.job.id, timeoutMs, interrupted)),
+  );
   if (job.status !== 'succeeded' || job.outputPath === null) {
     throw new InferError('failed', `the ${kind} job ${job.id} failed: ${job.error ?? 'no output'}`);
   }
@@ -648,9 +677,11 @@ function registerMedia(infer: Command, kind: MediaKind): void {
     .option('--json', 'print the JSON envelope')
     .action((flags: { jobId: string; json?: boolean }) =>
       perform(`${kind}.status`, flags.json, async () => {
-        const job = readJob(getOmcRoot(validateWorkingDirectory()), flags.jobId);
+        const omcRoot = getOmcRoot(validateWorkingDirectory());
+        const job = readJob(omcRoot, flags.jobId);
         if (!job || job.kind !== kind) throw new InferError('not_found', `no ${kind} job has this job_id`);
-        return { outputs: [{ type: 'json', value: mediaView(job) }] };
+        const current = TERMINAL_STATES.includes(job.status) ? markDelivered(omcRoot, job) : job;
+        return { outputs: [{ type: 'json', value: mediaView(current) }] };
       }),
     );
 
