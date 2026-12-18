@@ -7,12 +7,6 @@
 
 import { z } from 'zod';
 import {
-  resolveWorkingDirectoryOrLinkedWorktree,
-  ForeignWorkingDirectoryError,
-  getCanonicalWorkingDirectoryRoots,
-  type WorkingDirectoryResolution,
-} from '../lib/worktree-paths.js';
-import {
   readPage,
   listPages,
   readAllPages,
@@ -48,36 +42,13 @@ import {
 import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
+import { resolveWikiRoot } from './wiki-root.js';
+import { wikiClaimTools } from './wiki-claims-tools.js';
 
 const WIKI_CATEGORIES: [string, ...string[]] = [
   'architecture', 'decision', 'pattern', 'debugging',
   'environment', 'session-log', 'reference', 'convention',
 ];
-
-/**
- * Resolve the wiki root for a tool call, rejecting foreign-repository
- * workingDirectory values visibly (#3858). The rejection reaches the MCP
- * caller as isError. Canonical provided/trusted roots stay internal; the
- * error message uses the caller-supplied label and a basename-only trusted
- * root so host paths the caller did not supply are not disclosed.
- */
-export function resolveWikiRoot(
-  workingDirectory: string | undefined,
-): { ok: true; root: string } | { ok: false; error: ForeignWorkingDirectoryError } {
-  const resolution: WorkingDirectoryResolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);
-  if (resolution.status === 'foreign_repository') {
-    const roots = getCanonicalWorkingDirectoryRoots(resolution);
-    return {
-      ok: false,
-      error: new ForeignWorkingDirectoryError(
-        roots.providedRoot,
-        roots.trustedRoot,
-        resolution.callerLabel,
-      ),
-    };
-  }
-  return { ok: true, root: resolution.root };
-}
 
 /** One result row, the same shape for the keyword search and the memory index. */
 interface QueryRow {
@@ -1118,7 +1089,7 @@ export const wikiTools = [
  * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add takes aliases,
  * and wiki_lookup is added.
  */
-export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false) {
+export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false, claims = false) {
   const base = graphMode
     ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
     : wikiTools;
@@ -1133,8 +1104,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
       wikiLookupTool,
     ]
     : base;
-  if (!history) return surface;
-  return [
+  const tools = !history ? surface : [
     ...surface.map(tool => {
       if (tool.name === 'wiki_read') {
         return {
@@ -1161,4 +1131,5 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
     wikiHistoryTool,
     wikiLifecycleTool,
   ];
+  return claims ? [...tools, ...wikiClaimTools] : tools;
 }
