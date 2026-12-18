@@ -3,6 +3,8 @@ export declare const ULTRAGOAL_BRIEF = "brief.md";
 export declare const ULTRAGOAL_GOALS = "goals.json";
 export declare const ULTRAGOAL_LEDGER = "ledger.jsonl";
 export declare const ULTRAGOAL_PLANS_SUBDIR = "plans";
+/** Line printed by `omc ultragoal status` once every story is resolved; the aggregate /goal condition quotes it. */
+export declare const ULTRAGOAL_DONE_LINE = "ultragoal: DONE (all stories resolved)";
 /**
  * Multi-plan support (Wave 2 — multi-repo workspace parallelism).
  *
@@ -59,6 +61,8 @@ export interface UltragoalPlan {
     ledgerPath: string;
     claudeGoalMode?: UltragoalClaudeGoalMode;
     claudeObjective?: string;
+    /** Set on plans whose stored claudeObjective ends with the status-output proof clause. */
+    claudeObjectiveProof?: 'status-output';
     aggregateCompletion?: UltragoalAggregateCompletion;
     activeGoalId?: string;
     goals: UltragoalItem[];
