@@ -22,6 +22,7 @@ import { geminiImageProvider } from './providers/gemini.js';
 import { openrouterImageProvider } from './providers/openrouter.js';
 import { alibabaImageProvider } from './providers/alibaba.js';
 import type { ImageProvider, InlineImage } from './types.js';
+import { gifTools } from './gif/tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -131,4 +132,4 @@ export const generateImageTool: ToolDef = {
 };
 
 /** The image tools of the `image` group, in registration order. */
-export const imageTools: ToolDef[] = [generateImageTool];
+export const imageTools: ToolDef[] = [generateImageTool, ...gifTools];
