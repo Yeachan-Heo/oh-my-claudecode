@@ -6,7 +6,7 @@
  */
 
 import { closeSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { z } from 'zod';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
@@ -25,6 +25,7 @@ import {
 import { forgetHashlineView, unseenLines } from '../../scripts/lib/hashline-state.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { resolveSessionId } from '../lib/session-id.js';
+import { EXT_TO_LANG, getSgModule } from './ast-tools.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file.
@@ -178,17 +179,67 @@ function prepare(input: string): Plan[] {
   return plans;
 }
 
-// The lines that changed, as a short diff: the common head and tail are left out.
-function diffPreview(before: string, after: string): { firstChangedLine: number; diff: string } {
-  const a = splitLines(before).lines;
-  const b = splitLines(after).lines;
+// The common head and tail lines of two texts: the changed lines are between them.
+function changeBounds(a: string[], b: string[]): { head: number; tail: number } {
   let head = 0;
   while (head < a.length && head < b.length && a[head] === b[head]) head++;
   let tail = 0;
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  return { head, tail };
+}
+
+// The lines that changed, as a short diff.
+function diffPreview(before: string, after: string): { firstChangedLine: number; diff: string } {
+  const a = splitLines(before).lines;
+  const b = splitLines(after).lines;
+  const { head, tail } = changeBounds(a, b);
   const removed = a.slice(head, a.length - tail).map((line) => `-${line}`);
   const added = b.slice(head, b.length - tail).map((line) => `+${line}`);
   return { firstChangedLine: head + 1, diff: capToolText([...removed, ...added].join('\n'), 1200) };
+}
+
+// The changed region with three lines of context, before and after the call (auto-repair.md layout).
+function regionOf(before: string, after: string): { before: string; after: string } {
+  const a = splitLines(before).lines;
+  const b = splitLines(after).lines;
+  const { head, tail } = changeBounds(a, b);
+  const from = Math.max(0, head - 3);
+  return {
+    before: a.slice(from, Math.min(a.length, a.length - tail + 3)).join('\n'),
+    after: b.slice(from, Math.min(b.length, b.length - tail + 3)).join('\n'),
+  };
+}
+
+interface ParsedNode {
+  kind(): string;
+  children(): ParsedNode[];
+}
+
+function hasParseError(parser: { parse(lang: string, src: string): { root(): ParsedNode } }, lang: string, content: string): boolean {
+  const visit = (node: ParsedNode): boolean => node.kind() === 'ERROR' || node.children().some(visit);
+  return visit(parser.parse(lang, content).root());
+}
+
+// The edit must not turn a file that parsed into one that does not. A file that did not parse before is not judged.
+async function checkParse(plans: Plan[]): Promise<string[]> {
+  const notes: string[] = [];
+  for (const plan of plans) {
+    if (plan.after === null) continue;
+    const lang = EXT_TO_LANG[extname(plan.real).toLowerCase()];
+    if (!lang) continue;
+    const parser = await getSgModule();
+    if (!parser) {
+      notes.push(`parse check skipped for ${plan.path}`);
+      continue;
+    }
+    if (hasParseError(parser, lang, plan.before) || !hasParseError(parser, lang, plan.after)) continue;
+    const region = regionOf(plan.before, plan.after);
+    throw new EditError(
+      'parse',
+      `${plan.path} would not parse after the edit; nothing was written\nBEFORE (valid ${lang}):\n\`\`\`\n${region.before}\n\`\`\`\nAFTER (broken):\n\`\`\`\n${region.after}\n\`\`\``,
+    );
+  }
+  return notes;
 }
 
 function writePlans(plans: Plan[]): void {
@@ -201,8 +252,8 @@ function writePlans(plans: Plan[]): void {
   }
 }
 
-function report(plans: Plan[], dryRun: boolean): string {
-  const lines: string[] = [];
+function report(plans: Plan[], dryRun: boolean, notes: string[]): string {
+  const lines: string[] = [...notes];
   for (const plan of plans) {
     if (plan.remove) {
       lines.push(`deleted ${plan.path}`);
@@ -228,6 +279,7 @@ function report(plans: Plan[], dryRun: boolean): string {
 async function editFile(args: { input: string; dry_run?: boolean }): Promise<EditResult> {
   try {
     const plans = prepare(args.input);
+    const notes = await checkParse(plans);
     if (!args.dry_run) {
       writePlans(plans);
       const cwd = validateWorkingDirectory();
@@ -236,7 +288,7 @@ async function editFile(args: { input: string; dry_run?: boolean }): Promise<Edi
         if (plan.after !== null || plan.remove || plan.moveTo !== null) forgetHashlineView({ cwd, sessionId, filePath: plan.real });
       }
     }
-    return text(report(plans, args.dry_run === true));
+    return text(report(plans, args.dry_run === true, notes));
   } catch (error) {
     if (error instanceof EditError) return text(`${error.code}: ${error.message}`, true);
     return text(`path: ${error instanceof Error ? error.message : String(error)}`, true);
