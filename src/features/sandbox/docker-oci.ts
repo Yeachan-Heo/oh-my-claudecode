@@ -53,10 +53,10 @@ function docker(args: readonly string[]): string {
       windowsHide: true,
     }).trim();
   } catch (error) {
-    const failure = error as { code?: string; stderr?: string; message: string };
+    const failure = error as { code?: string; stderr?: unknown; message: string };
     const detail = failure.code === 'ENOENT'
       ? 'the docker CLI is not installed or not on PATH'
-      : failure.stderr?.trim() || failure.message;
+      : String(failure.stderr ?? '').trim() || failure.message;
     throw new SandboxError('docker_failed', `docker ${args[0]} failed: ${detail}`);
   }
 }
