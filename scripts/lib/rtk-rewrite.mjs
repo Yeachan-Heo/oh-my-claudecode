@@ -6,7 +6,10 @@
 // output leaves the original command. rtk must be 0.25.0 or newer. Its version is probed at most once per PROBE_TTL_MS, cached in
 // the state directory, because each hook run is a new process.
 //
-// Exports: rewriteBashCommand(command, { stateDir, env, run }) -> the rewritten command text, or null to keep the original.
+// Exports:
+//   classifyWithRtk(command, { run, env }) -> { code, rewritten }: the exit code of `rtk rewrite`, or null when rtk cannot run, and the
+//     printed command, or null when it printed nothing. No OMC_RTK gate and no version probe.
+//   rewriteBashCommand(command, { stateDir, env, run }) -> the rewritten command text, or null to keep the original.
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -73,6 +76,15 @@ function compareVersions(a, b) {
   return 0;
 }
 
+// Classifies a command with `rtk rewrite -- <command>`: the exit code (null when rtk cannot run) and the printed command (null when the
+// output is empty). The caller decides what an exit code means.
+export function classifyWithRtk(command, { run = defaultRun, env = process.env } = {}) {
+  const result = run(['rewrite', '--', command], env);
+  if (!result) return { code: null, rewritten: null };
+  const rewritten = result.stdout.replace(/\r?\n$/, '');
+  return { code: result.status, rewritten: rewritten.trim() === '' ? null : rewritten };
+}
+
 // The rewritten command, or null when the original must run: opt-in off, rtk disabled or unusable, a command rtk does not rewrite,
 // a command already run through rtk, or a command that carries a secret placeholder.
 export function rewriteBashCommand(command, { stateDir, env = process.env, run = defaultRun } = {}) {
@@ -83,9 +95,7 @@ export function rewriteBashCommand(command, { stateDir, env = process.env, run =
   if (command.includes(SECRET_PLACEHOLDER)) return null;
   if (!rtkUsable(stateDir, env, run)) return null;
 
-  const result = run(['rewrite', '--', command], env);
-  if (!result || !REWRITE_EXIT_CODES.has(result.status)) return null;
-  const rewritten = result.stdout.replace(/\r?\n$/, '');
-  if (rewritten.trim() === '' || rewritten === command) return null;
+  const { code, rewritten } = classifyWithRtk(command, { run, env });
+  if (!REWRITE_EXIT_CODES.has(code) || rewritten === null || rewritten === command) return null;
   return rewritten;
 }
