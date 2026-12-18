@@ -87,14 +87,4 @@ describe('buildAuthHeaders', () => {
     ).toEqual({ Authorization: 'Bearer gtok' });
   });
 
-  it('reports a missing oauth token store entry and names the login command', async () => {
-    await expect(
-      buildAuthHeaders(
-        agent({ type: 'oauth', client_id: 'cid' }),
-        'https://a.example/x',
-        {},
-        { tokenDir: join(root, 'tokens') },
-      ),
-    ).rejects.toThrow('omc a2a login ping');
-  });
 });

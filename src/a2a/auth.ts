@@ -1,0 +1,76 @@
+/**
+ * Request credentials for a remote A2A agent. Secret values are resolved on
+ * every call, so a `!command` or a gcloud token is fresh for each attempt.
+ */
+
+import { execFile } from 'child_process';
+import { resolveSecret, type A2aAgentEntry } from './registry.js';
+
+const GCLOUD_TIMEOUT_MS = 30_000;
+
+/** Hosts that google-credentials may send a token to. Any other host is refused before gcloud runs. */
+export function isGoogleOwnedHost(hostname: string): boolean {
+  return hostname.endsWith('.googleapis.com') || hostname.endsWith('.run.app');
+}
+
+function runGcloudAccessToken(env: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'gcloud',
+      ['auth', 'print-access-token'],
+      { env, timeout: GCLOUD_TIMEOUT_MS, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          reject(new Error('gcloud auth print-access-token failed; run `gcloud auth application-default login`'));
+          return;
+        }
+        const token = stdout.trim();
+        if (!token) {
+          reject(new Error('gcloud auth print-access-token returned an empty token'));
+          return;
+        }
+        resolve(token);
+      },
+    );
+  });
+}
+
+/**
+ * Headers that authenticate one request to `url`. Returns an empty object when
+ * the entry has no `auth` block. Throws (without a network request) when the
+ * credential cannot be used for this host.
+ */
+export async function buildAuthHeaders(
+  agent: A2aAgentEntry,
+  url: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Record<string, string>> {
+  const auth = agent.auth;
+  if (!auth) return {};
+  const source = agent.source;
+
+  switch (auth.type) {
+    case 'apiKey': {
+      const header = auth.name ?? 'X-API-Key';
+      return { [header]: await resolveSecret(auth.key, source, env) };
+    }
+    case 'http': {
+      if ('token' in auth) {
+        return { Authorization: `Bearer ${await resolveSecret(auth.token, source, env)}` };
+      }
+      if ('username' in auth) {
+        const user = await resolveSecret(auth.username, source, env);
+        const password = await resolveSecret(auth.password, source, env);
+        return { Authorization: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}` };
+      }
+      return { Authorization: `${auth.scheme} ${await resolveSecret(auth.value, source, env)}` };
+    }
+    case 'google-credentials': {
+      const hostname = new URL(url).hostname;
+      if (!isGoogleOwnedHost(hostname)) {
+        throw new Error(`google-credentials is only sent to *.googleapis.com and *.run.app, not to ${hostname}`);
+      }
+      return { Authorization: `Bearer ${await runGcloudAccessToken(env)}` };
+    }
+  }
+}
