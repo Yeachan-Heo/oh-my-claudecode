@@ -509,7 +509,8 @@ async function serveWebhook(request: IncomingMessage, response: ServerResponse, 
     response.writeHead(413).end();
     return;
   }
-  const result = receiveWebhook(ctx, channelSecret, body, request.headers["x-line-signature"]);
+  const header = request.headers["x-line-signature"];
+  const result = receiveWebhook(ctx, channelSecret, body, typeof header === "string" ? header : undefined);
   response.writeHead(result.status).end();
   await result.done;
 }
