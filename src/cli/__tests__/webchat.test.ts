@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { webchatCommand } from '../commands/webchat.js';
@@ -108,5 +108,82 @@ describe('omc webchat copy', () => {
     expect(out).toContain('a1.txt');
     expect(out).toContain('a2.txt');
     expect(out).not.toContain('z9.txt');
+  });
+});
+
+describe('omc webchat paste', () => {
+  const FENCE = '```';
+
+  it('creates a file from a full-file block', async () => {
+    writeFileSync(join(tempDir, 'reply.md'), `new.txt\n${FENCE}\nhello\n${FENCE}\n`);
+
+    await runWebchat(['paste', '--from-file', 'reply.md']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(tempDir, 'new.txt'), 'utf-8')).toBe('hello\n');
+  });
+
+  it('replaces one existing line from a SEARCH/REPLACE block', async () => {
+    writeFileSync(join(tempDir, 'a.txt'), 'one\ntwo\nthree\n');
+    writeFileSync(
+      join(tempDir, 'reply.md'),
+      `a.txt\n${FENCE}\n<<<<<<< SEARCH\ntwo\n=======\nTWO\n>>>>>>> REPLACE\n${FENCE}\n`,
+    );
+
+    await runWebchat(['paste', '--from-file', 'reply.md']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(tempDir, 'a.txt'), 'utf-8')).toBe('one\nTWO\nthree\n');
+  });
+
+  it('changes no file when a second block has a SEARCH that is not in the file', async () => {
+    writeFileSync(join(tempDir, 'a.txt'), 'one\n');
+    writeFileSync(join(tempDir, 'b.txt'), 'real\n');
+    writeFileSync(
+      join(tempDir, 'reply.md'),
+      'a.txt\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n\nb.txt\n<<<<<<< SEARCH\nmissing\n=======\nx\n>>>>>>> REPLACE\n',
+    );
+
+    await runWebchat(['paste', '--from-file', 'reply.md']);
+
+    expect(process.exitCode).toBe(1);
+    expect(readFileSync(join(tempDir, 'a.txt'), 'utf-8')).toBe('one\n');
+    expect(readFileSync(join(tempDir, 'b.txt'), 'utf-8')).toBe('real\n');
+  });
+
+  it('refuses a path that leaves the repository even without OMC_RESTRICT_TOOL_PATHS', async () => {
+    const escapeName = `webchat-escape-${process.pid}.txt`;
+    writeFileSync(join(tempDir, 'reply.md'), `../${escapeName}\n${FENCE}\nx\n${FENCE}\n`);
+
+    await runWebchat(['paste', '--from-file', 'reply.md']);
+
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(join(tempDir, '..', escapeName))).toBe(false);
+  });
+
+  it('refuses a path that goes through a symbolic link to a directory outside the repository', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'webchat-outside-'));
+    try {
+      mkdirSync(join(outside, 'dir'));
+      symlinkSync(outside, join(tempDir, 'link'));
+      writeFileSync(join(tempDir, 'reply.md'), `link/f.txt\n${FENCE}\nx\n${FENCE}\n`);
+
+      await runWebchat(['paste', '--from-file', 'reply.md']);
+
+      expect(process.exitCode).toBe(1);
+      expect(existsSync(join(outside, 'f.txt'))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('--dry-run checks the blocks and writes nothing', async () => {
+    writeFileSync(join(tempDir, 'new.txt'), '');
+    writeFileSync(join(tempDir, 'reply.md'), `new.txt\n${FENCE}\nhello\n${FENCE}\n`);
+
+    await runWebchat(['paste', '--dry-run', '--from-file', 'reply.md']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(tempDir, 'new.txt'), 'utf-8')).toBe('');
   });
 });
