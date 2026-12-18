@@ -23,6 +23,12 @@ const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
 const SECRET_QUERY = /([?&](?:token|key|secret|password|auth)=)[^&#\s]*/gi;
 const USERINFO = /\/\/([^/@\s]+)@/;
 
+function optionalPath(value, name, key) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`browser.profiles.${name}.${key} must be a non-empty path`);
+  return value;
+}
+
 function normalizeProfile(name, raw) {
   if (!PROFILE_NAME.test(name)) throw new Error(`Invalid browser profile name: ${name}`);
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -54,6 +60,8 @@ function normalizeProfile(name, raw) {
     dialogPolicy,
     allowedOrigins: [...allowedOrigins],
     cdpUrl: mode === 'attach' ? raw.cdpUrl : undefined,
+    storageState: optionalPath(raw.storageState, name, 'storageState'),
+    executablePath: optionalPath(raw.executablePath, name, 'executablePath'),
   };
 }
 
@@ -89,6 +97,8 @@ export function selectProfile(profiles, name) {
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {
   const args = ['-y', `@playwright/mcp@${pin}`, '--cdp-endpoint', wsEndpoint];
   if (profile.allowedOrigins.length > 0) args.push('--allowed-origins', profile.allowedOrigins.join(';'));
+  if (profile.storageState) args.push('--isolated', '--storage-state', profile.storageState);
+  if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
 }
 
