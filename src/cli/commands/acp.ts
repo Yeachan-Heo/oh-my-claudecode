@@ -9,7 +9,7 @@ import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/con
 import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
-import { probeAdapter } from '../../acp/doctor.js';
+import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { listSessions, resolveSessionTarget, saveSession, socketPathFor, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
@@ -144,8 +144,14 @@ export function acpCommand(): Command {
     .command('doctor [alias]')
     .description('Show the adapter command of each agent alias, its --version, and which session a target resolves to')
     .option('--cwd <dir>', 'Project directory', process.cwd())
-    .action(async (alias: string | undefined, options: { cwd: string }) => {
+    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes)')
+    .action(async (alias: string | undefined, options: { cwd: string; reap?: boolean }) => {
       assertAcpEnabled();
+      if (options.reap) {
+        const reaped = await reapOrphans(options.cwd);
+        console.log(`reaped: ${reaped.length > 0 ? reaped.join(', ') : 'none'}`);
+        return;
+      }
       const config = loadAcpConfig(options.cwd);
       const aliases = alias === undefined ? Object.keys(config.agents) : [alias];
       for (const name of aliases) {
