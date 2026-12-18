@@ -95,20 +95,26 @@ function callBash(command: string, cwd: string, gate: string | null = '1') {
   });
 }
 
+// The hook prints its decision as JSON, pretty-printed over several lines; no output means no decision.
+function outputOf(result: ReturnType<typeof callBash>): Record<string, any> | null {
+  expect(result.status, result.stderr).toBe(0);
+  const text = result.stdout.trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  }
+}
+
 // 'allow' when the hook says nothing about the call, otherwise the decision it gives.
 function decisionOf(result: ReturnType<typeof callBash>): string {
   expect(result.status, result.stderr).toBe(0);
-  const text = result.stdout.trim();
-  if (!text) return 'allow';
-  const output = JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
-  return output?.hookSpecificOutput?.permissionDecision ?? 'allow';
+  return outputOf(result)?.hookSpecificOutput?.permissionDecision ?? 'allow';
 }
 
 function reasonOf(result: ReturnType<typeof callBash>): string {
-  const text = result.stdout.trim();
-  if (!text) return '';
-  const output = JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
-  return output?.hookSpecificOutput?.permissionDecisionReason ?? '';
+  return outputOf(result)?.hookSpecificOutput?.permissionDecisionReason ?? '';
 }
 
 describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
