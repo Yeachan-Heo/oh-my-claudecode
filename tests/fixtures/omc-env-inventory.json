@@ -590,6 +590,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_ARCHIVE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_END_TEST_PRODUCER_GRACE_MS",
       "class": "internal"
     },
