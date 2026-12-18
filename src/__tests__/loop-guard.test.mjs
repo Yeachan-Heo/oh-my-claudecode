@@ -141,14 +141,15 @@ describe('loop guard in PreToolUse (OMC_LOOP_GUARD)', () => {
     expect(outs.some(refused)).toBe(false);
   }, LONG);
 
-  it('with the switch unset the output matches the switch off, and no state file is written', () => {
+  it('with the switch unset the output matches the switch off call by call, and no state file is written', () => {
     const dirs = lane();
-    const unset = Array.from({ length: 30 }, () => pre(dirs, {}, 's1'));
-    const off = pre(dirs, { OMC_LOOP_GUARD: 'off' }, 's2');
-    const first = JSON.stringify(unset[0]);
-    expect(unset.every((out) => JSON.stringify(out) === first)).toBe(true);
-    expect(first).toBe(JSON.stringify(off));
+    // Two sessions in one lane: the same sequence of identical calls with the switch unset and with it off.
+    const unset = Array.from({ length: 30 }, () => JSON.stringify(pre(dirs, {}, 's1')));
+    const off = Array.from({ length: 30 }, () => JSON.stringify(pre(dirs, { OMC_LOOP_GUARD: 'off' }, 's2')));
+    expect(unset).toEqual(off);
+    expect(unset.some((text) => text.includes('loop guard') || text.includes('"deny"'))).toBe(false);
     expect(existsSync(join(dirs.home, '.omc', 'state', 'sessions', 's1', 'loop-guard-main.json'))).toBe(false);
+    expect(existsSync(join(dirs.home, '.omc', 'state', 'sessions', 's2', 'loop-guard-main.json'))).toBe(false);
   }, LONG);
 
   it('two processes at once with the same input both count', async () => {
