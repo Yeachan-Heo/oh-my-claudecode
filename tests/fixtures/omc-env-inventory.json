@@ -342,6 +342,30 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_IMPORTED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_INFERRED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_STATED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_TOOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_UNKNOWN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
       "class": "public"
     },

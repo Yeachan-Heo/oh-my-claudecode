@@ -64,6 +64,103 @@ export interface MemoryWikiOptions {
 }
 
 let warnedUnavailable = false;
+const warnedWeights = new Set<string>();
+
+/** Freshness halves every 90 days. */
+const FRESHNESS_HALF_LIFE_DAYS = 90;
+const DAY_MS = 86_400_000;
+
+/** MMR trade-off: 1 is pure relevance, 0 is pure diversity. */
+const MMR_LAMBDA = 0.7;
+
+/** Default weight of each origin; OMC_MEMORY_WEIGHT_<ORIGIN> overrides it. */
+const DEFAULT_ORIGIN_WEIGHTS: Record<MemoryOrigin, number> = {
+  stated: 1.0,
+  unknown: 0.8,
+  inferred: 0.7,
+  imported: 0.6,
+  tool: 0.5,
+};
+
+/** Weight of an origin: the default, or the OMC_MEMORY_WEIGHT_<ORIGIN> value when it is a finite number >= 0. */
+export function originWeight(origin: MemoryOrigin): number {
+  const env = process.env;
+  const raw = origin === 'stated' ? env.OMC_MEMORY_WEIGHT_STATED
+    : origin === 'unknown' ? env.OMC_MEMORY_WEIGHT_UNKNOWN
+      : origin === 'inferred' ? env.OMC_MEMORY_WEIGHT_INFERRED
+        : origin === 'imported' ? env.OMC_MEMORY_WEIGHT_IMPORTED
+          : env.OMC_MEMORY_WEIGHT_TOOL;
+  if (raw === undefined || raw === '') return DEFAULT_ORIGIN_WEIGHTS[origin];
+  const value = Number(raw);
+  if (Number.isFinite(value) && value >= 0) return value;
+  if (!warnedWeights.has(origin)) {
+    warnedWeights.add(origin);
+    console.warn(`[omc] ignoring OMC_MEMORY_WEIGHT_${origin.toUpperCase()}: not a number >= 0`);
+  }
+  return DEFAULT_ORIGIN_WEIGHTS[origin];
+}
+
+/** Freshness in (0, 1]: 1 when updated now, 0.5 after one half-life. */
+export function freshness(updatedAt: number, now: number): number {
+  const ageDays = Math.max(0, now - updatedAt) / DAY_MS;
+  return 0.5 ** (ageDays / FRESHNESS_HALF_LIFE_DAYS);
+}
+
+/** Similarity of two documents by the Jaccard index of their token sets. */
+export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 && b.size === 0) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared++;
+  return shared / (a.size + b.size - shared);
+}
+
+interface RankCandidate {
+  doc: MemoryDoc;
+  relevance: number;
+  tokens: Set<string>;
+}
+
+/**
+ * Order candidates by relevance x freshness x origin weight. With MMR on, the
+ * next pick maximises lambda x score - (1 - lambda) x the largest similarity
+ * to the picks so far, so a near-copy of a picked page yields to a different one.
+ */
+export function rankMatches(
+  candidates: RankCandidate[],
+  options: { limit: number; now: number; mmr: boolean },
+): MemoryWikiMatch[] {
+  const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
+  const scored = candidates.map(c => ({
+    ...c,
+    score: (maxRelevance > 0 ? c.relevance / maxRelevance : 0)
+      * freshness(c.doc.updatedAt, options.now)
+      * originWeight(c.doc.origin),
+  }));
+  scored.sort((a, b) => b.score - a.score);
+
+  const picked: typeof scored = [];
+  const rest = [...scored];
+  while (picked.length < options.limit && rest.length > 0) {
+    let best = 0;
+    if (options.mmr && picked.length > 0) {
+      let bestValue = -Infinity;
+      rest.forEach((candidate, index) => {
+        const similarity = Math.max(...picked.map(p => jaccard(candidate.tokens, p.tokens)));
+        const value = MMR_LAMBDA * candidate.score - (1 - MMR_LAMBDA) * similarity;
+        if (value > bestValue) {
+          bestValue = value;
+          best = index;
+        }
+      });
+    }
+    picked.push(rest.splice(best, 1)[0]);
+  }
+  return picked.map(c => ({
+    doc: c.doc,
+    score: Math.round(c.score * 1000) / 1000,
+    snippet: firstLine(c.doc.content),
+  }));
+}
 
 /** True when the switch OMC_MEMORY_INDEX=1 is set. */
 export function memoryIndexEnabled(): boolean {
@@ -432,15 +529,22 @@ export async function searchMemoryWiki(
       LIMIT ?
     `).all(match, Math.max(options.limit * 5, CANDIDATE_MINIMUM)) as Array<DocumentRow & { relevance: number }>;
 
-    const matches: MemoryWikiMatch[] = [];
+    const candidates: RankCandidate[] = [];
     for (const row of rows) {
       const doc = docFromRow(row);
       if (options.category && doc.category !== options.category) continue;
       if (options.tags && options.tags.length > 0 && !options.tags.some(tag => doc.tags.includes(tag))) continue;
-      matches.push({ doc, score: row.relevance, snippet: firstLine(doc.content) });
-      if (matches.length === options.limit) break;
+      candidates.push({
+        doc,
+        relevance: row.relevance,
+        tokens: new Set(tokensOf(foldText(`${doc.title} ${doc.content}`))),
+      });
     }
-    return matches;
+    return rankMatches(candidates, {
+      limit: options.limit,
+      now: Date.now(),
+      mmr: process.env.OMC_MEMORY_MMR !== '0',
+    });
   } finally {
     store.close();
   }

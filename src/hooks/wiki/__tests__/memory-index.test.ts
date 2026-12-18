@@ -308,7 +308,7 @@ describe('memory index: freshness, origin weight and MMR ranking (E03-01 c)', ()
       workingDirectory: root,
     });
 
-    const backoff = (list: string[]) => list.filter(f => f.startsWith('retry-backoff-policy')).length;
+    const backoff = (list: string[]) => list.filter(f => f.startsWith('retry-backoff-polic')).length;
     const withMmr = files((await query('retry', 2)).content[0].text);
     expect(withMmr).toHaveLength(2);
     expect(backoff(withMmr)).toBe(1);
