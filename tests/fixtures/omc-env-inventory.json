@@ -370,6 +370,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LINE_ALLOWED_GROUPS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_CHANNEL_ACCESS_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_CHANNEL_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_SLOW_RESPONSE_THRESHOLD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_LOCK_DEBUG",
       "class": "internal"
     },
