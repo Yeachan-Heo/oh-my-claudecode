@@ -23,6 +23,7 @@
     "./skills/arena/",
     "./skills/ask/",
     "./skills/ask-navigator/",
+    "./skills/attach-debugger/",
     "./skills/autopilot/",
     "./skills/autoresearch/",
     "./skills/babysit/",
