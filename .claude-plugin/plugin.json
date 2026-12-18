@@ -49,6 +49,7 @@
     "./skills/handoff/",
     "./skills/harbor/",
     "./skills/hillclimb/",
+    "./skills/hook-author/",
     "./skills/how/",
     "./skills/hud/",
     "./skills/in-your-own-words/",
