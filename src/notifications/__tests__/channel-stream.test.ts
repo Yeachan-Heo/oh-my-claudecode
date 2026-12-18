@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
 import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
-import { telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
+import { discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
 
 const SAVED: Record<string, string | undefined> = {};
 const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE'];
@@ -222,5 +222,93 @@ describe('channel stream typing indicator over Telegram', () => {
     recordChannelStreamRow('StopFailure', { session_id: 't4', cwd: proj, error: 'rate_limit' }, proj);
     for (let at = 10500; at <= 20000; at += 500) await stream.tick(at);
     expect(typingCalls()).toHaveLength(2);
+  });
+});
+
+describe('channel stream over Discord and Slack', () => {
+  interface Sent {
+    verb: string;
+    path: string;
+    body: Record<string, unknown>;
+    headers: Record<string, string>;
+  }
+  let sent: Sent[];
+
+  /** Discord and Slack stand-in at the HTTP level: records each call and answers like the APIs do. */
+  const platformHttp = async (request: HttpRequest): Promise<HttpResponse> => {
+    const url = new URL(request.url);
+    sent.push({
+      verb: `${request.method} ${url.pathname}`,
+      path: url.pathname,
+      body: request.body ? JSON.parse(request.body) as Record<string, unknown> : {},
+      headers: request.headers,
+    });
+    if (url.hostname === 'discord.com') {
+      if (request.method === 'POST' && url.pathname.endsWith('/typing')) return { status: 204, body: '' };
+      if (request.method === 'POST') return { status: 200, body: JSON.stringify({ id: '555' }) };
+      if (request.method === 'PATCH') return { status: 200, body: JSON.stringify({ id: '555' }) };
+      return { status: 204, body: '' };
+    }
+    if (url.pathname.endsWith('chat.postMessage')) return { status: 200, body: JSON.stringify({ ok: true, ts: '1700.1' }) };
+    return { status: 200, body: JSON.stringify({ ok: true }) };
+  };
+
+  beforeEach(() => {
+    sent = [];
+  });
+
+  it('sends the Discord draft with the bot header and no mentions, edits it and deletes it at end', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['progress']),
+      destinations: [discordDestination({ botToken: 'DISCORD_TOKEN', channelId: '42' }, platformHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 'd1', 0);
+    for (let i = 1; i <= 8; i += 1) {
+      await feed(stream, 'PostToolUse', 'd1', i * 500, { tool_name: 'Bash', tool_input: { command: `cmd ${i}` } });
+    }
+    await feed(stream, 'Stop', 'd1', 4500, { last_assistant_message: 'done' });
+
+    const post = sent.find((call) => call.verb === 'POST /api/v10/channels/42/messages');
+    expect(post?.headers.Authorization).toBe('Bot DISCORD_TOKEN');
+    expect(post?.body).toMatchObject({ content: 'Bash cmd 1\nBash cmd 2\nBash cmd 3\nBash cmd 4', allowed_mentions: { parse: [] } });
+    expect(sent.filter((call) => call.verb === 'PATCH /api/v10/channels/42/messages/555')).toHaveLength(1);
+    expect(sent.filter((call) => call.verb === 'DELETE /api/v10/channels/42/messages/555')).toHaveLength(1);
+  });
+
+  it('sends the Slack draft with the bot token, escapes the text, and deletes it at end', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['progress']),
+      destinations: [slackDestination({ botToken: 'xoxb-TOKEN', channelId: 'C1' }, platformHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 's-slack', 0);
+    await feed(stream, 'PostToolUse', 's-slack', 500, { tool_name: 'Bash', tool_input: { command: 'echo <!channel> & go' } });
+    await feed(stream, 'PostToolUse', 's-slack', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'Stop', 's-slack', 2500, { last_assistant_message: 'done' });
+
+    const post = sent.find((call) => call.verb === 'POST /api/chat.postMessage');
+    expect(post?.headers.Authorization).toBe('Bearer xoxb-TOKEN');
+    expect(post?.body).toEqual({ channel: 'C1', text: 'Bash echo &lt;!channel&gt; &amp; go\nBash ls' });
+    expect(sent.find((call) => call.verb === 'POST /api/chat.delete')?.body).toEqual({ channel: 'C1', ts: '1700.1' });
+  });
+
+  it('sends the Discord typing action at start and every four seconds, and Slack none', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['typing']),
+      destinations: [
+        discordDestination({ botToken: 'DISCORD_TOKEN', channelId: '42' }, platformHttp),
+        slackDestination({ botToken: 'xoxb-TOKEN', channelId: 'C1' }, platformHttp),
+      ],
+    });
+    await feed(stream, 'UserPromptSubmit', 'd2', 0);
+    for (let at = 500; at < 9000; at += 500) await stream.tick(at);
+    await feed(stream, 'Stop', 'd2', 9000, { last_assistant_message: 'done' });
+    const typing = sent.filter((call) => call.verb === 'POST /api/v10/channels/42/typing');
+    expect(typing).toHaveLength(3);
+    expect(sent.filter((call) => call.path.includes('chat.'))).toHaveLength(0);
+  });
+
+  it('is created for a configured Discord or Slack chat with the progress flag', () => {
+    expect(createDaemonChannelStream({ discordBotToken: 'D', discordChannelId: '42' }, { OMC_CHANNEL_STREAM: 'progress' })).not.toBeNull();
+    expect(createDaemonChannelStream({ slackBotToken: 'xoxb-T', slackChannelId: 'C1' }, { OMC_CHANNEL_STREAM: 'progress' })).not.toBeNull();
   });
 });
