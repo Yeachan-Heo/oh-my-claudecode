@@ -379,7 +379,7 @@ describe('the classifier and the serve command', () => {
   it('reports a missing runtime at warm-up, before any file is read', async () => {
     const classifier = createClassifier({ onnxRoot: onnxRootOf(root), models: [DEFAULT_MODEL_ID] });
     await expect(classifier.warm()).rejects.toThrow(JevOnnxRuntimeError);
-    await expect(classifier.classify('text', ['a', 'b'], 'other-model')).rejects.toThrow(/not served/);
+    expect(() => classifier.classify('text', ['a', 'b'], 'other-model')).toThrow(/not served/);
   });
 
   it('serve is off without OMC_JEV_ONNX=1, refuses a non-loopback host, and exits 2 without fetching when the runtime is missing', async () => {
