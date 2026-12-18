@@ -867,6 +867,22 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Conflict
+
+Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
+
+### Tools
+
+#### `conflict_list`
+
+Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
+
+```
+conflict_list(path="src/app.ts")
+```
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.

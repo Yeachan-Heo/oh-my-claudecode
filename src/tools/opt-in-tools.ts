@@ -5,7 +5,9 @@
 
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
+import { tagCategory } from '../mcp/disable-tools.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { conflictTools } from './conflict-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -32,7 +34,11 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
-  return [];
+  return [
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
+      : []),
+  ];
 }
 
 /**
