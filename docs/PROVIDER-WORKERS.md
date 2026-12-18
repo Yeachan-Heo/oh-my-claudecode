@@ -347,6 +347,8 @@ A role whose agent definition denies both `Write` and `Edit` (today analyst, arc
 
 `probe` keeps the bypass only when no permission policy is configured. For Claude a policy is `permissions.allow`, `permissions.deny`, `permissions.ask` or `permissions.defaultMode` in the managed, user, project or worker settings (read with the policy evidence reader). For Codex it is a top-level `approval_policy` or `sandbox_mode` in `$CODEX_HOME/config.toml`. A configured policy drops the bypass: Claude gets `--settings` with denyInsteadOfPrompting, Codex gets no flag, and the host mode stays. A policy that cannot be read gives no bypass and one line in `<team state root>/permission-probe.log` that names the provider and the reason, never the content of a rule.
 
+`omc doctor team-routing` prints the permission posture: the switch, the providers with a profile and the configured providers that keep the bypass.
+
 Gemini, cursor, grok and antigravity workers keep their bypass. Under a profile the caller's `extraFlags` lose the flags that widen permissions (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`).
 
 ## Advisor consultations
