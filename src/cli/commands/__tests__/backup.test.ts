@@ -1,0 +1,353 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { encodeBackup } from '../../../features/backup/format.js';
+import { PART_BYTES } from '../../../features/backup/constants.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import {
+  type BackupExportOptions,
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from '../backup.js';
+
+/** The file records of an archive by path; the parts of a file are joined in archive order. */
+function decodeFiles(text: string): Map<string, Buffer> {
+  const files = new Map<string, Buffer>();
+  for (const line of text.trimEnd().split('\n').slice(1)) {
+    const record = JSON.parse(line) as { kind: string; path?: string; data_b64?: string };
+    if (record.kind !== 'file' || record.path === undefined || record.data_b64 === undefined) continue;
+    const previous = files.get(record.path) ?? Buffer.alloc(0);
+    files.set(record.path, Buffer.concat([previous, Buffer.from(record.data_b64, 'base64')]));
+  }
+  return files;
+}
+
+/** Edits the Nth file record (1-based) of an archive text and returns the new text. */
+function editRecord(text: string, number: number, edit: (record: Record<string, unknown>) => void): string {
+  let seen = 0;
+  const lines = text.trimEnd().split('\n').map((line) => {
+    const record = JSON.parse(line) as Record<string, unknown>;
+    if (record.kind !== 'file') return line;
+    seen++;
+    if (seen !== number) return line;
+    edit(record);
+    return JSON.stringify(record);
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+function write(path: string, content: string | Buffer): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+describe('omc backup', () => {
+  let root: string;
+  let cwd: string;
+  let env: NodeJS.ProcessEnv;
+  let omcRoot: string;
+  let claudeDir: string;
+  let logged: string[];
+  let errored: string[];
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-backup-'));
+    cwd = join(root, 'work');
+    mkdirSync(cwd);
+    env = { OMC_STATE_DIR: join(root, 'central') };
+    claudeDir = join(root, 'claude');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
+    vi.stubEnv('XDG_CONFIG_HOME', join(root, 'xdg'));
+    omcRoot = getOmcRoot(cwd, env);
+
+    write(join(omcRoot, 'state', 'sessions', 's1', 'ralph-state.json'), '{"active":true}');
+    write(join(omcRoot, 'plans', 'p.md'), '# plan\n');
+    write(join(omcRoot, 'notepad.md'), 'note\n');
+    write(join(omcRoot, 'state', 'x.lock'), 'lock');
+    write(join(omcRoot, 'state', 'y.rollback.1'), 'old');
+    write(join(omcRoot, 'logs', 'run.log'), 'log line\n');
+    write(join(claudeDir, '.omc-config.json'), '{"notifications":{"telegram":{"botToken":"123:abc","chatId":"1"}}}');
+
+    logged = [];
+    errored = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errored.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function exportTo(name: string, extra: Partial<BackupExportOptions> = {}): Promise<{ code: number; file: string }> {
+    const file = join(root, name);
+    const code = await backupExportCommand({ out: file, cwd, env, ...extra });
+    return { code, file };
+  }
+
+  describe('export', () => {
+    it('writes a 0600 archive of the state and the masked config, without locks or rollback leftovers', async () => {
+      const { code, file } = await exportTo('backup.ndjson');
+
+      expect(code).toBe(0);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      const files = decodeFiles(readFileSync(file, 'utf8'));
+      expect([...files.keys()].sort()).toEqual([
+        'notepad.md',
+        'omc-config/omc-config.json',
+        'plans/p.md',
+        'state/sessions/s1/ralph-state.json',
+      ]);
+      expect(files.get('plans/p.md')?.toString('utf8')).toBe('# plan\n');
+      const config = files.get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+      expect(config).toContain('"botToken": "[redacted]"');
+      expect(config).not.toContain('123:abc');
+      expect(logged.some((line) => line.startsWith('archive_sha256 '))).toBe(true);
+    });
+
+    it('keeps the tokens only with --include-secrets', async () => {
+      const { code, file } = await exportTo('secrets.ndjson', { includeSecrets: true });
+
+      expect(code).toBe(0);
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+      expect(config).toContain('123:abc');
+    });
+
+    it('adds the logs directory only with --include-logs', async () => {
+      const plain = await exportTo('plain.ndjson');
+      const withLogs = await exportTo('logs.ndjson', { includeLogs: true });
+
+      expect(decodeFiles(readFileSync(plain.file, 'utf8')).has('logs/run.log')).toBe(false);
+      expect(decodeFiles(readFileSync(withLogs.file, 'utf8')).get('logs/run.log')?.toString('utf8')).toBe('log line\n');
+    });
+
+    it('does not follow symbolic links', async () => {
+      symlinkSync(join(omcRoot, 'notepad.md'), join(omcRoot, 'link.md'));
+
+      const { code, file } = await exportTo('links.ndjson');
+
+      expect(code).toBe(0);
+      expect(decodeFiles(readFileSync(file, 'utf8')).has('link.md')).toBe(false);
+    });
+
+    it('refuses to overwrite an existing archive', async () => {
+      expect((await exportTo('once.ndjson')).code).toBe(0);
+
+      const second = await exportTo('once.ndjson');
+
+      expect(second.code).toBe(1);
+      expect(errored.join('\n')).toMatch(/backup export failed/);
+    });
+
+    it('refuses to export a config file that is not JSON unless secrets are included', async () => {
+      write(join(claudeDir, '.omc-config.json'), '{"notifications": botToken=123:abc');
+
+      const masked = await exportTo('invalid.ndjson');
+
+      expect(masked.code).toBe(1);
+      expect(errored.join('\n')).toMatch(/--include-secrets/);
+    });
+
+    it('splits a file larger than one part into parts that restore to the same bytes', async () => {
+      const big = randomBytes(PART_BYTES + 10);
+      write(join(omcRoot, 'big.bin'), big);
+
+      const { code, file } = await exportTo('big.ndjson');
+
+      expect(code).toBe(0);
+      expect(decodeFiles(readFileSync(file, 'utf8')).get('big.bin')?.equals(big)).toBe(true);
+    });
+  });
+
+  describe('verify', () => {
+    async function exportedArchive(): Promise<string> {
+      const { code, file } = await exportTo('archive.ndjson');
+      expect(code).toBe(0);
+      return readFileSync(file, 'utf8');
+    }
+
+    function archiveSha(): string {
+      return logged.find((line) => line.startsWith('archive_sha256 '))?.slice('archive_sha256 '.length) ?? '';
+    }
+
+    function writeArchive(name: string, text: string): string {
+      const file = join(root, name);
+      writeFileSync(file, text);
+      return file;
+    }
+
+    it('accepts an untouched archive and prints its archive_sha256', async () => {
+      const { file } = await exportTo('ok.ndjson');
+      const expected = archiveSha();
+
+      expect(await backupVerifyCommand(file)).toBe(0);
+      expect(logged).toContain(`archive_sha256 ${expected}`);
+      expect(logged).toContain('verified');
+    });
+
+    it('rejects a changed record and names it', async () => {
+      const text = await exportedArchive();
+      const tampered = editRecord(text, 2, (record) => {
+        const data = String(record.data_b64);
+        record.data_b64 = `${data[0] === 'A' ? 'B' : 'A'}${data.slice(1)}`;
+      });
+
+      expect(await backupVerifyCommand(writeArchive('tampered.ndjson', tampered))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 2 hash mismatch/);
+    });
+
+    it('rejects an archive without its seal', async () => {
+      const lines = (await exportedArchive()).trimEnd().split('\n');
+      lines.pop();
+
+      expect(await backupVerifyCommand(writeArchive('noseal.ndjson', `${lines.join('\n')}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/no seal/);
+    });
+
+    it('rejects an archive_sha256 that differs from the expected one', async () => {
+      const { file } = await exportTo('expect.ndjson');
+
+      expect(await backupVerifyCommand(file, { expectedSha256: '0'.repeat(64) })).toBe(1);
+      expect(errored.join('\n')).toMatch(/expected value/);
+    });
+
+    it('rejects a path that would leave the restore root', async () => {
+      const text = encodeBackup(
+        { createdAt: '2026-12-18T00:00:00.000Z', omcVersion: '0.0.0', projectId: 'p' },
+        [{ path: '../escape.txt', mode: 0o644, data: Buffer.from('x') }],
+      ).text;
+
+      expect(await backupVerifyCommand(writeArchive('escape.ndjson', text))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 1 has an unsafe path/);
+    });
+  });
+
+  describe('restore and receipt', () => {
+    async function archiveFile(): Promise<string> {
+      const { code, file } = await exportTo('restore-src.ndjson');
+      expect(code).toBe(0);
+      return file;
+    }
+
+    it('lists the plan and writes nothing without --execute', async () => {
+      const file = await archiveFile();
+      const destination = join(root, 'dry');
+
+      expect(await backupRestoreCommand(file, { destination, cwd, env })).toBe(0);
+      expect(existsSync(destination)).toBe(false);
+      expect(logged.join('\n')).toMatch(/dry run: nothing written/);
+    });
+
+    it('restores the files with their modes and writes the receipt', async () => {
+      const file = await archiveFile();
+      const destination = join(root, 'restored');
+
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(0);
+      expect(readFileSync(join(destination, 'plans', 'p.md'), 'utf8')).toBe('# plan\n');
+      expect(readFileSync(join(destination, 'state', 'sessions', 's1', 'ralph-state.json'), 'utf8')).toBe('{"active":true}');
+      expect(readFileSync(join(destination, 'omc-config', 'omc-config.json'), 'utf8')).toContain('[redacted]');
+      expect(statSync(join(destination, 'notepad.md')).mode & 0o777).toBe(statSync(join(omcRoot, 'notepad.md')).mode & 0o777);
+      expect(existsSync(join(destination, 'verified-restore.json'))).toBe(true);
+      expect(readFileSync(join(claudeDir, '.omc-config.json'), 'utf8')).toContain('123:abc');
+      expect(await backupReceiptCommand(destination)).toBe(0);
+      expect(logged).toContain('verified');
+    });
+
+    it('restores a file split into parts byte for byte', async () => {
+      const big = randomBytes(PART_BYTES + 10);
+      write(join(omcRoot, 'big.bin'), big);
+      const file = await archiveFile();
+      const destination = join(root, 'big');
+
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(0);
+      expect(readFileSync(join(destination, 'big.bin')).equals(big)).toBe(true);
+    });
+
+    it('refuses a destination that is not empty, so a second restore fails', async () => {
+      const file = await archiveFile();
+      const destination = join(root, 'twice');
+
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(0);
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(1);
+      expect(errored.join('\n')).toMatch(/not empty/);
+    });
+
+    it('refuses the active state root and anything inside it', async () => {
+      const file = await archiveFile();
+
+      expect(await backupRestoreCommand(file, { destination: omcRoot, execute: true, cwd, env })).toBe(1);
+      expect(await backupRestoreCommand(file, { destination: join(omcRoot, 'inside'), execute: true, cwd, env })).toBe(1);
+      expect(errored.join('\n')).toMatch(/active state root/);
+    });
+
+    it('refuses an archive that names a restore bookkeeping file, writing nothing', async () => {
+      const text = encodeBackup(
+        { createdAt: '2026-12-18T00:00:00.000Z', omcVersion: '0.0.0', projectId: 'p' },
+        [{ path: 'restore-intent.json', mode: 0o644, data: Buffer.from('x') }],
+      ).text;
+      const file = join(root, 'reserved.ndjson');
+      writeFileSync(file, text);
+      const destination = join(root, 'reserved');
+
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(1);
+      expect(existsSync(destination)).toBe(false);
+    });
+
+    it('reports a directory without a receipt as incomplete or absent', async () => {
+      const dir = join(root, 'partial');
+      mkdirSync(dir);
+
+      expect(await backupReceiptCommand(dir)).toBe(1);
+      expect(logged).toContain('absent');
+      write(join(dir, 'restore-intent.json'), '{}\n');
+      expect(await backupReceiptCommand(dir)).toBe(1);
+      expect(logged).toContain('incomplete');
+    });
+  });
+
+  describe('compare', () => {
+    const lastLog = (): string => logged[logged.length - 1] ?? '';
+
+    it('lists what changed between an archive and a restored copy', async () => {
+      const { file } = await exportTo('cmp.ndjson');
+      const destination = join(root, 'cmp-restored');
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(0);
+
+      expect(await backupCompareCommand(file, destination)).toBe(0);
+      expect(JSON.parse(lastLog())).toEqual({ added: [], removed: [], changed: [] });
+
+      writeFileSync(join(destination, 'notepad.md'), 'edited\n');
+      writeFileSync(join(destination, 'extra.md'), 'new\n');
+      rmSync(join(destination, 'plans', 'p.md'));
+      expect(await backupCompareCommand(file, destination)).toBe(0);
+      expect(JSON.parse(lastLog())).toEqual({
+        added: ['extra.md'],
+        removed: ['plans/p.md'],
+        changed: ['notepad.md'],
+      });
+    });
+
+    it('compares two archives by their content', async () => {
+      const first = await exportTo('first.ndjson');
+      writeFileSync(join(omcRoot, 'notepad.md'), 'edited\n');
+      const second = await exportTo('second.ndjson');
+
+      expect(await backupCompareCommand(first.file, second.file)).toBe(0);
+      expect(JSON.parse(lastLog())).toEqual({ added: [], removed: [], changed: ['notepad.md'] });
+    });
+
+    it('refuses an archive that fails verification', async () => {
+      const bad = join(root, 'bad.ndjson');
+      writeFileSync(bad, 'not an archive\n');
+
+      expect(await backupCompareCommand(bad, bad)).toBe(1);
+      expect(errored.join('\n')).toMatch(/backup compare failed/);
+    });
+  });
+});
