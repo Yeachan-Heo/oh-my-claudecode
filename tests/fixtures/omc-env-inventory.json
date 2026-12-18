@@ -166,6 +166,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_GRAPH_OUTPUT_ROUTE",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_REPAIR_TORN_WAL",
       "class": "public"
     },
