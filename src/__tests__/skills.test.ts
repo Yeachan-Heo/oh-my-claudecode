@@ -139,6 +139,7 @@ describe('Builtin Skills', () => {
         'bro',
         'cancel',
         'cancel-ralph',
+        'compress-file',
         'configure-notifications',
         'correct',
         'create-formal-verification-skill',
