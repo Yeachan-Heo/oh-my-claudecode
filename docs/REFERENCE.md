@@ -726,7 +726,7 @@ omc checkpoint prune
 
 #### Automatic checkpoints (`OMC_AUTO_CHECKPOINT=1`, default off)
 
-With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <agent>: <prompt>`) before the first `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `Bash` call. Subagent calls are covered too. An unchanged tree writes no new ref. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
+With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <agent>: <prompt>`) before the first `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `Bash` call. Subagent calls are covered too. The first checkpoint of a turn writes no new ref when the tree is unchanged since the previous checkpoint; later agents of the same turn always get their own. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
 
 - `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
 - `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.

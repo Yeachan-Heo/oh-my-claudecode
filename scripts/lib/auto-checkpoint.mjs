@@ -88,14 +88,18 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
   if (process.env.OMC_AUTO_CHECKPOINT !== '1') return;
   const agent = agentLabel(agentId);
   const key = `${state.turn}:${agent}`;
-  if (Array.isArray(state.snapshots) && state.snapshots.includes(key)) return;
+  const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
+  if (snapshots.includes(key)) return;
+  // The first snapshot of a turn writes no ref when the tree is unchanged since the previous point. Later agents of the
+  // same turn always get their own point, so the agents of one turn stay apart in the list.
+  const firstOfTurn = snapshots.length === 0;
   // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
-  state.snapshots = [...(state.snapshots ?? []), key];
+  state.snapshots = [...snapshots, key];
   writeState(path, state);
 
   const checkpoint = await import(CHECKPOINT_MODULE.href);
   const label = `auto t${state.turn} ${agent}: ${state.prompt}`;
-  checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
+  checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: firstOfTurn, timeoutMs: SNAPSHOT_TIMEOUT_MS });
   checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
 }
 
