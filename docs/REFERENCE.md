@@ -1077,6 +1077,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
 | `session-audit`           | Audit the session premises in a fresh context (critic verdict)                 | `/oh-my-claudecode:session-audit`          |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
+| `tune`                    | Offline tuners of learned skills and preferences (off by default; `omc tune`)  | `/oh-my-claudecode:tune`                   |
 | `sharpen`                 | Aim a task at its real objective: consumer, expert lens, done-check, non-goals | `/oh-my-claudecode:sharpen`                 |
 | `stacked-delivery`         | Deliver a queue as one linear stacked PR chain, bottom-up landing              | `/oh-my-claudecode:stacked-delivery`        |
 | `/oh-my-claudecode:stacked-delivery <queue>`             | Deliver a queue as one stacked PR chain, bottom-up                                             |
