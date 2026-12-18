@@ -30,39 +30,49 @@ import { taskListTool } from '../tools/task-list-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
+import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
-/** All tools exposed by the standalone server, in registration order. */
-export const allTools = [
-    ...tagCategory(lspTools, TOOL_CATEGORIES.LSP),
-    ...tagCategory(astTools, TOOL_CATEGORIES.AST),
-    { ...pythonReplTool, category: TOOL_CATEGORIES.PYTHON },
-    ...tagCategory(stateTools, TOOL_CATEGORIES.STATE),
-    ...tagCategory(notepadTools, TOOL_CATEGORIES.NOTEPAD),
-    ...tagCategory(memoryTools, TOOL_CATEGORIES.MEMORY),
-    ...tagCategory(traceTools, TOOL_CATEGORIES.TRACE),
-    // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
-    ...(isSharedMemoryEnabled()
-        ? tagCategory(sharedMemoryTools, TOOL_CATEGORIES.SHARED_MEMORY)
-        : []),
-    { ...deepinitManifestTool, category: TOOL_CATEGORIES.DEEPINIT },
-    ...tagCategory(wikiTools, TOOL_CATEGORIES.WIKI),
-    ...tagCategory(skillsTools, TOOL_CATEGORIES.SKILLS),
-    // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
-    ...(process.env.OMC_TASK_LIST === '1'
-        ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }]
-        : []),
-];
+/**
+ * All tools exposed by the standalone server, in registration order. The environment is passed in so tests can build
+ * the list for any setting without changing process.env.
+ */
+export function buildAllTools(env = process.env) {
+    return [
+        ...tagCategory(lspTools, TOOL_CATEGORIES.LSP),
+        ...tagCategory(astTools, TOOL_CATEGORIES.AST),
+        { ...pythonReplTool, category: TOOL_CATEGORIES.PYTHON },
+        ...tagCategory(stateTools, TOOL_CATEGORIES.STATE),
+        ...tagCategory(notepadTools, TOOL_CATEGORIES.NOTEPAD),
+        ...tagCategory(memoryTools, TOOL_CATEGORIES.MEMORY),
+        ...tagCategory(traceTools, TOOL_CATEGORIES.TRACE),
+        // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
+        ...(isSharedMemoryEnabled()
+            ? tagCategory(sharedMemoryTools, TOOL_CATEGORIES.SHARED_MEMORY)
+            : []),
+        { ...deepinitManifestTool, category: TOOL_CATEGORIES.DEEPINIT },
+        ...tagCategory(wikiTools, TOOL_CATEGORIES.WIKI),
+        ...tagCategory(skillsTools, TOOL_CATEGORIES.SKILLS),
+        // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
+        ...(env.OMC_TASK_LIST === '1'
+            ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }]
+            : []),
+        // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
+        ...buildOptInTools(env),
+    ];
+}
+/** All tools of the standalone server, read from process.env when the module loads. */
+export const allTools = buildAllTools();
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
-export function getEnabledTools(envValue) {
-    return filterDisabledTools(allTools, envValue);
+export function getEnabledTools(envValue, tools = allTools) {
+    return filterDisabledTools(tools, envValue);
 }
 /**
  * Build the ListTools response payload exactly as standalone-server.ts sends it.
  * Tests call this directly to exercise the same code path as the live server.
  */
-export function buildListToolsResponse(envValue) {
+export function buildListToolsResponse(envValue, tools = allTools) {
     return {
-        tools: getEnabledTools(envValue).map((tool) => ({
+        tools: getEnabledTools(envValue, tools).map((tool) => ({
             name: tool.name,
             description: tool.description,
             inputSchema: zodToJsonSchema(tool.schema),

@@ -1,0 +1,59 @@
+/**
+ * Shared helpers for the output and the file paths of the tools: a byte cap for tool text, a path check for tools
+ * that read or write project files, and the untrusted frame for text that comes from outside.
+ */
+import { realpathSync } from 'fs';
+import { isAbsolute, relative, resolve, sep } from 'path';
+import { wrapUntrustedCliResponse } from '../agents/prompt-helpers.js';
+import { isToolPathRestricted } from '../lib/security-config.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+// The closing marker of the untrusted frame (wrapUntrustedCliResponse), and the form that replaces it inside the text.
+// They have the same length, so escaping never makes the frame longer than the cap allowed.
+const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
+const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
+/** The line that says how many bytes were cut. */
+const cutNote = (cut) => `\n[${cut} bytes cut]`;
+/**
+ * Cut `text` to at most `maxBytes` UTF-8 bytes (the note included). A cut text ends with one line that says how many
+ * bytes were cut. A cut never splits a UTF-8 sequence.
+ */
+export function capToolText(text, maxBytes) {
+    if (!Number.isInteger(maxBytes) || maxBytes < 64) {
+        throw new RangeError(`maxBytes must be an integer of at least 64, got ${maxBytes}`);
+    }
+    const bytes = Buffer.from(text, 'utf8');
+    if (bytes.length <= maxBytes)
+        return text;
+    // The note is sized for the largest cut (the whole text), so the result never exceeds maxBytes.
+    let keep = maxBytes - Buffer.byteLength(cutNote(bytes.length));
+    // A continuation byte (10xxxxxx) at the cut means a sequence would be split: keep the sequence out.
+    while (keep > 0 && (bytes[keep] & 0xc0) === 0x80)
+        keep--;
+    return bytes.subarray(0, keep).toString('utf8') + cutNote(bytes.length - keep);
+}
+/**
+ * The real path of a file that a tool reads or writes. With `insideProject` the file must lie under the real path of
+ * the project root (a symlink that points outside it is refused). Without it, the check runs only when tool paths
+ * are restricted (security.restrictToolPaths), the same rule as validateToolPath.
+ * @throws Error when the path is outside the project, or does not exist.
+ */
+export function resolveToolFile(path, options) {
+    const resolved = resolve(path);
+    if (!options.insideProject && !isToolPathRestricted())
+        return resolved;
+    const root = realpathSync(validateWorkingDirectory());
+    const real = realpathSync(resolved);
+    const rel = relative(root, real);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new Error(`Path is outside the project root: ${path}`);
+    }
+    return real;
+}
+/**
+ * Frame text that comes from outside (a file, a network reply, another CLI) as untrusted data. A closing marker inside
+ * the text is changed first, so the frame has one end. Cap the text first (capToolText), counting the frame overhead
+ * in the limit.
+ */
+export function frameUntrusted(text, meta) {
+    return wrapUntrustedCliResponse(text.split(CLI_END).join(CLI_END_ESCAPED), meta);
+}
