@@ -177,8 +177,10 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
   let home;
 
   beforeEach(() => {
+    // A project outside git keeps its state under HOME/.omc (state-root.mjs), so the hook's state dir is HOME's.
     home = join(root, 'home');
     mkdirSync(home, { recursive: true });
+    stateDir = join(home, '.omc', 'state');
   });
 
   /** Run the PreToolUse hook the way Claude Code runs it: stdin JSON, cwd = the project, HOME isolated. */
@@ -229,7 +231,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
   it('lets a second agent edit after the first agent stopped and its claims were released', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
-    expect(releaseOwnerClaims({ stateDir: join(project, '.omc', 'state'), agentId: 'a1', sessionId: 's1' })).toBe(1);
+    expect(releaseOwnerClaims({ stateDir, agentId: 'a1', sessionId: 's1' })).toBe(1);
     expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
   });
 
@@ -238,7 +240,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     const env = { OMC_FILE_LOCKS: '' };
     expect(decisionOf(hook(editOf('a1', 'src/x.ts'), env))).toBeNull();
     expect(decisionOf(hook(editOf('a2', 'src/x.ts'), env))).toBeNull();
-    expect(existsSync(join(project, '.omc', 'state', 'file-claims'))).toBe(false);
+    expect(existsSync(join(stateDir, 'file-claims'))).toBe(false);
   });
 
   it('records the file ownership of the agent through the tracker when the plugin root is set', () => {
