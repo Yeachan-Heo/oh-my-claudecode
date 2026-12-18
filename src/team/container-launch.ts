@@ -145,6 +145,15 @@ export function buildContainerRemoveArgv(name: string): string[] {
   return ['rm', '-f', name];
 }
 
+/** Whether a persisted worker launch runs in that worker's container. */
+export function isContainerLaunch(
+  descriptor: { binary: string; args: readonly string[] },
+  teamName: string,
+  workerName: string,
+): boolean {
+  return containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName)) !== undefined;
+}
+
 /**
  * The runtime of a persisted launch that runs inside the container `name`, or undefined for a host launch.
  * The descriptor's binary is the runtime itself and its argv starts with `run --name <name>`.

@@ -107,6 +107,7 @@ import {
   containerForwardedEnv,
   containerNameFor,
   containerRuntimeOfDescriptor,
+  isContainerLaunch,
 } from "./container-launch.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
@@ -10152,7 +10153,11 @@ export async function shutdownTeamV2(
 
   // Stopping a pane stops only the runtime client; a worker container is removed by name.
   for (const worker of config.workers) {
-    if (!worker.launch_descriptor) continue;
+    if (
+      !worker.launch_descriptor ||
+      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name)
+    )
+      continue;
     try {
       removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
     } catch (err) {

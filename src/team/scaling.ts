@@ -16,15 +16,21 @@ import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
   buildValidatedWorkerLaunchDescriptor,
+  buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   removeWorkerContainer,
   resolveValidatedBinaryPath,
+  validateWorkerLaunchDescriptor,
   type CliAgentType,
 } from "./model-contract.js";
-import { containerForwardedEnv } from "./container-launch.js";
+import {
+  containerForwardedEnv,
+  isContainerLaunch,
+  resolveExecutionBackend,
+} from "./container-launch.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import type { CanonicalTeamRole, CliHome } from "../shared/types.js";
 import { cliHomeEnv } from "./stage-router.js";
@@ -1312,10 +1318,10 @@ export async function scaleUpOwned(
           }
           const workerCwd = worktree?.path ?? leaderCwd;
           let launchDescriptor;
-          try {
-            launchDescriptor = buildValidatedWorkerLaunchDescriptor(
-              workerAgentType,
-              {
+          if (resolveExecutionBackend(env) === "host") {
+            let launchArgs: string[];
+            try {
+              const [, ...args] = buildWorkerArgv(workerAgentType, {
                 teamName: sanitized,
                 workerName,
                 cwd: workerCwd,
@@ -1324,14 +1330,49 @@ export async function scaleUpOwned(
                 ...(workerReasoningEffort
                   ? { reasoningEffort: workerReasoningEffort }
                   : {}),
-              },
-              [],
-              env,
-            );
-          } catch (error) {
-            return await rollbackScaleUp(
-              `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
-            );
+              });
+              launchArgs = args;
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Failed strict provider argv construction for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+            try {
+              launchDescriptor = validateWorkerLaunchDescriptor({
+                schema_version: 1,
+                provider: workerAgentType,
+                model: workerModel ?? null,
+                binary: launchBinary,
+                args: [...launchArgs],
+              });
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          } else {
+            // A container backend builds the descriptor with the shared builder (run argv, runtime binary).
+            try {
+              launchDescriptor = buildValidatedWorkerLaunchDescriptor(
+                workerAgentType,
+                {
+                  teamName: sanitized,
+                  workerName,
+                  cwd: workerCwd,
+                  resolvedBinaryPath: launchBinary,
+                  ...(workerModel ? { model: workerModel } : {}),
+                  ...(workerReasoningEffort
+                    ? { reasoningEffort: workerReasoningEffort }
+                    : {}),
+                },
+                [],
+                env,
+              );
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
           }
           const workerTaskRoles = tasks
             .filter((t) => t.owner === workerName)
@@ -2632,7 +2673,7 @@ export async function scaleDownOwned(
       }
 
       for (const w of targetWorkers) {
-        if (w.launch_descriptor) {
+        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name)) {
           try {
             removeWorkerContainer(w.launch_descriptor, sanitized, w.name);
           } catch (err) {
