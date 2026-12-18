@@ -40,8 +40,8 @@ describe('observation capture (PostToolUse, no model call)', () => {
     const event = eventFromPayload({
       session_id: 's1',
       tool_name: 'Bash',
-      tool_input: { command: 'x'.repeat(1000) },
-      tool_response: { stdout: 'y'.repeat(1000) },
+      tool_input: { command: 'echo '.repeat(200) },
+      tool_response: { stdout: 'out '.repeat(200) },
     }, 1);
 
     expect(event!.command).toHaveLength(300);
