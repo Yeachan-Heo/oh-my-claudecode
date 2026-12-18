@@ -19,7 +19,7 @@ const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.m
 const ACCOUNTS_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
 
 const HOUR = 3600_000;
-const KEYS = { alpha: 'FAKE-KEY-ALPHA-0001', beta: 'FAKE-KEY-BETA-0002' };
+const KEYS = { alpha: 'FAKE-KEY-ALPHA-0001', beta: 'FAKE-KEY-BETA-0002', gamma: 'FAKE-KEY-GAMMA-0003' };
 const OK = { status: 200, body: '{"ok":true}' };
 const RATE_LIMIT = (retryAfter) => ({ status: 429, headers: retryAfter === undefined ? {} : { 'retry-after': retryAfter }, body: '{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}' });
 
@@ -176,7 +176,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
   const benchRows = (c, reason) => journal(c).filter((row) => row.reason === reason);
 
   // Client request through the gateway.
-  function call(c, { method = 'POST', path = '/v1/messages', session = 'sess-1', agent = null, headers = {} } = {}) {
+  function call(c, { method = 'POST', path = '/v1/messages', session = 'sess-1', agent = null, headers = {}, body = null } = {}) {
     return new Promise((done) => {
       const all = {
         authorization: 'Bearer client-placeholder',
@@ -191,7 +191,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
         res.on('end', () => done({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
       });
       req.on('error', (error) => done({ error: error.code ?? 'error' }));
-      req.end(method === 'HEAD' ? undefined : '{"model":"acme-large","messages":[]}');
+      req.end(method === 'HEAD' ? undefined : body ?? '{"model":"acme-large","messages":[]}');
     });
   }
 
@@ -443,5 +443,92 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     const response = await call(c, { headers: { authorization: undefined, 'x-omc-accounts-token': token } });
     expect(response.status).toBe(200);
     expect(fake.seen[0].headers['x-omc-accounts-token']).toBeUndefined();
+  });
+
+  // The same profile file with a second profile "backup" as the fallback: its own provider, its own account "gamma".
+  function withBackup(c, backupFake) {
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup = {
+      baseUrl: backupFake.url,
+      shimNames: [],
+      stateDir: join(c.dir, 'state-backup'),
+      models: { opus: { id: 'beta-large' }, sonnet: { id: 'beta-large' }, haiku: { id: 'beta-small' }, default: 'sonnet' },
+      accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+      accountPool: { enabled: true },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    return c;
+  }
+
+  const BAD_REQUEST = '{"type":"error","error":{"type":"invalid_request_error","message":"invalid thinking signature"}}';
+  const FALLBACK_BODY = ['{', '  "messages": [{"role": "user", "content": "hi"}],', '  "model" : "acme-large",', '  "stream": true,', '  "max_tokens": 16 }'].join('\n');
+
+  it('(16) every account benched: the request goes to the fallback profile with only its model rewritten (the rest of the body is byte-identical); the journal gets one fallback_profile row per session', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    fake.answer = () => RATE_LIMIT('251000');
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+
+    const sent = await call(c, { body: FALLBACK_BODY });
+    expect(sent.status).toBe(200);
+    expect(fake.seen.map((r) => r.account)).toEqual(['alpha', 'beta']);
+    expect(backup.seen).toHaveLength(1);
+    expect(backup.seen[0].account).toBe('gamma');
+    expect(backup.seen[0].body).toBe(FALLBACK_BODY.replace('"acme-large"', '"beta-large"'));
+
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(2);
+    expect(benchRows(c, 'fallback_profile')).toHaveLength(1);
+  });
+
+  it('(17) a 400 from the fallback profile reaches the client unchanged', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-400', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    fake.answer = () => RATE_LIMIT('251000');
+    backup.answer = () => ({ status: 400, body: BAD_REQUEST });
+    expect((await start(c)).code).toBe(0);
+
+    const answer = await call(c, { body: FALLBACK_BODY });
+    expect(answer.status).toBe(400);
+    expect(answer.text).toBe(BAD_REQUEST);
+    expect(backup.seen).toHaveLength(1);
+  });
+
+  it('(18) a history with a thinking block is not sent to the fallback profile: the client gets the local answer of the pool, and the journal has no fallback row', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-thinking', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    fake.answer = () => RATE_LIMIT('251000');
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+
+    const thinking = '{"model":"acme-large","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"FAKE-SIGNATURE"}]},{"role":"user","content":"hi"}]}';
+    const answer = await call(c, { body: thinking });
+    expect(answer.status).toBe(429);
+    expect(answer.text).toBe(RATE_LIMIT('251000').body);
+    expect(backup.seen).toHaveLength(0);
+    expect(benchRows(c, 'fallback_profile')).toHaveLength(0);
+  });
+
+  it('(19) after the first account of the pool is reset, the session goes back to the pool and the fallback profile gets no request', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-back', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    fake.answer = () => RATE_LIMIT('251000');
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+
+    accounts.clearBench(loadProfile(c.env).profile, c.env, { account: 'alpha' });
+    fake.answer = () => OK;
+    const back = await call(c, { body: FALLBACK_BODY });
+    expect(back.status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+    expect(backup.seen).toHaveLength(1);
   });
 });
