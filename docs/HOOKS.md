@@ -188,6 +188,14 @@ Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOF
 - **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
 - **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
 
+### Plan reminder (`scripts/lib/plan-reminder.mjs`)
+
+Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` names, or a Write or Edit of a file in a plan directory (`<state root>/plans`, the `plansDirectory` setting, `~/.claude/plans`), is recorded as one line in `<state root>/state/plan-pointer.jsonl`, so a plan in the shared Claude plans directory belongs to the project that wrote it. The file is cut to its last 200 lines once it passes 64 KiB.
+
+- **Startup.** The latest plan of the project is offered once per session (marker `state/sessions/<session>/plan-reminded`), after the handoff block and before the advisories. The sources, in order: the active `boulder.json` plan, the plan of the last pointer, the newest file in `.omc/plans`, the newest file in a configured plans directory inside the project. The shared directory is read only through a pointer. The block is up to 1800 characters with the plan content (a longer plan keeps its headings and its beginning), or the pointer alone when that does not fit. A plan older than 14 days gives the pointer only. A plan the same session wrote is not offered.
+- **Clear.** Only the pointer (path, title, modification time, up to 300 characters, no content), and only for a plan changed within `OMC_PLAN_REMINDER_CLEAR_HOURS` (default 12).
+- **Refusals.** `compact` and `resume` sources give nothing; the marker is written only once the final context carries the block. The 300 ms source deadline and the start budget apply.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -298,9 +306,13 @@ Fires when a subagent completes.
 |--------|------|---------|
 | `subagent-tracker.mjs stop` | Tracks subagent completion | 5s |
 
-When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
+With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped. A stop that the completion gate blocks keeps the reservation.
 
-With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
+With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of an OMC agent (`oh-my-claudecode:<role>`) whose final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. The hook returns `{"continue":true,"decision":"block","reason":...}` and the agent is not marked completed. Each agent is held back at most 3 times; the fourth stop completes it. A report starting with `SUCCESS` or `FAILED:` passes the section check. Abnormal terminations, host agent types, and stops without a tracked agent entry pass.
+
+With `OMC_AGENT_RESULT=1`, a stop that is not blocked saves the full final report of the agent to `state/sessions/<session>/agent-results/<agent_id>.json` (mode 0600). The text is the handback report when the agent recorded one, else `last_assistant_message`; it is masked for secrets in chunks under 1.5 seconds and cut at 200000 characters, and `truncated` is set when a part was not kept. The path is named in the hook's `systemMessage`, and the file is written after the answer is printed. The `agent_result` tool reads it. At `SessionEnd`, results older than `OMC_AGENT_RESULT_RETENTION_DAYS` (default 14; 0 keeps them all) are removed.
+
+When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
 
 With `OMC_VERDICT_GATE=1`, `subagent-tracker.mjs stop` also checks the final report of an agent whose type is listed in `OMC_VERDICT_GATE_AGENTS` (comma separated; the namespace prefix and letter case do not count; unset or empty lists nothing). When the last assistant message has no unambiguous `VERDICT` field, the hook returns `decision: "block"` once, with a request for the field. A field is `VERDICT:` at the start of a line, or `**VERDICT:**`, or a `## VERDICT` heading with the text on the next line; it must carry exactly one verdict word (`APPROVE`, `REJECT`, `ITERATE`, `PASS`, `FAIL`, `INCOMPLETE`, `REQUEST_CHANGES` or `REQUEST CHANGES`, `NEEDS_MORE_EVIDENCE`, `COMMENT`), and several fields are accepted only when they carry the same text. The second stop of the same turn (`stop_hook_active`) is released. With the switch unset or any value other than `1`, the gate module is not loaded and the stop output is unchanged.
 
@@ -611,6 +623,18 @@ The rewrites are not made for a multi-line command, a command with `pipefail` al
 Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
 
 The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
+
+#### Generated File Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GENERATED_FILE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the file and the marker that matched, and asks for the change in the generator's source. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `generated-file`.
+
+Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
 
 #### Plan Phase Write Guard (`pre-tool-enforcer.mjs`)
 
