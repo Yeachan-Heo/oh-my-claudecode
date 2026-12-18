@@ -1,0 +1,42 @@
+export type MediaKind = 'video' | 'music';
+export type MediaJobState = 'queued' | 'running' | 'succeeded' | 'failed';
+
+export interface MediaAttempt {
+  provider: string;
+  status: 'running' | 'succeeded' | 'failed';
+  startedAt: number;
+  error?: string;
+}
+
+export interface MediaJob {
+  id: string;
+  kind: MediaKind;
+  status: MediaJobState;
+  requestHash: string;
+  prompt: string;
+  candidates: string[];
+  provider: string | null;
+  attempts: MediaAttempt[];
+  outputPath: string | null;
+  error: string | null;
+  delivered: boolean;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt: number | null;
+}
+
+export const MEDIA_KINDS: readonly MediaKind[];
+export const TERMINAL_STATES: readonly MediaJobState[];
+export const MUSIC_REUSE_WINDOW_MS: number;
+export function jobsDirOf(omcRoot: string): string;
+export function requestHashOf(kind: MediaKind, prompt: string): string;
+export function readJob(omcRoot: string, id: unknown): MediaJob | null;
+export function writeJob(omcRoot: string, job: MediaJob): MediaJob;
+export function updateJob(omcRoot: string, id: string, patch: Partial<MediaJob>): MediaJob | null;
+export function createJob(
+  omcRoot: string,
+  request: { kind: MediaKind; prompt: string; candidates: string[] },
+  now?: number,
+): MediaJob;
+export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
+export function findReusableJob(omcRoot: string, kind: MediaKind, prompt: string, now?: number): MediaJob | undefined;
