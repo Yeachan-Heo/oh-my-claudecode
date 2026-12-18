@@ -10,15 +10,10 @@ export interface TddGuardInitOptions {
   cwd?: string;
 }
 
-interface TddGuardFile {
-  path: string;
-  created: boolean;
-}
-
 /** Runs `omc tdd-guard init`: one line per file, created or kept. Returns the exit code. */
 export async function tddGuardInitCommand(options: TddGuardInitOptions = {}): Promise<number> {
   const projectDir = resolve(options.cwd ?? process.cwd());
-  const files = writeTddGuardDefaults(projectDir) as TddGuardFile[];
+  const files = writeTddGuardDefaults(projectDir);
   for (const file of files) {
     console.log(`${file.created ? 'created' : 'kept   '} ${file.path}`);
   }
