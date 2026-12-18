@@ -52,6 +52,7 @@ import {
 } from "../team/herdr-session.js";
 import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import {
   lookupByMessageId,
   lockRegistryIfEmpty,
@@ -116,6 +117,8 @@ const DAEMON_ENV_ALLOWLIST = [
   "TMUX_PANE",
   "HERDR_PANE_ID",
   "HERDR_BIN_PATH",
+  "OMC_CHANNEL_STREAM",
+  "OMC_CHANNEL_TYPING_INTERVAL_S",
   "TMPDIR",
   "TMP",
   "TEMP",
@@ -1599,6 +1602,7 @@ async function pollLoop(): Promise<void> {
       slackSocket.stop();
       slackSocket = null;
     }
+    if (channelStreamTimer) clearInterval(channelStreamTimer);
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -1606,6 +1610,15 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+
+  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+  // draft timings do not wait for the reply poll.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
+  const channelStreamTimer = channelStream
+    ? setInterval(() => {
+        void channelStream.tick(Date.now());
+      }, CHANNEL_TICK_MS)
+    : null;
 
   // Prune stale registry entries on startup
   try {

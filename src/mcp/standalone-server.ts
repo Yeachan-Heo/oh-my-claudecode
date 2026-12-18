@@ -22,6 +22,8 @@ import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
 
@@ -38,18 +40,22 @@ type StandaloneCallToolRequestRegistrar = (
 const instructions = optInInstructions(process.env);
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
     version: '1.0.0',
   },
   {
-    capabilities: {
-      tools: {},
-    },
+    capabilities: serverCapabilities(sessionResources),
     ...(instructions ? { instructions } : {}),
   }
 );
+
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+}
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());

@@ -2224,6 +2224,13 @@ async function main() {
       return;
     }
 
+    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL('./lib/progress-draft.mjs', import.meta.url).href)).recordChannelStreamRow('UserPromptSubmit', data, directory);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Named profiles are an explicit command surface. Handle them before generic
     // autopilot keyword activation so only a complete, validated state is written.
     const workflowInvocation = parseWorkflowInvocation(prompt);

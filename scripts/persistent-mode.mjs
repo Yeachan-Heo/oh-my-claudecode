@@ -2693,6 +2693,12 @@ async function main() {
 
 
     // No blocking needed
+    // Channel stream (OMC_CHANNEL_STREAM): the turn ends here, before the cooldown, so every end reaches the reply daemon.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL("./lib/progress-draft.mjs", import.meta.url).href)).recordChannelStreamRow("Stop", data, directory);
+      } catch { /* never breaks the hook */ }
+    }
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
