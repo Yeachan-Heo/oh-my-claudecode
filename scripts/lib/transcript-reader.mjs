@@ -7,6 +7,7 @@
 // kind: 'user' (user text), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
+// A `tool_use` entry of the Bash tool also carries `command`, the command text (null for every other entry).
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
@@ -56,7 +57,8 @@ export function entriesOf(record, agent = null) {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
       const serialized = JSON.stringify(block.input ?? null) ?? '';
-      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), chars: serialized.length });
+      const command = block.name === 'Bash' && isObject(block.input) && typeof block.input.command === 'string' ? block.input.command : null;
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), chars: serialized.length, command });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
       entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, text, chars: text.length });
