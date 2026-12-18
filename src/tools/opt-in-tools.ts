@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { hindsightTools } from './hindsight-tools.js';
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
+import { telegramTools } from './telegram-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -46,6 +47,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
       : []),
   ];
 }
