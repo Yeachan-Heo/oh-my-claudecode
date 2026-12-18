@@ -12,6 +12,8 @@ import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registr
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
 import { lintWiki } from '../lint.js';
+import { runWikiGraph } from '../graph.js';
+import { deletePage } from '../storage.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -519,5 +521,146 @@ describe('graph lint checks (sub-step d)', () => {
     writeGraphPage('seu.md', ['org'], '\n# SEU\n', { aliases: ['SEU'] });
 
     expect(graphIssues(['relation-dead', 'relation-invalid', 'alias-shared', 'relation-vocab-drift'])).toEqual([]);
+  });
+});
+
+describe('wiki_graph queries (sub-step e)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '| DEPENDS_ON | service | service | |',
+    '',
+  ].join('\n');
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-query-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+
+    // Graph: alice -> billing -> db, and a separate cache -> redis pair.
+    ingestKnowledge(tempDir, { title: 'db', content: 'Database.', tags: ['service'], category: 'reference' });
+    ingestKnowledge(tempDir, { title: 'redis', content: 'Redis.', tags: ['service'], category: 'reference' });
+    ingestKnowledge(tempDir, {
+      title: 'billing',
+      content: 'Billing calls the db for every retry.',
+      tags: ['service'],
+      category: 'reference',
+      sources: ['raw/billing.md'],
+      relations: [{ rel: 'DEPENDS_ON', to: 'db', evidence: 'Billing calls the db for every retry', since: '2026-02-01' }],
+    });
+    ingestKnowledge(tempDir, {
+      title: 'alice',
+      content: 'Alice wrote the billing retry logic.',
+      tags: ['person'],
+      category: 'reference',
+      sources: ['session-1'],
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing', evidence: 'Alice wrote the billing retry logic', since: '2026-03-01' }],
+    });
+    ingestKnowledge(tempDir, {
+      title: 'cache',
+      content: 'Cache reads from redis.',
+      tags: ['service'],
+      category: 'reference',
+      sources: ['raw/cache.md'],
+      relations: [{ rel: 'DEPENDS_ON', to: 'redis', evidence: 'Cache reads from redis', since: '2026-04-01' }],
+    });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  it('traverses two hops and cites the evidence of each hop', () => {
+    const text = runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 2 });
+
+    expect(text).toContain('alice.md -[CONTRIBUTED_TO]-> billing.md');
+    expect(text).toContain('Alice wrote the billing retry logic');
+    expect(text).toContain('billing.md -[DEPENDS_ON]-> db.md');
+    expect(text).toContain('Billing calls the db for every retry');
+  });
+
+  it('rejects more than two hops, with the reason', () => {
+    expect(() => runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 3 })).toThrow(/hops must be 1 or 2/);
+  });
+
+  it('returns the path between two pages', () => {
+    const text = runWikiGraph(tempDir, { op: 'path', from: 'alice', to: 'db' });
+
+    expect(text).toContain('alice.md -[CONTRIBUTED_TO]-> billing.md');
+    expect(text).toContain('billing.md -[DEPENDS_ON]-> db.md');
+  });
+
+  it('lists the pages that point at billing, including through a relation', () => {
+    expect(runWikiGraph(tempDir, { op: 'backlinks', node: 'billing' })).toContain('alice.md');
+  });
+
+  it('drops the edges of a deleted page', () => {
+    deletePage(tempDir, 'alice.md');
+
+    expect(runWikiGraph(tempDir, { op: 'backlinks', node: 'billing' })).not.toContain('alice.md');
+  });
+
+  it('hides a relation whose evidence sentence was removed, unless includeStale is set', () => {
+    const alice = readPage(tempDir, 'alice.md')!;
+    writePage(tempDir, { ...alice, content: '\n# Alice\n\nAlice reviews the cache.\n' });
+
+    expect(runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 1 })).not.toContain('billing.md');
+    expect(runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 1, includeStale: true })).toContain('billing.md');
+  });
+
+  it('lists relations by since, ascending', () => {
+    const text = runWikiGraph(tempDir, { op: 'timeline' });
+    const order = ['billing.md -[DEPENDS_ON]-> db.md', 'alice.md -[CONTRIBUTED_TO]-> billing.md', 'cache.md -[DEPENDS_ON]-> redis.md']
+      .map(line => text.indexOf(line));
+
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('reports two connected components for two disjoint pairs of relations', () => {
+    const text = runWikiGraph(tempDir, { op: 'communities' });
+
+    expect(text.split('\n').filter(line => line.startsWith('community '))).toHaveLength(2);
+  });
+
+  it('exports GraphML with one node per page and one edge per relation', () => {
+    const text = runWikiGraph(tempDir, { op: 'export', format: 'graphml' });
+
+    expect(text.startsWith('<?xml')).toBe(true);
+    expect(text.match(/<node /g)).toHaveLength(5);
+    expect(text.match(/<edge /g)).toHaveLength(3);
+  });
+
+  it('cuts the result at 4 KB', () => {
+    for (let i = 0; i < 80; i++) {
+      ingestKnowledge(tempDir, { title: `page ${i}`, content: `Filler page number ${i}.`, tags: ['concept'], category: 'reference' });
+    }
+
+    const text = runWikiGraph(tempDir, { op: 'export', format: 'json' });
+
+    expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + 64);
+    expect(text).toContain('truncated');
   });
 });
