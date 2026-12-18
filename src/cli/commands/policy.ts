@@ -7,6 +7,7 @@ import { Command } from 'commander';
 import { join, resolve } from 'path';
 import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
 import { checkPolicy } from '../../policy/check.js';
+import { comparePolicies } from '../../policy/compare.js';
 import { collectEvidence, type EvidenceOptions } from '../../policy/evidence.js';
 import { POLICY_RELATIVE_PATH, readPolicyFile } from '../../policy/schema.js';
 import type { PolicyFinding } from '../../policy/types.js';
@@ -60,6 +61,44 @@ export function policyCheckCommand(options: PolicyCheckOptions): number {
   }
 }
 
+export interface PolicyCompareOptions {
+  cwd?: string;
+  /** Base policy file, relative to `cwd` or absolute. */
+  base: string;
+  /** Policy file to compare; `.omc/policy.jsonc` by default. */
+  file?: string;
+}
+
+/**
+ * Runs `omc policy compare` and prints the findings. Exit codes: 0 the file conforms, 1 it does not (also when the file
+ * itself is invalid), 2 error (a missing or invalid base policy, or a missing file).
+ */
+export function policyCompareCommand(options: PolicyCompareOptions): number {
+  try {
+    const cwd = resolve(options.cwd ?? process.cwd());
+    const base = readPolicyFile(resolve(cwd, options.base));
+    if (!base.exists) {
+      console.error(`policy: no base policy at ${options.base}`);
+      return 2;
+    }
+    if (base.policy === null) {
+      printFindings(base.findings, false);
+      return 2;
+    }
+    const file = readPolicyFile(resolve(cwd, options.file ?? POLICY_RELATIVE_PATH));
+    if (!file.exists) {
+      console.error(`policy: no ${options.file ?? POLICY_RELATIVE_PATH} to compare`);
+      return 2;
+    }
+    const findings = file.policy === null ? file.findings : comparePolicies(base.policy, file.policy);
+    printFindings(findings, false);
+    return findings.length === 0 ? 0 : 1;
+  } catch (error) {
+    console.error(`policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+}
+
 /**
  * The `omc policy` command group. A usage error (an unknown option or command) exits 2: the handler remaps the exit
  * code and rethrows, and the program parse wrapper in cli/index.ts turns the rethrown CommanderError into the exit
@@ -79,6 +118,14 @@ export function buildPolicyCommand(): Command {
     .option('--json', 'Output as JSON')
     .action((options: { json?: boolean }) => {
       process.exitCode = policyCheckCommand({ json: options.json });
+    });
+  policy
+    .command('compare')
+    .description('Check that a policy file is at least as strict as a base policy (exit 0 conforms, 1 weaker or invalid, 2 error)')
+    .argument('<base>', 'Base policy file')
+    .argument('[file]', 'Policy file to compare (default: .omc/policy.jsonc)')
+    .action((base: string, file: string | undefined) => {
+      process.exitCode = policyCompareCommand({ base, file });
     });
   return policy;
 }
