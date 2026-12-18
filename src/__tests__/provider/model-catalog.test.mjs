@@ -24,26 +24,29 @@ const model = (context, output, extra = {}) => ({
   ...extra,
 });
 
+// Each model carries its id, as in models.dev. Keys of the models object are the ids.
+const withIds = (models) => Object.fromEntries(Object.entries(models).map(([id, m]) => [id, { id, ...m }]));
+
 // models.dev shape: provider id -> { models: { id -> model } }. Only first-party providers feed the limits.
 const UPSTREAM = {
   zai: {
-    models: {
+    models: withIds({
       'glm-5': model(1000000, 131072),
       'glm-4.6': model(200000, 131072),
       'glm-chat-no-tools': model(200000, 4096, { tool_call: false }),
       'glm-image-only': model(200000, 4096, { modalities: { input: ['text'], output: ['image'] } }),
       'glm-bad-limits': model(0, 1.5),
-    },
+    }),
   },
-  alibaba: { models: { 'glm-5': model(1000000, 131072) } },
-  anthropic: { models: { 'anthropic/Fancy-1[1m]': model(500000, 64000) } },
-  modelscope: { models: { 'glm-4.6': model(5000, 4096) } }, // a mirror: its limits must not count
+  alibaba: { models: withIds({ 'glm-5': model(1000000, 131072) }) },
+  anthropic: { models: withIds({ 'anthropic/Fancy-1[1m]': model(500000, 64000) }) },
+  modelscope: { models: withIds({ 'glm-4.6': model(5000, 4096) }) }, // a mirror: its limits must not count
 };
 
 // Two first-party providers disagree on the context window of one model id: the key is dropped.
 const CONFLICT = {
-  zai: { models: { 'fixture-conflict': model(128000, 8192) } },
-  alibaba: { models: { 'fixture-conflict': model(256000, 8192) } },
+  zai: { models: withIds({ 'fixture-conflict': model(128000, 8192) }) },
+  alibaba: { models: withIds({ 'fixture-conflict': model(256000, 8192) }) },
 };
 
 const fixtureCache = (models, fetchedAt = new Date().toISOString()) => ({

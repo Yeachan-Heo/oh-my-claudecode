@@ -7,6 +7,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
+const { catalogEnabled, limitsFor, loadModelCatalog } = require('./model-catalog.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -164,7 +165,11 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  contextWindow: rule.int(1),
+  maxOutput: rule.int(1),
+  input: rule.int(1),
 };
+const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
 const SCHEMA = {
@@ -421,6 +426,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, doc.profiles[chosen], base, `profiles.${chosen}`, warnings);
+  // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
+  profile.contextWindowExplicit = doc.profiles[chosen].contextWindow !== undefined;
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -440,7 +447,28 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   if (profile.apiKey.file) profile.apiKey = { file: resolve(expandHome(profile.apiKey.file)) };
+  if (catalogEnabled(env)) {
+    profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
+    profile.contextWindow = profile.windows[profile.models.default].contextWindow;
+  }
   return { name: chosen, file: path, profile, fromFile: true };
+}
+
+// Limits of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// then the catalog entry of the tier's model id, then the profile default. A tier without its own entry (haiku) follows the sonnet entry.
+function resolveWindows(profile, catalogDoc) {
+  const windows = {};
+  for (const tier of TIERS) {
+    const entry = profile.models[tier] ?? profile.models.sonnet;
+    const known = limitsFor(catalogDoc, entry.id);
+    const explicit = entry.contextWindow ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined);
+    windows[tier] = {
+      contextWindow: explicit ?? known?.context ?? profile.contextWindow,
+      maxOutput: entry.maxOutput ?? known?.output ?? null,
+      input: entry.input ?? known?.input ?? null,
+    };
+  }
+  return windows;
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with

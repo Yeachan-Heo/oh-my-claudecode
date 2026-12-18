@@ -82,7 +82,7 @@ describe.skipIf(process.platform === 'win32')('provider environment specificatio
   });
 
   it('deny-list equals the key set plus credentials, markers and the fable model variable', () => {
-    const expected = [...EXPECTED_KEYS, 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE', 'ANTHROPIC_DEFAULT_FABLE_MODEL'];
+    const expected = [...EXPECTED_KEYS, 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE', 'ANTHROPIC_DEFAULT_FABLE_MODEL'];
     expect([...env.DENY_ENV].sort()).toEqual([...new Set(expected)].sort());
   });
 
