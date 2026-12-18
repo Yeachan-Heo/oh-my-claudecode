@@ -47,6 +47,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { escalateCommand } from './commands/escalate.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -1086,6 +1087,8 @@ waitCmd
       lines: options.lines,
     });
   });
+
+program.addCommand(escalateCommand());
 
 
 /**

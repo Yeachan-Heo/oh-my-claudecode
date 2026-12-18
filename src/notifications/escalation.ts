@@ -1,0 +1,170 @@
+/**
+ * Escalation protocol: severity levels, acknowledgement, and stale re-escalation.
+ *
+ * State lives in `.omc/state/escalations.json` (written atomically). Settings live in the
+ * `escalation` section of `.omc-config.json`, next to `notifications`.
+ */
+
+import { existsSync, readFileSync } from "fs";
+import { randomBytes } from "crypto";
+import { atomicWriteJsonSync } from "../lib/atomic-write.js";
+import { resolveOmcPath } from "../lib/worktree-paths.js";
+import { getEscalationSection } from "./config.js";
+
+export const ESCALATION_SEVERITIES = ["MEDIUM", "HIGH", "CRITICAL"] as const;
+export type EscalationSeverity = (typeof ESCALATION_SEVERITIES)[number];
+
+/** Where an escalation goes: `inbox` is the SessionStart view, the others are notification platforms. */
+export const ESCALATION_ROUTES = ["inbox", "telegram", "discord", "slack", "webhook"] as const;
+export type EscalationRoute = (typeof ESCALATION_ROUTES)[number];
+
+export interface EscalationSettings {
+  routes: Record<EscalationSeverity, EscalationRoute[]>;
+  stale_threshold_minutes: number;
+  max_reescalations: number;
+}
+
+export interface EscalationRecord {
+  id: string;
+  severity: EscalationSeverity;
+  original_severity: EscalationSeverity;
+  source: string;
+  message: string;
+  details?: string;
+  created_at: string;
+  acked_at: string | null;
+  ack_note?: string;
+  reescalation_count: number;
+  closed_at: string | null;
+  close_reason?: string;
+}
+
+export interface EscalationInput {
+  severity: EscalationSeverity;
+  message: string;
+  details?: string;
+  source?: string;
+}
+
+const DEFAULT_ROUTES: Record<EscalationSeverity, EscalationRoute[]> = {
+  MEDIUM: ["inbox"],
+  HIGH: ["inbox", "telegram", "discord", "slack"],
+  CRITICAL: ["inbox", "telegram", "discord", "slack", "webhook"],
+};
+const DEFAULT_STALE_THRESHOLD_MINUTES = 240;
+const DEFAULT_MAX_REESCALATIONS = 2;
+
+/** The store file of the current project (`.omc/state/escalations.json`, honours OMC_STATE_DIR). */
+export function escalationStorePath(): string {
+  return resolveOmcPath("state/escalations.json");
+}
+
+function wholeNumber(value: unknown, min: number): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min ? value : undefined;
+}
+
+/** Effective settings: each configured value replaces its default; unknown route names are dropped. */
+export function getEscalationSettings(): EscalationSettings {
+  const section = getEscalationSection();
+  const raw = section && typeof section === "object" ? (section as Record<string, unknown>) : {};
+  const configuredRoutes =
+    raw.routes && typeof raw.routes === "object" ? (raw.routes as Record<string, unknown>) : {};
+  const routes = { ...DEFAULT_ROUTES };
+  for (const severity of ESCALATION_SEVERITIES) {
+    const configured = configuredRoutes[severity];
+    if (!Array.isArray(configured)) continue;
+    routes[severity] = configured.filter(
+      (route): route is EscalationRoute =>
+        typeof route === "string" && (ESCALATION_ROUTES as readonly string[]).includes(route),
+    );
+  }
+  return {
+    routes,
+    stale_threshold_minutes: wholeNumber(raw.stale_threshold_minutes, 1) ?? DEFAULT_STALE_THRESHOLD_MINUTES,
+    max_reescalations: wholeNumber(raw.max_reescalations, 0) ?? DEFAULT_MAX_REESCALATIONS,
+  };
+}
+
+export function readEscalations(file: string): EscalationRecord[] {
+  if (!existsSync(file)) return [];
+  const parsed = JSON.parse(readFileSync(file, "utf8")) as { escalations?: unknown };
+  return Array.isArray(parsed.escalations) ? (parsed.escalations as EscalationRecord[]) : [];
+}
+
+function writeEscalations(file: string, escalations: EscalationRecord[]): void {
+  atomicWriteJsonSync(file, { escalations });
+}
+
+/** A new open record. Nothing is stored; see appendEscalation. */
+export function buildEscalation(input: EscalationInput, now: Date = new Date()): EscalationRecord {
+  return {
+    id: `esc-${now.getTime().toString(36)}-${randomBytes(3).toString("hex")}`,
+    severity: input.severity,
+    original_severity: input.severity,
+    source: input.source ?? "cli",
+    message: input.message,
+    ...(input.details !== undefined ? { details: input.details } : {}),
+    created_at: now.toISOString(),
+    acked_at: null,
+    reescalation_count: 0,
+    closed_at: null,
+  };
+}
+
+export function appendEscalation(file: string, record: EscalationRecord): void {
+  writeEscalations(file, [...readEscalations(file), record]);
+}
+
+function updateEscalation(
+  file: string,
+  id: string,
+  change: (record: EscalationRecord) => EscalationRecord,
+): EscalationRecord {
+  const escalations = readEscalations(file);
+  const index = escalations.findIndex((record) => record.id === id);
+  if (index < 0) throw new Error(`unknown escalation id: ${id}`);
+  const updated = change(escalations[index]);
+  escalations[index] = updated;
+  writeEscalations(file, escalations);
+  return updated;
+}
+
+/** Marks the entry acknowledged. The first acknowledgement time is kept. */
+export function ackEscalation(file: string, id: string, note: string | undefined, now: Date = new Date()): EscalationRecord {
+  return updateEscalation(file, id, (record) => ({
+    ...record,
+    acked_at: record.acked_at ?? now.toISOString(),
+    ...(note !== undefined ? { ack_note: note } : {}),
+  }));
+}
+
+export function closeEscalation(file: string, id: string, reason: string | undefined, now: Date = new Date()): EscalationRecord {
+  return updateEscalation(file, id, (record) => ({
+    ...record,
+    closed_at: record.closed_at ?? now.toISOString(),
+    ...(reason !== undefined ? { close_reason: reason } : {}),
+  }));
+}
+
+export interface EscalationListOptions {
+  /** Only entries nobody acknowledged yet. */
+  unacked?: boolean;
+  /** Unacknowledged entries older than the stale threshold. */
+  stale?: boolean;
+}
+
+/** Open (not closed) entries, optionally narrowed. */
+export function listEscalations(file: string, options: EscalationListOptions = {}, now: Date = new Date()): EscalationRecord[] {
+  const threshold = getEscalationSettings().stale_threshold_minutes;
+  return readEscalations(file).filter((record) => {
+    if (record.closed_at) return false;
+    if ((options.unacked || options.stale) && record.acked_at) return false;
+    if (options.stale && !isOlderThan(record, threshold, now)) return false;
+    return true;
+  });
+}
+
+/** True when the entry was created more than `thresholdMinutes` ago. */
+export function isOlderThan(record: EscalationRecord, thresholdMinutes: number, now: Date): boolean {
+  return now.getTime() - Date.parse(record.created_at) > thresholdMinutes * 60_000;
+}

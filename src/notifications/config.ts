@@ -552,6 +552,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
 }
 
 /**
+ * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
+ * Validation and defaults live in escalation.ts (getEscalationSettings).
+ */
+export function getEscalationSection(): unknown {
+  return readRawConfig()?.escalation;
+}
+
+/**
  * Check if a platform is activated for this session.
  * Each platform requires its corresponding CLI flag:
  *   --telegram  -> OMC_TELEGRAM=1
