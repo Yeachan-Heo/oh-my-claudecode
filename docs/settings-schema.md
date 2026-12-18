@@ -135,6 +135,7 @@ Jev reads the variables below from the process environment first. A variable tha
 | `OMC_STATE_DIR` | unset (`.omc/` in the project) | Centralized OMC state root, `$OMC_STATE_DIR/<project>/`. parseJevConfig computes the default Jev log directory (`state/jev`) under it. The Jev commands read this variable from the env block of settings.json, as they read the Jev variables. |
 | `OMC_DISABLE_MULTIREPO` | unset | `1` turns off the workspace marker (`.omc-workspace`), so the OMC root is not taken from it. The Jev commands read it from the env block of settings.json when the process environment does not set it. |
 | `OMC_JEV_LOG_DIR` | `state/jev` under the OMC root | Directory of the Jev logs, including `shadow.jsonl`. |
+| `OMC_JEV_DIAG` | off | `1` writes one row per request to `diag.jsonl` in the Jev log directory: a held-back request (`event` `skip-circuit-open` or `skip-cap`), a failed one (`failure`, with its HTTP status or no-response error and the breaker's end) or a sent one (`sent`). Rows hold ids and error fields, never the state. Only the resolver script (`scripts/jev-resolve.mjs`, which the hook scripts use) writes them. The file rotates under `OMC_JEV_LOG_MAX_MB`. |
 | `OMC_JEV_LOG_MAX_MB` | unset (no rotation) | Size limit in MiB of each Jev log file; a larger file is renamed before the next append. |
 | `OMC_JEV_QUIET` | unset | `1` silences the stderr warnings about these variables. |
 

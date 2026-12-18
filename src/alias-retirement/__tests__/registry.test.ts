@@ -99,11 +99,13 @@ describe('alias-retirement registry', () => {
     // addition, not an alias retirement.
     // Raised 81 -> 83 canonical when statechart/ketchup-video shipped as
     // real skill directories; this is an addition, not an alias retirement.
+    // Raised 85 -> 86 canonical when handoff shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(87);
+    expect(all).toHaveLength(88);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(85);
+    expect(canonical).toHaveLength(86);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

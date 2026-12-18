@@ -5,6 +5,7 @@
  * the whole body of every request to Jev and every file the module writes.
  */
 
+import { TextEncoder } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
 import { register, withheldWithCopies } from '../../hooks/jev-compaction.mjs';
@@ -512,6 +513,24 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(all, label).not.toContain('leftprivatecharsXX');
   }, 20000);
 
+  it('FULL_INPUT keeps every scoring request of a compaction within the window of Jev in bytes; the fixed lengths of the other runs overflow it', async () => {
+    const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    const requests = async (env) => {
+      const s = await host({ env, tokens: 190000 });
+      s.$.session.compact = async () => ({});
+      const { body } = await s.compact(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(big)]));
+      const parsed = body.split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((b) => b.state?.results);
+      const bytes = Math.max(0, ...parsed.map((b) => new TextEncoder().encode(JSON.stringify(b)).length));
+      return { count: parsed.length, bytes };
+    };
+    const control = await requests({});
+    const full = await requests({ OMC_JEV_COMPACT_FULL_INPUT: 'active' });
+    expect(control.count).toBeGreaterThan(0);
+    expect(full.count).toBeGreaterThan(0);
+    expect(control.bytes).toBeGreaterThan(40000); // fixed lengths of 40 results overflow the window
+    expect(full.bytes).toBeLessThanOrEqual(40000); // the window of Jev in bytes
+  }, 20000);
+
   const DERIVED = 'KOVA-8815-zt';
 
   it('holds a message that quotes what a copy derived from the withheld result out of the pass that fills the verdicts', async () => {
@@ -552,6 +571,52 @@ describe('a user message that quotes a withheld result in the task of a request'
     for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]); // every part counts as quoting one beyond the limit
     expect(run.body).not.toContain(IDENT);
   }, 30000);
+});
+
+describe('the checkpoint of a Jev compaction (OMC_JEV_CHECKPOINT=active)', () => {
+  const GHP = 'ghp_' + 'A'.repeat(36);
+  const reads = (n) => Array.from({ length: n }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+  const rows = (calls) => handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(calls)]);
+  const checkpointsOf = (s) => [...s.files.entries()].filter(([p]) => /checkpoint-jev-.*\.json$/.test(p)).map(([, t]) => t);
+  const compactWith = async (env, calls, options = {}) => {
+    const s = await host({ env, tokens: 190000 });
+    s.$.session.compact = async () => ({});
+    await s.compact(rows(calls), options);
+    return s;
+  };
+
+  it('writes one jev checkpoint with the last user request, the last tool call and the five newest files', async () => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: 'active' }, reads(40));
+    const written = checkpointsOf(s);
+    expect(written).toHaveLength(1);
+    expect(JSON.parse(written[0])).toMatchObject({
+      trigger: 'jev',
+      session_id: 'sess-paths',
+      current_work: {
+        last_user_message: 'Task: review the work.',
+        last_tool_call: { tool: 'Read', where: '/work/app/notes-39.txt' },
+        recent_files: ['/work/app/notes-39.txt', '/work/app/notes-38.txt', '/work/app/notes-37.txt', '/work/app/notes-36.txt', '/work/app/notes-35.txt'],
+      },
+    });
+  }, 20000);
+
+  it.each([[undefined], [''], ['1'], ['shadow'], ['Active']])('writes no checkpoint unless OMC_JEV_CHECKPOINT is exactly active (%s)', async (value) => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: value }, reads(40));
+    expect(checkpointsOf(s)).toHaveLength(0);
+  }, 20000);
+
+  it('writes no checkpoint for a compaction of a subagent', async () => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: 'active' }, reads(40), { agentId: 'agent-1' });
+    expect(checkpointsOf(s)).toHaveLength(0);
+  }, 20000);
+
+  it('masks the file paths like the request text: a token in a path and a secret path leave no secret in the checkpoint', async () => {
+    const s = await compactWith({ OMC_JEV_CHECKPOINT: 'active' }, [...reads(3), call('Read', { file_path: '/home/u/.ssh/id_rsa' }), call('Read', { file_path: `/work/app/key-${GHP}.txt` })]);
+    const [text] = checkpointsOf(s);
+    expect(text).not.toContain('A'.repeat(36));
+    expect(text).not.toContain('id_rsa');
+    expect(JSON.parse(text).current_work.recent_files[0]).toMatch(/^\/work\/app\/key-/);
+  }, 20000);
 });
 
 describe('a chain of calls, each copying what the call before it derived from a withheld result', () => {
