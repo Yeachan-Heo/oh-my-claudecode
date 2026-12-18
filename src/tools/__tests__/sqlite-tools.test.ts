@@ -7,7 +7,7 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { isEngineAvailable, SQLITE_ENGINES } from '../worker/sqlite-task.js';
+import { isEngineAvailable, SQLITE_ENGINES, type SqliteEngine } from '../worker/sqlite-task.js';
 import { sqliteRead, sqliteTools } from '../sqlite-tools.js';
 
 const sandbox = vi.hoisted(() => ({ root: '', restricted: false }));
@@ -23,6 +23,9 @@ vi.mock('../../lib/security-config.js', async () => {
 });
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
+
+// node:sqlite is skipped where Node has no built-in SQLite. better-sqlite3 is a dependency: it must load, so it never skips.
+const engineTest = (engine: SqliteEngine) => (engine === 'node:sqlite' && !isEngineAvailable(engine) ? it.skip : it);
 
 let base: string;
 let usersDb: string;
@@ -90,11 +93,12 @@ describe('sqlite_read reads', () => {
     expect(textOf(result)).toContain('users (3 rows)');
   });
 
-  it.each(SQLITE_ENGINES)('lists the tables on the %s engine', async (engine) => {
-    if (!isEngineAvailable(engine)) return;
-    const result = await sqliteRead({ path: usersDb }, { engines: [engine] });
-    expect(textOf(result)).toContain('users');
-    expect(textOf(result)).toContain('3');
+  describe.each(SQLITE_ENGINES)('on the %s engine', (engine) => {
+    engineTest(engine)('lists the tables', async () => {
+      const result = await sqliteRead({ path: usersDb }, { engines: [engine] });
+      expect(textOf(result)).toContain('users');
+      expect(textOf(result)).toContain('3');
+    });
   });
 
   it('returns the one row that matches where, order and limit', async () => {
@@ -136,7 +140,7 @@ describe('sqlite_read reads', () => {
 });
 
 describe.each(SQLITE_ENGINES)('sqlite_read refusals on the %s engine', (engine) => {
-  const run = isEngineAvailable(engine) ? it : it.skip;
+  const run = engineTest(engine);
   const engines = [engine];
 
   run('refuses a query that changes the database, and keeps the rows', async () => {
@@ -223,8 +227,9 @@ describe('sqlite_read limits and bad input', () => {
 });
 
 describe('sqlite_read engines', () => {
-  it('reports both engines unavailable with the install advice, and the server answers the next call', async () => {
-    if (isEngineAvailable('node:sqlite')) return;
+  const itWithoutNodeSqlite = isEngineAvailable('node:sqlite') ? it.skip : it;
+
+  itWithoutNodeSqlite('reports both engines unavailable with the install advice, and the server answers the next call', async () => {
     const saved = process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE;
     process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';
     try {

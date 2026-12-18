@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isEngineAvailable, runSqliteOperation, SQLITE_ENGINES } from '../worker/sqlite-task.js';
+import { isEngineAvailable, runSqliteOperation, SQLITE_ENGINES, type SqliteEngine } from '../worker/sqlite-task.js';
+
+// node:sqlite is skipped where Node has no built-in SQLite. better-sqlite3 is a dependency: it must load, so it never skips.
+const engineTest = (engine: SqliteEngine) => (engine === 'node:sqlite' && !isEngineAvailable(engine) ? it.skip : it);
 
 let dir: string;
 let usersDb: string;
@@ -24,7 +27,7 @@ afterAll(() => {
 });
 
 describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
-  const run = isEngineAvailable(engine) ? it : it.skip;
+  const run = engineTest(engine);
   const engines = [engine];
 
   run('lists the user tables with their row counts', () => {
@@ -65,8 +68,9 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
 });
 
 describe('sqlite engine choice', () => {
-  it('reports both engines unavailable with the install advice when better-sqlite3 is forced to fail and node:sqlite is missing', () => {
-    if (isEngineAvailable('node:sqlite')) return;
+  const itWithoutNodeSqlite = isEngineAvailable('node:sqlite') ? it.skip : it;
+
+  itWithoutNodeSqlite('reports both engines unavailable with the install advice when better-sqlite3 is forced to fail', () => {
     const saved = process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE;
     process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';
     try {
