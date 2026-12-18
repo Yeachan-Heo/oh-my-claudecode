@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
 import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
+import { listLocks, releaseLock } from '../cli/commands/file-claims.ts';
 import {
   claimFile,
   fileClaimPath,
@@ -290,5 +291,35 @@ describe('claim release at the end of an agent and of a session', () => {
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'main', sessionId: 's1', tool: 'Edit', now: Date.now() });
     await runForegroundSessionEndCleanup(project, 's1', false);
     expect(claimCount()).toBe(0);
+  });
+});
+
+describe('omc locks', () => {
+  let savedHome;
+
+  beforeEach(() => {
+    savedHome = process.env.HOME;
+    process.env.HOME = join(root, 'home');
+    mkdirSync(process.env.HOME, { recursive: true });
+    stateDir = join(process.env.HOME, '.omc', 'state');
+  });
+
+  afterEach(() => {
+    process.env.HOME = savedHome;
+  });
+
+  it('refuses to release a claim of a live owner (exit 1, record kept) and removes it with --force', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    expect(releaseLock(file('src/x.ts'), { directory: project })).toBe(1);
+    expect(claimCount()).toBe(1);
+    expect(releaseLock(file('src/x.ts'), { directory: project, force: true })).toBe(0);
+    expect(claimCount()).toBe(0);
+  });
+
+  it('lists the claims and exits 0', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    expect(listLocks({ directory: project })).toBe(0);
   });
 });
