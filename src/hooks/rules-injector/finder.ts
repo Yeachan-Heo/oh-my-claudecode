@@ -151,6 +151,16 @@ export function calculateDistance(
   }
 }
 
+/** Where findRuleFiles searches: the rule subdirectories of each directory, the single-file rules and the user rules. */
+export interface RuleSearchOptions {
+  /** Rule subdirectories searched in each directory from the file up to the project root */
+  subdirs?: [string, string][];
+  /** User-level rule directories */
+  userDirs?: string[];
+  /** Whether the single-file rules of the project root are included */
+  singleFiles?: boolean;
+}
+
 /**
  * Find all rule files for a given context.
  * Searches from currentFile upward to projectRoot for rule directories,
@@ -158,8 +168,12 @@ export function calculateDistance(
  */
 export function findRuleFiles(
   projectRoot: string | null,
-  currentFile: string
+  currentFile: string,
+  options: RuleSearchOptions = {}
 ): RuleFileCandidate[] {
+  const subdirs = options.subdirs ?? PROJECT_RULE_SUBDIRS;
+  const userDirs = options.userDirs ?? [join(getClaudeConfigDir(), 'rules')];
+  const singleFiles = options.singleFiles ?? true;
   const candidates: RuleFileCandidate[] = [];
   const seenRealPaths = new Set<string>();
 
@@ -169,7 +183,7 @@ export function findRuleFiles(
 
   while (true) {
     // Search rule directories in current directory
-    for (const [parent, subdir] of PROJECT_RULE_SUBDIRS) {
+    for (const [parent, subdir] of subdirs) {
       const ruleDir = join(currentDir, parent, subdir);
       const files: string[] = [];
       findRuleFilesRecursive(ruleDir, files);
@@ -201,7 +215,7 @@ export function findRuleFiles(
   }
 
   // Check for single-file rules at project root
-  if (projectRoot) {
+  if (projectRoot && singleFiles) {
     for (const ruleFile of PROJECT_RULE_FILES) {
       const filePath = join(projectRoot, ruleFile);
       if (existsSync(filePath)) {
@@ -227,22 +241,23 @@ export function findRuleFiles(
     }
   }
 
-  // Search user-level rule directory
-  const userRuleDir = join(getClaudeConfigDir(), 'rules');
-  const userFiles: string[] = [];
-  findRuleFilesRecursive(userRuleDir, userFiles);
+  // Search user-level rule directories
+  for (const userRuleDir of userDirs) {
+    const userFiles: string[] = [];
+    findRuleFilesRecursive(userRuleDir, userFiles);
 
-  for (const filePath of userFiles) {
-    const realPath = safeRealpathSync(filePath);
-    if (seenRealPaths.has(realPath)) continue;
-    seenRealPaths.add(realPath);
+    for (const filePath of userFiles) {
+      const realPath = safeRealpathSync(filePath);
+      if (seenRealPaths.has(realPath)) continue;
+      seenRealPaths.add(realPath);
 
-    candidates.push({
-      path: filePath,
-      realPath,
-      isGlobal: true,
-      distance: 9999, // Global rules always have max distance
-    });
+      candidates.push({
+        path: filePath,
+        realPath,
+        isGlobal: true,
+        distance: 9999, // Global rules always have max distance
+      });
+    }
   }
 
   // Sort by distance (closest first, then global rules last)

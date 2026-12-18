@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { shouldApplyRule } from './matcher.js';
+import { matchContentRules, shouldApplyRule } from './matcher.js';
+import type { ContentRule, RuleMetadata } from './types.js';
 
 const ROOT = '/repo';
 
@@ -118,5 +119,71 @@ describe('shouldApplyRule glob matching', () => {
     expect(applies('a\\{b,c}.ts', 'ab.ts')).toBe(false);
     expect(applies(String.raw`fixtures/\{a,b\}.json`, 'fixtures/{a,b}.json')).toBe(true);
     expect(applies(String.raw`fixtures/\{a,b\}.json`, 'fixtures/a.json')).toBe(false);
+  });
+});
+
+function contentRule(metadata: RuleMetadata, relativePath = 'rules/x.md'): ContentRule {
+  return { path: `${ROOT}/.omc/${relativePath}`, relativePath, content: 'body', contentHash: relativePath, metadata, projectRoot: ROOT };
+}
+
+describe('content conditions in path matching', () => {
+  it('a rule with a condition never applies to a path, even with globs or alwaysApply', () => {
+    expect(shouldApplyRule({ condition: 'rm', globs: '*.ts' }, `${ROOT}/a.ts`, ROOT).applies).toBe(false);
+    expect(shouldApplyRule({ condition: 'rm', alwaysApply: true }, `${ROOT}/a.ts`, ROOT).applies).toBe(false);
+  });
+});
+
+describe('matchContentRules', () => {
+  const bash = { condition: 'git\\s+push\\s+.*--force', on: 'tool-input' as const, tools: ['Bash'], action: 'deny' as const };
+
+  it('matches a condition against the text, case-insensitively by default', () => {
+    const rules = [contentRule(bash)];
+    expect(matchContentRules(rules, { on: 'tool-input', toolName: 'Bash', text: 'git push --force origin main' }).matches).toHaveLength(1);
+    expect(matchContentRules(rules, { on: 'tool-input', toolName: 'Bash', text: 'GIT PUSH --FORCE' }).matches).toHaveLength(1);
+    expect(matchContentRules(rules, { on: 'tool-input', toolName: 'Bash', text: 'git push origin main' }).matches).toHaveLength(0);
+  });
+
+  it('applies the tools list: a Bash rule does not match Write', () => {
+    const text = 'git push --force';
+    expect(matchContentRules([contentRule(bash)], { on: 'tool-input', toolName: 'Write', text }).matches).toHaveLength(0);
+  });
+
+  it('reads only the rules of the event given', () => {
+    const rule = contentRule({ condition: 'DeprecationWarning', on: 'tool-output' });
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: 'DeprecationWarning' }).matches).toHaveLength(0);
+    expect(matchContentRules([rule], { on: 'tool-output', toolName: 'Bash', text: 'DeprecationWarning' }).matches).toHaveLength(1);
+  });
+
+  it('a rule with globs needs a file path that matches them', () => {
+    const rule = contentRule({ condition: 'TODO', globs: 'src/**/*.ts' });
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Write', text: 'TODO', filePath: `${ROOT}/src/a/b.ts` }).matches).toHaveLength(1);
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Write', text: 'TODO', filePath: `${ROOT}/docs/a.md` }).matches).toHaveLength(0);
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: 'TODO' }).matches).toHaveLength(0);
+  });
+
+  it('a list of conditions matches when any one matches', () => {
+    const rule = contentRule({ condition: ['alpha', 'beta'] });
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: 'beta here' }).matches).toHaveLength(1);
+  });
+
+  it('an invalid pattern does not throw and does not match', () => {
+    const rule = contentRule({ condition: '(' });
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: '(' }).matches).toHaveLength(0);
+  });
+
+  it('a condition that takes too long is timed out in well under a second and reported', () => {
+    const rule = contentRule({ condition: '(a+)+$' });
+    const started = Date.now();
+    const result = matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: `${'a'.repeat(40)}!` });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(result.matches).toHaveLength(0);
+    expect(result.timedOut).toEqual([rule]);
+  });
+
+  it('cuts the text to 65536 characters before matching', () => {
+    const rule = contentRule({ condition: 'needle' });
+    const text = `needle${'x'.repeat(70000)}`;
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: `${'x'.repeat(65536)}needle` }).matches).toHaveLength(0);
+    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text }).matches).toHaveLength(1);
   });
 });

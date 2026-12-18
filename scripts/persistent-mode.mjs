@@ -31,6 +31,7 @@ import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCK
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1203,6 +1204,36 @@ function stopProgressEnabled() {
   return String(process.env.OMC_JEV_STOP_PROGRESS ?? "").trim() === "1";
 }
 
+// OMC_JEV_STOP_BACKGROUND_WAIT=1 (inside the OMC_JEV_STOP_PROGRESS=1 branch): a Stop while the session waits on its own
+// background work is released without spending the block counter. Any other value leaves the progress branch unchanged.
+function stopBackgroundWaitEnabled() {
+  return String(process.env.OMC_JEV_STOP_BACKGROUND_WAIT ?? "").trim() === "1";
+}
+
+// OMC_JEV_STOP_CONTEXT_OUTPUT=1: the ultragoal Stop block carries its text in hookSpecificOutput.additionalContext
+// instead of reason. Any other value keeps reason.
+function stopContextOutputEnabled() {
+  return String(process.env.OMC_JEV_STOP_CONTEXT_OUTPUT ?? "").trim() === "1";
+}
+
+function nonEmptyWait(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === "object") return Object.keys(value).length > 0;
+  return typeof value === "number" && value > 0;
+}
+
+// The Stop payload waits on background work when background_tasks or session_crons is a non-empty array, a non-empty
+// object or a positive count.
+function waitsOnBackgroundWork(data) {
+  return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+// The ultragoal Stop block output: reason by default, additionalContext with OMC_JEV_STOP_CONTEXT_OUTPUT=1.
+function stopBlockOutput(reason) {
+  if (stopContextOutputEnabled()) return { decision: "block", hookSpecificOutput: { hookEventName: "Stop", additionalContext: reason } };
+  return { decision: "block", reason };
+}
+
 // With OMC_JEV_STOP_PROGRESS=1 the Stop rows go to denials.jsonl in the Jev log directory (the writer never throws): a
 // release row and an end row for the ultragoal release at the progress threshold, at the reinforcement ceiling and on the
 // acknowledged blocked exit. The other releases of the Stop write no row.
@@ -1473,40 +1504,6 @@ function isValidSessionId(sessionId) {
   return typeof sessionId === "string" && SESSION_ID_ALLOWLIST.test(sessionId);
 }
 
-/**
- * Detect if stop was triggered by context-limit related reasons.
- * When context is exhausted, Claude Code needs to stop so it can compact.
- * Blocking these stops causes a deadlock: can't compact because can't stop,
- * can't continue because context is full.
- *
- * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
- */
-function isContextLimitStop(data) {
-  const reasons = [
-    data.stop_reason,
-    data.stopReason,
-    data.end_turn_reason,
-    data.endTurnReason,
-    data.reason,
-  ]
-    .filter((value) => typeof value === "string" && value.trim().length > 0)
-    .map((value) => value.toLowerCase().replace(/[\s-]+/g, "_"));
-
-  const contextPatterns = [
-    "context_limit",
-    "context_window",
-    "context_exceeded",
-    "context_full",
-    "max_context",
-    "token_limit",
-    "max_tokens",
-    "conversation_too_long",
-    "input_too_long",
-  ];
-
-  return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
-}
-
 const CRITICAL_CONTEXT_STOP_PERCENT = 95;
 
 function estimateContextPercent(transcriptPath) {
@@ -1537,61 +1534,6 @@ function estimateContextPercent(transcriptPath) {
     if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
     return 0;
   }
-}
-
-/**
- * Detect if stop was triggered by user abort (Ctrl+C, cancel button, etc.)
- */
-function isUserAbort(data) {
-  if (data.user_requested || data.userRequested) return true;
-
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  // Exact-match patterns: short generic words that cause false positives with .includes()
-  const exactPatterns = ["aborted", "abort", "cancel", "interrupt"];
-  // Substring patterns: compound words safe for .includes() matching
-  const substringPatterns = [
-    "user_cancel",
-    "user_interrupt",
-    "ctrl_c",
-    "manual_stop",
-  ];
-
-  return (
-    exactPatterns.some((p) => reason === p) ||
-    substringPatterns.some((p) => reason.includes(p))
-  );
-}
-
-const AUTHENTICATION_ERROR_PATTERNS = [
-  "authentication_error",
-  "authentication_failed",
-  "auth_error",
-  "unauthorized",
-  "unauthorised",
-  "401",
-  "403",
-  "forbidden",
-  "invalid_token",
-  "token_invalid",
-  "token_expired",
-  "expired_token",
-  "oauth_expired",
-  "oauth_token_expired",
-  "invalid_grant",
-  "insufficient_scope",
-];
-
-function isAuthenticationError(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-
-  return AUTHENTICATION_ERROR_PATTERNS.some(
-    (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
-  );
 }
 
 function isScheduledWakeupStop(data) {
@@ -2329,6 +2271,14 @@ async function main() {
           const maxReinforcements = ultragoal.state.max_reinforcements || 50;
           const progressState = readStopProgressState(ultragoal.state);
 
+          // Waiting on the session's own background work is neither done nor a counted block: the Stop is released
+          // and the block counter and the progress state are left as they are.
+          if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
+            writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
+            return;
+          }
+
           // The acknowledged blocked exit: the agent declared itself blocked
           // in the final message, the counter is not spent and the state is
           // not rewritten on this path.
@@ -2369,7 +2319,7 @@ async function main() {
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
-              emit({ decision: "block", reason: `[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.` });
+              emit(stopBlockOutput(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`));
               return;
             }
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
@@ -2406,7 +2356,7 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit({ decision: "block", reason });
+          emit(stopBlockOutput(reason));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2440,7 +2390,7 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit({ decision: "block", reason });
+        emit(stopBlockOutput(reason));
         return;
       }
     }
