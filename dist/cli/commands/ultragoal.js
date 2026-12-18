@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { ClaudeGoalSnapshotError, formatClaudeGoalReconciliation, readClaudeGoalSnapshotInput, reconcileClaudeGoalSnapshot, } from '../../goal-workflows/claude-goal-snapshot.js';
-import { addUltragoalGoal, buildClaudeGoalInstruction, checkpointUltragoal, createUltragoalPlan, listUltragoalPlanIds, readUltragoalPlan, recordFinalReviewBlockers, resolveActivePlanId, startNextUltragoal, summarizeUltragoalPlan, UltragoalError, } from '../../ultragoal/artifacts.js';
+import { addUltragoalGoal, buildClaudeGoalInstruction, checkpointUltragoal, createUltragoalPlan, isUltragoalDone, listUltragoalPlanIds, readUltragoalPlan, recordFinalReviewBlockers, resolveActivePlanId, startNextUltragoal, summarizeUltragoalPlan, ULTRAGOAL_DONE_LINE, UltragoalError, } from '../../ultragoal/artifacts.js';
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
 
 Plugin-only installs where omc is not on PATH can use oh-my-claudecode.js or node <plugin-root>/bin/oh-my-claudecode.js instead.
@@ -42,8 +42,14 @@ Claude /goal integration:
   New plans default to aggregate mode: one Claude /goal covers the whole ultragoal run
   while OMC checkpoints G001/G002 stories in the durable ledger.
   Final completion is mandatory-gated: run ai-slop-cleaner, rerun verification,
-  run $code-review, and pass --quality-gate-json with APPROVE + CLEAR evidence.
+  run the code-reviewer and architect agents, and pass --quality-gate-json with APPROVE + CLEAR evidence.
   Non-clean final review must use record-review-blockers before clearing the /goal.
+
+Environment:
+  OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
+    list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_GOAL_MAX_TURNS=<n>  positive <n> adds "or stop after <n> turns" to the aggregate /goal
+    condition of new plans (unset or 0: no turn clause).
 `;
 function hasFlag(args, flag) {
     return args.includes(flag);
@@ -124,6 +130,8 @@ function printStatus(plan) {
         const marker = goal.id === plan.activeGoalId ? '*' : '-';
         console.log(`${marker} ${goal.id} [${goal.status}] ${goal.title}`);
     }
+    if (isUltragoalDone(plan))
+        console.log(ULTRAGOAL_DONE_LINE);
 }
 async function parseClaudeGoalJson(raw) {
     if (!raw)
@@ -317,4 +325,3 @@ export async function ultragoalCommand(args) {
         throw error;
     }
 }
-//# sourceMappingURL=ultragoal.js.map

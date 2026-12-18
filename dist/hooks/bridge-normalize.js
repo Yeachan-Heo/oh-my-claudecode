@@ -196,4 +196,3 @@ function filterPassthrough(input, hookType) {
 }
 // --- Test helpers (exported for testing only) ---
 export { SENSITIVE_HOOKS, KNOWN_FIELDS, isAlreadyCamelCase, HookInputSchema };
-//# sourceMappingURL=bridge-normalize.js.map

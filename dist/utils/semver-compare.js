@@ -98,4 +98,3 @@ export function compareVersions(a, b) {
     }
     return comparePrerelease(parsedA.prerelease, parsedB.prerelease);
 }
-//# sourceMappingURL=semver-compare.js.map

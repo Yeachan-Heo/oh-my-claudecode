@@ -17,4 +17,3 @@ export declare function saveInjectedPaths(sessionID: string, paths: Set<string>)
  * Clear injected paths for a session.
  */
 export declare function clearInjectedPaths(sessionID: string): void;
-//# sourceMappingURL=storage.d.ts.map

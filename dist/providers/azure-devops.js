@@ -77,4 +77,3 @@ export class AzureDevOpsProvider {
         return 'az';
     }
 }
-//# sourceMappingURL=azure-devops.js.map

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,6 +12,24 @@ const SKIP_ENVIRONMENTS: Record<string, string>[] = [
   { OMC_SKIP_HOOKS: 'project-memory-posttool' },
   { OMC_SKIP_HOOKS: ' keyword-detector , post-tool-use ' },
 ];
+const RUN_CJS_PATH = join(process.cwd(), 'scripts', 'run.cjs');
+const DIST_LEARNER_PATH = join(process.cwd(), 'dist', 'hooks', 'project-memory', 'learner.js');
+
+function seededProjectMemory(root: string): string {
+  return JSON.stringify({
+    version: '1.0.0',
+    lastScanned: Date.now(),
+    projectRoot: root,
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives: [],
+  });
+}
 
 function runHook(
   env: Record<string, string>,
@@ -34,19 +52,7 @@ function runHook(
     readFileSync(join(process.cwd(), 'scripts', 'lib', 'stdin.mjs')),
   );
   const memoryPath = join(root, '.omc', 'project-memory.json');
-  const memory = JSON.stringify({
-    version: '1.0.0',
-    lastScanned: Date.now(),
-    projectRoot: root,
-    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
-    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
-    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
-    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
-    customNotes: [],
-    directoryMap: {},
-    hotPaths: [],
-    userDirectives: [],
-  });
+  const memory = seededProjectMemory(root);
   writeFileSync(memoryPath, memory);
   const result = spawnSync(process.execPath, [copiedScriptPath], {
     cwd: root,
@@ -107,4 +113,87 @@ describe('project-memory-posttool response contract', () => {
 
     expect(result.output).toEqual({ continue: true });
   });
+});
+
+describe('project-memory-posttool through run.cjs', () => {
+  // The hook loads its learner from dist/, so a run without a build would
+  // skip the write silently. On CI that absence must fail the test instead.
+  const itWithDist = existsSync(DIST_LEARNER_PATH) || process.env.CI ? it : it.skip;
+
+  function makeProject(): string {
+    const root = mkdtempSync(join(tmpdir(), 'project-memory-posttool-run-'));
+    tempDirs.push(root);
+    const init = spawnSync('git', ['init', '-q'], { cwd: root, encoding: 'utf8' });
+    expect(init.status, init.stderr).toBe(0);
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'app.ts'), 'export const app = 1;\n');
+    mkdirSync(join(root, '.omc'));
+    writeFileSync(join(root, '.omc', 'project-memory.json'), seededProjectMemory(root));
+    return root;
+  }
+
+  function readPayload(root: string): string {
+    return JSON.stringify({
+      session_id: 'project-memory-posttool-run-cjs',
+      cwd: root,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: join(root, 'src', 'app.ts') },
+      tool_response: 'ok',
+    });
+  }
+
+  function hotPathsAfter(root: string): Array<{ path: string; type: string }> {
+    const memory = JSON.parse(readFileSync(join(root, '.omc', 'project-memory.json'), 'utf8')) as {
+      hotPaths: Array<{ path: string; type: string }>;
+    };
+    return memory.hotPaths.map(({ path, type }) => ({ path, type }));
+  }
+
+  function runWrapped(root: string) {
+    const home = mkdtempSync(join(tmpdir(), 'project-memory-posttool-home-'));
+    tempDirs.push(home);
+    const result = spawnSync(process.execPath, [RUN_CJS_PATH, SCRIPT_PATH], {
+      cwd: root,
+      encoding: 'utf8',
+      input: readPayload(root),
+      env: {
+        ...process.env,
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_DEBUG: '1',
+        HOME: home,
+        CLAUDE_PLUGIN_ROOT: process.cwd(),
+      },
+      timeout: 30_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return result;
+  }
+
+  function runDirect(root: string) {
+    const home = mkdtempSync(join(tmpdir(), 'project-memory-posttool-home-'));
+    tempDirs.push(home);
+    const result = spawnSync(process.execPath, [SCRIPT_PATH], {
+      cwd: root,
+      encoding: 'utf8',
+      input: readPayload(root),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', HOME: home },
+      timeout: 30_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return result;
+  }
+
+  itWithDist('records a Read hot path through run.cjs the same way a direct run does', () => {
+    expect(existsSync(DIST_LEARNER_PATH), 'dist/ is missing: run npx tsc -p tsconfig.build.json').toBe(true);
+
+    const wrappedRoot = makeProject();
+    const wrapped = runWrapped(wrappedRoot);
+    expect(hotPathsAfter(wrappedRoot), wrapped.stderr).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+
+    const directRoot = makeProject();
+    runDirect(directRoot);
+    expect(hotPathsAfter(directRoot)).toEqual(hotPathsAfter(wrappedRoot));
+  }, 60_000);
 });

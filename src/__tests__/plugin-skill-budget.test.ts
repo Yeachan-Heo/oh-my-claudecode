@@ -13,6 +13,7 @@ import { tmpdir } from 'os';
 import { dirname, join, win32 } from 'path';
 import { fileURLToPath } from 'url';
 import { isPathInsideOrEqual } from '../features/builtin-skills/skills.js';
+import { loadPlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { compactPluginSkillPayload, copyPluginSyncPayload } from '../installer/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -21,6 +22,7 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const PLUGIN_JSON = join(REPO_ROOT, '.claude-plugin', 'plugin.json');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COMMANDS_DIR = join(REPO_ROOT, 'commands');
+const PLAYBOOK_CATALOG = loadPlaybookCatalog(SKILLS_DIR);
 const COMPACT_PLUGIN_SKILL_BUDGET_BYTES = 64 * 1024;
 const COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES = 2 * 1024;
 
@@ -86,17 +88,23 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
         const source = readFileSync(join(SKILLS_DIR, skillDir, 'SKILL.md'), 'utf-8');
 
         expect(Buffer.byteLength(shim), `${skillDir} compact shim size`).toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
+        const ownsRecipes = skillDir === 'map' || Object.values(PLAYBOOK_CATALOG.recipes).some((recipe) => recipe.owner === skillDir);
+        // The shim keeps both selector forms and the relative pointers only
+        // when it owns a catalog; the exact contract lives in
+        // tests/native-fusion/native-guidance.test.mts.
+        expect(shim.includes('--playbook ID or --playbook=ID'),
+          `${skillDir} shim keeps the selector only when it owns a catalog`).toBe(ownsRecipes);
         expect(shim, `${skillDir} shim should point to archived body`).toContain(`../../skill-bodies/${skillDir}/SKILL.md`);
         expect(shim, `${skillDir} shim should instruct native loaders`).toContain('Read and follow the full skill body at');
         expect(shim, `${skillDir} shim should expose runtime body override`).toContain('omc-full-body:');
         expect(shim, `${skillDir} shim should prefer plugin root env vars`).toContain(
           `\${CLAUDE_PLUGIN_ROOT:-\${OMC_PLUGIN_ROOT}}/skill-bodies/${skillDir}/SKILL.md`,
         );
-        expect(shim, `${skillDir} shim should define plugin root by containing directories`).toContain(
-          'The plugin root is the directory containing both `skills/` and `skill-bodies/`.',
+        expect(shim, `${skillDir} shim should define the plugin root as the parent of skills and skill-bodies`).toContain(
+          'Plugin root: parent of `skills/` and `skill-bodies/`',
         );
         expect(shim, `${skillDir} shim should reject file-relative skill-bodies lookup`).toContain(
-          `Do not resolve \`skill-bodies/${skillDir}/SKILL.md\` under this shim's \`skills/${skillDir}/\` directory`,
+          `not \`skills/${skillDir}/\``,
         );
         expect(shim, `${skillDir} shim should not instruct ambiguous SKILL.md-relative resolution`).not.toContain(
           'Resolve that path relative to this SKILL.md file',

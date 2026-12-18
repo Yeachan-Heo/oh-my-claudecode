@@ -4,5 +4,4 @@
  * Types for the rate limit auto-resume daemon.
  * Reference: https://github.com/EvanOman/cc-wait
  */
-export {};
-//# sourceMappingURL=types.js.map
+export const DEFAULT_POLL_INTERVAL_SECONDS = 60;

@@ -7,14 +7,27 @@
  * Ported from oh-my-opencode's directory-readme-injector hook.
  * Adapted for Claude Code's shell hook system.
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadInjectedPaths, saveInjectedPaths, clearInjectedPaths, } from './storage.js';
-import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { AGENTS_FILENAME, CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { packContext } from '../context-limit-notice.js';
+import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from '../rules-injector/instructions-loaded.js';
 // Re-export submodules
 export * from './types.js';
 export * from './constants.js';
 export * from './storage.js';
+/**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch {
+        return path;
+    }
+}
 /**
  * Simple token estimation (4 chars per token)
  */
@@ -66,6 +79,30 @@ export function createDirectoryReadmeInjectorHook(workingDirectory) {
         return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
     }
     /**
+     * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+     * case-insensitive on every platform.
+     */
+    function hasNodeModulesSegment(base, candidate) {
+        return relative(base, candidate)
+            .split(/[\\/]/)
+            .some(segment => segment.toLowerCase() === 'node_modules');
+    }
+    /**
+     * True when the path has a `node_modules` directory below the working directory. The README and AGENTS files there
+     * belong to a dependency, so they are not project context. The path is checked as given, then its realpath is checked
+     * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+     */
+    function isInNodeModules(path) {
+        if (hasNodeModulesSegment(workingDirectory, path))
+            return true;
+        try {
+            return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
      * Find context files (README.md, AGENTS.md) by walking up the directory tree.
      * Returns paths in order from root to leaf.
      */
@@ -103,21 +140,25 @@ export function createDirectoryReadmeInjectorHook(workingDirectory) {
         return 'Project README';
     }
     /**
-     * Process a file path and return context file content to inject.
+     * Process a file path and return context file content to inject within maxChars.
      * Finds both README.md and AGENTS.md files walking up the directory tree.
+     * A file that does not fit is not marked as injected, so a later tool call can still inject it.
      */
-    function processFilePathForContextFiles(filePath, sessionID) {
+    function processFilePathForContextFiles(filePath, sessionID, maxChars, measure) {
         const resolved = resolveFilePath(filePath);
-        if (!resolved)
+        if (!resolved || isInNodeModules(resolved))
             return '';
         const dir = dirname(resolved);
         const cache = getSessionCache(sessionID);
-        const contextPaths = findContextFilesUp(dir);
-        let output = '';
-        for (const contextPath of contextPaths) {
+        const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionID) : new Set();
+        const entries = [];
+        for (const contextPath of findContextFilesUp(dir)) {
             // Track by full file path to allow both README.md and AGENTS.md
             // from the same directory to be independently injected
             if (cache.has(contextPath))
+                continue;
+            // Claude Code reads AGENTS.md natively; its load is in the journal, so the copy is not injected again.
+            if (basename(contextPath) === AGENTS_FILENAME && nativeRealPaths.has(safeRealpath(contextPath)))
                 continue;
             try {
                 const content = readFileSync(contextPath, 'utf-8');
@@ -126,34 +167,37 @@ export function createDirectoryReadmeInjectorHook(workingDirectory) {
                     ? `\n\n[Note: Content was truncated to save context window space. For full context, please read the file directly: ${contextPath}]`
                     : '';
                 const label = getContextLabel(contextPath);
-                output += `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
-                cache.add(contextPath);
+                const block = `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
+                entries.push({ path: contextPath, block });
             }
             catch {
                 // Skip files that can't be read
             }
         }
-        if (output) {
+        const { text, accepted } = packContext(entries, maxChars, measure);
+        if (accepted.length) {
+            for (const entry of accepted)
+                cache.add(entry.path);
             saveInjectedPaths(sessionID, cache);
         }
-        return output;
+        return text;
     }
     return {
         /**
          * Process a tool execution and inject READMEs if relevant.
          */
-        processToolExecution: (toolName, filePath, sessionID) => {
+        processToolExecution: (toolName, filePath, sessionID, maxChars = Infinity, measure = text => text.length) => {
             if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
                 return '';
             }
-            return processFilePathForContextFiles(filePath, sessionID);
+            return processFilePathForContextFiles(filePath, sessionID, maxChars, measure);
         },
         /**
          * Get context files (README.md, AGENTS.md) for a specific file without marking as injected.
          */
         getContextFilesForFile: (filePath) => {
             const resolved = resolveFilePath(filePath);
-            if (!resolved)
+            if (!resolved || isInNodeModules(resolved))
                 return [];
             const dir = dirname(resolved);
             return findContextFilesUp(dir);
@@ -163,7 +207,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory) {
          */
         getReadmesForFile: (filePath) => {
             const resolved = resolveFilePath(filePath);
-            if (!resolved)
+            if (!resolved || isInNodeModules(resolved))
                 return [];
             const dir = dirname(resolved);
             return findContextFilesUp(dir);
@@ -191,4 +235,3 @@ export function getReadmesForPath(filePath, workingDirectory) {
     const hook = createDirectoryReadmeInjectorHook(cwd);
     return hook.getReadmesForFile(filePath);
 }
-//# sourceMappingURL=index.js.map

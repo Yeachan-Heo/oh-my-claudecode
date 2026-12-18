@@ -1932,8 +1932,19 @@ async function getAgentTrackingInfo(stateDir, directory, sessionId = '') {
   return { running: 0, total: 0 };
 }
 
-// Get todo status from project-local todos only
-async function getTodoStatus(directory) {
+// Get todo status. With OMC_TASK_LIST=1 and a list for the calling agent (agent_id, else the main thread) the counts come from
+// that list only; otherwise from project-local todos only.
+async function getTodoStatus(directory, data) {
+  if (process.env.OMC_TASK_LIST === '1' && isValidSessionId(data?.session_id)) {
+    const lib = await import('./lib/jev-task-list.mjs');
+    const record = lib.readList(data.session_id, lib.agentKey(data), await lib.hookEnv(data));
+    if (record) {
+      const pending = record.items.filter(item => item.status === 'pending').length;
+      const inProgress = record.items.filter(item => item.status === 'in_progress').length;
+      return pending + inProgress > 0 ? `[${inProgress} active, ${pending} pending] ` : '';
+    }
+  }
+
   let pending = 0;
   let inProgress = 0;
 
@@ -3497,7 +3508,7 @@ async function main() {
       }
     }
 
-    const todoStatus = await getTodoStatus(directory);
+    const todoStatus = await getTodoStatus(directory, data);
 
     // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
     // rules indicate the work should be delegated to a specialised agent. Default OFF

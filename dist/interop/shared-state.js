@@ -405,4 +405,3 @@ export function cleanupInterop(cwd, options) {
     }
     return { tasksDeleted, messagesDeleted };
 }
-//# sourceMappingURL=shared-state.js.map

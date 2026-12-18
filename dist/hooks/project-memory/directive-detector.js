@@ -64,6 +64,8 @@ function isPriorityDirective(text) {
 }
 /**
  * Infer directives from repeated patterns
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export function inferDirectiveFromPattern(commandHistory, threshold = 3) {
     // Look for repeated command patterns
@@ -147,4 +149,3 @@ export function formatDirectivesForContext(directives) {
     }
     return lines.join('\n');
 }
-//# sourceMappingURL=directive-detector.js.map

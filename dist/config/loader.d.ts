@@ -23,7 +23,7 @@ export declare const DEFAULT_CONFIG: PluginConfig;
 /**
  * Configuration file locations
  */
-export declare function getConfigPaths(): {
+export declare function getConfigPaths(workingDirectory?: string): {
     user: string;
     project: string;
 };
@@ -43,7 +43,7 @@ export declare function validateTeamConfig(config: PluginConfig): void;
 /** Validate the closed v1 workflow block without changing legacy config validation. */
 export declare function validateAutopilotWorkflows(config: unknown, source: string): void;
 export declare function validateAutopilotConfig(config: PluginConfig): void;
-export declare function loadConfig(): PluginConfig;
+export declare function loadConfig(workingDirectory?: string): PluginConfig;
 export declare function compactOmcStartupGuidance(content: string): string;
 /**
  * Find and load AGENTS.md or CLAUDE.md files for context injection
@@ -53,8 +53,3 @@ export declare function findContextFiles(startDir?: string): string[];
  * Load context from AGENTS.md/CLAUDE.md files
  */
 export declare function loadContextFromFiles(files: string[]): string;
-/**
- * Generate JSON Schema for configuration (for editor autocomplete)
- */
-export declare function generateConfigSchema(): object;
-//# sourceMappingURL=loader.d.ts.map

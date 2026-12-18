@@ -12,7 +12,7 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
 - The work is large enough to warrant multiple ordered "stories" with attempt counts and per-story evidence
-- The user wants the final completion gated behind ai-slop-cleaner + verification + $code-review
+- The user wants the final completion gated behind ai-slop-cleaner + verification + final review
 - The user wants the active Claude `/goal` directive coordinated with the ledger so that a session restart does not lose progress
 </Use_When>
 
@@ -73,7 +73,9 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
      --evidence "tests/files/PR evidence" \
      --claude-goal-json '{"goal":{"objective":"...","status":"active"}}'
    ```
-   For the final story, also pass `--quality-gate-json` containing
+   For the final story, run `ai-slop-cleaner`, rerun verification, then run
+   the code-reviewer agent (`recommendation`) and the architect agent
+   (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
 4. If the final review is not clean, do NOT mark complete. Record blockers:
@@ -86,10 +88,13 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    ```
    This appends a new blocker story and keeps the Claude `/goal` active.
 
+   From round 2 (after the first `final_review_failed` event), the final review gets the prior findings with their disposition: each finding from the `evidence` of the earlier `final_review_failed` events in the plan's `ledger.jsonl`, marked resolved, still open, or dropped. Give the reviewer the delta as `git diff <base> HEAD`. `<base>` is `boundTo.head` of the latest `final_review_failed` event when that event carries it; otherwise it is the last commit whose committer time is at or before that event's `ts` (`git rev-list -1 --before=<ts> HEAD`). Only a finding that cites a criterion or evidence blocks the round; a finding without one is a non-blocking caveat. When the review-blocker cap `OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` is reached, hand the remaining blockers to the user instead of recording another round.
+
 5. Inspect state at any time:
    ```
    omc ultragoal status
    ```
+   Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
 
 </How_To_Use>
 

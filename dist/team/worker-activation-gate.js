@@ -9,20 +9,31 @@ async function writeAtomic(path, value) {
     await writeFile(temporary, JSON.stringify(value), 'utf8');
     await rename(temporary, path);
 }
-export async function waitForRecoveryGateRecord(path, expected, timeoutMs, pollIntervalMs = 100) {
+/**
+ * Waits for the record at `path`. A matching record at `stopPath` (the gate's terminal record) ends the wait
+ * as `stopped`, distinct from a plain `timeout`: only the former proves the provider ended.
+ */
+export async function waitForRecoveryGateRecord(path, expected, timeoutMs, pollIntervalMs = 100, stopPath) {
+    const matches = async (recordPath) => {
+        try {
+            const value = JSON.parse(await readFile(recordPath, 'utf8'));
+            return value.recovery_id === expected.recovery_id && value.worker_name === expected.worker_name
+                && value.replacement_generation === expected.replacement_generation && value.pane_attempt_id === expected.pane_attempt_id
+                && value.launch_attempt_id === expected.launch_attempt_id && value.launch_nonce === expected.launch_nonce;
+        }
+        catch {
+            return false; /* absent or incomplete publication; keep waiting */
+        }
+    };
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-        try {
-            const value = JSON.parse(await readFile(path, 'utf8'));
-            if (value.recovery_id === expected.recovery_id && value.worker_name === expected.worker_name
-                && value.replacement_generation === expected.replacement_generation && value.pane_attempt_id === expected.pane_attempt_id
-                && value.launch_attempt_id === expected.launch_attempt_id && value.launch_nonce === expected.launch_nonce)
-                return true;
-        }
-        catch { /* absent or incomplete publication; keep waiting */ }
+        if (await matches(path))
+            return 'matched';
+        if (stopPath && await matches(stopPath))
+            return 'stopped';
         await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
     }
-    return false;
+    return 'timeout';
 }
 /**
  * Provider-independent activation barrier. The provider process is not created
@@ -54,11 +65,11 @@ export async function runWorkerActivationGate(gate) {
     const timeoutMs = gate.timeoutMs ?? 30_000;
     const pollIntervalMs = gate.pollIntervalMs ?? 100;
     await writeAtomic(gate.readyPath, expected);
-    if (!await waitForRecoveryGateRecord(gate.activatePath, expected, timeoutMs, pollIntervalMs))
+    if (await waitForRecoveryGateRecord(gate.activatePath, expected, timeoutMs, pollIntervalMs) !== 'matched')
         return { outcome: 'activation_timeout' };
     // This marker proves the pane is gated and can be safely adopted by the owner.
     await writeAtomic(`${gate.readyPath}.adoption-ready`, { ...expected, written_at: new Date().toISOString() });
-    if (!await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs))
+    if (await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs) !== 'matched')
         return { outcome: 'run_timeout' };
     const fenced = await withWorkerLaunchAttemptFence(launchAttempt, async () => {
         const { OMC_RECOVERY_GATE_SPEC: _recoveryGateSpec, OMC_RECOVERY_GATE_SPEC_B64: _encodedRecoveryGateSpec, [WORKER_LAUNCH_RECOVERY_GATE_CONTAINED_ENV]: containedByBootstrap, ...providerProcessEnv } = process.env;
@@ -272,4 +283,3 @@ export async function runWorkerActivationGate(gate) {
     }
     return fenced.value;
 }
-//# sourceMappingURL=worker-activation-gate.js.map

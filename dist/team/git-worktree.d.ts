@@ -93,4 +93,3 @@ export declare function listTeamWorktrees(teamName: string, repoRoot: string): W
 export declare function inspectTeamWorktreeCleanupSafety(teamName: string, repoRoot: string): TeamWorktreeCleanupSafety;
 /** Remove all safe worktrees for a team, preserving dirty worktrees and unmerged commits. */
 export declare function cleanupTeamWorktrees(teamName: string, repoRoot: string): CleanupTeamWorktreesResult;
-//# sourceMappingURL=git-worktree.d.ts.map

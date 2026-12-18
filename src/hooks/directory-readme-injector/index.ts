@@ -8,20 +8,32 @@
  * Adapted for Claude Code's shell hook system.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   loadInjectedPaths,
   saveInjectedPaths,
   clearInjectedPaths,
 } from './storage.js';
-import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { AGENTS_FILENAME, CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
 import { packContext } from '../context-limit-notice.js';
+import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from '../rules-injector/instructions-loaded.js';
 
 // Re-export submodules
 export * from './types.js';
 export * from './constants.js';
 export * from './storage.js';
+
+/**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
 
 /**
  * Simple token estimation (4 chars per token)
@@ -92,6 +104,30 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
+   * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+   * case-insensitive on every platform.
+   */
+  function hasNodeModulesSegment(base: string, candidate: string): boolean {
+    return relative(base, candidate)
+      .split(/[\\/]/)
+      .some(segment => segment.toLowerCase() === 'node_modules');
+  }
+
+  /**
+   * True when the path has a `node_modules` directory below the working directory. The README and AGENTS files there
+   * belong to a dependency, so they are not project context. The path is checked as given, then its realpath is checked
+   * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+   */
+  function isInNodeModules(path: string): boolean {
+    if (hasNodeModulesSegment(workingDirectory, path)) return true;
+    try {
+      return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Find context files (README.md, AGENTS.md) by walking up the directory tree.
    * Returns paths in order from root to leaf.
    */
@@ -143,15 +179,18 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     measure: (text: string) => number,
   ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return '';
+    if (!resolved || isInNodeModules(resolved)) return '';
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
+    const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionID) : new Set<string>();
     const entries = [];
     for (const contextPath of findContextFilesUp(dir)) {
       // Track by full file path to allow both README.md and AGENTS.md
       // from the same directory to be independently injected
       if (cache.has(contextPath)) continue;
+      // Claude Code reads AGENTS.md natively; its load is in the journal, so the copy is not injected again.
+      if (basename(contextPath) === AGENTS_FILENAME && nativeRealPaths.has(safeRealpath(contextPath))) continue;
 
       try {
         const content = readFileSync(contextPath, 'utf-8');
@@ -201,7 +240,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      */
     getContextFilesForFile: (filePath: string): string[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const dir = dirname(resolved);
       return findContextFilesUp(dir);
@@ -212,7 +251,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      */
     getReadmesForFile: (filePath: string): string[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const dir = dirname(resolved);
       return findContextFilesUp(dir);

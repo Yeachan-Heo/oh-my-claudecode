@@ -6,7 +6,7 @@
  * and respects the OMC_SKIP_HOOKS env kill-switch.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -56,6 +56,23 @@ function writeCanonicalTeamState(tempDir: string, sessionId: string, teamName: s
 
 describe('processHook - Routing Matrix', () => {
   const originalEnv = process.env;
+
+  // Non-project hook inputs fall back to cwd for session state (#5089).
+  beforeAll(() => {
+    const checkout = process.cwd();
+    const project = mkdtempSync(join(tmpdir(), 'bridge-routing-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project });
+      process.chdir(project);
+    } catch (error) {
+      rmSync(project, { recursive: true, force: true });
+      throw error;
+    }
+    return () => {
+      process.chdir(checkout);
+      rmSync(project, { recursive: true, force: true, maxRetries: 5 });
+    };
+  });
 
   beforeEach(() => {
     process.env = { ...originalEnv };
@@ -2443,6 +2460,66 @@ $ ultrawork search the codebase`,
         expect(context).toContain('OMC maintenance completed:');
         expect(context).not.toContain('OMC initialized:');
       } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('subagent stop: the transcript token total is counted on the routed hook input', async () => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-d102-tokens-'));
+      const previousHome = process.env.HOME;
+      const previousUserProfile = process.env.USERPROFILE;
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      process.env.HOME = tempDir;
+      process.env.USERPROFILE = tempDir;
+      delete process.env.OMC_STATE_DIR;
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const sessionId = 'test-session-d102-tokens';
+        const transcriptPath = join(tempDir, 'agent-transcript.jsonl');
+        writeFileSync(transcriptPath, [
+          JSON.stringify({ type: 'assistant', message: { id: 'msg-a', role: 'assistant', usage: { input_tokens: 400 } } }),
+          JSON.stringify({ type: 'assistant', message: { id: 'msg-b', role: 'assistant', usage: { input_tokens: 200 } } }),
+        ].join('\n') + '\n');
+
+        await processHook('subagent-start', {
+          session_id: sessionId,
+          cwd: tempDir,
+          transcript_path: join(tempDir, 'transcript.jsonl'),
+          permission_mode: 'default',
+          hook_event_name: 'SubagentStart',
+          agent_id: 'agent-d102',
+          agent_type: 'executor',
+          prompt: 'count tokens through the bridge',
+        } as unknown as HookInput);
+
+        const stop = await processHook('subagent-stop', {
+          session_id: sessionId,
+          cwd: tempDir,
+          transcript_path: join(tempDir, 'transcript.jsonl'),
+          permission_mode: 'default',
+          hook_event_name: 'SubagentStop',
+          agent_id: 'agent-d102',
+          agent_type: 'executor',
+          agent_transcript_path: transcriptPath,
+          output: 'done',
+        } as unknown as HookInput);
+        expect(stop.continue).toBe(true);
+
+        flushPendingWrites();
+        const trackingPath = join(getOmcRoot(tempDir), 'state', 'sessions', sessionId, 'subagent-tracking-state.json');
+        const tracking = JSON.parse(readFileSync(trackingPath, 'utf-8')) as {
+          agents: Array<{ agent_id: string; token_usage?: { input_tokens: number } }>;
+        };
+        expect(tracking.agents.find((a) => a.agent_id === 'agent-d102')?.token_usage?.input_tokens).toBe(600);
+      } finally {
+        flushPendingWrites();
+        errorSpy.mockRestore();
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+        if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = previousUserProfile;
+        if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+        else process.env.OMC_STATE_DIR = previousStateDir;
         rmSync(tempDir, { recursive: true, force: true });
       }
     });

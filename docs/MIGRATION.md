@@ -8,24 +8,24 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
-- [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
-- [Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#unreleased-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
-- [Unreleased: Host Load Gate Threshold Values](#unreleased-host-load-gate-threshold-values)
-- [Unreleased: Rule Glob Brace Alternation](#unreleased-rule-glob-brace-alternation)
-- [Unreleased: Colloquial Keyword Triggers Removed](#unreleased-colloquial-keyword-triggers-removed)
-- [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)
-- [Unreleased: Shipyard Tracker Artifacts and Audit Contract v2](#unreleased-shipyard-tracker-artifacts-and-audit-contract-v2)
-- [Unreleased: SSRF Guard for IPv6 Literals](#unreleased-ssrf-guard-for-ipv6-literals)
-- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)
-- [Unreleased: Cancellation Scope](#unreleased-cancellation-scope)
+- [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
+- [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
+- [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
+- [v5.9.0: Colloquial Keyword Triggers Removed](#v590-colloquial-keyword-triggers-removed)
+- [v5.9.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#v590-glossary-file-rename-contextmd--glossarymd)
+- [v5.9.0: Shipyard Tracker Artifacts and Audit Contract v2](#v590-shipyard-tracker-artifacts-and-audit-contract-v2)
+- [v5.9.0: SSRF Guard for IPv6 Literals](#v590-ssrf-guard-for-ipv6-literals)
+- [v5.9.0: Team Instance Ownership](#v590-team-instance-ownership)
+- [v5.9.0: Cancellation Scope](#v590-cancellation-scope)
 - [v4.x → v5.0: Workflow Retirement](#v4x--v50-workflow-retirement)
-- [Unreleased: Team MCP Runtime Deprecation (CLI-Only)](#unreleased-team-mcp-runtime-deprecation-cli-only)
-- [Unreleased: Native Team Worktree Mode (Opt-In)](#unreleased-native-team-worktree-mode-opt-in)
-- [Unreleased: Git-less State Root Recovery](#unreleased-git-less-state-root-recovery)
+- [v5.9.0: Team MCP Runtime Deprecation (CLI-Only)](#v590-team-mcp-runtime-deprecation-cli-only)
+- [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
+- [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 
 ---
 
-## Unreleased: Deprecated APIs
+## v5.9.0: Deprecated APIs
 
 These symbols are deprecated in this release, and nothing below is removed yet. Each one is marked `@deprecated` in the source, except `omc config-stop-callback` and the Jev `intent` settings, which print a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
 
@@ -60,10 +60,11 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | Learner detection hook (5): `processResponseForDetection`, `getLastDetection`, `clearDetectionState`, `getDetectionStats`, `DetectionConfig` | no replacement; removed in the next major | #5503 |
 | `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
+| Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
 
 ---
 
-## Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`
+## v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`
 
 The MCP team bridge (`bridge/team-bridge.cjs`) was never spawned by any OMC
 runtime path, so it and the modules only it used have been removed. The
@@ -86,7 +87,7 @@ This is a breaking change for JavaScript code that imports those names from
 - Read team state through the exports that remain on the entry point
   (`runtime-v2`, `team-ops`, `api-interop`, and the team types).
 
-## Unreleased: Host Load Gate Threshold Values
+## v5.9.0: Host Load Gate Threshold Values
 
 Negative values for `OMC_HOST_LOAD_THRESHOLD`, `OMC_FREE_MEMORY_THRESHOLD`, and
 `OMC_MAX_SIBLING_SESSIONS` now fall back to their documented defaults instead of
@@ -101,14 +102,14 @@ can therefore re-enable a check after upgrading.
   `HostLoadGateConfig` override; negative environment values no longer disable
   individual checks.
 
-## Unreleased: Colloquial Keyword Triggers Removed
+## v5.9.0: Colloquial Keyword Triggers Removed
 
 Behavior change: these phrases no longer start a mode, so prompts that relied on them need the keyword instead.
 
 - `handle it all`, `end to end`, `e2e this` no longer start autopilot. Use `autopilot` or `/autopilot`.
 - `think hard` no longer starts ultrathink. Use `ultrathink`.
 
-## Unreleased: Rule Glob Brace Alternation
+## v5.9.0: Rule Glob Brace Alternation
 
 Rule frontmatter `globs` and Claude Code `paths` now treat unescaped `{a,b}`
 as alternation. Existing patterns that used comma-bearing braces to match a
@@ -122,7 +123,7 @@ globs:
 Use a quoted inline or block array item as shown; an unquoted comma-separated
 scalar still treats commas outside brace groups as pattern separators.
 
-## Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)
+## v5.9.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)
 
 The shipyard glossary surface is now `GLOSSARY.md` at the repository root. It holds the yard's terms and the `documentLanguage` frontmatter tag.
 
@@ -134,7 +135,7 @@ The shipyard glossary surface is now `GLOSSARY.md` at the repository root. It ho
 
 A `CONTEXT.md` counts as a legacy glossary only when its frontmatter has a `documentLanguage` key, or its first visible non-blank line (after the frontmatter, ignoring a BOM and HTML comments) is a drydock glossary seed heading (`# Glossary`, `# 术语表`, `# 詞彙表`) for yards laid before the language tag existed. Any other `CONTEXT.md` (for example an agent-context file) is ignored by the audit and never renamed.
 
-## Unreleased: Shipyard Tracker Artifacts and Audit Contract v2
+## v5.9.0: Shipyard Tracker Artifacts and Audit Contract v2
 
 New navigator maps and Launch specs/tickets are tracker-only. For an existing `.omc/wayfinder/<slug>/map.md`, use ask-navigator's one-time migration: create the tracker map issue and child issues, carry over decisions, frontier, dependencies, and mission brief, then verify the import before treating the tracker as canonical. Keep local files unchanged until that verification is complete; do not create new local maps.
 
@@ -144,7 +145,7 @@ Launch recovery uses the parent spec issue, its native child issues, and the lat
 
 The `node scripts/shipyard-audit.mjs` JSON report now includes `contractVersion: 2`. This version retires the `shipyard.surface.missing.*` finding family: absence of an optional surface means it is not adopted, not that the yard is incomplete. Consumers that keyed on those IDs must stop treating absent optional paths as findings. The required base faces are handled separately by `shipyard.yard.unlaid`: `CLAUDE.md` and `GLOSSARY.md` must exist, or a recognizable legacy glossary `CONTEXT.md` may stand in until a full drydock run migrates it. Integrity checks still run on adopted surfaces.
 
-## Unreleased: SSRF Guard for IPv6 Literals
+## v5.9.0: SSRF Guard for IPv6 Literals
 
 OMC's URL guard now rejects literal IPv6 unique-local (`FC00::/7`), link-local
 (`FE80::/10`), unspecified (`::`), and multicast (`FF00::/8`) addresses. This
@@ -167,7 +168,7 @@ The guard does not override Claude Code's own model requests.
 
 ---
 
-## Unreleased: Team Instance Ownership
+## v5.9.0: Team Instance Ownership
 
 Team startup reserves an immutable instance ID before creating tasks or workers.
 An existing reservation or team state is not overwritten by another start using
@@ -232,7 +233,7 @@ team runtime directories or name-only native mission records. Shut down native
 teams through `omc team shutdown` or the original job's cleanup API first.
 Session ownership alone does not prove ownership of a same-name runtime instance.
 
-## Unreleased: Cancellation Scope
+## v5.9.0: Cancellation Scope
 
 `/oh-my-claudecode:cancel --force` now targets only the current session; it no longer
 means clearing every session. It skips graceful waits, not state locks or ownership checks.
@@ -243,7 +244,7 @@ within each session; use `--force --all` when forced cancellation across session
 Update prompts or automation that previously used `--force` for a workspace-wide reset.
 The deprecated `cancel-ralph` alias follows the same contract.
 
-## Unreleased: Git-less State Root Recovery
+## v5.9.0: Git-less State Root Recovery
 
 ### TL;DR
 
@@ -351,7 +352,7 @@ blocks.
 
 ---
 
-## Unreleased: Team MCP Runtime Deprecation (CLI-Only)
+## v5.9.0: Team MCP Runtime Deprecation (CLI-Only)
 
 ### TL;DR
 
@@ -392,7 +393,7 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 
 ---
 
-## Unreleased: Native Team Worktree Mode (Opt-In)
+## v5.9.0: Native Team Worktree Mode (Opt-In)
 
 ### TL;DR
 

@@ -32,7 +32,6 @@ export interface HookNotificationConfig {
     /** Default templates per event (used when no platform override exists) */
     events?: {
         "session-start"?: HookEventConfig;
-        "session-stop"?: HookEventConfig;
         "session-end"?: HookEventConfig;
         "session-idle"?: HookEventConfig;
         "approval-request"?: HookEventConfig;
@@ -42,4 +41,3 @@ export interface HookNotificationConfig {
     /** Global default template (fallback when event has no template) */
     defaultTemplate?: string;
 }
-//# sourceMappingURL=hook-config-types.d.ts.map

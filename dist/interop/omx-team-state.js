@@ -298,4 +298,3 @@ export async function appendOmxTeamEvent(teamName, event, cwd) {
     await appendFile(p, `${JSON.stringify(full)}\n`, 'utf8');
     return full;
 }
-//# sourceMappingURL=omx-team-state.js.map
