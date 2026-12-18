@@ -151,3 +151,116 @@ describe('pr-program collect-snapshot', () => {
     expect(gh.calls).toEqual([]);
   });
 });
+
+interface SnapshotFixture {
+  schema_version: string;
+  generated_at: string;
+  fingerprint: string;
+  result_completeness: { complete: boolean; per_repo: unknown[] };
+  rows: Record<string, unknown>[];
+}
+
+function snapshotRow(number: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ref: `${REPO}#${number}`,
+    repo: REPO,
+    number,
+    title: `change ${number}`,
+    state: 'open',
+    draft: false,
+    target_branch: 'main',
+    head_sha: 'b'.repeat(40),
+    updated_at: '2026-12-17T10:00:00Z',
+    checks: 'passed',
+    review: 'approved',
+    priority: 'P1',
+    ...overrides,
+  };
+}
+
+function snapshot(rows: Record<string, unknown>[], { complete = true, fingerprint = 'fp-1' } = {}): SnapshotFixture {
+  return {
+    schema_version: 'omc_pr_program_snapshot_v1',
+    generated_at: '2026-12-18T10:00:00Z',
+    fingerprint,
+    result_completeness: { complete, per_repo: [] },
+    rows,
+  };
+}
+
+describe('pr-program diff-snapshot', () => {
+  it('treats a change of updated_at alone as no material change', async () => {
+    const { collect } = await load('collect-snapshot.mjs');
+    const { diff } = await load('diff-snapshot.mjs');
+    const before = await collect({ run: fakeGh({ [REPO]: [ghRow(7)] }).run, repos: [REPO], now: NOW });
+    const after = await collect({
+      run: fakeGh({ [REPO]: [ghRow(7, { updatedAt: '2026-12-18T09:00:00Z' })] }).run,
+      repos: [REPO],
+      now: new Date('2026-12-18T11:00:00Z'),
+    });
+
+    expect(diff(before, after).material).toEqual([]);
+  });
+
+  it('reports a changed head_sha as a changed row with that field', async () => {
+    const { diff } = await load('diff-snapshot.mjs');
+    const previous = snapshot([snapshotRow(7)]);
+    const current = snapshot([snapshotRow(7, { head_sha: 'c'.repeat(40) })]);
+
+    const delta = diff(previous, current);
+
+    expect(delta.changed.map((item: any) => item.ref)).toEqual([`${REPO}#7`]);
+    expect(delta.changed[0].fields).toEqual(['head_sha']);
+    expect(delta.material).toEqual([`${REPO}#7`]);
+    expect(delta.baselineAdvance).toBe(true);
+  });
+
+  it('keeps a row missing from an incomplete snapshot out of removed and blocks the baseline', async () => {
+    const { diff } = await load('diff-snapshot.mjs');
+    const previous = snapshot([snapshotRow(7), snapshotRow(9)]);
+    const current = snapshot([snapshotRow(7)], { complete: false });
+
+    const delta = diff(previous, current);
+
+    expect(delta.removed).not.toContain(`${REPO}#9`);
+    expect(delta.baselineAdvance).toBe(false);
+  });
+
+  it('counts a row missing from a complete snapshot as removed', async () => {
+    const { diff } = await load('diff-snapshot.mjs');
+    const previous = snapshot([snapshotRow(7), snapshotRow(9)]);
+    const current = snapshot([snapshotRow(7)]);
+
+    const delta = diff(previous, current);
+
+    expect(delta.removed).toEqual([`${REPO}#9`]);
+    expect(delta.material).toEqual([`${REPO}#9`]);
+    expect(delta.baselineAdvance).toBe(true);
+  });
+
+  it('blocks the baseline and flags scopeChanged when the fingerprint differs', async () => {
+    const { diff } = await load('diff-snapshot.mjs');
+    const previous = snapshot([snapshotRow(7)], { fingerprint: 'fp-1' });
+    const current = snapshot([snapshotRow(7)], { fingerprint: 'fp-2' });
+
+    const delta = diff(previous, current);
+
+    expect(delta.baselineAdvance).toBe(false);
+    expect(delta.scopeChanged).toBe(true);
+  });
+
+  it('adds every row against an empty baseline and advances it when complete', async () => {
+    const { diff } = await load('diff-snapshot.mjs');
+
+    const delta = diff(null, snapshot([snapshotRow(7)]));
+
+    expect(delta.added).toEqual([`${REPO}#7`]);
+    expect(delta.baselineAdvance).toBe(true);
+  });
+
+  it('rejects a payload that is not a PR-program snapshot', async () => {
+    const { diff } = await load('diff-snapshot.mjs');
+
+    expect(() => diff(null, { result_completeness: { complete: true } })).toThrow('not a PR-program snapshot');
+  });
+});

@@ -7,8 +7,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { SNAPSHOT_SCHEMA } from './diff-snapshot.mjs';
 
-export const SNAPSHOT_SCHEMA = 'omc_pr_program_snapshot_v1';
 export const GH_JSON_FIELDS = 'number,title,state,isDraft,baseRefName,headRefOid,reviewDecision,statusCheckRollup,updatedAt,url';
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
