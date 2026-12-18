@@ -8,13 +8,13 @@ const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'script
 const ARTICLE_URL = 'https://ex.com/a';
 const WAYBACK_DISCOVERY = 'https://archive.org/wayback/available?url=';
 
-// Fake web: the handler maps a requested URL to a canned reply, or null for a 404.
+// Fake web: the handler maps a requested URL to a canned reply ({ body, status? }, status 200 by default), or null for a 404.
 function fakeWeb(handler) {
   const calls = [];
   const fetch = async (url, init = {}) => {
     calls.push({ url: String(url), headers: init.headers ?? {} });
     const reply = handler(String(url));
-    return new Response(reply?.body ?? '', { status: reply?.status ?? 404 });
+    return new Response(reply?.body ?? '', { status: reply ? (reply.status ?? 200) : 404 });
   };
   return { fetch, calls, urls: () => calls.map((call) => call.url) };
 }
