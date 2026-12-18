@@ -2772,7 +2772,7 @@ function isDevFileCall(toolName) {
   return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
 }
 
-// Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
+// Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) and notes of the loop guard (OMC_LOOP_GUARD) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
   if (!shellCheckContext || !output || typeof output !== 'object') return output;
@@ -3330,6 +3330,31 @@ async function main() {
           return;
         }
         if (verdict?.context) shellCheckContext = verdict.context;
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, lib/loop-guard.mjs): a note rides on the output; in stop mode a call that repeats
+    // past the stop count is refused and ends the turn. Fail-open: any error leaves the hook behaving as without the guard.
+    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim())) {
+      try {
+        const { evaluateLoopGuard } = await import('./lib/loop-guard.mjs');
+        const verdict = await evaluateLoopGuard(data, directory);
+        if (verdict?.deny) {
+          const reason = denialReasonWithCounter('loop-guard', verdict.deny.reason, data, stateDir);
+          if (reason !== null) {
+            emitPreToolUseOutput({
+              continue: false,
+              stopReason: verdict.deny.stopReason,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: reason,
+              },
+            }, data);
+            return;
+          }
+        }
+        if (verdict?.note) shellCheckContext = [shellCheckContext, verdict.note].filter(Boolean).join('\n\n');
       } catch { /* fail-open */ }
     }
 
