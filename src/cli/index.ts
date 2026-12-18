@@ -59,6 +59,7 @@ import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
   teleportListCommand,
@@ -1649,6 +1650,18 @@ program
   .addHelpText('after', `\n${ALIAS_RETIREMENT_HELP}`)
   .action(async (args: string[]) => {
     await aliasRetirementCommand(args ?? []);
+  });
+
+program
+  .command('toolprune')
+  .description('Propose and apply deny rules for tools this project never uses (OMC_TOOLPRUNE)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'toolprune subcommand arguments')
+  .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
+  .action((args: string[]) => {
+    process.exitCode = toolpruneCommand(args ?? []);
   });
 
 /**

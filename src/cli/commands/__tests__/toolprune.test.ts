@@ -23,8 +23,8 @@ function statsFor(project: string, count: number, updatedAgo: number) {
       tool_counts: { ...USAGE },
       last_tool: 'Read',
       total_calls: 40,
-      started_at: NOW - updatedAgo - n * 100,
-      updated_at: NOW - updatedAgo - n * 100,
+      started_at: NOW - updatedAgo - (count - n) * 100,
+      updated_at: NOW - updatedAgo - (count - n) * 100,
     };
   }
   return { sessions };
