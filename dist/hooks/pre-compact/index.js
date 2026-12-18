@@ -8,7 +8,7 @@
  *
  * This ensures no critical information is lost during context window compaction.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, } from "fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync, mkdirSync, readdirSync, statSync, } from "fs";
 import { createHash } from "crypto";
 import { join } from "path";
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -16,6 +16,7 @@ import { readModeState } from '../../lib/mode-state-io.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
 import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
+import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
 // ============================================================================
@@ -231,14 +232,125 @@ export function collectPlanRefs(directory, sessionId) {
     }
     return Object.keys(refs).length > 0 ? refs : undefined;
 }
+// OMC_JEV_CHECKPOINT=active: the current work of the checkpoint, read from the tail of the transcript: the last user request, the last tool
+// call and up to five recent file paths. Every text goes through maskJevState, the mask of the Jev points; a text it cannot mask completely is
+// dropped (fail closed).
+const CURRENT_WORK_CHARS = 200;
+const CURRENT_WORK_WHERE_CHARS = 120;
+const CURRENT_WORK_FILES = 5;
+const CURRENT_WORK_TAIL_BYTES = 64 * 1024;
+const CURRENT_WORK_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "Read"]);
+const currentWorkMeta = (text) => /^(<system-reminder>|<task-notification>|\[SYSTEM NOTIFICATION)/i.test(text.trim());
+const currentWorkClip = (text, max) => {
+    const one = text.replace(/\s+/g, " ").trim();
+    return one.length > max ? one.slice(0, max - 1) + "…" : one;
+};
+// The Jev state mask of one text; "" when it cannot mask the text completely (it throws), so the text is left out.
+function currentWorkMask(text) {
+    try {
+        const masked = maskJevState(text);
+        return typeof masked === "string" ? masked : "";
+    }
+    catch {
+        return "";
+    }
+}
+function currentWorkPathOf(input) {
+    if (typeof input.file_path === "string" && input.file_path)
+        return input.file_path;
+    if (typeof input.notebook_path === "string" && input.notebook_path)
+        return input.notebook_path;
+    return undefined;
+}
+/**
+ * Read the current work from the last 64 KiB of the transcript (OMC_JEV_CHECKPOINT=active).
+ */
+export function collectCurrentWork(transcriptPath) {
+    try {
+        if (!transcriptPath || !existsSync(transcriptPath))
+            return undefined;
+        const stat = statSync(transcriptPath);
+        if (!stat.isFile() || stat.size <= 0)
+            return undefined;
+        const fd = openSync(transcriptPath, "r");
+        let tail;
+        try {
+            const size = Math.min(stat.size, CURRENT_WORK_TAIL_BYTES);
+            const buf = Buffer.alloc(size);
+            const read = readSync(fd, buf, 0, size, stat.size - size);
+            tail = buf.toString("utf8", 0, read);
+        }
+        finally {
+            closeSync(fd);
+        }
+        const rows = tail.split("\n").filter((row) => row.length > 0).reverse();
+        let lastUserMessage;
+        let lastToolCall;
+        const recentFiles = [];
+        for (const row of rows) {
+            if (lastUserMessage !== undefined && lastToolCall !== undefined && recentFiles.length >= CURRENT_WORK_FILES)
+                break;
+            let entry;
+            try {
+                entry = JSON.parse(row);
+            }
+            catch {
+                continue;
+            }
+            const message = entry?.message;
+            const content = message?.content;
+            const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+            if (lastUserMessage === undefined && entry?.isMeta !== true && message?.role === "user") {
+                const text = blocks
+                    .flatMap((b) => (b?.type === "text" && typeof b.text === "string" && b.text.length > 0 && !currentWorkMeta(b.text) ? [b.text] : []))
+                    .join(" ")
+                    .trim();
+                if (text)
+                    lastUserMessage = currentWorkClip(currentWorkMask(text), CURRENT_WORK_CHARS);
+            }
+            if (Array.isArray(content)) {
+                for (const block of blocks) {
+                    if (block?.type !== "tool_use" || !block.name)
+                        continue;
+                    const name = String(block.name);
+                    const input = (block.input && typeof block.input === "object" ? block.input : {});
+                    const file = currentWorkPathOf(input);
+                    if (lastToolCall === undefined) {
+                        const raw = file ?? String(input.command ?? input.pattern ?? input.url ?? "");
+                        const where = currentWorkClip(currentWorkMask(raw), CURRENT_WORK_WHERE_CHARS);
+                        lastToolCall = { tool: name, ...(where ? { where } : {}) };
+                    }
+                    if (file !== undefined && CURRENT_WORK_FILE_TOOLS.has(name) && recentFiles.length < CURRENT_WORK_FILES) {
+                        const path = currentWorkMask(file);
+                        if (path && !recentFiles.includes(path))
+                            recentFiles.push(path);
+                    }
+                }
+            }
+        }
+        const work = {};
+        if (lastUserMessage)
+            work.last_user_message = lastUserMessage;
+        if (lastToolCall !== undefined)
+            work.last_tool_call = lastToolCall;
+        if (recentFiles.length > 0)
+            work.recent_files = recentFiles;
+        return Object.keys(work).length > 0 ? work : undefined;
+    }
+    catch (error) {
+        console.error("[PreCompact] Error collecting current work:", error);
+        return undefined;
+    }
+}
 /**
  * Create a compact checkpoint
+ * `extra.currentWorkActive` adds the current_work block read from `extra.transcriptPath` (OMC_JEV_CHECKPOINT=active).
  */
-export async function createCompactCheckpoint(directory, trigger, sessionId) {
+export async function createCompactCheckpoint(directory, trigger, sessionId, extra) {
     const activeModes = await saveModeSummary(directory, sessionId);
     const todoSummary = await readTodoSummary(directory, sessionId);
     const planRefs = collectPlanRefs(directory, sessionId);
-    return {
+    const checkpoint = {
         created_at: new Date().toISOString(),
         session_id: sessionId,
         trigger,
@@ -247,6 +359,9 @@ export async function createCompactCheckpoint(directory, trigger, sessionId) {
         wisdom_exported: false,
         plan_refs: planRefs,
     };
+    if (extra?.currentWorkActive)
+        checkpoint.current_work = collectCurrentWork(extra.transcriptPath);
+    return checkpoint;
 }
 // With the cleaning writer a quoted mode prompt is one cleaned line of at most this many characters.
 const MAX_MODE_PROMPT_CHARS = 500;
@@ -354,7 +469,10 @@ export function formatCompactSummary(checkpoint, cleaner) {
 async function doProcessPreCompact(input) {
     const directory = input.cwd;
     // Create checkpoint
-    const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id);
+    const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id, {
+        transcriptPath: input.transcript_path,
+        currentWorkActive: process.env.OMC_JEV_CHECKPOINT === "active",
+    });
     // Export wisdom
     const { wisdom, exported } = await exportWisdomToNotepad(directory);
     checkpoint.wisdom_exported = exported;
