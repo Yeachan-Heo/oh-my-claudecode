@@ -508,10 +508,14 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
     useConfig({});
     const omc = getOmcRoot(projectRoot);
     const video = createJob(omc, { kind: 'video', prompt: 'a', candidates: [] });
-    createJob(omc, { kind: 'music', prompt: 'b', candidates: [] });
+    const music = createJob(omc, { kind: 'music', prompt: 'b', candidates: [] });
 
+    // The store of a directory that is not a git repo is shared by the whole test run, so other tests' jobs can be listed too.
     const listed = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'list' })));
-    expect(listed.jobs.map((job: { job_id: string }) => job.job_id)).toEqual([video.id]);
+    const ids = listed.jobs.map((job: { job_id: string }) => job.job_id);
+    expect(ids).toContain(video.id);
+    expect(ids).not.toContain(music.id);
+    expect(listed.jobs.every((job: { kind: string }) => job.kind === 'video')).toBe(true);
   });
 
   it('generate without a provider answers with an error that names the settings it needs', async () => {
