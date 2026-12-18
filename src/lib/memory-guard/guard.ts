@@ -11,6 +11,7 @@ import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { judgeWrite, type WriteInput, type WriteJudgement } from './verdict.js';
 import { gatherCandidates } from './candidates.js';
+import { assertNotBlacklisted } from './blacklist.js';
 import { isAllowedPair } from './conflicts.js';
 import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
 import {
@@ -42,6 +43,7 @@ export async function judgeMemoryWrite(
   exclude?: string,
 ): Promise<GuardDecision | null> {
   if (!memoryGuardEnabled()) return null;
+  assertNotBlacklisted(root, [input.title, input.text]);
   const policy = conflictPolicy();
   const candidates = (await gatherCandidates(root, input, memory, exclude))
     .filter(candidate => !isAllowedPair(root, input.text, candidate.text));

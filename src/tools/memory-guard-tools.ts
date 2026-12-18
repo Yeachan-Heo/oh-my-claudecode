@@ -6,6 +6,25 @@
 
 import { z } from 'zod';
 import { openConflicts, resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
+import {
+  addBlacklistEntry,
+  blacklistMatches,
+  readBlacklist,
+  removeBlacklistEntry,
+  type BlacklistEntry,
+  type BlacklistKind,
+} from '../lib/memory-guard/blacklist.js';
+import {
+  candidateOf,
+  isWikiId,
+  memoryItemsOf,
+  removeMemoryItem,
+  wikiBody,
+  wikiFilenameOf,
+  wikiIdOf,
+} from '../lib/memory-guard/items.js';
+import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
+import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { resolveWikiRoot } from './wiki-tools.js';
 import { ToolDefinition } from './types.js';
 
@@ -96,5 +115,117 @@ export const memoryConflictsTool: ToolDefinition<{
   },
 };
 
+/** The stored wiki pages and memory items an entry matches, as ids. */
+async function matchingItems(root: string, entry: BlacklistEntry): Promise<string[]> {
+  const wiki = readAllPages(root)
+    .filter(page => blacklistMatches(entry, `${page.frontmatter.title}\n${wikiBody(page.content)}`))
+    .map(page => wikiIdOf(page.filename));
+  const memory = await loadProjectMemory(root);
+  const items = memory
+    ? memoryItemsOf(memory)
+      .filter(({ id, item }) => {
+        const candidate = candidateOf(id, item);
+        return blacklistMatches(entry, `${candidate.title}\n${candidate.text}`);
+      })
+      .map(({ id }) => id)
+    : [];
+  return [...wiki, ...items];
+}
+
+/** Delete wiki pages (with their history) and remove notes and directives, by id. */
+async function removeItems(root: string, ids: string[]): Promise<void> {
+  for (const id of ids.filter(isWikiId)) deletePage(root, wikiFilenameOf(id));
+  const memoryIds = ids.filter(id => !isWikiId(id));
+  if (memoryIds.length === 0) return;
+  await withProjectMemoryLock(root, async () => {
+    const memory = await loadProjectMemory(root);
+    if (!memory) return;
+    for (const id of memoryIds) removeMemoryItem(memory, id);
+    await saveProjectMemory(root, memory);
+  });
+}
+
+interface MemoryBlacklistArgs {
+  action: 'add' | 'list' | 'remove';
+  pattern?: string;
+  kind?: BlacklistKind;
+  reason?: string;
+  id?: string;
+  sweep?: boolean;
+  workingDirectory?: string;
+}
+
+export const memoryBlacklistTool: ToolDefinition<{
+  action: z.ZodEnum<['add', 'list', 'remove']>;
+  pattern: z.ZodOptional<z.ZodString>;
+  kind: z.ZodOptional<z.ZodEnum<['substring', 'regex']>>;
+  reason: z.ZodOptional<z.ZodString>;
+  id: z.ZodOptional<z.ZodString>;
+  sweep: z.ZodOptional<z.ZodBoolean>;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'memory_blacklist',
+  description: 'Keep patterns out of memory. add refuses every later memory write and restore whose text matches the pattern (substring, case-insensitive; or regex, at most 256 characters and safe-regex clean). sweep: true on add also deletes the stored wiki pages, notes and directives that match. list shows the entries; remove deletes one by id.',
+  schema: {
+    action: z.enum(['add', 'list', 'remove']).describe('add, list or remove an entry'),
+    pattern: z.string().max(1000).optional().describe('add: the text or regex to refuse'),
+    kind: z.enum(['substring', 'regex']).optional().describe('add: how pattern matches (default: substring)'),
+    reason: z.string().max(500).optional().describe('add: why the text is refused'),
+    id: z.string().max(40).optional().describe('remove: the entry id, bl-<8 hex digits>'),
+    sweep: z.boolean().optional().describe('add: also delete the stored items that match'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args: MemoryBlacklistArgs) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text' as const, text: `Error with memory blacklist: ${resolved.error.message}` }],
+          isError: true,
+        };
+      }
+      const root = resolved.root;
+
+      if (args.action === 'list') {
+        const entries = readBlacklist(root);
+        if (entries.length === 0) return { content: [{ type: 'text' as const, text: 'No blacklist entries.' }] };
+        const lines = entries.map(entry => `- ${entry.id} ${entry.kind} ${JSON.stringify(entry.pattern)}${entry.reason ? ` (${entry.reason})` : ''}`);
+        return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+      }
+
+      if (args.action === 'remove') {
+        if (args.id === undefined) throw new Error('remove needs id');
+        const removed = removeBlacklistEntry(root, args.id);
+        return {
+          content: [{ type: 'text' as const, text: removed ? `Removed ${args.id}.` : `No blacklist entry ${args.id}.` }],
+          isError: removed ? undefined : true,
+        };
+      }
+
+      if (args.pattern === undefined) throw new Error('add needs pattern');
+      const entry = addBlacklistEntry(root, {
+        pattern: args.pattern,
+        kind: args.kind ?? 'substring',
+        reason: args.reason ?? '',
+      });
+      let text = `Added blacklist entry ${entry.id} (${entry.kind}): ${JSON.stringify(entry.pattern)}`;
+      if (args.sweep) {
+        const ids = await matchingItems(root, entry);
+        text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
+        await removeItems(root, ids);
+      }
+      return { content: [{ type: 'text' as const, text }] };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error with memory blacklist: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
 /** The memory guard tools, for the server surface when OMC_MEMORY_GUARD=1. */
-export const memoryGuardTools = [memoryConflictsTool];
+export const memoryGuardTools = [memoryConflictsTool, memoryBlacklistTool];
