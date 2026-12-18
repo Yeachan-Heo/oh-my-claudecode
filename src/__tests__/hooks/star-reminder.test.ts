@@ -362,19 +362,21 @@ describe('star reminder line at session start (session-start.mjs)', () => {
     expect(typeof state.checkedAt).toBe('string');
   }, 60_000);
 
-  it('keeps the request and retries next start when the line does not fit the output cap', () => {
+  it('keeps the request in an output that the text cap shortens, because the cap keeps the tail', () => {
     setConfig({ starReminder: true });
     seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
-    // A long latest version pushes the update notice past the 20000-character hook output cap.
+    // A 21000-character update notice runs past the 20000-character output cap, which applies only with OMC_CONTEXT_TEXT_SANITIZE=1.
     writeFileSync(join(claudeDir, '.omc', 'update-check.json'), JSON.stringify({
       timestamp: Date.now(),
       updateAvailable: true,
-      latestVersion: `99999.${'0.'.repeat(12_000)}0`,
+      latestVersion: `99.0.0-${'a'.repeat(21_000)}`,
       source: 'npm',
     }));
 
-    const { out } = runStart({});
-    expect(out.systemMessage ?? '').not.toContain(LINE);
-    expect(readState().shownAt).toBeNull();
+    const { out } = runStart({}, { env: { OMC_CONTEXT_TEXT_SANITIZE: '1' } });
+    const message = out.systemMessage ?? '';
+    expect(message.length).toBeLessThan(20_000);
+    expect(message).toContain(LINE);
+    expect(typeof readState().shownAt).toBe('string');
   }, 60_000);
 });
