@@ -15,6 +15,8 @@ describe('memory-write-guard hook (native memory files)', () => {
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-write-guard-project-')));
     home = realpathSync(mkdtempSync(join(tmpdir(), 'memory-write-guard-home-')));
+    // The wiki and memory directories resolve from the git worktree root, as in the other tool tests.
+    execFileSync('git', ['init', '-q'], { cwd: root });
     mkdirSync(join(root, '.omc', 'memory'), { recursive: true });
     writeFileSync(join(root, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
       id: 'bl-deadbeef',
