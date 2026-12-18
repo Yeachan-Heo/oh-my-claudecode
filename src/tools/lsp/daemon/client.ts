@@ -1,0 +1,212 @@
+/**
+ * Client side of the shared LSP daemon: one attached connection and its calls.
+ */
+
+import * as net from 'net';
+import * as path from 'path';
+import { randomUUID } from 'crypto';
+import {
+  LineReader,
+  encodeMessage,
+  parseResponse,
+  type LspDaemonRequest,
+  type LspDaemonResponse,
+  type LspToolResult,
+} from './protocol.js';
+
+/** Client-side limit for one tool call; the call is cancelled on the daemon when it expires. */
+export const LSP_DAEMON_CALL_TIMEOUT_MS = 120_000;
+
+/** Arguments that name a filesystem path. The client makes them absolute before sending, so the daemon's cwd is irrelevant. */
+const PATH_ARGUMENTS = ['file', 'directory'];
+
+/**
+ * The daemon cannot be used: it is not running, its socket refuses connections, or the connection broke.
+ * Callers fall back to the local LSP tools on this error only.
+ */
+export class LspDaemonUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LspDaemonUnavailableError';
+  }
+}
+
+export interface LspDaemonCallOptions {
+  /** Directory that relative `file` and `directory` arguments are resolved against. */
+  cwd: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/** Settles one pending call with a response, a transport error, or a local cancellation. */
+type Settle = (outcome: LspDaemonResponse | Error) => void;
+
+function resolvePathArguments(args: Record<string, unknown>, cwd: string): Record<string, unknown> {
+  const resolved: Record<string, unknown> = { ...args };
+  for (const key of PATH_ARGUMENTS) {
+    const value = resolved[key];
+    if (typeof value === 'string') resolved[key] = path.resolve(cwd, value);
+  }
+  return resolved;
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+export class LspDaemonConnection {
+  readonly pid: number;
+  private readonly socket: net.Socket;
+  private readonly reader: LineReader;
+  private readonly pending = new Map<string, Settle>();
+  private closed = false;
+
+  private constructor(socket: net.Socket, reader: LineReader, pid: number) {
+    this.socket = socket;
+    this.reader = reader;
+    this.pid = pid;
+    socket.on('data', (chunk: Buffer) => this.onData(chunk));
+    socket.on('error', (error: Error) =>
+      this.failAll(new LspDaemonUnavailableError(`LSP daemon connection error: ${error.message}`)),
+    );
+    socket.on('close', () => this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed')));
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** Connects to the daemon and attaches; the attached connection keeps the daemon alive until closed. */
+  static attach(socketPath: string): Promise<LspDaemonConnection> {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection({ path: socketPath });
+      const reader = new LineReader();
+      const id = randomUUID();
+      const fail = (error: Error): void => {
+        socket.destroy();
+        reject(error);
+      };
+      socket.once('error', (error: Error) =>
+        fail(new LspDaemonUnavailableError(`cannot reach LSP daemon at ${socketPath}: ${error.message}`)),
+      );
+      socket.once('connect', () => socket.write(encodeMessage({ id, method: 'attach' })));
+
+      const onHandshake = (chunk: Buffer): void => {
+        let lines: string[];
+        try {
+          lines = reader.push(chunk);
+        } catch (error) {
+          fail(toError(error));
+          return;
+        }
+        const line = lines.shift();
+        if (line === undefined) return;
+        socket.removeListener('data', onHandshake);
+
+        const response = parseResponse(line);
+        if (!response || response.id !== id) {
+          fail(new Error('LSP daemon sent an invalid attach response'));
+          return;
+        }
+        if ('error' in response) {
+          fail(new Error(response.error));
+          return;
+        }
+        const pid = (response.result as { pid?: unknown } | null)?.pid;
+        if (typeof pid !== 'number') {
+          fail(new Error('LSP daemon attach response has no pid'));
+          return;
+        }
+        const connection = new LspDaemonConnection(socket, reader, pid);
+        resolve(connection);
+        connection.handleLines(lines);
+      };
+      socket.on('data', onHandshake);
+    });
+  }
+
+  /** Runs one LSP tool on the daemon. Rejects on a tool error, on cancel, on timeout, or when the connection is lost. */
+  call(tool: string, args: Record<string, unknown>, options: LspDaemonCallOptions): Promise<LspToolResult> {
+    if (this.closed) {
+      return Promise.reject(new LspDaemonUnavailableError('LSP daemon connection is closed'));
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(new Error(`LSP call ${tool} cancelled`));
+    }
+    const id = randomUUID();
+    const timeoutMs = options.timeoutMs ?? LSP_DAEMON_CALL_TIMEOUT_MS;
+    return new Promise<LspToolResult>((resolve, reject) => {
+      const settle: Settle = (outcome) => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
+        this.pending.delete(id);
+        if (outcome instanceof Error) {
+          reject(outcome);
+          return;
+        }
+        if ('error' in outcome) {
+          reject(new Error(outcome.error));
+          return;
+        }
+        resolve(outcome.result as LspToolResult);
+      };
+      // Abandons the call locally and tells the daemon to stop answering it.
+      const abandon = (error: Error): void => {
+        if (!this.pending.has(id)) return;
+        this.send({ id, method: 'cancel' });
+        settle(error);
+      };
+      const onAbort = (): void => abandon(new Error(`LSP call ${tool} cancelled`));
+      const timer = setTimeout(
+        () => abandon(new Error(`LSP call ${tool} timed out after ${timeoutMs} ms`)),
+        timeoutMs,
+      );
+
+      this.pending.set(id, settle);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.socket.end();
+    this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed'));
+  }
+
+  private onData(chunk: Buffer): void {
+    let lines: string[];
+    try {
+      lines = this.reader.push(chunk);
+    } catch (error) {
+      this.socket.destroy();
+      this.failAll(toError(error));
+      return;
+    }
+    this.handleLines(lines);
+  }
+
+  private handleLines(lines: string[]): void {
+    for (const line of lines) {
+      const response = parseResponse(line);
+      if (!response) {
+        this.socket.destroy();
+        this.failAll(new LspDaemonUnavailableError('LSP daemon sent a malformed message'));
+        return;
+      }
+      // A response for a call that was already abandoned has no pending entry and is dropped.
+      this.pending.get(response.id)?.(response);
+    }
+  }
+
+  private send(message: LspDaemonRequest): void {
+    this.socket.write(encodeMessage(message));
+  }
+
+  private failAll(error: Error): void {
+    this.closed = true;
+    const settles = [...this.pending.values()];
+    this.pending.clear();
+    for (const settle of settles) settle(error);
+  }
+}
