@@ -10,7 +10,7 @@
  * send, timeout as unknown outcome, no blind retry, remote completion kept apart from local completion.
  */
 
-import { beginEffect, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
 import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
 import type { A2aAgentEntry } from './registry.js';
 import { rpcMethods, type RpcMethods } from './rpc.js';
@@ -43,6 +43,19 @@ export interface DeliverResult {
   taskId?: string;
 }
 
+/** Status of a key that was never recorded: nothing was sent under it. */
+export interface StoredDeliveryResult {
+  status: DeliverStatus | 'not_found';
+  taskId?: string;
+}
+
+export interface StoredDeliveryInput {
+  agent: A2aAgentEntry;
+  idempotencyKey: string;
+  stateDir: string;
+  env?: NodeJS.ProcessEnv;
+}
+
 interface RpcEnvelope {
   result?: unknown;
   error?: unknown;
@@ -62,7 +75,7 @@ interface Delivery {
   stateDir: string;
   scope: string;
   key: string;
-  bindingSha256: string;
+  bindingSha256?: string;
 }
 
 /** Remote task states, both the pre-1.0 names and the 1.0 enum names. `completed` is decided by its artifacts. */
@@ -89,13 +102,10 @@ const COMPLETED_STATES = new Set(['completed', 'TASK_STATE_COMPLETED']);
 
 export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   const env = input.env ?? process.env;
-  const card = await fetchAgentCard(input.agent, env);
-  if (!isRecord(card)) throw new Error(`agent card for "${input.agent.name}" is not a JSON object`);
-  if (typeof card.url !== 'string') throw new Error(`agent card for "${input.agent.name}" has no url`);
-  const endpoint = new URL(card.url);
-  if (!isAllowedEndpoint(endpoint)) return { status: 'a2a_url_not_https' };
+  const target = await cardEndpoint(input.agent, env);
+  if (!target) return { status: 'a2a_url_not_https' };
 
-  const scope = `a2a.${input.agent.name}`;
+  const scope = scopeOf(input.agent);
   const bindingSha256 = sha256Hex(JSON.stringify([input.agent.name, input.message, input.contextId ?? null]));
   const begun = beginEffect({ stateDir: input.stateDir, scope, key: input.idempotencyKey, bindingSha256 });
   if (begun.status === 'binding_conflict') return { status: 'idempotency_conflict' };
@@ -103,8 +113,8 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
 
   const delivery: Delivery = {
     agent: input.agent,
-    endpoint: endpoint.href,
-    methods: rpcMethods(card),
+    endpoint: target.endpoint.href,
+    methods: rpcMethods(target.card),
     env,
     stateDir: input.stateDir,
     scope,
@@ -113,8 +123,72 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   };
   const storedTaskId = begun.record.receipt?.receipt_id;
   if (storedTaskId) return readStoredTask(delivery, storedTaskId);
-  if (begun.status === 'existing' && !declaresMessageIdIdempotency(card)) return { status: 'outcome_unknown' };
+  if (begun.status === 'existing' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
   return sendMessage(delivery, sha256Hex(input.idempotencyKey), input.message, input.contextId);
+}
+
+/** The status of the task stored under a key, read from the remote agent. Never sends the message. */
+export async function deliveryStatus(input: StoredDeliveryInput): Promise<StoredDeliveryResult> {
+  const stored = await storedTask(input);
+  if (stored.status !== 'stored') return stored;
+  return readStoredTask(stored.delivery, stored.taskId);
+}
+
+/**
+ * Ask the remote agent to cancel the stored task. The cancel answer is not the confirmation: the state reported is the
+ * one read after the cancel, so only a read that shows canceled is reported as canceled.
+ */
+export async function cancelDelivery(input: StoredDeliveryInput): Promise<StoredDeliveryResult> {
+  const stored = await storedTask(input);
+  if (stored.status !== 'stored') return stored;
+  try {
+    await rpcCall(stored.delivery, stored.delivery.methods.cancel, { id: stored.taskId });
+  } catch (error) {
+    if (error instanceof A2aRefusal) return { status: error.code, taskId: stored.taskId };
+    return { status: 'outcome_unknown', taskId: stored.taskId };
+  }
+  return readStoredTask(stored.delivery, stored.taskId);
+}
+
+type StoredTask = { status: 'stored'; delivery: Delivery; taskId: string } | StoredDeliveryResult;
+
+/** The task id recorded under a key, with the delivery to reach it. Nothing is sent and nothing is written here. */
+async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
+  const scope = scopeOf(input.agent);
+  const record = readEffectRecord(input.stateDir, scope, input.idempotencyKey);
+  if (!record) return { status: 'not_found' };
+  if (record.state === 'rejected') return { status: 'failed' };
+  const taskId = record.receipt?.receipt_id;
+  if (!taskId) return { status: 'outcome_unknown' };
+  const env = input.env ?? process.env;
+  const target = await cardEndpoint(input.agent, env);
+  if (!target) return { status: 'a2a_url_not_https' };
+  const delivery: Delivery = {
+    agent: input.agent,
+    endpoint: target.endpoint.href,
+    methods: rpcMethods(target.card),
+    env,
+    stateDir: input.stateDir,
+    scope,
+    key: input.idempotencyKey,
+  };
+  return { status: 'stored', delivery, taskId };
+}
+
+function scopeOf(agent: A2aAgentEntry): string {
+  return `a2a.${agent.name}`;
+}
+
+/** The agent card and its endpoint; undefined when the card's url is not an allowed endpoint. */
+async function cardEndpoint(
+  agent: A2aAgentEntry,
+  env: NodeJS.ProcessEnv,
+): Promise<{ card: Record<string, unknown>; endpoint: URL } | undefined> {
+  const card = await fetchAgentCard(agent, env);
+  if (!isRecord(card)) throw new Error(`agent card for "${agent.name}" is not a JSON object`);
+  if (typeof card.url !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
+  const endpoint = new URL(card.url);
+  return isAllowedEndpoint(endpoint) ? { card, endpoint } : undefined;
 }
 
 async function sendMessage(

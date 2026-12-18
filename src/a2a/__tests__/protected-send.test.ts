@@ -150,6 +150,14 @@ describe('protected A2A channel', () => {
     expect(after.content[0]!.text).toContain('canceled');
   });
 
+  it('clips the text of a2a_status to 4096 bytes', async () => {
+    core.mockImplementation(async () => ({ text: 'y'.repeat(6000), inputRequired: true }));
+    expect((await sendTool().handler({ peer: 'bravo', text: 'long?', idempotency_key: 'k5' })).isError).toBeFalsy();
+    const status = await statusTool().handler({ agent: 'bravo', idempotency_key: 'k5' });
+    expect(status.content[0]!.text).toContain('[truncated]');
+    expect(Buffer.byteLength(status.content[0]!.text, 'utf8')).toBeLessThanOrEqual(4096 + '\n[truncated]'.length);
+  });
+
   it('reports not_found for a key that was never sent', async () => {
     const result = await statusTool().handler({ agent: 'bravo', idempotency_key: 'nope' });
     expect(result.content[0]!.text).toContain('not_found');
