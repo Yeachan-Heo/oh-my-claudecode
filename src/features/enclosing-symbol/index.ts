@@ -218,6 +218,20 @@ export type SyntaxErrorResult =
   | Exclude<EnclosingResult, { status: 'ok' }>;
 
 /**
+ * The ERROR nodes under `root`, in document order. The tree is walked and each kind is compared by name, because a
+ * kind rule did not match ERROR nodes here.
+ */
+function errorNodesOf(root: SgNode): SgNode[] {
+  const found: SgNode[] = [];
+  const stack: SgNode[] = [root];
+  for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+    if (node.kind() === 'ERROR') found.push(node);
+    stack.push(...node.children());
+  }
+  return found.sort((a, b) => a.range().start.index - b.range().start.index);
+}
+
+/**
  * The ERROR nodes of `file`, read as one parse with the same language table, size limit and load rule as
  * enclosingSymbols. A file that parses cleanly gives an empty list.
  */
@@ -225,7 +239,7 @@ export function syntaxErrorLines(file: string): SyntaxErrorResult {
   const parsed = parseFile(file);
   if (parsed.status !== 'parsed') return parsed;
   try {
-    const errors = parsed.root.findAll({ rule: { kind: 'ERROR' } }).map((node) => {
+    const errors = errorNodesOf(parsed.root).map((node) => {
       const start = node.range().start;
       return { line: start.line + 1, column: start.column };
     });
