@@ -57,6 +57,7 @@ export function researchRunDir(researchSessionID: string): string {
 
 export const runFilePath = (runDir: string): string => join(runDir, 'run.json');
 export const notebookFilePath = (runDir: string): string => join(runDir, 'notebook.ipynb');
+export const reportFilePath = (runDir: string): string => join(runDir, 'report.md');
 
 export function emptyNotebook(): NotebookDocument {
   return { nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] };
@@ -134,6 +135,45 @@ export function timeoutCell(source: ExecutionRecord['source'], code: string, tim
       traceback: '',
     },
   });
+}
+
+const REPORT_OUTPUT_MAX_CHARS = 4000;
+
+export interface ResearchReportInput {
+  title: string;
+  summary: string;
+  notebook: NotebookDocument;
+  dataPath: string | null;
+  generatedAt: string;
+}
+
+/**
+ * The Markdown report of a run, built from its notebook: the title and facts, the summary, then every cell with its
+ * source and its output. Output longer than 4000 characters is cut. Port of gajae-code synthesizeRlmReport (MIT
+ * licence), packages/coding-agent/src/rlm/report.ts. Unlike that port, a failed cell keeps its error line in the report.
+ */
+export function synthesizeResearchReport(input: ResearchReportInput): string {
+  const lines: string[] = [`# ${input.title}`, '', `- Generated: ${input.generatedAt}`];
+  lines.push(`- Cells executed: ${input.notebook.cells.length}`);
+  if (input.dataPath !== null) lines.push(`- Data context: ${input.dataPath}`);
+  lines.push('');
+  if (input.summary.trim().length > 0) lines.push('## Summary', '', input.summary.trim(), '');
+  lines.push('## Notebook', '');
+  input.notebook.cells.forEach((cell, index) => {
+    lines.push(`### Cell ${index + 1}`, '', '```python', cell.source.trimEnd(), '```', '');
+    const output = cell.outputs
+      .map((out) =>
+        out.output_type === 'stream' ? (out.text ?? '') : `${out.ename ?? 'Error'}: ${out.evalue ?? ''}\n`,
+      )
+      .join('')
+      .trimEnd();
+    if (output.length > 0) {
+      const shown =
+        output.length > REPORT_OUTPUT_MAX_CHARS ? `${output.slice(0, REPORT_OUTPUT_MAX_CHARS)}\n... [truncated]` : output;
+      lines.push('```', shown, '```', '');
+    }
+  });
+  return `${lines.join('\n').trimEnd()}\n`;
 }
 
 /** Writes the run.json and an empty notebook of a new run. */

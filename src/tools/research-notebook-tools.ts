@@ -8,6 +8,7 @@
 import { mkdir } from 'fs/promises';
 import { isAbsolute, join } from 'path';
 import { z } from 'zod';
+import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { isPythonSandboxEnabled } from '../lib/security-config.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
@@ -15,8 +16,11 @@ import {
   appendCell,
   createRunFiles,
   executionCell,
+  readNotebook,
   readRun,
+  reportFilePath,
   researchRunDir,
+  synthesizeResearchReport,
   timeoutCell,
   writeRun,
   type ResearchRun,
@@ -25,6 +29,7 @@ import {
   ResearchRunnerStartError,
   ResearchRunnerTimeoutError,
   executeInResearchRunner,
+  stopResearchRunner,
   type RunnerReply,
 } from '../lib/research-runner.js';
 import { LockTimeoutError, withLock } from './python-repl/session-lock.js';
@@ -36,22 +41,30 @@ const EXEC_RESULT_MAX_BYTES = 16 * 1024;
 const FRAME_META = { tool: 'research_exec', source: 'python' };
 
 const researchStartSchema = {
-  researchSessionID: z.string().min(1).describe('Run id: a safe folder name, e.g. my-run'),
+  researchSessionID: z.string().min(1).describe('Run id, a safe folder name'),
   title: z.string().min(1).max(200).describe('Report title'),
   goal: z.string().min(1).max(2000).describe('What the run must establish'),
-  dataPath: z.string().min(1).max(1000).optional().describe('File in the project for the code to read, relative or absolute'),
+  dataPath: z.string().min(1).max(1000).optional().describe('Project file the code may read'),
 };
 
 const researchExecSchema = {
-  researchSessionID: z.string().min(1).describe('Run id from research_start'),
-  code: z.string().min(1).max(100_000).describe('Python code, run without the sandbox from the project root'),
-  timeout: z.number().int().min(1).max(600).default(DEFAULT_TIMEOUT_SECONDS).describe('Time limit in seconds (1-600)'),
+  researchSessionID: z.string().min(1).describe('Run id'),
+  code: z.string().min(1).max(100_000).describe('Python code'),
+  timeout: z.number().int().min(1).max(600).default(DEFAULT_TIMEOUT_SECONDS).describe('Seconds, 1-600'),
+};
+
+const researchCompleteSchema = {
+  researchSessionID: z.string().min(1).describe('Run id'),
+  summary: z.string().min(1).max(4000).describe('Findings summary'),
+  final: z.boolean().default(true).describe('false: draft and pause; true: close'),
 };
 
 const startInput = z.object(researchStartSchema);
 const execInput = z.object(researchExecSchema);
+const completeInput = z.object(researchCompleteSchema);
 type StartInput = z.infer<typeof startInput>;
 type ExecInput = z.infer<typeof execInput>;
+type CompleteInput = z.infer<typeof completeInput>;
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -179,6 +192,34 @@ async function runExec(input: ExecInput): Promise<ToolResult> {
   );
 }
 
+async function runComplete(input: CompleteInput): Promise<ToolResult> {
+  const runId = input.researchSessionID;
+  const runDir = researchRunDir(runId);
+  return withLock(
+    runId,
+    async () => {
+      const run = await readRun(runDir);
+      if (run === null) return fail(`research_complete: no research run ${runId}; call research_start first`);
+      if (run.status === 'closed') return fail(`research_complete: run ${runId} is already closed`);
+      const now = new Date().toISOString();
+      const report = synthesizeResearchReport({
+        title: run.title,
+        summary: input.summary,
+        notebook: await readNotebook(runDir),
+        dataPath: run.dataPath,
+        generatedAt: now,
+      });
+      atomicWriteFileSync(reportFilePath(runDir), report);
+      run.status = input.final ? 'closed' : 'incomplete';
+      run.updatedAt = now;
+      await writeRun(runDir, run);
+      await stopResearchRunner(runId);
+      return text(`${input.final ? 'Final' : 'Draft'} report written: ${reportFilePath(runDir)}`);
+    },
+    QUEUE_TIMEOUT_MS,
+  );
+}
+
 /** Runs an operation and turns a thrown error (or a lock that stayed busy) into an isError result. */
 async function guarded(name: string, operation: () => Promise<ToolResult>): Promise<ToolResult> {
   try {
@@ -191,9 +232,7 @@ async function guarded(name: string, operation: () => Promise<ToolResult>): Prom
 
 export const researchStartTool = {
   name: 'research_start',
-  description:
-    'Start a research run: a folder with a notebook and a goal. research_exec runs code in it; ' +
-    'research_complete writes the report.',
+  description: 'Start a research run with a notebook and a goal. Then use research_exec.',
   annotations: { readOnlyHint: false, destructiveHint: false },
   schema: researchStartSchema,
   handler: async (args: unknown): Promise<ToolResult> => {
@@ -206,14 +245,25 @@ export const researchStartTool = {
 export const researchExecTool = {
   name: 'research_exec',
   description:
-    'Run Python code in the run, outside the sandbox: files in the project can be read and modules imported. ' +
-    'The namespace persists between calls. Each call adds a notebook cell.',
+    'Run Python outside the sandbox in the run: files and imports work, state persists, each call adds a notebook cell.',
   annotations: { readOnlyHint: false, destructiveHint: true },
   schema: researchExecSchema,
   handler: async (args: unknown): Promise<ToolResult> => {
     const parsed = execInput.safeParse(args ?? {});
     if (!parsed.success) return fail(`research_exec: ${issues(parsed.error)}`);
     return guarded('research_exec', () => runExec(parsed.data));
+  },
+};
+
+export const researchCompleteTool = {
+  name: 'research_complete',
+  description: 'Write the run report from the notebook. final=false drafts and pauses the run; final=true closes it.',
+  annotations: { readOnlyHint: false, destructiveHint: false },
+  schema: researchCompleteSchema,
+  handler: async (args: unknown): Promise<ToolResult> => {
+    const parsed = completeInput.safeParse(args ?? {});
+    if (!parsed.success) return fail(`research_complete: ${issues(parsed.error)}`);
+    return guarded('research_complete', () => runComplete(parsed.data));
   },
 };
 
