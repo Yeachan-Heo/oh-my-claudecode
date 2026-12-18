@@ -20,7 +20,7 @@ vi.mock("https", async () => {
   const { EventEmitter } = await import("events");
   return {
     request: vi.fn((options: Record<string, unknown>, callback: (res: unknown) => void) => {
-      const req = new EventEmitter() as EventEmitter & {
+      const req = new EventEmitter() as InstanceType<typeof EventEmitter> & {
         write(chunk: unknown): boolean;
         destroy(): void;
         end(): void;
@@ -29,7 +29,7 @@ vi.mock("https", async () => {
       req.destroy = () => {};
       req.end = () => {
         setImmediate(() => {
-          const res = new EventEmitter() as EventEmitter & { statusCode?: number; resume(): void };
+          const res = new EventEmitter() as InstanceType<typeof EventEmitter> & { statusCode?: number; resume(): void };
           res.statusCode = 200;
           res.resume = () => {};
           callback(res);
