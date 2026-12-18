@@ -1,0 +1,164 @@
+/**
+ * The Notion sink against a fake Notion API served by node:http: the schema check and property creation, the dedupe by Export Key,
+ * retries and stops by status, the 100-block batches, the length caps, and the token kept out of the log.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createNotionSink, NOTION_BLOCK_BATCH, NOTION_MAX_PROPERTY_CHARS } from '../notion.js';
+import type { PublishEntry } from '../queue.js';
+
+const TOKEN = 'ntn_secret_token_for_the_test';
+const DATABASE = '0123456789abcdef0123456789abcdef';
+
+interface Recorded { method: string; path: string; body: unknown }
+
+type Responder = (request: Recorded) => { status: number; body?: unknown; headers?: Record<string, string> };
+
+let server: Server;
+let origin: string;
+let requests: Recorded[];
+let responder: Responder;
+
+const FULL_SCHEMA = {
+  Name: { type: 'title' },
+  'Export Key': { type: 'rich_text' },
+  Type: { type: 'select' },
+  Project: { type: 'select' },
+  Concepts: { type: 'multi_select' },
+  Sources: { type: 'rich_text' },
+  Created: { type: 'date' },
+};
+
+function defaultResponder(request: Recorded): { status: number; body?: unknown } {
+  if (request.method === 'GET' && request.path === `/v1/databases/${DATABASE}`) return { status: 200, body: { properties: FULL_SCHEMA } };
+  if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [] } };
+  if (request.method === 'POST' && request.path === '/v1/pages') return { status: 200, body: { id: 'page-1' } };
+  if (request.method === 'PATCH' && request.path.startsWith('/v1/blocks/')) return { status: 200, body: { results: [] } };
+  return { status: 200, body: {} };
+}
+
+function entry(overrides: Partial<PublishEntry> = {}): PublishEntry {
+  return {
+    project: '/work/demo',
+    key: 'auth.md',
+    kind: 'wiki',
+    title: 'Auth',
+    body: 'One paragraph.\n',
+    tags: ['auth'],
+    sources: ['session-1'],
+    created: '2026-12-18T00:00:00.000Z',
+    sinks: ['notion'],
+    ...overrides,
+  };
+}
+
+function sinkFor(options: { autoCreate?: boolean; sleep?: (ms: number) => Promise<void> } = {}) {
+  return createNotionSink({
+    token: TOKEN,
+    databaseId: DATABASE,
+    sourceId: 'source-1',
+    autoCreateProperties: options.autoCreate ?? true,
+    baseUrl: `${origin}/v1`,
+    minIntervalMs: 0,
+    sleep: options.sleep ?? (async () => {}),
+  });
+}
+
+function writes(): Recorded[] {
+  return requests.filter(request => request.method !== 'GET');
+}
+
+beforeEach(async () => {
+  requests = [];
+  responder = defaultResponder;
+  server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = '';
+    req.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      const request: Recorded = {
+        method: req.method ?? '',
+        path: req.url ?? '',
+        body: raw ? JSON.parse(raw) : undefined,
+      };
+      requests.push(request);
+      const answer = responder(request);
+      res.writeHead(answer.status, { 'content-type': 'application/json', ...answer.headers });
+      res.end(JSON.stringify(answer.body ?? {}));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await new Promise<void>(resolve => server.close(() => resolve()));
+});
+
+describe('notion sink', () => {
+  it('adds a missing Export Key property with a PATCH on the database', async () => {
+    responder = request => (request.method === 'GET' && request.path === `/v1/databases/${DATABASE}`)
+      ? { status: 200, body: { properties: { ...FULL_SCHEMA, 'Export Key': undefined } } }
+      : defaultResponder(request);
+    expect(await sinkFor().publish(entry())).toEqual({ kind: 'done' });
+    const patch = requests.find(request => request.method === 'PATCH' && request.path === `/v1/databases/${DATABASE}`);
+    expect(patch?.body).toMatchObject({ properties: { 'Export Key': { rich_text: {} } } });
+  });
+
+  it('creates the page when the query finds nothing', async () => {
+    expect(await sinkFor().publish(entry())).toEqual({ kind: 'done' });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(1);
+  });
+
+  it('does not create a second page for the same key', async () => {
+    responder = request => (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`)
+      ? { status: 200, body: { results: [{ id: 'existing' }] } }
+      : defaultResponder(request);
+    expect(await sinkFor().publish(entry())).toEqual({ kind: 'done' });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+  });
+
+  it('reports a 429 as a retry that carries the Retry-After hint', async () => {
+    responder = request => (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`)
+      ? { status: 429, body: {}, headers: { 'retry-after': '0' } }
+      : defaultResponder(request);
+    expect(await sinkFor().publish(entry())).toEqual({ kind: 'retry', reason: expect.any(String), retryAfterMs: 0 });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+  });
+
+  it('stops the sink on 401 and keeps the entry queued', async () => {
+    responder = request => (request.method === 'GET' && request.path === `/v1/databases/${DATABASE}`)
+      ? { status: 401, body: { code: 'unauthorized' } }
+      : defaultResponder(request);
+    const result = await sinkFor().publish(entry());
+    expect(result).toMatchObject({ kind: 'stop' });
+  });
+
+  it('writes 250 blocks in 3 requests: the page with 100, then 100 and 50', async () => {
+    const body = Array.from({ length: 250 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }))).toEqual({ kind: 'done' });
+    const contentWrites = writes().filter(request => request.path === '/v1/pages' || request.path.endsWith('/children'));
+    expect(contentWrites).toHaveLength(3);
+    const created = contentWrites[0].body as { children: unknown[] };
+    expect(created.children).toHaveLength(NOTION_BLOCK_BATCH);
+    expect((contentWrites[1].body as { children: unknown[] }).children).toHaveLength(NOTION_BLOCK_BATCH);
+    expect((contentWrites[2].body as { children: unknown[] }).children).toHaveLength(50);
+  });
+
+  it('cuts a property over 200,000 characters to 200,000', async () => {
+    expect(await sinkFor().publish(entry({ sources: ['x'.repeat(250_000)] }))).toEqual({ kind: 'done' });
+    const page = writes().find(request => request.path === '/v1/pages')?.body as { properties: Record<string, { rich_text?: Array<{ text: { content: string } }> }> };
+    const sources = page.properties.Sources.rich_text ?? [];
+    const length = sources.reduce((total, part) => total + part.text.content.length, 0);
+    expect(length).toBe(NOTION_MAX_PROPERTY_CHARS);
+  });
+
+  it('keeps the token out of the log', async () => {
+    responder = () => ({ status: 401, body: { code: 'unauthorized' } });
+    await sinkFor().publish(entry());
+    const logged = vi.mocked(console.error).mock.calls.flat().join(' ');
+    expect(logged).not.toContain(TOKEN);
+  });
+});
