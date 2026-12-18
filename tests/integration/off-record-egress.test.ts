@@ -1,0 +1,308 @@
+/**
+ * OMC_OFF_RECORD=1: a session switched with `omc: off-record` sends nothing out. Covers the notifications
+ * (notify, session end), the Jev channel (recordJevShadow, keyword-detector, the compaction module) and the
+ * `omc: on-record` switch back. Without the variable the sends are unchanged. Stub HTTP endpoint, no network.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isOffRecord, offRecordMarkerPath, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
+import { register } from "../../hooks/jev-compaction.mjs";
+
+const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const SESSION = "s1";
+const TASK_SIZE_PROMPT = "omc: off-record\nuse ralph to fix this in src/app.ts";
+
+interface Stub {
+  server: Server;
+  requests: string[];
+  url: string;
+}
+
+function startStub(): Promise<Stub> {
+  const requests: string[] = [];
+  return new Promise((resolve, reject) => {
+    const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+      let raw = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk: string) => { raw += chunk; });
+      request.on("end", () => {
+        requests.push(request.url ?? "");
+        // A Jev request gets an answer for every question; a notification gets an empty 200.
+        let answers: Record<string, unknown> = {};
+        try {
+          const body = JSON.parse(raw) as { questions?: Record<string, { type: string }> };
+          if (body.questions) {
+            answers = Object.fromEntries(Object.keys(body.questions).map((q) => [
+              q,
+              body.questions![q].type === "noul"
+                ? { type: "noul", noul: 0, confidence: 0.99 }
+                : { type: "choice", choice: "small", confidence: 0.99 },
+            ]));
+          }
+        } catch {
+          // Not JSON: a webhook body.
+        }
+        response.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+        response.end(JSON.stringify({ answers }));
+      });
+    });
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        reject(new Error("Expected local TCP endpoint"));
+        return;
+      }
+      resolve({ server, requests, url: `http://127.0.0.1:${address.port}` });
+    });
+  });
+}
+
+function runScript(script: string, input: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv, cwd: string) {
+  return new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve, reject) => {
+    const child = spawn(process.execPath, [join(PROJECT_ROOT, "scripts", script)], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), 20000);
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("close", (code) => { clearTimeout(timer); resolve({ stdout, stderr, exitCode: code ?? 1 }); });
+    child.stdin.on("error", reject);
+    child.stdin.end(JSON.stringify(input ?? {}));
+  });
+}
+
+describe("off-record egress", () => {
+  let cwd: string;
+  let home: string;
+  let stub: Stub;
+  let env: NodeJS.ProcessEnv;
+  let savedEnv: NodeJS.ProcessEnv;
+
+  beforeAll(async () => {
+    stub = await startStub();
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => stub.server.close((error) => (error ? reject(error) : resolve())));
+  });
+
+  beforeEach(() => {
+    savedEnv = { ...process.env };
+    cwd = mkdtempSync(join(tmpdir(), "off-record-"));
+    home = join(cwd, "home");
+    mkdirSync(join(cwd, "claude"), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    // Notifications: one webhook to the stub, every event enabled.
+    writeFileSync(join(cwd, "claude", ".omc-config.json"), JSON.stringify({
+      notifications: { enabled: true, webhook: { enabled: true, url: `${stub.url}/notify` } },
+    }));
+    stub.requests.length = 0;
+    env = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: join(cwd, "config"),
+      CLAUDE_CONFIG_DIR: join(cwd, "claude"),
+      NODE_NO_WARNINGS: "1",
+      OMC_DISABLE_MULTIREPO: "1",
+      OMC_STATE_DIR: join(cwd, ".omc"),
+      OMC_JEV_LOG_DIR: join(cwd, "jev-logs"),
+      OMC_JEV_QUIET: "1",
+      OMC_JEV_TIMEOUT_MS: "5000",
+      TYPESAFE_API_KEY: "test-key-123",
+      OMC_JEV_ENDPOINT: `${stub.url}/v1/systemone`,
+      OMC_JEV: "task-size:active",
+      OMC_OFF_RECORD: "1",
+    };
+    process.env = { ...env };
+  });
+
+  afterEach(() => {
+    process.env = savedEnv;
+    vi.resetModules();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  async function notifySession(sessionId: string) {
+    vi.resetModules();
+    const { notify } = await import(pathToFileURL(join(PROJECT_ROOT, "src", "notifications", "index.ts")).href);
+    return notify("session-idle", { sessionId, projectPath: cwd, message: "idle" });
+  }
+
+  it("notify sends nothing for an off-record session and sends once after on-record", async () => {
+    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
+    expect(await notifySession(SESSION)).toBeNull();
+    expect(stub.requests).toHaveLength(0);
+
+    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: false }, env);
+    const sent = await notifySession(SESSION);
+    expect(sent).not.toBeNull();
+    expect(stub.requests).toHaveLength(1);
+  });
+
+  it("a session that is not switched off still notifies (control)", async () => {
+    expect(await notifySession(SESSION)).not.toBeNull();
+    expect(stub.requests).toHaveLength(1);
+  });
+
+  it("the state is kept when the switch is unset: notify sends as before, the memory guards still read off-record", async () => {
+    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
+    delete process.env.OMC_OFF_RECORD;
+    delete env.OMC_OFF_RECORD;
+    expect(await notifySession(SESSION)).not.toBeNull();
+    expect(stub.requests).toHaveLength(1);
+    expect(await isOffRecord(SESSION, cwd)).toBe(true);
+  });
+
+  it("recordJevShadow in a process with the session set sends no Jev request and runs no resolver", async () => {
+    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
+    const script = `
+      const shadow = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "jev-shadow.mjs")).href)});
+      const { JEV_POINTS } = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "jev-points.mjs")).href)});
+      shadow.setJevSessionId(${JSON.stringify(SESSION)});
+      const result = shadow.recordJevShadow({
+        point: "task-size",
+        state: { prompt: "use ralph to fix this in src/app.ts", source: "user-prompt-submit" },
+        questions: JEV_POINTS["task-size"].variants.script.questionSets[0],
+        heuristic: undefined,
+        waitForAnswer: true,
+      });
+      console.log(JSON.stringify({ result: result ?? null }));
+    `;
+    const child = await runInlineScript(script, env, cwd);
+    expect(child.exitCode, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split("\n").pop() ?? "{}")).toEqual({ result: null });
+    expect(stub.requests).toHaveLength(0);
+    expect(existsSync(join(cwd, "jev-logs", "shadow.jsonl"))).toBe(false);
+  });
+
+  it("keyword-detector: the off-record prompt sends no Jev request in the same call, and the marker is written", async () => {
+    const off = await runScript("keyword-detector.mjs", { prompt: TASK_SIZE_PROMPT, cwd, session_id: SESSION }, env, cwd);
+    expect(off.exitCode, off.stderr).toBe(0);
+    expect(stub.requests).toHaveLength(0);
+    expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(true);
+    expect(await isOffRecord(SESSION, cwd)).toBe(true);
+  });
+
+  it("keyword-detector control: the same prompt without the switch line sends the Jev request", async () => {
+    const plain = await runScript("keyword-detector.mjs", { prompt: "use ralph to fix this in src/app.ts", cwd, session_id: "s2" }, env, cwd);
+    expect(plain.exitCode, plain.stderr).toBe(0);
+    expect(stub.requests.length).toBeGreaterThan(0);
+  });
+
+  it("omc: on-record removes the marker and the state, and the next notify sends one request", async () => {
+    await runScript("keyword-detector.mjs", { prompt: TASK_SIZE_PROMPT, cwd, session_id: SESSION }, env, cwd);
+    expect(stub.requests).toHaveLength(0);
+    const on = await runScript("keyword-detector.mjs", { prompt: "omc: on-record\nuse ralph to fix this in src/app.ts", cwd, session_id: SESSION }, env, cwd);
+    expect(on.exitCode, on.stderr).toBe(0);
+    expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(false);
+    expect(await isOffRecord(SESSION, cwd)).toBe(false);
+    stub.requests.length = 0;
+    expect(await notifySession(SESSION)).not.toBeNull();
+    expect(stub.requests).toHaveLength(1);
+  });
+});
+
+describe("off-record egress: the compaction module", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "off-record-mod-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // The host of the module through register(on): real files under dir, every request of Jev counted.
+  function hostOf(env: Record<string, string>) {
+    const fetches: string[] = [];
+    const rows = Array.from({ length: 24 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `row ${i} ${"words ".repeat(400)}`,
+      toolUses: [],
+      toolResults: [],
+    }));
+    const api = rows.map((m) => ({ role: m.role, content: [{ type: "text", text: m.text }] }));
+    const $ = {
+      env: { get: async (name: string) => env[name] },
+      settings: { read: async () => undefined },
+      fs: {
+        read: async (path: string) => readFileSync(path, "utf8"),
+        exists: async (path: string) => existsSync(path),
+        stat: async (path: string) => {
+          const s = statSync(path);
+          return { kind: s.isDirectory() ? "dir" : "file", size: s.size, mtimeMs: s.mtimeMs, isLink: false };
+        },
+        write: async (path: string, text: string) => {
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, text);
+        },
+        list: async (path: string) => (existsSync(path) ? readdirSync(path) : []),
+      },
+      http: {
+        fetch: async (url: string) => {
+          fetches.push(url);
+          return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers: {} }) };
+        },
+      },
+      clock: { after: (ms: number, fn: () => void) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }, sleep: async () => { throw new Error("sleep"); } },
+      session: {
+        id: async () => SESSION,
+        usage: async () => ({ context: { tokens: 190000, window: 200000 } }),
+        messages: async (options?: { as?: string }) => (options?.as === "api" ? api : rows),
+        compact: async () => ({}),
+      },
+      ui: { log: () => {}, toast: () => {} },
+    };
+    return { $, fetches, rows };
+  }
+
+  async function compactWith(env: Record<string, string>) {
+    const host = hostOf(env);
+    const handlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    register((event: string, hook: (...args: unknown[]) => Promise<unknown>) => { handlers[event] = hook; });
+    const next = async () => ({ messages: [{ role: "user", text: "SUMMARY", toolUses: [] }] });
+    const out = await handlers["session.compact"](host.$, Object.freeze({ trigger: "manual", messages: host.rows }), next);
+    return { out, fetches: host.fetches, next };
+  }
+
+  it("a session with the marker sends no request and the event passes through unchanged", async () => {
+    const jevLogs = join(dir, "jev-logs");
+    mkdirSync(join(jevLogs, "off-record"), { recursive: true });
+    writeFileSync(join(jevLogs, "off-record", SESSION), "");
+    const env = { OMC_JEV: "compaction:active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
+    const { out, fetches, next } = await compactWith(env);
+    expect(fetches).toHaveLength(0);
+    expect(out).toEqual(await next());
+  });
+
+  it("control: the same session without the marker is compacted through Jev", async () => {
+    const jevLogs = join(dir, "jev-logs");
+    const env = { OMC_JEV: "compaction:active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
+    const { fetches } = await compactWith(env);
+    expect(fetches.length).toBeGreaterThan(0);
+  });
+});
+
+/** Runs `script` as a node -e program with the given environment. */
+function runInlineScript(script: string, env: NodeJS.ProcessEnv, cwd: string) {
+  return new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), 20000);
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("close", (code) => { clearTimeout(timer); resolve({ stdout, stderr, exitCode: code ?? 1 }); });
+  });
+}
