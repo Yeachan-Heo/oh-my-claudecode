@@ -33,6 +33,7 @@ import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
+import { evaluateEndGates } from "./lib/end-gates.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1989,6 +1990,12 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
+      // Finalize gate on re-entry: blocks again only when the missing receipts changed since the last block.
+      const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      if (reentryEndGate) {
+        emit(reentryEndGate);
+        return;
+      }
       if (stopProgressEnabled()) {
         emit({ continue: true, suppressOutput: true, systemMessage: "[OMC] Stop released: Stop already handled this turn (stop_hook_active)." });
       } else {
@@ -2317,7 +2324,8 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit({ decision: "block", reason });
+          const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+          emit({ decision: "block", reason: ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason });
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2351,7 +2359,9 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit({ decision: "block", reason });
+        // The finalize gate adds its reason to this block; it does not block on its own here.
+        const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+        emit({ decision: "block", reason: ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason });
         return;
       }
     }
@@ -2598,6 +2608,14 @@ async function main() {
       }
     }
 
+
+    // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
+    const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    if (endGate) {
+      if (endGate.decision !== "block") writeChildRalphRelease();
+      emit(endGate);
+      return;
+    }
 
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {

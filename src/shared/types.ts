@@ -216,6 +216,16 @@ export interface PluginConfig {
     'omc-review'?: (string | { skill: string; mode?: 'blocking' | 'advisory'; model?: string })[];
   };
 
+  // Finalize gate: commands whose receipts must be valid for HEAD before a completion claim passes.
+  finalize?: {
+    /** Commands run by `omc finalize run`. `lane` names the validation lane the command covers. */
+    commands?: { name: string; run: string; lane?: string; timeoutSec?: number }[];
+    /** Require an open PR whose head is HEAD. Default: false. */
+    requirePr?: boolean;
+    /** Require an approving review receipt for HEAD. Default: false. */
+    requireReview?: boolean;
+  };
+
   // Startup codebase map injection (issue #804)
   startupCodebaseMap?: {
     /** Enable codebase map injection on session start. Default: true */

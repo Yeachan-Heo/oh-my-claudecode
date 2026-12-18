@@ -34,6 +34,18 @@ Ralplan is a shorthand alias for `/oh-my-claudecode:plan --consensus`. It trigge
 
 Ralplan is a planning module. It may inspect context and draft or update plan/spec/proposal artifacts, but it MUST mark those artifacts as `pending approval` unless the user has explicitly opted into execution in the current turn or via the structured approval UI. Before explicit execution approval, it MUST NOT run mutation-oriented shell commands, edit source files, commit, push, open PRs, invoke execution skills, or delegate implementation tasks.
 
+## Intent stage
+
+Before the first Planner iteration, the Plan skill (which owns the ralplan state) runs an intent stage: the ralplan phase is `intent` until it is written down. The Planner writes these five fields into the plan artifact:
+
+- **User goal**: what the user wants, in the planner's own words.
+- **Out of scope**: what this plan will not change.
+- **Success criterion**: the observable result that shows the goal is met.
+- **Assumptions**: facts taken as true without evidence.
+- **Open questions**: what the user must answer; mark each one that blocks planning.
+
+Architect and Critic receive this block as fixed input in every iteration. The intent stage is planning work: it does not end the consensus loop.
+
 This skill invokes the Plan skill in consensus mode:
 
 ```
