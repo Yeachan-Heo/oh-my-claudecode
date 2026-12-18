@@ -41,6 +41,7 @@ export interface ReplanHintOptions {
 }
 
 export class ReplanHintError extends Error {
+  constructor(code: string, message: string);
   readonly code: string;
 }
 
