@@ -47,6 +47,11 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import {
+  ledgerQueryCommand,
+  ledgerStatusCommand,
+  ledgerVerifyCommand,
+} from './commands/ledger.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -1284,6 +1289,41 @@ capabilitiesCmd
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
     process.exit(exitCode);
+  });
+
+/**
+ * Ledger command - notification event ledger (records only when OMC_EVENT_LEDGER=1)
+ */
+const ledgerCmd = program
+  .command('ledger')
+  .description('Notification event ledger: status, query, verify');
+
+ledgerCmd
+  .command('status')
+  .description('Show ledger segment and record counts')
+  .action(() => {
+    process.exitCode = ledgerStatusCommand();
+  });
+
+ledgerCmd
+  .command('query')
+  .description('Query ledger records (at most 200)')
+  .option('--project <name>', 'Project name')
+  .option('--session-id <id>', 'Session identifier')
+  .option('--event <event>', 'Notification event name')
+  .option('--since <iso>', 'Earliest timestamp, inclusive')
+  .option('--until <iso>', 'Latest timestamp, inclusive')
+  .option('--keywords <list>', 'Comma-separated keywords; all must match')
+  .option('--limit <n>', 'Maximum rows (default 50, cap 200)')
+  .action((options) => {
+    process.exitCode = ledgerQueryCommand(options);
+  });
+
+ledgerCmd
+  .command('verify')
+  .description('Check ledger segments; exit 1 on any failure')
+  .action(() => {
+    process.exitCode = ledgerVerifyCommand();
   });
 
 /**

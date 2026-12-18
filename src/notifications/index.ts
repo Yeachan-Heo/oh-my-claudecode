@@ -114,6 +114,7 @@ import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { appendEvent, compactLedger } from "./ledger.js";
 
 /**
  * High-level notification function.
@@ -135,6 +136,20 @@ export async function notify(
   }
 
   try {
+    // Event ledger (OMC_EVENT_LEDGER=1): the event is recorded before routing.
+    // A duplicate or a failed append stops the notification; the hook is not blocked.
+    if (process.env.OMC_EVENT_LEDGER === '1') {
+      const outcome = await appendEvent(event, data).catch(() => null);
+      try {
+        compactLedger(); // at most once an hour; best-effort
+      } catch {
+        // compaction failure must not block the notification
+      }
+      if (outcome !== 'appended') {
+        return null;
+      }
+    }
+
     const config = getNotificationConfig(data.profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
