@@ -31,6 +31,7 @@ import {
   stripRetiredTeamMcpServers,
 } from '../installer/mcp-registry.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { resolveLaunchProfileDir } from './commands/profile.js';
 import {
   resolveLaunchPolicy,
   buildTmuxSessionName,
@@ -749,6 +750,34 @@ export function extractDiscordFlag(args: string[]): { discordEnabled: boolean | 
     remainingArgs.push(arg);
   }
   return { discordEnabled, remainingArgs };
+}
+
+/**
+ * Extract the OMC-specific --profile <name> (or --profile=<name>, -P <name>) flag.
+ * Selects the omc profile directory for this launch and is stripped before Claude CLI.
+ * Throws when the flag has no value.
+ */
+export function extractProfileFlag(args: string[]): { profileName: string | undefined; remainingArgs: string[] } {
+  let profileName: string | undefined = undefined;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--profile' || arg === '-P') {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('-')) throw new Error(`${arg} needs a profile name`);
+      profileName = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      const value = arg.slice('--profile='.length);
+      if (!value) throw new Error('--profile needs a profile name');
+      profileName = value;
+      continue;
+    }
+    remainingArgs.push(arg);
+  }
+  return { profileName, remainingArgs };
 }
 
 /**
@@ -1621,6 +1650,14 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_WEBHOOK = '0';
   }
 
+  let profileFlag: { profileName: string | undefined; remainingArgs: string[] };
+  try {
+    profileFlag = extractProfileFlag(argsAfterWebhook);
+  } catch (err) {
+    console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+
   const cwd = process.cwd();
 
   // Pre-flight: check for nested session
@@ -1636,14 +1673,21 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const launchConfigDir = prepareOmcLaunchConfigDir();
+  let profileDir: string | undefined;
+  try {
+    profileDir = resolveLaunchProfileDir(profileFlag.profileName);
+  } catch (err) {
+    console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+  const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
   if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
     delete process.env.CLAUDE_CONFIG_DIR;
   } else {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
-  const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterWebhook);
+  const normalizedArgs = normalizeClaudeLaunchArgs(profileFlag.remainingArgs);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
   // Phase 1: preLaunch
