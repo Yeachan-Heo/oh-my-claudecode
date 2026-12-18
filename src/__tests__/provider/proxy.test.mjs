@@ -809,6 +809,30 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
+  it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
+    const dir = join(tmp.dir, 'extra-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, extraHeaders: { 'x-team': 'alpha' }, extraBody: { top_k: 20 }, proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const payload = JSON.stringify({ model: 'acme-large[1m]', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] });
+    const answer = await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end(payload);
+    });
+    expect(answer).toBe(200);
+    expect(fake.requests[0].headers['x-team']).toBe('alpha');
+    const sent = JSON.parse(fake.requests[0].body);
+    expect(sent.top_k).toBe(20);
+    expect(sent.model).toBe('acme-large[1m]');
+    expect(sent.messages).toEqual([{ role: 'user', content: 'hi' }]);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
   it('(33) retry parameters from the profile apply: a limit of one retry gives two upstream requests and the last 429 is passed on', async () => {
     const dir = join(tmp.dir, 'profile-retry');
     mkdirSync(dir, { recursive: true });

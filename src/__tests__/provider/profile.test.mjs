@@ -173,6 +173,28 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(loadWith('https://example.com/v1', { none: false }).error).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('apiKey') });
   });
 
+  it('extraHeaders and extraBody: the headers and fields the gateway sets itself exit 2 with their name; other values are accepted', () => {
+    for (const name of ['authorization', 'x-api-key', 'host', 'content-length']) {
+      const { env } = writeProfile(join(tmp.dir, `xh-${name}`), { extraHeaders: { [name]: 'v' } });
+      const error = codeOf(() => profile.loadProfile(env));
+      expect(error, name).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, name).toContain(`extraHeaders.${name}`);
+    }
+    for (const name of ['model', 'messages', 'stream']) {
+      const { env } = writeProfile(join(tmp.dir, `xb-${name}`), { extraBody: { [name]: 'v' } });
+      const error = codeOf(() => profile.loadProfile(env));
+      expect(error, name).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, name).toContain(`extraBody.${name}`);
+    }
+    const bad = writeProfile(join(tmp.dir, 'xh-newline'), { extraHeaders: { 'x-team': 'a\nb' } });
+    expect(codeOf(() => profile.loadProfile(bad.env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    const ok = writeProfile(join(tmp.dir, 'xb-ok'), { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' } });
+    const loaded = profile.loadProfile(ok.env).profile;
+    expect(loaded.extraBody).toEqual({ top_k: 20 });
+    expect(loaded.extraHeaders).toEqual({ 'x-team': 'alpha' });
+    expect(profile.loadProfile(writeProfile(join(tmp.dir, 'xb-none')).env).profile.extraBody).toEqual({});
+  });
+
   it('rejects wrong types and ranges with exit 2 and the field name in the message', () => {
     const bad = [
       [{ limits: { maxSessions: -1 } }, 'limits.maxSessions'],
