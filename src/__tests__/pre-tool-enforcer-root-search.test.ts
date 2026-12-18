@@ -88,7 +88,11 @@ function parseOutput(result: ReturnType<typeof callTool>): Record<string, any> |
   expect(result.status, result.stderr).toBe(0);
   const text = result.stdout.trim();
   if (!text) return null;
-  return JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  }
 }
 
 function verdictOf(result: ReturnType<typeof callTool>): 'allow' | 'deny' {
