@@ -311,8 +311,8 @@ describe('SessionStart advisory', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
     setNow(INSIDE);
-    expect(changeWindowAdvisory(repo, {})).toBeNull();
-    const message = changeWindowAdvisory(repo, { OMC_CHANGE_WINDOW: '1' });
+    expect(changeWindowAdvisory(repo, { ...process.env, OMC_CHANGE_WINDOW: '' })).toBeNull();
+    const message = changeWindowAdvisory(repo, { ...process.env, OMC_CHANGE_WINDOW: '1' });
     expect(message).toContain('CHANGE WINDOW');
     expect(message).toContain('2026-12-16T13:00:00Z');
     expect(message?.length ?? 0).toBeLessThan(400);

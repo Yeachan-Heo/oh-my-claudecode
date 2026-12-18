@@ -16,6 +16,7 @@ import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mj
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 
@@ -1652,7 +1653,7 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 }
 
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
-// summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
+// summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
@@ -1662,7 +1663,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
   ]);
-  return [wiki, summary, ...(await runs)].filter(Boolean);
+  return [wiki, summary, ...(await runs), changeWindowAdvisory(directory)].filter(Boolean);
 }
 
 function settledStep(step) {

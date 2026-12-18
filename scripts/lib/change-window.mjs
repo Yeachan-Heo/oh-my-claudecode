@@ -495,6 +495,25 @@ export function runSshRoute({ args }) {
   return refuse(root, 'push', pushIdentity(root, args.join(' ')), nextEligibleAt(now, config), now);
 }
 
+/**
+ * The SessionStart line for the window. It is shown only with OMC_CHANGE_WINDOW=1, while the window blocks or changes are
+ * pending. A failure here is not reported: the advisory is additive and never stops the session.
+ */
+export function changeWindowAdvisory(cwd, env = process.env) {
+  if (env.OMC_CHANGE_WINDOW !== '1') return null;
+  try {
+    const status = windowStatus(repoRoot(cwd), changeWindowNow(env));
+    if (!status.installed || (!status.blocked && status.pending === 0)) return null;
+    const blocked = status.blocked
+      ? `blocked until ${status.nextEligibleAt === null ? 'no end date' : formatInstant(status.nextEligibleAt)}`
+      : 'open now';
+    return `[CHANGE WINDOW] Commits and pushes are ${blocked}. Pending changes: ${status.pending}. `
+      + 'Run "omc change-window status" to see the schedule.';
+  } catch {
+    return null;
+  }
+}
+
 // The hooks that check the window. reference-transaction checks only in strict mode.
 const GUARDED_HOOKS = ['pre-commit', 'pre-push', 'reference-transaction'];
 
