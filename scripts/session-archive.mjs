@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console */
 
 /**
  * SessionStart hook, opt-in with OMC_SESSION_ARCHIVE=1.
