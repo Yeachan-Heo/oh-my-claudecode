@@ -1456,6 +1456,19 @@ tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
 
+### Remote A2A agents (`omc a2a`)
+
+Off unless `OMC_A2A=1` is set; every `omc a2a` command refuses otherwise.
+
+```bash
+omc a2a discover https://example.com/.well-known/agent.json --add partner
+omc a2a agents list
+omc a2a agents show partner        # prints the auth type, never its value
+omc a2a agents disable partner
+```
+
+Agents come from `.omc/a2a-agents.json` in the project and from `a2a-agents.json` in the OMC config directory (`~/.claude/.omc/` by default). Each entry has a slug `name`, one of `agent_card_url` or `agent_card_json`, and an optional `auth` block (`apiKey`, `http` with `Bearer` or `Basic` or a raw scheme, `google-credentials`). Secret values take `$VAR` or `!command`. A `!command` is accepted only in the user file, so a repository cannot run a command on this machine. `google-credentials` tokens are sent only to `*.googleapis.com` and `*.run.app`. A 401 or 403 is retried twice with the credential resolved again.
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:
