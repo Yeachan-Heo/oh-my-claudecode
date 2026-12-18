@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { claimDelivery, claimStatus, deliver, markSending, markSent, openClaimStore } from "../delivery-claims.js";
@@ -79,13 +79,15 @@ describe("delivery claims", () => {
     expect(claimStatus(store, "evt-1")).toBe("unknown");
   });
 
-  it("keeps the claims of different keys apart", () => {
+  it("keeps the claims of different keys apart, including keys named like object members", () => {
     const store = openClaimStore(root, "github", "bot");
     const effect = sendCounter();
 
     expect(deliver(store, "evt-1", effect.send)).toEqual({ outcome: "sent" });
     expect(deliver(store, "evt-2", effect.send)).toEqual({ outcome: "sent" });
-    expect(effect.sends).toBe(2);
+    expect(deliver(store, "constructor", effect.send)).toEqual({ outcome: "sent" });
+    expect(claimStatus(store, "toString")).toBeUndefined();
+    expect(effect.sends).toBe(3);
   });
 
   it("keeps claims in channels/<adapter>/<account>/claims.json inside a 0700 directory", () => {
@@ -108,6 +110,7 @@ describe("delivery claims", () => {
 
   it("refuses to send when the claims file is unreadable, so a broken file cannot cause a second send", () => {
     const store = openClaimStore(root, "github", "bot");
+    mkdirSync(join(root, "channels", "github", "bot"), { recursive: true });
     writeFileSync(store.path, "{not json");
     const effect = sendCounter();
 
