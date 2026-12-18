@@ -36,7 +36,9 @@ const WIKI_DIR = 'wiki';
 const INDEX_FILE = 'index.md';
 const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
+/** Graph schema. Page slugs are lowercase, so this name never collides with a page. */
+export const SCHEMA_FILE = 'SCHEMA.md';
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
 
 // ============================================================================
 // Path helpers
