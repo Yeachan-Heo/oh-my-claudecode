@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+// Lists the source files of the current directory for the learn-codebase skill, split into pages of 500 lines.
+//   --manifest         every file with its kind (text, binary, empty), line count and pages, plus a header
+//   --done <path>      records that a text file has been read (kept in .omc/learn-codebase/progress.json)
+//   --remaining        text files not yet recorded as read; this is what to resume from after a compaction
+// Files are the git-tracked files when the directory is in a git repository; otherwise the tree is walked, skipping
+// .git. Symbolic links and other non-regular files are not listed.
+
+import { spawnSync } from 'node:child_process';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { posix } from 'node:path';
+
+const PAGE_LINES = 500;
+const BINARY_PROBE_BYTES = 8000;
+const PROGRESS_DIR = '.omc/learn-codebase';
+const PROGRESS_FILE = `${PROGRESS_DIR}/progress.json`;
+const USAGE = 'usage: list-sources.mjs --manifest | --done <path> | --remaining';
+
+function fail(message, status = 1) {
+  process.stderr.write(`list-sources: ${message}\n`);
+  process.exit(status);
+}
+
+function parseArgs(argv) {
+  if (argv.length === 1 && argv[0] === '--manifest') return { action: 'manifest' };
+  if (argv.length === 1 && argv[0] === '--remaining') return { action: 'remaining' };
+  if (argv.length === 2 && argv[0] === '--done') return { action: 'done', path: argv[1] };
+  return null;
+}
+
+function normalizePath(value) {
+  return posix.normalize(String(value).replaceAll('\\', '/')).replace(/^\.\//, '');
+}
+
+function gitFiles() {
+  const r = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  if (r.error || r.status !== 0) return null;
+  return r.stdout.split('\0').filter(Boolean).map(normalizePath);
+}
+
+function walkFiles(dir = '', out = []) {
+  for (const entry of readdirSync(dir || '.', { withFileTypes: true })) {
+    if (entry.name === '.git') continue;
+    const rel = dir ? `${dir}/${entry.name}` : entry.name;
+    if (rel === PROGRESS_DIR) continue;
+    if (entry.isDirectory()) walkFiles(rel, out);
+    else out.push(rel);
+  }
+  return out;
+}
+
+function listFiles() {
+  return (gitFiles() ?? walkFiles()).sort();
+}
+
+function countLines(buf) {
+  let lines = 0;
+  for (let i = 0; i < buf.length; i += 1) if (buf[i] === 0x0a) lines += 1;
+  return buf.length > 0 && buf[buf.length - 1] !== 0x0a ? lines + 1 : lines;
+}
+
+function pagesOf(lines) {
+  const pages = [];
+  for (let first = 1; first <= lines; first += PAGE_LINES) {
+    pages.push([first, Math.min(first + PAGE_LINES - 1, lines)]);
+  }
+  return pages;
+}
+
+function hasNulInProbe(rel, size) {
+  const fd = openSync(rel, 'r');
+  try {
+    const probe = Buffer.alloc(Math.min(BINARY_PROBE_BYTES, size));
+    const read = readSync(fd, probe, 0, probe.length, 0);
+    return probe.subarray(0, read).includes(0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Returns null for anything that is not a regular file (directories, symbolic links, submodules) and for a tracked
+// path that is gone from the working tree.
+function describeFile(rel) {
+  let st;
+  try {
+    st = lstatSync(rel);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!st.isFile()) return null;
+  const bytes = st.size;
+  if (bytes === 0) return { path: rel, kind: 'empty', bytes, lines: 0, pages: [] };
+  if (hasNulInProbe(rel, bytes)) return { path: rel, kind: 'binary', bytes, lines: null, pages: [] };
+  const lines = countLines(readFileSync(rel));
+  return { path: rel, kind: 'text', bytes, lines, pages: pagesOf(lines) };
+}
+
+function manifest() {
+  const files = listFiles().map(describeFile).filter(Boolean);
+  const text = files.filter((f) => f.kind === 'text');
+  const bytesText = text.reduce((sum, f) => sum + f.bytes, 0);
+  return {
+    header: {
+      files_text: text.length,
+      files_binary: files.filter((f) => f.kind === 'binary').length,
+      files_empty: files.filter((f) => f.kind === 'empty').length,
+      bytes_text: bytesText,
+      tokens_estimate: Math.ceil(bytesText / 4),
+      page_lines: PAGE_LINES,
+    },
+    files,
+  };
+}
+
+function readProgress() {
+  if (!existsSync(PROGRESS_FILE)) return { done: [] };
+  const parsed = JSON.parse(readFileSync(PROGRESS_FILE, 'utf8'));
+  if (!parsed || !Array.isArray(parsed.done)) throw new Error(`${PROGRESS_FILE} has no "done" array`);
+  return parsed;
+}
+
+function writeProgress(progress) {
+  mkdirSync(PROGRESS_DIR, { recursive: true });
+  writeFileSync(PROGRESS_FILE, `${JSON.stringify(progress, null, 2)}\n`);
+}
+
+function markDone(path) {
+  const rel = normalizePath(path);
+  const listed = listFiles().includes(rel) ? describeFile(rel) : null;
+  if (!listed || listed.kind !== 'text') throw new Error(`not a text file in the manifest: ${path}`);
+  const progress = readProgress();
+  progress.done = [...new Set([...progress.done, rel])].sort();
+  writeProgress(progress);
+  return { done: rel, read: progress.done.length };
+}
+
+function remaining() {
+  const m = manifest();
+  const done = new Set(readProgress().done);
+  const text = m.files.filter((f) => f.kind === 'text');
+  return {
+    files_text: text.length,
+    read: text.filter((f) => done.has(f.path)).length,
+    remaining: text.filter((f) => !done.has(f.path)).map(({ path, lines, pages }) => ({ path, lines, pages })),
+  };
+}
+
+const args = parseArgs(process.argv.slice(2));
+if (!args) fail(USAGE, 2);
+
+let output;
+try {
+  if (args.action === 'manifest') output = manifest();
+  else if (args.action === 'done') output = markDone(args.path);
+  else output = remaining();
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}
+process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
