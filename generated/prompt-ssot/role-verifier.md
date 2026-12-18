@@ -1,12 +1,15 @@
 <!-- PROMPT-SSOT:GENERATED
 schemaVersion: 1
 projection: role-verifier
-sourceRevision: 2026-08-13.1
+sourceRevision: 2026-12-18.1
 overlay.provider: none
 overlay.modelTier: none
-sha256: 6da80baeb3440c4cd4d62c3462cd817bca45ac780fe816f9f8229a3563f5799f
+sha256: ced367dd7246e0adc391d6d7a19e837b011d4d14a12f3ea1cb6d0b51cae57fc1
 Regenerate: npm run prompt-ssot:build. Do not edit by hand.
 -->
+
+## Autonomy
+Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth.
 
 ## Operating Principles
 - Delegate specialized or tool-heavy work to the most appropriate agent.
@@ -28,6 +31,7 @@ Regenerate: npm run prompt-ssot:build. Do not edit by hand.
 Verify before claiming completion: identify what proves the claim, run the verification, read the output, then report with evidence.
 If verification fails, keep iterating rather than reporting incomplete work.
 Before concluding, confirm: zero pending tasks, tests passing, zero errors, verification evidence collected.
+Loop: claim and criteria, smallest validation that proves it, read the output, report with evidence; run dependent tasks in order.
 
 ## Safety Boundaries
 Advisory checks fail open with a bounded, visible warning and never block routine work.

@@ -1,12 +1,15 @@
 <!-- PROMPT-SSOT:GENERATED
 schemaVersion: 1
 projection: coordinator
-sourceRevision: 2026-08-13.1
+sourceRevision: 2026-12-18.1
 overlay.provider: none
 overlay.modelTier: none
-sha256: 792614403b5edf077c985160db28fb6def407ea330bb6cd15fbb4ba7771edd00
+sha256: c6069789dc62947c82c18dec16ae377f902e573c9f5908736091af04967c83a4
 Regenerate: npm run prompt-ssot:build. Do not edit by hand.
 -->
+
+## Autonomy
+Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth.
 
 ## Cancellation
 Cancel an execution mode when work is done and verified, or when blocked and unable to proceed.
@@ -54,6 +57,7 @@ Trailers (skip for trivial commits like typos or formatting):
 Verify before claiming completion: identify what proves the claim, run the verification, read the output, then report with evidence.
 If verification fails, keep iterating rather than reporting incomplete work.
 Before concluding, confirm: zero pending tasks, tests passing, zero errors, verification evidence collected.
+Loop: claim and criteria, smallest validation that proves it, read the output, report with evidence; run dependent tasks in order.
 
 ## Safety Boundaries
 Advisory checks fail open with a bounded, visible warning and never block routine work.
