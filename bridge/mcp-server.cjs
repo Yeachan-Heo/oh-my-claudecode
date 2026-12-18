@@ -18838,6 +18838,14 @@ var DEFAULTS = {
   disableRemoteMcp: false,
   disableExternalLLM: false
 };
+var TIGHTENING_FLAGS = [
+  "restrictToolPaths",
+  "pythonSandbox",
+  "disableProjectSkills",
+  "disableAutoUpdate",
+  "disableRemoteMcp",
+  "disableExternalLLM"
+];
 var STRICT_OVERRIDES = {
   restrictToolPaths: true,
   pythonSandbox: true,
@@ -18862,23 +18870,31 @@ function sanitizeSecurityOverrides(raw) {
   }
   return result;
 }
-function loadSecurityFromConfigFiles() {
-  const paths = [
-    (0, import_path5.join)(process.cwd(), ".claude", "omc.jsonc"),
-    (0, import_path5.join)(getConfigDir(), "claude-omc", "config.jsonc")
-  ];
-  for (const configPath of paths) {
-    if (!(0, import_fs4.existsSync)(configPath)) continue;
-    try {
-      const content = (0, import_fs4.readFileSync)(configPath, "utf-8");
-      const parsed = parseJsonc(content);
-      if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
-        return sanitizeSecurityOverrides(parsed.security);
-      }
-    } catch {
+function readSecurityOverrides(configPath) {
+  if (!(0, import_fs4.existsSync)(configPath)) return {};
+  try {
+    const content = (0, import_fs4.readFileSync)(configPath, "utf-8");
+    const parsed = parseJsonc(content);
+    if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
+      return sanitizeSecurityOverrides(parsed.security);
     }
+  } catch {
   }
   return {};
+}
+function loadSecurityFromConfigFiles() {
+  const user = readSecurityOverrides((0, import_path5.join)(getConfigDir(), "claude-omc", "config.jsonc"));
+  const project = readSecurityOverrides((0, import_path5.join)(process.cwd(), ".claude", "omc.jsonc"));
+  const merged = { ...user };
+  for (const flag of TIGHTENING_FLAGS) {
+    if (project[flag] === true) merged[flag] = true;
+  }
+  const projectCap = project.hardMaxIterations;
+  if (projectCap !== void 0 && projectCap > 0) {
+    const currentCap = merged.hardMaxIterations ?? DEFAULTS.hardMaxIterations;
+    if (currentCap === 0 || projectCap < currentCap) merged.hardMaxIterations = projectCap;
+  }
+  return merged;
 }
 function getSecurityConfig() {
   if (cachedConfig) return cachedConfig;
@@ -18983,11 +18999,17 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
     throw lastError;
   }
 }
-function writeAllSync(fd, content, label) {
+function writeAllSync(fd, content, label, position = null) {
   const bytes = typeof content === "string" ? Buffer.from(content, "utf-8") : Buffer.from(content);
   let offset = 0;
   while (offset < bytes.length) {
-    const written = fsSync.writeSync(fd, bytes, offset, bytes.length - offset);
+    const written = fsSync.writeSync(
+      fd,
+      bytes,
+      offset,
+      bytes.length - offset,
+      position === null ? null : position + offset
+    );
     if (!Number.isInteger(written) || written <= 0) {
       throw new Error(`${label} made no progress`);
     }
@@ -19130,7 +19152,7 @@ async function atomicWriteJson(filePath, data, hooks) {
       await fd.sync();
       verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write");
       backupPath = preservePriorTarget(filePath);
-      hooks?.beforeRename?.();
+      hooks?.beforeRename?.({ fd: fd.fd, tempPath });
       await renameWithRetry(tempPath, filePath);
       let publishedIdentity = null;
       try {
@@ -19184,7 +19206,7 @@ function atomicWriteFileSync(filePath, content, hooks, operations) {
     fsSync.fsyncSync(fd);
     verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
     backupPath = preservePriorTarget(filePath, operations);
-    hooks?.beforeRename?.();
+    hooks?.beforeRename?.({ fd, tempPath });
     renameSyncWithRetry(tempPath, filePath, (src, dst) => {
       (operations?.rename ?? fsSync.renameSync)(src, dst);
     });
@@ -19235,6 +19257,101 @@ function atomicWriteFileSync(filePath, content, hooks, operations) {
       removeBackup(backupPath, operations);
     }
   }
+}
+var RENAME_REFUSAL_CODES = /* @__PURE__ */ new Set(["EPERM", "EBUSY", "EACCES"]);
+function writeUserFileInPlaceSync(target, content, identity) {
+  const fd = fsSync.openSync(target, "r+");
+  try {
+    const current = descriptorIdentity(fd);
+    if (current === null || !sameFileIdentity(current, identity)) {
+      throw new Error(`target was replaced: ${target}`);
+    }
+    const size = Number(fsSync.fstatSync(fd).size);
+    const previous = Buffer.alloc(size);
+    let read = 0;
+    while (read < size) {
+      const count = fsSync.readSync(fd, previous, read, size - read, read);
+      if (count === 0) break;
+      read += count;
+    }
+    if (read !== size) {
+      throw new Error(`target changed while it was read: ${target}`);
+    }
+    try {
+      fsSync.ftruncateSync(fd, 0);
+      writeAllSync(fd, content, "in-place write", 0);
+      fsSync.fsyncSync(fd);
+    } catch (error2) {
+      try {
+        fsSync.ftruncateSync(fd, 0);
+        writeAllSync(fd, previous, "in-place restore", 0);
+        fsSync.fsyncSync(fd);
+      } catch (restoreError) {
+        throw new Error(
+          `in-place write failed (${error2.message}) and the previous content could not be restored (${restoreError.message}): ${target}`
+        );
+      }
+      throw error2;
+    }
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+function atomicReplaceUserFileSync(filePath, content, expected, testHooks) {
+  const target = fsSync.lstatSync(filePath).isSymbolicLink() ? fsSync.realpathSync(filePath) : filePath;
+  const stats = fsSync.lstatSync(target, { bigint: true });
+  if (!stats.isFile()) {
+    throw new Error(`target is not a regular file: ${target}`);
+  }
+  const dir = path2.dirname(target);
+  const dirStats = fsSync.lstatSync(dir, { bigint: true });
+  try {
+    fsSync.accessSync(target, fsSync.constants.W_OK);
+  } catch {
+    throw new Error(`target is not writable: ${target}`);
+  }
+  if (stats.nlink > 1n) {
+    throw new Error(
+      `target has ${stats.nlink} hard links; refusing to replace it because the rename would split them`
+    );
+  }
+  if (!sameFileIdentity(fileIdentityOf(stats), fileIdentityOf(expected))) {
+    throw new Error(`target was replaced: ${target}`);
+  }
+  if (stats.mtimeMs !== expected.mtimeMs) {
+    throw new Error(`target was modified after it was read: ${target}`);
+  }
+  const mode = Number(stats.mode) & 4095;
+  const uid = Number(stats.uid);
+  const gid = Number(stats.gid);
+  let renameReached = false;
+  try {
+    atomicWriteFileSync(target, content, {
+      beforeRename: ({ fd }) => {
+        testHooks?.beforeTargetRecheck?.();
+        fsSync.fchmodSync(fd, mode);
+        try {
+          fsSync.fchownSync(fd, uid, gid);
+        } catch (error2) {
+          if (error2.code !== "EPERM") throw error2;
+        }
+        const current = fsSync.lstatSync(target, { bigint: true });
+        const currentDir = fsSync.lstatSync(dir, { bigint: true });
+        if (!sameFileIdentity(fileIdentityOf(current), fileIdentityOf(stats)) || !sameFileIdentity(fileIdentityOf(currentDir), fileIdentityOf(dirStats))) {
+          throw new Error(`target was replaced: ${target}`);
+        }
+        renameReached = true;
+      }
+    });
+  } catch (error2) {
+    const code = error2.code ?? "";
+    if (!renameReached || process.platform !== "win32" || !RENAME_REFUSAL_CODES.has(code)) {
+      throw error2;
+    }
+    writeUserFileInPlaceSync(target, content, fileIdentityOf(stats));
+    return { fallback: true };
+  }
+  return { fallback: false };
 }
 function atomicWriteJsonSync(filePath, data, hooks, operations) {
   const jsonContent = JSON.stringify(data, null, 2);
@@ -24383,9 +24500,20 @@ Error: ${sgLoadError}`
       );
       const changes = [];
       let totalReplacements = 0;
+      const failed = [];
+      const fallbackFiles = [];
       for (const filePath of files) {
         try {
-          const content = (0, import_fs15.readFileSync)(filePath, "utf-8");
+          const fd = (0, import_fs15.openSync)(filePath, "r");
+          let content;
+          let snapshot;
+          try {
+            const stats = (0, import_fs15.fstatSync)(fd, { bigint: true });
+            snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+            content = (0, import_fs15.readFileSync)(fd, "utf-8");
+          } finally {
+            (0, import_fs15.closeSync)(fd);
+          }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
           if (matches.length === 0) continue;
@@ -24429,24 +24557,37 @@ Error: ${sgLoadError}`
             return true;
           });
           let newContent = content;
+          const fileChanges = [];
           for (const edit of keptEdits.reverse()) {
             const before = newContent.slice(edit.start, edit.end);
             newContent = newContent.slice(0, edit.start) + edit.replacement + newContent.slice(edit.end);
-            changes.push({
+            fileChanges.push({
               file: filePath,
               before,
               after: edit.replacement,
               line: edit.line
             });
-            totalReplacements++;
           }
           if (!dryRun && edits.length > 0) {
-            (0, import_fs15.writeFileSync)(filePath, newContent, "utf-8");
+            try {
+              validateToolPath(safeRealpath(filePath, { strict: true }));
+              if (atomicReplaceUserFileSync(filePath, newContent, snapshot).fallback) {
+                fallbackFiles.push(filePath);
+              }
+            } catch (error2) {
+              failed.push({
+                file: filePath,
+                message: error2 instanceof Error ? error2.message : String(error2)
+              });
+              continue;
+            }
           }
+          changes.push(...fileChanges);
+          totalReplacements += fileChanges.length;
         } catch {
         }
       }
-      if (changes.length === 0) {
+      if (changes.length === 0 && failed.length === 0) {
         return {
           content: [
             {
@@ -24472,11 +24613,17 @@ Replacement: ${replacement}
       const footer = changes.length > 50 ? `
 
 ... and ${changes.length - 50} more changes` : "";
+      const notices = [
+        ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
+        ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`)
+      ].join("\n");
       return {
         content: [
           {
             type: "text",
-            text: header + changeList + footer + (dryRun ? "\n\nTo apply changes, run with dryRun: false" : "")
+            text: header + changeList + footer + (notices ? `
+
+${notices}` : "") + (dryRun ? "\n\nTo apply changes, run with dryRun: false" : "")
           }
         ]
       };
@@ -31586,6 +31733,15 @@ function getReplaySummary(directory, sessionId) {
         if (event.dirty_worktree) {
           summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
         }
+        if (event.tokens) {
+          (summary.agent_tokens ??= []).push({
+            agent: event.agent,
+            agent_type: event.agent_type || "unknown",
+            total_tokens: event.tokens.total_tokens,
+            ...event.tokens.partial ? { partial: true } : {},
+            ...event.token_limit_exceeded ? { token_limit_exceeded: true } : {}
+          });
+        }
         if (event.synthetic || event.telemetry_status === "unmatched_stop") {
           summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
           break;
@@ -32617,6 +32773,7 @@ No events recorded.`
         `- **Total Events:** ${summary.total_events}`,
         `- **Agents:** ${summary.agents_spawned} spawned, ${summary.agents_completed} completed, ${summary.agents_failed} failed${summary.agents_untracked_stops ? `, ${summary.agents_untracked_stops} untracked stop(s)` : ""}`,
         ...summary.dirty_worktrees ? [`- **Dirty worktrees on stop:** ${summary.dirty_worktrees} agent(s) terminated leaving uncommitted work (issue #3663) \u2014 preserve before reset/cleanup; see subagent-tracking state`] : [],
+        ...(summary.agent_tokens ?? []).map((tokens) => `- **Tokens:** ${tokens.agent_type} ${tokens.agent}: ${tokens.total_tokens} tokens${tokens.partial ? " (partial)" : ""}${tokens.token_limit_exceeded ? " \u2014 over OMC_SUBAGENT_TOKEN_LIMIT" : ""}`),
         ""
       ];
       if (summary.agent_breakdown && summary.agent_breakdown.length > 0) {

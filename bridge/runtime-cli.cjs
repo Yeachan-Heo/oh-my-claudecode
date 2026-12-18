@@ -6229,23 +6229,31 @@ function sanitizeSecurityOverrides(raw) {
   }
   return result;
 }
-function loadSecurityFromConfigFiles() {
-  const paths = [
-    (0, import_path18.join)(process.cwd(), ".claude", "omc.jsonc"),
-    (0, import_path18.join)(getConfigDir(), "claude-omc", "config.jsonc")
-  ];
-  for (const configPath of paths) {
-    if (!(0, import_fs17.existsSync)(configPath)) continue;
-    try {
-      const content = (0, import_fs17.readFileSync)(configPath, "utf-8");
-      const parsed = parseJsonc(content);
-      if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
-        return sanitizeSecurityOverrides(parsed.security);
-      }
-    } catch {
+function readSecurityOverrides(configPath) {
+  if (!(0, import_fs17.existsSync)(configPath)) return {};
+  try {
+    const content = (0, import_fs17.readFileSync)(configPath, "utf-8");
+    const parsed = parseJsonc(content);
+    if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
+      return sanitizeSecurityOverrides(parsed.security);
     }
+  } catch {
   }
   return {};
+}
+function loadSecurityFromConfigFiles() {
+  const user = readSecurityOverrides((0, import_path18.join)(getConfigDir(), "claude-omc", "config.jsonc"));
+  const project = readSecurityOverrides((0, import_path18.join)(process.cwd(), ".claude", "omc.jsonc"));
+  const merged = { ...user };
+  for (const flag of TIGHTENING_FLAGS) {
+    if (project[flag] === true) merged[flag] = true;
+  }
+  const projectCap = project.hardMaxIterations;
+  if (projectCap !== void 0 && projectCap > 0) {
+    const currentCap = merged.hardMaxIterations ?? DEFAULTS.hardMaxIterations;
+    if (currentCap === 0 || projectCap < currentCap) merged.hardMaxIterations = projectCap;
+  }
+  return merged;
 }
 function getSecurityConfig() {
   if (cachedConfig) return cachedConfig;
@@ -6278,7 +6286,7 @@ function getSecurityConfig() {
 function isExternalLLMDisabled() {
   return getSecurityConfig().disableExternalLLM;
 }
-var import_fs17, import_path18, DEFAULTS, STRICT_OVERRIDES, cachedConfig;
+var import_fs17, import_path18, DEFAULTS, TIGHTENING_FLAGS, STRICT_OVERRIDES, cachedConfig;
 var init_security_config = __esm({
   "src/lib/security-config.ts"() {
     "use strict";
@@ -6295,6 +6303,14 @@ var init_security_config = __esm({
       disableRemoteMcp: false,
       disableExternalLLM: false
     };
+    TIGHTENING_FLAGS = [
+      "restrictToolPaths",
+      "pythonSandbox",
+      "disableProjectSkills",
+      "disableAutoUpdate",
+      "disableRemoteMcp",
+      "disableExternalLLM"
+    ];
     STRICT_OVERRIDES = {
       restrictToolPaths: true,
       pythonSandbox: true,
@@ -8170,7 +8186,7 @@ async function atomicWriteJson(filePath, data, hooks) {
       await fd.sync();
       verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write");
       backupPath = preservePriorTarget(filePath);
-      hooks?.beforeRename?.();
+      hooks?.beforeRename?.({ fd: fd.fd, tempPath });
       await renameWithRetry(tempPath, filePath);
       let publishedIdentity = null;
       try {

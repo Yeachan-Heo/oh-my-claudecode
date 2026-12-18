@@ -1751,6 +1751,20 @@ async function main() {
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
+    // After a compaction the rule files that Claude Code loaded natively are no longer in the context: clear the
+    // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs). Without it the injectors
+    // inject as before.
+    if (data.source === 'compact' && sessionId) {
+      try {
+        const { clearInstructionsLoaded } = await import(
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
+        );
+        clearInstructionsLoaded(sessionId);
+      } catch {
+        // No dist build: the journal writer needs the same build, so there is no journal to clear.
+      }
+    }
+
     // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction
     // (source === 'compact'); never on startup, resume, or clear.
