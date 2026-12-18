@@ -27,8 +27,9 @@ import { dirname, join } from "path";
 import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
-import { recordAgentStart, recordAgentStop, type AgentStopReplayMetadata } from './session-replay.js';
+import { recordAgentStart, recordAgentStop, recordIntervention, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
+import { readHudState } from '../../hud/state.js';
 import {
   collectWorktreeDirtyEvidence,
   EVIDENCE_DEADLINE_MS,
@@ -37,6 +38,7 @@ import {
 } from './worktree-evidence.js';
 import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate } from './stop-gate.js';
+import { confirmedOwnedJobs, type HostBackgroundTask, type OwnedJob } from './owned-jobs.js';
 import { subagentListBlock } from './task-list-stop.js';
 
 // ============================================================================
@@ -147,6 +149,8 @@ export interface SubagentStopInput {
   last_assistant_message?: string;
   /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
   agent_transcript_path?: string;
+  /** Background jobs the host lists as running (OMC_BG_JOBS_GATE=1 reads them). */
+  background_tasks?: HostBackgroundTask[];
 }
 
 export interface SubagentStopOptions {
@@ -992,6 +996,18 @@ function subagentTokenLimit(): number {
 }
 
 /**
+ * Jobs the stopping agent still owns, confirmed by the host (see owned-jobs.ts). A HUD that cannot be read,
+ * for example one outside the trusted root, yields no jobs, so the stop is never held back on a guess.
+ */
+function ownedJobsAtStop(input: SubagentStopInput, sessionId: string): OwnedJob[] {
+  try {
+    return confirmedOwnedJobs(readHudState(input.cwd, sessionId)?.backgroundTasks ?? [], input.agent_id, input.background_tasks);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Process SubagentStop event
  */
 export function processSubagentStop(
@@ -1069,17 +1085,30 @@ export function processSubagentStop(
       if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
         const gated = state.agents[agentIndex];
         const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? ownedJobsAtStop(input, sessionId) : [];
+        const attempts = gated.stop_gate_attempts ?? 0;
         const verdict = evaluateStopGate({
           report: report.text,
           agentType: gated.agent_type || input.agent_type,
-          attempts: gated.stop_gate_attempts ?? 0,
+          attempts,
           abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
           openTasks: [],
+          ownedJobs,
         });
         if (verdict.decision === "remind") {
-          gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
+          gated.stop_gate_attempts = attempts + 1;
           writeTrackingStateLocked(input.cwd, state, sessionId);
           return { continue: true, decision: "block", reason: verdict.reason };
+        }
+        // The stop completes with jobs still running (the reminder limit, or a role the gate does not hold):
+        // the replay log keeps that as an intervention, so the outcome is visible after the session.
+        if (ownedJobs.length > 0) {
+          recordIntervention(
+            input.cwd,
+            input.session_id,
+            input.agent_id ?? gated.agent_id,
+            `stop completed with ${ownedJobs.length} background job(s) still running: ${ownedJobs.map((job) => job.id).join(", ")}`,
+          );
         }
       }
 

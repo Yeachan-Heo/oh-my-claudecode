@@ -9,6 +9,7 @@
 import { existsSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import type { OwnedJob } from "./owned-jobs.js";
 
 /**
  * Reminders per agent before the stop is let through. The host's own limit on repeated SubagentStop
@@ -41,6 +42,9 @@ const AGENTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..
 const AGENT_FILE_NAME = /^[a-z][a-z0-9-]*$/;
 const EXIT_OPTIONS =
   "Either finish the work and end with the full report for your role, or end with a report that starts with SUCCESS or FAILED: <reason>.";
+// Job list in a reminder: each description is cut to JOB_DESCRIPTION_MAX_BYTES, the whole list to JOB_LIST_MAX_BYTES.
+const JOB_DESCRIPTION_MAX_BYTES = 200;
+const JOB_LIST_MAX_BYTES = 400;
 
 export type StopGateVerdict =
   | { decision: "pass" }
@@ -69,7 +73,8 @@ export function roleOfAgentType(agentType: string | undefined): string | undefin
  *
  * Criteria in order: an abnormal termination passes; a host agent passes; the reminder limit passes;
  * (a) an empty or short report reminds; (b) a role with a contract whose report lacks its section
- * reminds (SUCCESS and FAILED: reports exempt); (c) open tasks remind.
+ * reminds (SUCCESS and FAILED: reports exempt); (c) open tasks remind; (d) background jobs the agent
+ * still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts).
  */
 export function evaluateStopGate(input: {
   report: string;
@@ -77,6 +82,7 @@ export function evaluateStopGate(input: {
   attempts: number;
   abnormal: boolean;
   openTasks: readonly string[];
+  ownedJobs?: readonly OwnedJob[];
 }): StopGateVerdict {
   if (input.abnormal) return PASS;
   const role = roleOfAgentType(input.agentType);
@@ -97,7 +103,40 @@ export function evaluateStopGate(input: {
     return remind(`${input.openTasks.length} task(s) are still open. ${EXIT_OPTIONS}`);
   }
 
+  if (input.ownedJobs !== undefined && input.ownedJobs.length > 0) {
+    return remind(ownedJobsReason(input.ownedJobs));
+  }
+
   return PASS;
+}
+
+// Wording follows the reminder in oh-my-pi (MIT) packages/coding-agent/src/prompts/system/subagent-jobs-block.md.
+function ownedJobsReason(jobs: readonly OwnedJob[]): string {
+  const listed: string[] = [];
+  let listBytes = 0;
+  for (const job of jobs) {
+    const entry = `${job.id}: ${truncateBytes(job.description, JOB_DESCRIPTION_MAX_BYTES)}`;
+    const next = listBytes + Buffer.byteLength(entry, "utf8") + (listed.length > 0 ? 2 : 0);
+    if (next > JOB_LIST_MAX_BYTES) break;
+    listed.push(entry);
+    listBytes = next;
+  }
+  const more = jobs.length > listed.length ? ` and ${jobs.length - listed.length} more` : "";
+  return (
+    `${jobs.length} background job(s) you started are still running: ${listed.join("; ")}${more}. ` +
+    "Read a job's output file with Read, or stop the job with TaskStop, then report again."
+  );
+}
+
+/** Cut text to at most maxBytes of UTF-8, never splitting a character; a cut ends with "...". */
+function truncateBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let out = "";
+  for (const char of text) {
+    if (Buffer.byteLength(out + char, "utf8") > maxBytes - 3) break;
+    out += char;
+  }
+  return `${out}...`;
 }
 
 function remind(reason: string): StopGateVerdict {
