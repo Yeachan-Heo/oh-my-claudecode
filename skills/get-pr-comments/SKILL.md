@@ -31,6 +31,9 @@ Bring the review surface into one list a human (or a fix lane) can act on.
    `pageInfo { hasNextPage endCursor }` until `hasNextPage` is false
    (`reviewThreads(first: 100, after: $cursor)`; `{n}` above is the PR
    number) so resolved threads beyond the first page can actually be folded.
+   When the `github_view` tool is available (`github` in `OMC_ENABLE_TOOLS`), take the PR view and its
+   comments from it with `comments: true` instead of the `gh pr view` and `gh api` calls above; the review
+   bodies (`--json reviews`) and the thread state (`isResolved`, GraphQL) are still fetched as described.
 2. **Dedupe into threads**: one thread per root comment, replies nested;
    an overall review body that requests changes is its own thread (state,
    author, body) even when it carries no inline comments; resolved threads
