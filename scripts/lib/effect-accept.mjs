@@ -4,12 +4,15 @@
 // rules.
 
 import { existsSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 
 export const EFFECT_ACCEPT_RULES_FILE = 'effect-accept.json';
 export const EFFECT_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 
 const RULE_FIELDS = new Set(['tool', 'match', 'effect_kind', 'require', 'owner_authorization_ref']);
 const REQUIRE_VALUES = new Set(['strict', 'explicit_no_blind_retry']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 
 function ruleProblem(rule) {
   if (rule === null || typeof rule !== 'object' || Array.isArray(rule)) return 'not an object';
@@ -67,4 +70,49 @@ export function loadEffectAcceptRules(filePath) {
     return { rules: [], error: 'unreadable' };
   }
   return parseEffectAcceptRules(text);
+}
+
+/** Every string inside a tool input, joined: a match is searched in these values, not in their JSON escaping. */
+function inputText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(inputText).join('\n');
+  if (value !== null && typeof value === 'object') return Object.values(value).map(inputText).join('\n');
+  return '';
+}
+
+/**
+ * The first rule that covers a call: the same tool, and the rule's match occurs in the call's string values. A match of
+ * `*` covers every input of the tool.
+ * @param {object[]} rules
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @returns {object | undefined}
+ */
+export function findProtectedRule(rules, toolName, toolInput) {
+  const text = inputText(toolInput);
+  return rules.find((rule) => rule.tool === toolName && (rule.match === '*' || text.includes(rule.match)));
+}
+
+/**
+ * Whether a call writes the rules file: a file tool that names it, or a shell command that mentions it.
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @returns {boolean}
+ */
+export function isEffectRulesWrite(toolName, toolInput) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  if (WRITE_TOOLS.has(toolName)) {
+    return [input.file_path, input.notebook_path, input.path].some(
+      (target) => typeof target === 'string' && basename(target) === EFFECT_ACCEPT_RULES_FILE,
+    );
+  }
+  if (SHELL_TOOLS.has(toolName)) {
+    return typeof input.command === 'string' && input.command.includes(EFFECT_ACCEPT_RULES_FILE);
+  }
+  return false;
+}
+
+/** Tools whose effect cannot be checked from the call itself: shell commands and MCP calls. */
+export function isGuardedToolName(toolName) {
+  return SHELL_TOOLS.has(toolName) || toolName.startsWith('mcp__');
 }
