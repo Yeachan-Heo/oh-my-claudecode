@@ -51,6 +51,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorPolicyCommand } from './commands/doctor-policy.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -1421,6 +1422,19 @@ Examples:
   .action(async (options, command) => {
     applyPluginDirOption(options.pluginDir);
     const exitCode = await doctorConflictsCommand({ ...options, json: command.optsWithGlobals().json });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('policy')
+  .description('Report where the configuration departs from .omc/policy.jsonc (exit 0 also with findings)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor policy                           Report the findings of the policy file
+  $ omc doctor policy --json                    Output the report as JSON`)
+  .action((_options, command) => {
+    const exitCode = doctorPolicyCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
