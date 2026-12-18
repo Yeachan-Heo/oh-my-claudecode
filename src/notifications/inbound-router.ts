@@ -158,3 +158,99 @@ export function resolveRoute(
   }
   return null;
 }
+
+/** A message is not repeated within this window (a platform may redeliver an update after a restart). */
+const DEDUP_TTL_MS = 20 * 60 * 1000;
+const DEDUP_LIMIT = 5000;
+const DEFAULT_DEBOUNCE_MS = 1500;
+
+/** Debounce of one sender's texts in one conversation: OMC_REPLY_DEBOUNCE_MS, default 1500 ms. */
+export function debounceMsFromEnv(): number {
+  const raw = process.env.OMC_REPLY_DEBOUNCE_MS;
+  if (raw === undefined || !/^\d+$/.test(raw)) return DEFAULT_DEBOUNCE_MS;
+  return Number(raw);
+}
+
+/** Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). */
+export interface InboundBatch {
+  match: RouteMatch;
+  messages: InboundMessage[];
+  text: string;
+}
+
+interface PendingBatch {
+  match: RouteMatch;
+  messages: InboundMessage[];
+  dueAt: number;
+}
+
+/**
+ * Drops repeated messages and debounces the texts of one sender in one conversation. A text that starts with "/"
+ * is a command: it is not debounced. Time comes from the injected clock, so tests drive it.
+ */
+export class InboundBatcher {
+  private readonly seen = new Map<string, number>();
+  private readonly pending = new Map<string, PendingBatch>();
+  private readonly immediate: PendingBatch[] = [];
+
+  constructor(private readonly options: { debounceMs: number; now: () => number }) {}
+
+  /** Number of remembered message ids. */
+  get dedupSize(): number {
+    return this.seen.size;
+  }
+
+  /** Adds a routed message. Returns false when the message id was seen within the dedup window. */
+  push(message: InboundMessage, match: RouteMatch): boolean {
+    const now = this.options.now();
+    if (!this.remember(`${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`, now)) {
+      return false;
+    }
+
+    if (message.text.startsWith("/")) {
+      this.immediate.push({ match, messages: [message], dueAt: now });
+      return true;
+    }
+
+    const key = `${match.key}|${message.senderId}`;
+    const batch = this.pending.get(key);
+    if (batch) {
+      batch.match = match;
+      batch.messages.push(message);
+      batch.dueAt = now + this.options.debounceMs;
+    } else {
+      this.pending.set(key, { match, messages: [message], dueAt: now + this.options.debounceMs });
+    }
+    return true;
+  }
+
+  /** The batches that are due now: commands at once, texts once their debounce has passed. */
+  flush(): InboundBatch[] {
+    const now = this.options.now();
+    const due = this.immediate.splice(0);
+    for (const [key, batch] of this.pending) {
+      if (batch.dueAt <= now) {
+        due.push(batch);
+        this.pending.delete(key);
+      }
+    }
+    return due.map(({ match, messages }) => ({
+      match,
+      messages,
+      text: messages.map((message) => message.text).join(" / "),
+    }));
+  }
+
+  private remember(key: string, now: number): boolean {
+    const seenAt = this.seen.get(key);
+    if (seenAt !== undefined && now - seenAt < DEDUP_TTL_MS) return false;
+    this.seen.delete(key);
+    this.seen.set(key, now);
+    while (this.seen.size > DEDUP_LIMIT) {
+      const oldest = this.seen.keys().next().value;
+      if (oldest === undefined) break;
+      this.seen.delete(oldest);
+    }
+    return true;
+  }
+}

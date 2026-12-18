@@ -562,6 +562,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLY_DEBOUNCE_MS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLY_DISCORD_USER_IDS",
       "class": "internal"
     },
