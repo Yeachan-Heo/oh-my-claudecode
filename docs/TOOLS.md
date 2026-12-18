@@ -920,7 +920,7 @@ The options `output_format`, `quality`, `background`, `complexity`, `count`, `ou
 
 ## Media
 
-The `media` group (`OMC_ENABLE_TOOLS=media`) adds `video_generate` and `music_generate`. Each tool has three actions. `generate` takes a `prompt` and returns a `job_id` at once; a detached worker runs the request. `status` takes a `job_id` and returns the job: its state (`queued`, `running`, `succeeded`, `failed`), the provider that answered, the attempts, and `outputPath` when the file is ready. `list` shows the latest jobs of that kind. A `generate` call with the same prompt while a job for it is queued or running returns the same `job_id`; a finished `music_generate` job is returned again for 120 s.
+The `media` group (`OMC_ENABLE_TOOLS=media`) adds `video_generate` and `music_generate`. Each tool has three actions. `generate` takes a `prompt` and returns a `job_id` at once; a detached worker runs the request. `status` takes a `job_id` and returns the job: its state (`queued`, `running`, `succeeded`, `failed`), the provider that answered, the attempts, `outputPath` and `artifact` (`mimeType`, `sizeBytes`, `sha256`) when the file is ready. `list` shows the latest jobs of that kind. A `generate` call with the same prompt while a job for it is queued or running returns the same `job_id`; a finished `music_generate` job is returned again for 120 s. A `generate` call with an `idempotency_key` (1 to 200 characters) returns the same `job_id` for the same prompt and key while the job is queued, running or succeeded; a failed job does not block a new attempt with the key. `SIGTERM` or `SIGINT` to the worker cancels the running request at the provider and fails the job with `cancelled`.
 
 A tool is registered only when a provider exists for its kind. Providers are set in the `media` section of `.omc-config.json` in the Claude config directory:
 
@@ -929,8 +929,9 @@ A tool is registered only when a provider exists for its kind. Providers are set
   "media": {
     "maxMb": 16,
     "falBaseUrl": "https://queue.fal.run",
+    "gatewayBaseUrl": "http://127.0.0.1:8080",
     "models": {
-      "video": { "primary": "fal", "fallbacks": ["command"], "timeoutMs": 300000, "fal": "<fal model id>" },
+      "video": { "primary": "gateway", "fallbacks": ["fal", "command"], "timeoutMs": 300000, "retries": 1, "gateway": "<gateway model id>", "fal": "<fal model id>" },
       "music": { "command": ["/path/to/executable", "--flag"], "timeoutMs": 120000 }
     }
   }
@@ -938,9 +939,10 @@ A tool is registered only when a provider exists for its kind. Providers are set
 ```
 
 - `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`.
+- `gateway` uses a media gateway at `gatewayBaseUrl` (https, or a loopback http address): it posts `videos/generations`, then reads and cancels `videos/{id}`. The model id is in `gateway`. It sends no key. The start request carries the job's `idempotency_key`, or the job id when the call gave none.
 - `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
 
-The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`. A failed attempt passes the job to the next provider. The output is written to `.omc/media/<job_id>.<ext>`; a file over `maxMb` (16 by default) fails the job with `too_large`. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
+The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider. `retries` (0 to 5, default 0) repeats a start request that the provider answered with 429 or a 5xx status before the job moves on; other failures are not repeated. A URL output is fetched only from the provider's own origin or from an address that `validateUrlForSSRF` accepts. The output is written to `.omc/media/<job_id>.<ext>`; a file over `maxMb` (16 by default) fails the job with `too_large`. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
 
 ## Enabling Tool Groups
 

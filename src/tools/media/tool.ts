@@ -38,9 +38,15 @@ export const mediaShape = {
   prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
   job_id: z.string().optional().describe('The job_id that generate returned (status)'),
   model: z
-    .enum(['fal', 'command'])
+    .enum(['fal', 'command', 'gateway'])
     .optional()
     .describe('Provider to try first (generate); without it the configured order is used'),
+  idempotency_key: z
+    .string()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('A stable key for one request (generate): a repeat with the same key returns the same job_id'),
 };
 
 const mediaInput = z.object(mediaShape);
@@ -53,6 +59,7 @@ function view(job: MediaJob) {
     status: job.status,
     provider: job.provider,
     outputPath: job.outputPath,
+    artifact: job.artifact,
     error: job.error,
     delivered: job.delivered,
     attempts: job.attempts.map(({ provider, status, error }) => ({ provider, status, error })),
@@ -79,7 +86,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
     return fail(`Invalid arguments: ${details}`);
   }
-  const { action, prompt, job_id: jobId, model } = input.data;
+  const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
   const omcRoot = getOmcRoot(validateWorkingDirectory());
 
   if (action === 'list') {
@@ -107,13 +114,15 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   }
   const candidates = providerChain(kind, config, process.env, model);
   if (candidates.length === 0) {
-    return fail(`No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, or media.models.${kind}.command.`);
+    return fail(
+      `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command.`,
+    );
   }
 
-  const existing = findReusableJob(omcRoot, kind, prompt);
+  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), idempotencyKey);
   if (existing) return ok({ job_id: existing.id, status: existing.status });
 
-  const job = createJob(omcRoot, { kind, prompt, candidates });
+  const job = createJob(omcRoot, { kind, prompt, candidates, idempotencyKey });
   startWorker(omcRoot, job.id);
   return ok({ job_id: job.id, status: job.status });
 }

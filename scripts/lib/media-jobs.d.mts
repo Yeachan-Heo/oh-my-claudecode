@@ -8,6 +8,13 @@ export interface MediaAttempt {
   error?: string;
 }
 
+/** The saved output's type and checksum. Its path is the job's outputPath. */
+export interface MediaArtifact {
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface MediaJob {
   id: string;
   kind: MediaKind;
@@ -15,9 +22,11 @@ export interface MediaJob {
   requestHash: string;
   prompt: string;
   candidates: string[];
+  idempotencyKey: string | null;
   provider: string | null;
   attempts: MediaAttempt[];
   outputPath: string | null;
+  artifact: MediaArtifact | null;
   error: string | null;
   delivered: boolean;
   createdAt: number;
@@ -29,15 +38,21 @@ export const MEDIA_KINDS: readonly MediaKind[];
 export const TERMINAL_STATES: readonly MediaJobState[];
 export const MUSIC_REUSE_WINDOW_MS: number;
 export function jobsDirOf(omcRoot: string): string;
-export function requestHashOf(kind: MediaKind, prompt: string): string;
+export function requestHashOf(kind: MediaKind, prompt: string, idempotencyKey?: string): string;
 export function readJob(omcRoot: string, id: unknown): MediaJob | null;
 export function writeJob(omcRoot: string, job: MediaJob): MediaJob;
 export function updateJob(omcRoot: string, id: string, patch: Partial<MediaJob>): MediaJob | null;
 export function createJob(
   omcRoot: string,
-  request: { kind: MediaKind; prompt: string; candidates: string[] },
+  request: { kind: MediaKind; prompt: string; candidates: string[]; idempotencyKey?: string },
   now?: number,
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
 export function undeliveredSummary(omcRoot: string, limit?: number): string | null;
-export function findReusableJob(omcRoot: string, kind: MediaKind, prompt: string, now?: number): MediaJob | undefined;
+export function findReusableJob(
+  omcRoot: string,
+  kind: MediaKind,
+  prompt: string,
+  now?: number,
+  idempotencyKey?: string,
+): MediaJob | undefined;
