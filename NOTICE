@@ -3,6 +3,6 @@ Third-party notices
 scripts/lib/tool-output-compress.mjs follows the documented behaviour of the following projects. No code is copied; the
 module is written in JavaScript from that description.
 
-- headroom, licensed under the Apache License, Version 2.0: text and log compression, how compression works, and its
-  documented limitations.
+- headroom, licensed under the Apache License, Version 2.0: text and log compression, how compression works, its
+  documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
 - rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result.

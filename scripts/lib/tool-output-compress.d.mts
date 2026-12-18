@@ -6,7 +6,7 @@ export interface CompressLimits {
 export interface CompressedToolOutput {
   text: string;
   savedBytes: number;
-  kind: 'log' | 'search' | 'diff';
+  kind: 'log' | 'search' | 'diff' | 'json';
   sha: string;
 }
 
@@ -15,6 +15,7 @@ export function compressToolOutput(input: {
   text: string;
   toolInput?: unknown;
   limits?: CompressLimits;
+  store?: { stateRoot: string; session: string } | null;
 }): CompressedToolOutput | null;
 
 export function storeOriginal(stateRoot: string, session: string, text: string): { path: string; sha12: string };

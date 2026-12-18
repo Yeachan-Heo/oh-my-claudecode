@@ -104,7 +104,7 @@ describe('compressToolOutput: JSON cuts', () => {
   });
 
   it('keeps every error item even past 15 items', () => {
-    const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i, status: i % 50 === 10 ? 'error' : 'ok' }));
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i, status: i % 50 === 10 ? 'error' : 'ok', [`extra${i % 7}`]: i }));
     const result = compressToolOutput({ toolName: 'Bash', text: JSON.stringify(rows), store: storeIn(makeTempDir()) });
     const kept = JSON.parse(result!.text.split('\n')[0]) as Row[];
 

@@ -17,6 +17,8 @@ import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 
+import { compressJson, parseJsonDocument } from './tool-output-compress-json.mjs';
+
 export const COMPRESS_MIN_INPUT_BYTES = 4096;
 export const COMPRESS_MIN_SAVED_BYTES = 1024;
 export const COMPRESS_MIN_SAVED_RATIO = 0.2;
@@ -44,13 +46,26 @@ const sha256 = (text) => createHash('sha256').update(text).digest('hex');
  * Edit, Write or NotebookEdit result, a text shorter than 4 KiB, a text that already carries the marker, a text that saves
  * too little, or a compression that runs past `limits.budgetMs` (2 s by default). `sha` is the sha256 of the input text.
  */
-export function compressToolOutput({ toolName, text, limits = {} }) {
+export function compressToolOutput({ toolName, text, limits = {}, store = null }) {
   if (NEVER_COMPRESSED.has(toolName) || typeof text !== 'string') return null;
   const budgetMs = limits.budgetMs ?? COMPRESS_BUDGET_MS;
   const minSavedBytes = limits.minSavedBytes ?? COMPRESS_MIN_SAVED_BYTES;
   const deadline = Date.now() + budgetMs;
   const inputBytes = Buffer.byteLength(text, 'utf8');
   if (inputBytes < COMPRESS_MIN_INPUT_BYTES || isCompressedOutput(text)) return null;
+
+  // A JSON document is never cut by lines: a line cut would leave text that is not JSON.
+  const document = parseJsonDocument(text);
+  if (document) {
+    const json = compressJson({
+      text,
+      value: document.value,
+      floor: { bytes: minSavedBytes, ratio: COMPRESS_MIN_SAVED_RATIO },
+      storeText: store ? (original) => storeOriginal(store.stateRoot, store.session, original).path : null,
+    });
+    if (!json || Date.now() >= deadline) return null;
+    return { text: json.text, savedBytes: json.savedBytes, kind: 'json', sha: sha256(text) };
+  }
 
   const lines = cleanLines(text.split('\n'));
   const kind = detectKind(lines);
