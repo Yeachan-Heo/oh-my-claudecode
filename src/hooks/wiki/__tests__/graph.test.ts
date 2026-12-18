@@ -13,7 +13,8 @@ import { parseFrontmatter, readPage, serializePage, writePage } from '../storage
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
 import { lintWiki } from '../lint.js';
 import { runWikiGraph } from '../graph.js';
-import { deletePage } from '../storage.js';
+import { deletePage, readLog } from '../storage.js';
+import { runWikiRelationAudit } from '../audit.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -677,5 +678,126 @@ describe('wiki_graph tool registration', () => {
 
     expect(names({})).not.toContain('wiki_graph');
     expect(names({ OMC_WIKI_GRAPH: '1' })).toContain('wiki_graph');
+  });
+});
+
+describe('wiki_relation_audit (sub-step f)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '',
+  ].join('\n');
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-audit-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+
+    // 60 relations from one page to one target, each with its own evidence sentence.
+    const sentences = Array.from({ length: 60 }, (_, i) => `Alice fact ${i} about billing`);
+    writePage(tempDir, {
+      filename: 'billing.md',
+      frontmatter: frontmatter('Billing', ['service']),
+      content: '\n# Billing\n',
+    });
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...frontmatter('Alice', ['person']),
+        relations: sentences.map(sentence => ({
+          rel: 'CONTRIBUTED_TO',
+          to: 'billing.md',
+          source: 'raw/facts.md',
+          evidence: sentence,
+        })),
+      },
+      content: `\n# Alice\n\n${sentences.map(s => `${s}.`).join('\n')}\n`,
+    });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  function frontmatter(title: string, tags: string[]) {
+    return {
+      title,
+      tags,
+      created: '2026-01-01T00:00:00.000Z',
+      updated: '2026-01-01T00:00:00.000Z',
+      sources: [],
+      links: [],
+      category: 'reference' as const,
+      confidence: 'medium' as const,
+      schemaVersion: WIKI_SCHEMA_VERSION,
+    };
+  }
+
+  /** Sample ids in the order the audit printed them. */
+  function sampleIds(text: string): string[] {
+    return text.split('\n').filter(line => /^[0-9a-f]{12} /.test(line)).map(line => line.split(' ')[0]);
+  }
+
+  function verdictsWith(ids: string[], correctCount: number) {
+    return ids.map((id, i) => ({ id, correct: i < correctCount }));
+  }
+
+  it('samples 50 of the 60 relations, the same way every time', () => {
+    const first = runWikiRelationAudit(tempDir, {});
+    const second = runWikiRelationAudit(tempDir, {});
+
+    expect(sampleIds(first)).toHaveLength(50);
+    expect(new Set(sampleIds(first)).size).toBe(50);
+    expect(sampleIds(second)).toEqual(sampleIds(first));
+  });
+
+  it('records a passing audit (92%) in log.md without a warning', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+
+    const text = runWikiRelationAudit(tempDir, { verdicts: verdictsWith(ids, 46) });
+
+    expect(text).toContain('46/50 correct (92%)');
+    expect(text).not.toContain('below target');
+    expect(readLog(tempDir)).toContain('46/50 correct (92%)');
+  });
+
+  it('warns below target at 88% and records it in log.md', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+
+    const text = runWikiRelationAudit(tempDir, { verdicts: verdictsWith(ids, 44) });
+
+    expect(text).toContain('44/50 correct (88%)');
+    expect(text).toContain('below target');
+    expect(readLog(tempDir)).toContain('44/50 correct (88%)');
+  });
+
+  it('refuses a verdict for a relation that is not in the sample', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+    const verdicts = verdictsWith(ids, 50);
+    verdicts[0] = { id: 'not-a-sample', correct: true };
+
+    expect(() => runWikiRelationAudit(tempDir, { verdicts })).toThrow(/not in the sample/);
   });
 });
