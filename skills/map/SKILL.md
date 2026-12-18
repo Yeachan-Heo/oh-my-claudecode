@@ -83,6 +83,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 
 ## Rules
 
