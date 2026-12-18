@@ -11,6 +11,7 @@ import {
   bundleToJson,
   importClaudeAutoMemory,
   importMemoryBundle,
+  importProviderMemories,
   importWatchRoots,
   isConceptPath,
   lintBundle,
@@ -96,6 +97,20 @@ export interface MemoryImportFromOptions {
   source?: string;
   /** claude-auto: every project's auto memory. */
   all?: boolean;
+  /** mem0, supermemory: the label of the account the records come from. */
+  sourceAccount?: string;
+  /** mem0: the user id. */
+  user?: string;
+  /** supermemory: the namespace. */
+  namespace?: string;
+  /** supermemory: import documents instead of memories. */
+  documents?: boolean;
+  /** mem0, supermemory: stop after this many records. */
+  maxRecords?: number;
+  /** mem0, supermemory: the deadline of one request in milliseconds. */
+  timeoutMs?: number;
+  /** mem0, supermemory: the provider origin; tests point it at a local server. */
+  baseUrl?: string;
 }
 
 /**
@@ -124,6 +139,27 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skippedRules} skipped (hidden, links, oversized)`);
       } else {
         console.log(`${counts.seen} files seen, ${counts.written} new, ${counts.unchanged} already imported, ${counts.skippedRules} skipped (hidden, links, oversized)`);
+      }
+      return 0;
+    }
+    if (from === 'mem0' || from === 'supermemory') {
+      const env = options.env ?? process.env;
+      const report = await importProviderMemories({
+        projectRoot,
+        provider: from,
+        sourceAccount: options.sourceAccount ?? '',
+        scope: from === 'mem0' ? (options.user ?? '') : (options.namespace ?? ''),
+        documents: options.documents === true,
+        apiKey: (from === 'mem0' ? env.MEM0_API_KEY : env.SUPERMEMORY_API_KEY) ?? '',
+        maxRecords: options.maxRecords,
+        timeoutMs: options.timeoutMs,
+        baseUrl: options.baseUrl,
+        dryRun,
+      });
+      if (dryRun) {
+        console.log(`fetched ${report.fetched}, skipped ${report.skipped}, would write ${report.wouldWrite}, unchanged ${report.unchanged}`);
+      } else {
+        console.log(`fetched ${report.fetched}, skipped ${report.skipped}, written ${report.written}, unchanged ${report.unchanged}`);
       }
       return 0;
     }
@@ -186,13 +222,24 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('import [target]')
     .description('Import a bundle (a directory or a JSON file), or with --from the host memory (claude-auto, watch)')
-    .option('--from <source>', 'claude-auto or watch: import host memory files as wiki pages')
+    .option('--from <source>', 'claude-auto, watch, mem0 or supermemory: import host or provider memories as wiki pages')
     .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
     .option('--all', 'claude-auto: import the auto memory of every project')
+    .option('--source-account <label>', 'mem0, supermemory: the label of the account (records of two accounts stay apart)')
+    .option('--user <id>', 'mem0: the user id whose memories are imported')
+    .option('--namespace <name>', 'supermemory: the namespace whose memories are imported')
+    .option('--documents', 'supermemory: import documents instead of memories')
+    .option('--max-records <n>', 'mem0, supermemory: stop after this many records')
+    .option('--timeout-ms <n>', 'mem0, supermemory: the deadline of one request in milliseconds')
     .option('--dry-run', 'Only report what would be written')
     .option('--prune', 'Remove elements an earlier import of this bundle wrote and the bundle no longer has')
     .option('--project <dir>', 'Project directory (default: the current one)')
-    .action(async (target: string | undefined, options: MemoryImportOptions & MemoryImportFromOptions & { from?: string }) => {
+    .action(async (target: string | undefined, raw: Record<string, unknown>) => {
+      const options = {
+        ...raw,
+        maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
+        timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
+      } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
       if (options.from !== undefined) {
         process.exitCode = await memoryImportFromCommand(options.from, options);
         return;
