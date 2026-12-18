@@ -194,6 +194,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_HASHLINE",
+      "class": "public"
+    },
+    {
       "name": "OMC_HOME",
       "class": "internal"
     },

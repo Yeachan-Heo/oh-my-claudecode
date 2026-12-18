@@ -20,8 +20,11 @@ import {
   parseInput,
   snapshotTag,
   splitLines,
+  type Op,
 } from '../../scripts/lib/edit-apply.mjs';
+import { forgetHashlineView, unseenLines } from '../../scripts/lib/hashline-state.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
+import { resolveSessionId } from '../lib/session-id.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file.
@@ -98,6 +101,20 @@ function staleMessage(path: string, current: string, lines: string[], anchors: S
   return `${path} changed since it was read. Current tag: [${path}#${current}]\n${rows.join('\n')}`;
 }
 
+// The lines (1-based) that the operations name: the lines they change, and the lines on either side of an insert.
+function anchorsOf(ops: Op[], count: number): Set<number> {
+  const anchors = new Set<number>();
+  for (const op of ops) {
+    if (op.type === 'range') {
+      for (let n = op.a + 1; n <= op.b; n++) anchors.add(n);
+    } else {
+      const gap = op.gap === 'end' ? count : op.gap;
+      for (const n of [gap, gap + 1]) if (n >= 1 && n <= count) anchors.add(n);
+    }
+  }
+  return anchors;
+}
+
 function planHashline(path: string, tag: string, body: string[]): Plan {
   const parsed = parseHashline(body);
   const target = readTarget(path);
@@ -112,18 +129,17 @@ function planHashline(path: string, tag: string, body: string[]): Plan {
     remove: parsed.rem,
     moveTo: null,
   };
-  if (current !== tag) {
-    const anchors = new Set<number>();
-    for (const op of parsed.ops) {
-      if (op.type === 'range') {
-        for (let n = op.a + 1; n <= op.b; n++) anchors.add(n);
-      } else {
-        const gap = op.gap === 'end' ? lines.length : op.gap;
-        anchors.add(gap);
-        anchors.add(gap + 1);
-      }
-    }
-    throw new EditError('stale_tag', staleMessage(path, current, lines, anchors));
+  const anchors = anchorsOf(parsed.ops, lines.length);
+  if (current !== tag) throw new EditError('stale_tag', staleMessage(path, current, lines, anchors));
+  const unseen = unseenLines({
+    cwd: validateWorkingDirectory(),
+    sessionId: resolveSessionId({ context: 'cli' }),
+    filePath: target.real,
+    text: target.text,
+    lines: [...anchors],
+  });
+  if (unseen.length > 0) {
+    throw new EditError('unseen_lines', `lines ${unseen.join(', ')} were not shown by the last read of ${path}; read them again`);
   }
   if (!parsed.rem) plan.after = joinLines(applyOps(lines, parsed.ops), trailingNewline);
   if (parsed.mv !== null) plan.moveTo = destinationOf(parsed.mv);
@@ -212,7 +228,14 @@ function report(plans: Plan[], dryRun: boolean): string {
 async function editFile(args: { input: string; dry_run?: boolean }): Promise<EditResult> {
   try {
     const plans = prepare(args.input);
-    if (!args.dry_run) writePlans(plans);
+    if (!args.dry_run) {
+      writePlans(plans);
+      const cwd = validateWorkingDirectory();
+      const sessionId = resolveSessionId({ context: 'cli' });
+      for (const plan of plans) {
+        if (plan.after !== null || plan.remove || plan.moveTo !== null) forgetHashlineView({ cwd, sessionId, filePath: plan.real });
+      }
+    }
     return text(report(plans, args.dry_run === true));
   } catch (error) {
     if (error instanceof EditError) return text(`${error.code}: ${error.message}`, true);

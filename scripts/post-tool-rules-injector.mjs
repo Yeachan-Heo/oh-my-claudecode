@@ -25,6 +25,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
+import { hashlineForRead } from './lib/hashline-state.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -138,13 +139,17 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
-    // context gets the budget that the rules left.
-    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null);
+    // Each part fails on its own: an error in one leaves the other part in place. The hashline tag line of a Read comes
+    // first (OMC_HASHLINE=1); rules come next and the directory context gets the budget that the rules left.
+    const hashlineText = process.env.OMC_HASHLINE === '1' && toolName === 'Read'
+      ? hashlineForRead({ cwd, sessionId, displayPath: rawPath, filePath, offset: toolInput.offset, limit: toolInput.limit })
+      : '';
+    const budget = CONTEXT_LIMIT_CHARS - (hashlineText ? hashlineText.length + PART_SEPARATOR.length : 0);
+    const rules = await rulesContextFor(args, budget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = CONTEXT_LIMIT_CHARS - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = budget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [rulesText, directoryText].filter(Boolean);
+    const texts = [hashlineText, rulesText, directoryText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({
