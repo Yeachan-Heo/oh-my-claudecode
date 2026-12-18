@@ -30,6 +30,8 @@ const BATCH2 = [
 const first = { role: 'user', text: 'Fix the parser test.', toolUses: [] };
 const at = (index, extra = {}) => Object.freeze({ turnId: 'turn-1', index, model: 'sonnet', messageCount: 0, ...extra });
 const nextStep = async function* () { return { usage: { input_tokens: 10 } }; };
+// Moves the clock the module reads (Date) on; the requests here are answered at once.
+const later = (ms) => vi.setSystemTime(Date.now() + ms);
 
 // Runs the turn.step chain of the module the way the host does: the hook is a generator, drained to its result.
 async function turnStep(handlers, fake, e) {
@@ -103,7 +105,7 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
     await turnStep(handlers, fake, at(1));
     messages.push(...BATCH2);
     const before = JSON.stringify(messages);
-    vi.advanceTimersByTime(STEP_LABEL_MIN_GAP_MS);
+    later(STEP_LABEL_MIN_GAP_MS);
     await turnStep(handlers, fake, at(2));
     await settled();
     expect(fake.calls.complete).toHaveLength(2);
@@ -139,7 +141,7 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
       await settled();
       expect(fake.calls.complete).toHaveLength(1);
       expect(fake.calls.place).toEqual([]);
-      vi.advanceTimersByTime(STEP_LABEL_MIN_GAP_MS);
+      later(STEP_LABEL_MIN_GAP_MS);
     }
   });
 
@@ -158,11 +160,11 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
     const fake = fakeDollar({ env: ON, messages, complete: () => ({ isAnswered: true, text: ANSWER }) });
     const handlers = load();
     await turnStep(handlers, fake, at(1));
-    vi.advanceTimersByTime(STEP_LABEL_MIN_GAP_MS - 1);
+    later(STEP_LABEL_MIN_GAP_MS - 1);
     await turnStep(handlers, fake, at(2));
     await settled();
     expect(fake.calls.complete).toHaveLength(1);
-    vi.advanceTimersByTime(1);
+    later(1);
     await turnStep(handlers, fake, at(3));
     await settled();
     expect(fake.calls.complete).toHaveLength(2);
@@ -173,7 +175,7 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
     const fake = fakeDollar({ env: ON, messages, complete: () => new Promise((resolve) => { released.push(resolve); }) });
     const handlers = load();
     for (let k = 1; k <= 6; k++) {
-      vi.advanceTimersByTime(STEP_LABEL_MIN_GAP_MS);
+      later(STEP_LABEL_MIN_GAP_MS);
       await turnStep(handlers, fake, at(k));
     }
     expect(fake.calls.complete).toHaveLength(5);
@@ -184,7 +186,7 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
     const fake = fakeDollar({ env: ON, messages, complete: () => ({ isAnswered: true, text: ANSWER }) });
     const handlers = load();
     for (let k = 1; k <= STEP_LABEL_MAX_PER_SESSION + 1; k++) {
-      vi.advanceTimersByTime(STEP_LABEL_MIN_GAP_MS);
+      later(STEP_LABEL_MIN_GAP_MS);
       await turnStep(handlers, fake, at(k));
       await settled();
     }
