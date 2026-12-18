@@ -7,6 +7,8 @@ import { plansCommand, plansCommandEnabled } from '../plans.js';
 let cwd: string;
 let originalCwd: string;
 let originalExitCode: typeof process.exitCode;
+let originalHome: string | undefined;
+let originalUserProfile: string | undefined;
 
 function captureConsole() {
   const out: string[] = [];
@@ -28,6 +30,10 @@ beforeEach(async () => {
   cwd = await mkdtemp(join(tmpdir(), 'omc-plans-cli-'));
   originalCwd = process.cwd();
   originalExitCode = process.exitCode;
+  originalHome = process.env.HOME;
+  originalUserProfile = process.env.USERPROFILE;
+  process.env.HOME = cwd;
+  process.env.USERPROFILE = cwd;
   process.exitCode = undefined;
   process.chdir(cwd);
   await mkdir(join(cwd, '.omc/plans'), { recursive: true });
@@ -44,6 +50,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
   process.chdir(originalCwd);
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = originalUserProfile;
   process.exitCode = originalExitCode;
   vi.restoreAllMocks();
   await rm(cwd, { recursive: true, force: true });

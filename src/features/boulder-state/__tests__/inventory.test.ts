@@ -14,12 +14,24 @@ const OUTPUT_LIMIT_BYTES = 16384;
 const NOW = Math.floor(Date.now() / 1000);
 
 let dir: string;
+let originalHome: string | undefined;
+let originalUserProfile: string | undefined;
 
+// Outside a git checkout the ultragoal state root is the home directory, so HOME
+// moves into the temp project: ultragoal plans then live at <dir>/.omc/ultragoal.
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'omc-plan-inventory-'));
+  originalHome = process.env.HOME;
+  originalUserProfile = process.env.USERPROFILE;
+  process.env.HOME = dir;
+  process.env.USERPROFILE = dir;
 });
 
 afterEach(async () => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = originalUserProfile;
   await rm(dir, { recursive: true, force: true });
 });
 
