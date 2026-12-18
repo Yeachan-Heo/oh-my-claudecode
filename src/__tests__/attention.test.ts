@@ -36,6 +36,7 @@ let root: string;
 let repo: string;
 let bin: string;
 let env: NodeJS.ProcessEnv;
+const originalOmcHome = process.env.OMC_HOME;
 
 function writeFakeClaude(body: string): void {
   const path = join(bin, 'claude');
@@ -120,12 +121,15 @@ beforeEach(() => {
   mkdirSync(join(repo, 'sub'), { recursive: true });
   mkdirSync(bin);
   execFileSync('git', ['init', '-q', repo]);
-  env = { ...process.env, PATH: `${bin}:${originalPath}`, OMC_HOME: join(root, 'home'), OMC_ATTENTION: '1' };
+  process.env.OMC_HOME = join(root, 'home');
+  env = { ...process.env, PATH: `${bin}:${originalPath}`, OMC_ATTENTION: '1' };
   vi.mocked(loadAllMappings).mockReturnValue([]);
   vi.mocked(sendToPane).mockClear();
 });
 
 afterEach(() => {
+  if (originalOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = originalOmcHome;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -267,7 +271,7 @@ describe('omc attention switch and HUD cache', () => {
     expect(result.code).toBe(0);
     expect(cache?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(typeof cache?.generatedAt).toBe('string');
-    expect(JSON.parse(readFileSync(join(env.OMC_HOME ?? '', 'state', 'attention-cache.json'), 'utf8')).host).toBe('ok');
+    expect(JSON.parse(readFileSync(join(process.env.OMC_HOME ?? '', 'state', 'attention-cache.json'), 'utf8')).host).toBe('ok');
   });
 });
 
