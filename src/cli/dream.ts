@@ -69,6 +69,15 @@ const PROPOSAL_ID_PATTERN = /^[0-9a-f]{12}$/;
 
 export type DreamDecision = 'submit' | 'promote' | 'reject' | 'defer';
 
+/** The switch reads: typed environment parameters are how the env inventory sees these reads. */
+function dreamEnabled(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_DREAM === '1';
+}
+
+function wishListEnabled(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_WISHLIST === '1';
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -215,8 +224,8 @@ export function dreamDecisionCommand(
   options: DreamDecisionOptions = {},
 ): DreamCommandResult {
   const env = options.env ?? process.env;
-  if (env.OMC_DREAM !== '1') return { code: 1, stdout: OFF_NOTICE };
-  if (env.OMC_WISHLIST !== '1') return { code: 1, stdout: WISHLIST_OFF_NOTICE };
+  if (!dreamEnabled(env)) return { code: 1, stdout: OFF_NOTICE };
+  if (!wishListEnabled(env)) return { code: 1, stdout: WISHLIST_OFF_NOTICE };
   if (!PROPOSAL_ID_PATTERN.test(id)) return { code: 1, stdout: `No proposal named ${id}.` };
 
   const cwd = options.cwd ?? process.cwd();
@@ -266,14 +275,14 @@ const LOOP_TEMPLATE = [
 /** `omc dream loop-template`: the body of .claude/loop.md, which runs the dry run and nothing else. */
 export function dreamLoopTemplateCommand(options: DreamOptions = {}): DreamCommandResult {
   const env = options.env ?? process.env;
-  if (env.OMC_DREAM !== '1') return { code: 1, stdout: OFF_NOTICE };
+  if (!dreamEnabled(env)) return { code: 1, stdout: OFF_NOTICE };
   return { code: 0, stdout: LOOP_TEMPLATE };
 }
 
 /** `omc dream dry-run`: prints the proposals of the last `limit` commits and the .omc state. Writes nothing. */
 export function dreamDryRunCommand(args: { json?: boolean; limit?: number }, options: DreamOptions = {}): DreamCommandResult {
   const env = options.env ?? process.env;
-  if (env.OMC_DREAM !== '1') return { code: 1, stdout: OFF_NOTICE };
+  if (!dreamEnabled(env)) return { code: 1, stdout: OFF_NOTICE };
 
   const limit = args.limit ?? DEFAULT_LIMIT;
   const preview: DreamPreview = {
