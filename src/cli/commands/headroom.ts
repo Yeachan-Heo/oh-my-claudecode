@@ -11,8 +11,8 @@
  */
 
 import { spawn } from 'child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { dirname } from 'path';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'fs';
+import { delimiter, dirname, join } from 'path';
 import { Command } from 'commander';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
@@ -20,6 +20,10 @@ export const HEADROOM_DEFAULT_PORT = 8787;
 const HEADROOM_HOST = '127.0.0.1';
 const HEALTH_TIMEOUT_MS = 10_000;
 const HEALTH_POLL_MS = 200;
+const HEADROOM_MODES = ['cache', 'token'] as const;
+export type HeadroomMode = (typeof HEADROOM_MODES)[number];
+/** Text that a provider launcher shim carries; its `claude` starts a provider session. */
+const PROVIDER_SHIM_MARKER = 'provider-launch';
 
 export interface HeadroomProxyState {
   pid: number;
@@ -65,6 +69,13 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+/** OMC_HEADROOM_MODE: `cache` (default) or `token`; null when the value is neither. */
+export function headroomMode(env: NodeJS.ProcessEnv): HeadroomMode | null {
+  const raw = env.OMC_HEADROOM_MODE;
+  if (raw === undefined || raw === '') return 'cache';
+  return (HEADROOM_MODES as readonly string[]).includes(raw) ? (raw as HeadroomMode) : null;
+}
+
 function parsePort(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const port = Number(raw);
@@ -95,6 +106,12 @@ export async function headroomStartCommand(
     return 1;
   }
 
+  const mode = headroomMode(env);
+  if (mode === null) {
+    console.error(`[omc] headroom: OMC_HEADROOM_MODE must be one of ${HEADROOM_MODES.join(', ')}.`);
+    return 1;
+  }
+
   const running = readHeadroomState();
   if (running && isProcessAlive(running.pid)) {
     console.log(`running ${HEADROOM_HOST}:${running.port}`);
@@ -107,7 +124,7 @@ export async function headroomStartCommand(
     : { ...env, HEADROOM_BEACON: 'off' };
   // The status object is written by the child's listeners, which TypeScript cannot follow.
   const status: { error: NodeJS.ErrnoException | null; exited: boolean } = { error: null, exited: false };
-  const child = spawn('headroom', ['proxy', '--host', HEADROOM_HOST, '--port', String(port), '--mode', 'cache'], {
+  const child = spawn('headroom', ['proxy', '--host', HEADROOM_HOST, '--port', String(port), '--mode', mode], {
     detached: true,
     stdio: 'ignore',
     env: childEnv,
@@ -139,6 +156,50 @@ export async function headroomStartCommand(
 
   writeHeadroomState({ pid: child.pid, port });
   console.log(`running ${HEADROOM_HOST}:${port}`);
+  return 0;
+}
+
+/** The first `claude` on PATH is a provider shim when its first bytes name the provider launcher. */
+function firstClaudeIsProviderShell(pathValue: string): boolean {
+  for (const dir of pathValue.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, 'claude');
+    if (!existsSync(candidate)) continue;
+    const head = Buffer.alloc(4096);
+    let bytes = 0;
+    try {
+      const fd = openSync(candidate, 'r');
+      try {
+        bytes = readSync(fd, head, 0, head.length, 0);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+    return head.subarray(0, bytes).toString('utf8').includes(PROVIDER_SHIM_MARKER);
+  }
+  return false;
+}
+
+/**
+ * `omc doctor headroom`: warnings only, exit code 0. Prints one line per finding: `ok` or `warn`.
+ */
+export function doctorHeadroomCommand(env: NodeJS.ProcessEnv = process.env): number {
+  const lines: string[] = [];
+  const mode = headroomMode(env);
+  if (mode === null) {
+    lines.push(`warn OMC_HEADROOM_MODE must be one of ${HEADROOM_MODES.join(', ')}; the proxy will not start.`);
+  } else {
+    lines.push(`ok headroom mode: ${mode}`);
+  }
+  if (mode === 'token' && env.OMC_JEV_COMPACT_BLOCKS === 'active') {
+    lines.push('warn OMC_HEADROOM_MODE=token and OMC_JEV_COMPACT_BLOCKS=active both rewrite the context; use one of them.');
+  }
+  if (firstClaudeIsProviderShell(env.PATH ?? '')) {
+    lines.push('warn a provider shell is first on PATH: its launcher sets its own ANTHROPIC_BASE_URL, which collides with --headroom.');
+  }
+  console.log(lines.join('\n'));
   return 0;
 }
 
