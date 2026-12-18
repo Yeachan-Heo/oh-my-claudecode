@@ -108,13 +108,13 @@ export function startChannelSources(
         }
         const meta = event.meta ?? {};
         if (!store) {
-          await sendChannelEvent(server, { content: event.content, meta });
+          await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;
         }
         // The event is stored before it is sent, so a crash after the send does not lose it.
         const eventId = event.eventId ?? randomUUID();
         store.append({ eventId, content: event.content, meta });
-        await sendChannelEvent(server, { content: event.content, meta: { ...meta, event_id: eventId } });
+        await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
       registerTool: (tool) => registerChannelTool(server, tool),
@@ -124,6 +124,7 @@ export function startChannelSources(
         // Unacknowledged events from earlier runs go out before this run's events.
         for (const row of store?.takeForRedelivery() ?? []) {
           await sendChannelEvent(server, {
+            source: source.name,
             content: row.content,
             meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
           });

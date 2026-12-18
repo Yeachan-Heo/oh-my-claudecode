@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { frameUntrusted } from '../tools/tool-output.js';
 import type { ChannelToolDefinition } from './channel-sources.js';
 
 export const CHANNEL_CONTENT_MAX_BYTES = 2000;
@@ -57,15 +58,20 @@ export function registerChannelTool(server: Server, tool: ChannelToolDefinition)
   tools.set(tool.name, tool);
 }
 
-/** Sends one channel notification. Meta keys that do not match the key rule are dropped with a warning. */
+/**
+ * Sends one channel notification. The content is framed as untrusted data from `source`, and the whole
+ * frame fits CHANNEL_CONTENT_MAX_BYTES. Meta keys that do not match the key rule are dropped with a warning.
+ */
 export async function sendChannelEvent(
   server: Server,
-  event: { content: string; meta: Record<string, unknown> },
+  event: { source: string; content: string; meta: Record<string, unknown> },
 ): Promise<void> {
+  const frame = { tool: 'channel', source: event.source };
+  const budget = CHANNEL_CONTENT_MAX_BYTES - Buffer.byteLength(frameUntrusted('', frame));
   const notification = {
     method: CHANNEL_NOTIFICATION,
     params: {
-      content: truncateUtf8(event.content, CHANNEL_CONTENT_MAX_BYTES),
+      content: frameUntrusted(truncateUtf8(event.content, budget), frame),
       meta: channelMeta(event.meta),
     },
   } as unknown as ServerNotification;
@@ -94,7 +100,7 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
     const path = join(inboxDir, name);
     const entry = parseInboxEntry(readFileSync(path, 'utf8'));
     if (entry) {
-      await sendChannelEvent(server, entry);
+      await sendChannelEvent(server, { source: 'inbox', ...entry });
       sent += 1;
     }
     mkdirSync(doneDir, { recursive: true, mode: 0o700 });
