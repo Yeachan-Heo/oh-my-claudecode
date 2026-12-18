@@ -2948,6 +2948,41 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
+// Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
+// scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
+// passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
+async function evaluateAgentYield(toolName, data, omcRoot) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  if (!/(?:^|__)agent_yield$/.test(toolName)) return undefined;
+  const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const sessionId = hookSessionId(data);
+  if (!agentId || !sessionId) return undefined;
+  const { recordYield } = await import('./lib/agent-yield.mjs');
+  const toolInput = data.tool_input || data.toolInput || {};
+  let outcome;
+  try {
+    outcome = recordYield(omcRoot, sessionId, agentId, toolInput);
+  } catch {
+    outcome = undefined;
+  }
+  if (outcome === undefined) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'agent_yield was not recorded: the record of this agent is busy or its id is not a safe file name. Call agent_yield again.' } };
+  }
+  if (outcome.refusal) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: outcome.refusal } };
+  }
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'allow',
+      permissionDecisionReason: 'agent_yield recorded',
+      ...(outcome.note ? { additionalContext: outcome.note } : {}),
+    },
+  };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
@@ -3223,6 +3258,13 @@ async function main() {
         emitPreToolUseOutput(planWriteDeny, data);
         return;
       }
+    }
+
+    // Opt-in structured result (OMC_AGENT_YIELD=1): the agent_yield call is checked against its declaration and recorded.
+    const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
+    if (yieldVerdict) {
+      emitPreToolUseOutput(yieldVerdict, data);
+      return;
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field

@@ -67,12 +67,22 @@ async function agentResultTarget(data) {
   }
 }
 
+// The value the agent yielded through agent_yield (OMC_AGENT_YIELD=1), or undefined when it yielded none. Imported only with the switch on.
+async function agentYieldStructured(omcRoot, data) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const { readYieldRecord, structuredOf, yieldRecordFile } = await import('./lib/agent-yield.mjs');
+  const file = yieldRecordFile(omcRoot, hookSessionId(data), data.agent_id);
+  return file ? structuredOf(readYieldRecord(file)) : undefined;
+}
+
 // Writes the result file of a stop. The text is the report the completion gate judged (resolveSubagentReport, the same source).
 async function saveAgentResult(omcRoot, data, result) {
   try {
     const { storeAgentResult } = await import('./lib/agent-result-store.mjs');
     const { resolveSubagentReport } = await import('../dist/hooks/subagent-tracker/index.js');
-    storeAgentResult(omcRoot, data, result, { resolveReport: resolveSubagentReport });
+    const structured = await agentYieldStructured(omcRoot, data);
+    storeAgentResult(omcRoot, data, result, { resolveReport: resolveSubagentReport, structured });
   } catch { /* fail-open: the stop was answered already */ }
 }
 
