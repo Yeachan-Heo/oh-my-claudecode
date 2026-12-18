@@ -2,5 +2,6 @@
 
 import type { PlatformAdapter } from "./registry.js";
 import { ntfyAdapter } from "./ntfy.js";
+import { raftAdapter } from "./raft.js";
 
-export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter];
+export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter, raftAdapter];

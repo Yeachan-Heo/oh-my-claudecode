@@ -546,6 +546,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RAFT_PROFILE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RALPH_AFK_FEEDBACK",
       "class": "internal"
     },
