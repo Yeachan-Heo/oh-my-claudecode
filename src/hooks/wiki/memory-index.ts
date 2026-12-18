@@ -109,6 +109,8 @@ export interface MemoryWikiOptions {
   mode?: MemoryMatchMode;
   tags?: string[];
   category?: string;
+  /** Kinds to search; wiki pages only when omitted. */
+  kinds?: MemoryKind[];
   limit: number;
 }
 
@@ -116,6 +118,53 @@ export interface MemoryWikiSearch {
   matches: MemoryWikiMatch[];
   /** True when the endpoint or the model no longer matches the stored vectors; run `omc memory index --force`. */
   vectorPaused: boolean;
+}
+
+/** Vector state of the index, for `omc memory status`. */
+export interface MemoryVectorState {
+  /** `off` when OMC_EMBED_URL is unset; otherwise `ok`, `paused` (model or dimension differs) or `empty` (no index yet). */
+  state: 'off' | 'ok' | 'paused' | 'empty';
+  model: string | null;
+  configuredModel: string | null;
+}
+
+export function memoryVectorState(root: string): MemoryVectorState {
+  const config = configuredEmbedding();
+  const dbPath = memoryIndexPath(root);
+  if (!config) return { state: 'off', model: null, configuredModel: null };
+  if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
+  const store = openFtsDatabase(dbPath);
+  try {
+    const stored = metaValue(store.db, 'embed_model');
+    if (stored === null) return { state: 'empty', model: null, configuredModel: config.model };
+    return {
+      state: stored === config.model ? 'ok' : 'paused',
+      model: stored,
+      configuredModel: config.model,
+    };
+  } finally {
+    store.close();
+  }
+}
+
+/**
+ * Whether better-sqlite3 loads and the FTS5 extension is compiled in, with the
+ * reason when not. Opens a probe file under the index directory and removes it;
+ * the directory is removed too when the probe created it.
+ */
+export function memoryIndexProbe(root: string): { ok: true } | { ok: false; reason: string } {
+  const probePath = join(getOmcRoot(root), 'state', 'index', '.probe.db');
+  const created = !existsSync(join(getOmcRoot(root), 'state', 'index'));
+  try {
+    openFtsDatabase(probePath).close();
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof FtsUnavailableError) return { ok: false, reason: error.message };
+    throw error;
+  } finally {
+    for (const path of [probePath, `${probePath}-wal`, `${probePath}-shm`]) rmSync(path, { force: true });
+    if (created) rmSync(join(getOmcRoot(root), 'state', 'index'), { recursive: true, force: true });
+  }
 }
 
 const warnedKeys = new Set<string>();
@@ -717,13 +766,18 @@ async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<Que
   return { vector: Float32Array.from(vector), paused: false, model: config.model };
 }
 
-/** Every wiki vector stored for a model, with its cosine to the query. */
-function vectorsFor(db: FtsDatabase['db'], model: string, query: Float32Array): Map<string, { cos: number; vector: Float32Array }> {
+/** Vectors stored for a model and kinds, with their cosine to the query. */
+function vectorsFor(
+  db: FtsDatabase['db'],
+  model: string,
+  query: Float32Array,
+  kinds: MemoryKind[],
+): Map<string, { cos: number; vector: Float32Array }> {
   const rows = db.prepare(`
     SELECT d.key AS key, v.vec AS vec
     FROM documents d JOIN vectors v ON v.text_sha256 = d.text_sha256 AND v.model = ?
-    WHERE d.kind = 'wiki'
-  `).all(model) as Array<{ key: string; vec: Buffer }>;
+    WHERE d.kind IN (${kinds.map(() => '?').join(', ')})
+  `).all(model, ...kinds) as Array<{ key: string; vec: Buffer }>;
   const result = new Map<string, { cos: number; vector: Float32Array }>();
   for (const row of rows) {
     const vector = decodeVector(row.vec);
@@ -759,16 +813,17 @@ export async function searchMemoryWiki(
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
     const query = await embedQuery(store.db, queryText);
 
+    const kinds: MemoryKind[] = options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'];
     const rows = match === null ? [] : store.db.prepare(`
       SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
       FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
-      WHERE memory_fts MATCH ? AND d.kind = 'wiki'
+      WHERE memory_fts MATCH ? AND d.kind IN (${kinds.map(() => '?').join(', ')})
       ORDER BY relevance DESC
       LIMIT ?
-    `).all(match, poolSize) as Array<DocumentRow & { relevance: number }>;
+    `).all(match, ...kinds, poolSize) as Array<DocumentRow & { relevance: number }>;
 
     const vectors = query.vector && query.model
-      ? vectorsFor(store.db, query.model, query.vector)
+      ? vectorsFor(store.db, query.model, query.vector, kinds)
       : null;
     const relevanceByKey = new Map<string, { doc: MemoryDoc; relevance: number }>();
     if (vectors === null) {
