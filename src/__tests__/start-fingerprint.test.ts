@@ -207,6 +207,7 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
     const alsoStable = '[STABLE B]\nbody b';
     const changing = '[CHANGING]\nbody c';
     const run = {
+      at: '', session: null, source: null,
       sections: [stable, alsoStable].map((text, position) => ({
         marker: sectionMarker(text), bytes: text.length, sha256: sectionHash(text), position,
       })),
@@ -217,7 +218,10 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
 
   it('treats every section as variable before five runs of history', () => {
     const text = '[STABLE A]\nbody a';
-    const run = { sections: [{ marker: sectionMarker(text), bytes: text.length, sha256: sectionHash(text), position: 0 }] };
+    const run = {
+      at: '', session: null, source: null,
+      sections: [{ marker: sectionMarker(text), bytes: text.length, sha256: sectionHash(text), position: 0 }],
+    };
     const isStable = stableSectionPredicate([run]);
     expect(orderStableFirst(['[CHANGING]\nbody c', text], isStable)).toEqual(['[CHANGING]\nbody c', text]);
   });
