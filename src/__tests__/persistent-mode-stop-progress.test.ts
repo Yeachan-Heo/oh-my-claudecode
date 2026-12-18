@@ -403,9 +403,10 @@ describe("persistent-mode Stop rows and the provider process", () => {
 describe("persistent-mode Stop progress with ultragoal steering", () => {
   it("releases Stop at the seventh block when only annotate_ledger rows are added between the blocks", async () => {
     const sid = "steer-annotate-only";
-    const root = await writeState(sid);
-    const ledger = path.join(root, "ultragoal", "ledger.jsonl");
+    const ledger = path.join(await stateRoot(), "ultragoal", "ledger.jsonl");
+    await writeState(sid);
     fs.mkdirSync(path.dirname(ledger), { recursive: true });
+    fs.writeFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), event: "plan_created", message: "1 goal(s) created" }) + "\n");
     for (let i = 1; i <= 7; i++) {
       const o = json(runHook({ OMC_JEV_STOP_PROGRESS: "1" }, sid, { transcript_path: writeTranscript(sid) }));
       if (i < 7) {

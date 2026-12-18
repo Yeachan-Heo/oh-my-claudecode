@@ -1248,8 +1248,25 @@ function readStopProgressState(state) {
   };
 }
 
+// Ledger events that change the state of a goal. Notes (annotate_ledger, rejected steering) and
+// blocker classifications are not progress: a series of notes must not reset the Stop block counter.
+const GOAL_STATE_CHANGE_EVENTS = new Set(["goal_started", "goal_completed", "goal_failed", "goal_review_blocked"]);
+
+function countLedgerGoalStateChanges(ledgerText) {
+  let count = 0;
+  for (const line of ledgerText.split("\n")) {
+    if (!line.trim()) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!entry || typeof entry !== "object") continue;
+    if (GOAL_STATE_CHANGE_EVENTS.has(entry.event)) count += 1;
+    else if (entry.event === "steering_accepted" && entry.steeringKind !== "annotate_ledger") count += 1;
+  }
+  return count;
+}
+
 // The work-state hash: git status over the paths this session saved plus
-// the ultragoal ledger checkpoint count. Guard denials are out of the hash
+// the count of goal state changes in the ultragoal ledger. Guard denials are out of the hash
 // (a denial is not progress). The previous parts are kept past a git error
 // or timeout, and only a successful read replaces a part.
 function workStateHash(directory, omcRoot, sessionPaths, previous) {
@@ -1265,7 +1282,7 @@ function workStateHash(directory, omcRoot, sessionPaths, previous) {
   }
   try {
     const ledger = readFileSync(join(omcRoot, "ultragoal", "ledger.jsonl"), "utf8");
-    ledgerPart = "ledger=" + (ledger.split("\n").filter((l) => l.trim()).length);
+    ledgerPart = "ledger=" + countLedgerGoalStateChanges(ledger);
   } catch { /* no ledger: the previous part stays */ }
   return {
     hash: createHash("sha256").update([gitPart, ledgerPart].join("\n")).digest("hex").slice(0, 16),

@@ -47,6 +47,8 @@ omc ultragoal record-review-blockers
                             --goal-id <id> --title <title> --objective <text>
                             --evidence <review-findings>
                             --claude-goal-json <active-json-or-path> [--json]
+omc ultragoal steer         --kind <add_subgoal|annotate_ledger> --evidence <text>
+                            --rationale <text> [--title <title> --objective <text>] [--json]
 omc ultragoal checkpoint    --goal-id <id> --status <complete|failed|blocked>
                             [--evidence <text>]
                             [--claude-goal-json <json-or-path>]

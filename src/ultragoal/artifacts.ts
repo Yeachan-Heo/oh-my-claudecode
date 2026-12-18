@@ -41,6 +41,9 @@ export const ULTRAGOAL_DONE_LINE = 'ultragoal: DONE (all stories resolved)';
 
 export type UltragoalStatus = 'pending' | 'in_progress' | 'complete' | 'failed' | 'review_blocked';
 export type UltragoalClaudeGoalMode = 'aggregate' | 'per_story';
+export type UltragoalSteeringMutationKind = 'add_subgoal' | 'annotate_ledger';
+
+export const ULTRAGOAL_STEERING_MUTATION_KINDS: readonly UltragoalSteeringMutationKind[] = ['add_subgoal', 'annotate_ledger'];
 
 export interface UltragoalItem {
   id: string;
@@ -101,9 +104,13 @@ export interface UltragoalLedgerEntry {
     | 'aggregate_completed'
     | 'goal_added'
     | 'final_review_failed'
-    | 'goal_review_blocked';
+    | 'goal_review_blocked'
+    | 'steering_accepted'
+    | 'steering_rejected';
   goalId?: string;
   status?: UltragoalStatus;
+  /** Set on steering entries: the mutation kind the entry records. */
+  steeringKind?: UltragoalSteeringMutationKind;
   message?: string;
   claudeGoal?: unknown;
   evidence?: string;
@@ -162,6 +169,24 @@ export interface AddUltragoalGoalOptions {
 export interface RecordFinalReviewBlockersOptions extends AddUltragoalGoalOptions {
   goalId: string;
   claudeGoal?: unknown;
+}
+
+export interface SteerUltragoalOptions {
+  /** Raw kind from the command line; validated against ULTRAGOAL_STEERING_MUTATION_KINDS. */
+  kind: string;
+  title?: string;
+  objective?: string;
+  evidence?: string;
+  rationale?: string;
+  now?: Date;
+  planId?: string;
+}
+
+export interface SteerUltragoalResult {
+  plan: UltragoalPlan;
+  accepted: boolean;
+  reasons: string[];
+  goal?: UltragoalItem;
 }
 
 export interface UltragoalQualityGate {
@@ -879,6 +904,56 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     boundTo,
   }, plan.planId);
   return plan;
+}
+
+function steeringRejections(plan: UltragoalPlan, options: SteerUltragoalOptions): string[] {
+  const reasons: string[] = [];
+  if (!ULTRAGOAL_STEERING_MUTATION_KINDS.includes(options.kind as UltragoalSteeringMutationKind)) {
+    reasons.push(`Invalid steering kind: ${options.kind}; expected ${ULTRAGOAL_STEERING_MUTATION_KINDS.join(' or ')}.`);
+  }
+  if (!options.evidence?.trim()) reasons.push('Steering requires non-empty --evidence.');
+  if (!options.rationale?.trim()) reasons.push('Steering requires a non-empty --rationale.');
+  if (plan.aggregateCompletion?.status === 'complete') reasons.push('Cannot steer an already completed aggregate ultragoal plan.');
+  if (options.kind === 'add_subgoal') {
+    if (!options.title?.trim()) reasons.push('add_subgoal requires --title.');
+    if (!options.objective?.trim()) reasons.push('add_subgoal requires --objective.');
+  }
+  return reasons;
+}
+
+/**
+ * Mutates the plan through a steering proposal. A proposal without evidence or rationale, or one that
+ * does not fit the plan, changes nothing and leaves a steering_rejected entry in the ledger.
+ */
+export async function steerUltragoal(cwd: string, options: SteerUltragoalOptions): Promise<SteerUltragoalResult> {
+  const plan = await readUltragoalPlan(cwd, options.planId);
+  const now = iso(options.now);
+  const reasons = steeringRejections(plan, options);
+  if (reasons.length > 0) {
+    await appendLedger(cwd, {
+      ts: now,
+      event: 'steering_rejected',
+      steeringKind: options.kind as UltragoalSteeringMutationKind,
+      evidence: options.evidence,
+      message: reasons.join(' '),
+    }, plan.planId);
+    return { plan, accepted: false, reasons };
+  }
+  let goal: UltragoalItem | undefined;
+  if (options.kind === 'add_subgoal') {
+    goal = appendGoalToPlan(plan, { title: options.title ?? '', objective: options.objective ?? '', evidence: options.evidence, now: options.now }, now);
+    await writePlan(cwd, plan);
+  }
+  await appendLedger(cwd, {
+    ts: now,
+    event: 'steering_accepted',
+    steeringKind: options.kind as UltragoalSteeringMutationKind,
+    goalId: goal?.id,
+    status: goal?.status,
+    evidence: options.evidence,
+    message: options.rationale,
+  }, plan.planId);
+  return { plan, accepted: true, reasons: [], goal };
 }
 
 export async function recordFinalReviewBlockers(cwd: string, options: RecordFinalReviewBlockersOptions): Promise<{ plan: UltragoalPlan; blockedGoal: UltragoalItem; addedGoal: UltragoalItem }> {

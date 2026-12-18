@@ -16,6 +16,7 @@ import {
   recordFinalReviewBlockers,
   resolveActivePlanId,
   startNextUltragoal,
+  steerUltragoal,
   summarizeUltragoalPlan,
   type UltragoalItem,
   ULTRAGOAL_DONE_LINE,
@@ -31,6 +32,7 @@ Usage:
   omc ultragoal complete-goals [<goal-id>] [--retry-failed] [--plan-id <id>] [--json]
   omc ultragoal add-goal --title <title> --objective <text> [--evidence <text>] [--plan-id <id>] [--json]
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
+  omc ultragoal steer --kind <add_subgoal|annotate_ledger> --evidence <text> --rationale <text> [--title <title> --objective <text>] [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
@@ -116,7 +118,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -278,6 +280,28 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         console.log(`ultragoal final review blockers recorded: ${result.blockedGoal.id} -> review_blocked; added ${result.addedGoal.id}`);
         printStatus(result.plan);
       }
+      return;
+    }
+
+    if (command === 'steer') {
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
+      const kind = readValue(rest, '--kind') ?? '';
+      const result = await steerUltragoal(cwd, {
+        kind,
+        title: readValue(rest, '--title'),
+        objective: readValue(rest, '--objective'),
+        evidence: readValue(rest, '--evidence'),
+        rationale: readValue(rest, '--rationale'),
+        planId,
+      });
+      if (json) printJson({ ok: result.accepted, accepted: result.accepted, reasons: result.reasons, addedGoal: result.goal, plan: result.plan, summary: summarizeUltragoalPlan(result.plan) });
+      else if (result.accepted) {
+        console.log(`ultragoal steer accepted: ${kind}${result.goal ? ` -> ${result.goal.id}` : ''}`);
+        printStatus(result.plan);
+      } else {
+        console.error(`[ultragoal] steer rejected: ${result.reasons.join(' ')}`);
+      }
+      if (!result.accepted) process.exitCode = 1;
       return;
     }
 
