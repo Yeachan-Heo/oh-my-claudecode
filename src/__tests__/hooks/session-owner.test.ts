@@ -18,6 +18,7 @@ const OCCUPANCY_MODULE = fileURLToPath(new URL('../../../scripts/lib/cache-occup
 const SESSION = 'session-owner-test';
 
 let sandbox: string;
+let project: string;
 let ownerFile: string;
 
 beforeEach(() => {
@@ -26,6 +27,10 @@ beforeEach(() => {
   vi.stubEnv('OMC_SESSION_OWNER_PID', '');
   vi.stubEnv('OMC_TEAM_WORKER', '');
   ownerFile = join(sandbox, 'omc-home', 'state', 'session-owners', `${SESSION}.json`);
+  // The hooks refuse a working directory that is not a git repository, and the home directory itself.
+  project = join(sandbox, 'project');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
 });
 
 afterEach(() => {
@@ -230,7 +235,7 @@ function runHook(script: string, input: Record<string, unknown>, env: Record<str
       OMC_SESSION_OWNER_PID: '',
       ...env,
     },
-    cwd: sandbox,
+    cwd: project,
     timeout: 30_000,
   }).trim();
   return stdout ? JSON.parse(stdout) : {};
@@ -239,7 +244,7 @@ function runHook(script: string, input: Record<string, unknown>, env: Record<str
 describe('session owner at SessionStart (scripts/session-start.mjs)', () => {
   it('records the host PID as owner when the switch is enforce', () => {
     const host = liveHost();
-    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' }, {
       OMC_SESSION_OWNERSHIP: 'enforce',
       OMC_SESSION_OWNER_PID: String(host),
     });
@@ -250,15 +255,15 @@ describe('session owner at SessionStart (scripts/session-start.mjs)', () => {
     const first = liveHost();
     const second = liveHost();
     const env = { OMC_SESSION_OWNERSHIP: 'enforce' };
-    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, { ...env, OMC_SESSION_OWNER_PID: String(first) });
-    const out = runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'resume' }, { ...env, OMC_SESSION_OWNER_PID: String(second) });
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' }, { ...env, OMC_SESSION_OWNER_PID: String(first) });
+    const out = runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'resume' }, { ...env, OMC_SESSION_OWNER_PID: String(second) });
     expect(readOwner().pid).toBe(first);
     expect(JSON.stringify(out)).not.toContain('fork-session');
   });
 
   it('claims the session for a clear with a new session id', () => {
     const host = liveHost();
-    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: 'session-owner-clear', cwd: sandbox, source: 'clear' }, {
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: 'session-owner-clear', cwd: project, source: 'clear' }, {
       OMC_SESSION_OWNERSHIP: 'enforce',
       OMC_SESSION_OWNER_PID: String(host),
     });
@@ -267,7 +272,7 @@ describe('session owner at SessionStart (scripts/session-start.mjs)', () => {
   });
 
   it('writes no owner file with the switch off', () => {
-    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' }, {
       OMC_SESSION_OWNER_PID: String(liveHost()),
     });
     expect(existsSync(ownerFile)).toBe(false);
@@ -275,12 +280,12 @@ describe('session owner at SessionStart (scripts/session-start.mjs)', () => {
 });
 
 describe('session owner at UserPromptSubmit (scripts/keyword-detector.mjs)', () => {
-  const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: sandbox, prompt: 'hello there' };
+  const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: project, prompt: 'hello there' };
 
   it('blocks a prompt of a second live host under enforce, naming the fork command', () => {
     const first = liveHost();
     const second = liveHost();
-    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' }, {
       OMC_SESSION_OWNERSHIP: 'enforce',
       OMC_SESSION_OWNER_PID: String(first),
     });
@@ -292,7 +297,7 @@ describe('session owner at UserPromptSubmit (scripts/keyword-detector.mjs)', () 
   it('passes the prompt and adds the same text as a system message under observe', () => {
     const first = liveHost();
     const second = liveHost();
-    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' }, {
       OMC_SESSION_OWNERSHIP: 'observe',
       OMC_SESSION_OWNER_PID: String(first),
     });
