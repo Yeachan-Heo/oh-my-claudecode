@@ -291,3 +291,103 @@ export async function pullList(
   const summary = `${options.dryRun ? 'Dry run: ' : ''}Pulled: ${works.length} work items, ${added} added, ${updated} updated, ${conflicts} conflicts`;
   return { code: 0, stdout: [...lines, summary].join('\n') };
 }
+
+/**
+ * One sync's turn of the reconciliation scan: every linked work item is read. A deleted one (404) drops its link and its task becomes
+ * abandoned; one the token cannot read (403) is reported and kept. The scan runs when `force` is set or when the syncs since the last
+ * scan reach the interval (the counter is kept in the link file). A dry run neither counts nor scans.
+ */
+export async function reconcileLinks(
+  connection: AdoConnection,
+  project: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  options: { dryRun: boolean; force: boolean },
+): Promise<SyncResult> {
+  if (options.dryRun) return { code: 0, stdout: '' };
+  const path = linksPath(sessionId, env);
+  const read = readLinks(path);
+  if (!read.ok) return { code: 1, stdout: read.reason };
+  const file: LinkFile = read.value;
+  const count = file.syncs_since_reconcile + 1;
+  if (!options.force && count < connection.reconcileInterval) {
+    file.syncs_since_reconcile = count;
+    writeLinks(path, file);
+    return { code: 0, stdout: '' };
+  }
+
+  const client = new AdoClient(connection);
+  const lines: string[] = [];
+  const gone = new Set<string>();
+  let scanned = 0;
+  let unreadable = 0;
+  let failed = 0;
+  for (const [key, link] of Object.entries(file.links)) {
+    try {
+      await client.workItem(project, link.id);
+      scanned += 1;
+    } catch (error) {
+      if (error instanceof AdoError && error.status === 404) {
+        delete file.links[key];
+        gone.add(key);
+        lines.push(`deleted #${link.id}: the service has no such work item, so its task is abandoned`);
+      } else if (error instanceof AdoError && error.status === 403) {
+        unreadable += 1;
+        lines.push(`unreadable #${link.id}: the service refused to return it`);
+      } else {
+        failed += 1;
+        lines.push(`error #${link.id}: ${errorText(error)}`);
+      }
+    }
+  }
+  file.syncs_since_reconcile = 0;
+
+  if (gone.size > 0) {
+    const items: TaskListItem[] = readList(sessionId, MAIN, env)?.items ?? [];
+    const next: TaskListItem[] = items.map((item) => (gone.has(contentKey(item.content)) ? { ...item, status: 'abandoned' as const } : { ...item }));
+    const reason = updateRejection(items, { items: next });
+    if (reason !== null) return { code: 1, stdout: `Not applied: ${reason}` };
+    // the list is saved before the links: a link dropped while its task is still open would create that work item a second time
+    if (!recordListCall({ session_id: sessionId, tool_name: LIST_TOOL, tool_input: { items: next }, edited_by: 'user' }, env)) {
+      return { code: 1, stdout: 'Not applied: the list could not be saved' };
+    }
+  }
+  writeLinks(path, file);
+  const summary = `Reconciled ${scanned} linked work items: ${gone.size} deleted, ${unreadable} unreadable`;
+  return { code: failed > 0 ? 1 : 0, stdout: [...lines, summary].join('\n') };
+}
+
+export interface SyncOptions extends PullOptions {
+  pushOnly: boolean;
+  pullOnly: boolean;
+  reconcile: boolean;
+}
+
+/**
+ * `omc tasks ado sync`: pull, then the reconciliation turn, then push. A pull that is refused stops the sync, so no push runs on a list
+ * the pull could not save. With --pull-only or --push-only one side runs.
+ */
+export async function syncMain(
+  connection: AdoConnection,
+  projects: string[],
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  options: SyncOptions,
+): Promise<SyncResult> {
+  const parts: string[] = [];
+  let code = 0;
+  if (!options.pushOnly) {
+    const pulled = await pullList(connection, projects, sessionId, env, options);
+    parts.push(pulled.stdout);
+    if (pulled.code !== 0) return { code: pulled.code, stdout: parts.join('\n') };
+  }
+  const reconciled = await reconcileLinks(connection, projects[0], sessionId, env, { dryRun: options.dryRun, force: options.reconcile });
+  if (reconciled.stdout !== '') parts.push(reconciled.stdout);
+  if (reconciled.code !== 0) return { code: reconciled.code, stdout: parts.join('\n') };
+  if (!options.pullOnly) {
+    const pushed = await pushList(connection, projects[0], sessionId, env, { dryRun: options.dryRun });
+    parts.push(pushed.stdout);
+    code = pushed.code;
+  }
+  return { code, stdout: parts.join('\n') };
+}

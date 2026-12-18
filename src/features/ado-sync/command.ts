@@ -4,7 +4,7 @@
  */
 import { AdoClient } from './client.js';
 import { type AdoConnection, resolveConnection, resolveProjects } from './config.js';
-import { parseFilters, pullList, pushList, type Preference } from './sync.js';
+import { parseFilters, pullList, pushList, syncMain, type Preference, type PullFilters } from './sync.js';
 
 const PREFERENCES = ['newer', 'local', 'ado'];
 
@@ -48,6 +48,7 @@ export async function adoCommand(words: string[], input: AdoCommandInput): Promi
   if (action === 'projects') return listProjects(input.env);
   if (action === 'push') return push(input);
   if (action === 'pull') return pull(input);
+  if (action === 'sync') return sync(input);
   return { code: 1, stdout: USAGE };
 }
 
@@ -107,20 +108,39 @@ async function push(input: AdoCommandInput): Promise<AdoResult> {
   return pushList(pre.connection, pre.projects[0], pre.session, input.env, { dryRun: flags.dryRun === true });
 }
 
+/** The preference and the filters of a pull, read from the flags; a refusal is the result of the command. */
+function pullOptions(flags: AdoFlags): { prefer: Preference; filters: PullFilters } | AdoResult {
+  const preference = flags.prefer?.[0] ?? 'newer';
+  if (!PREFERENCES.includes(preference)) return { code: 1, stdout: USAGE };
+  const filters = parseFilters(flags);
+  if (!filters.ok) return { code: 1, stdout: `Not applied: ${filters.reason}` };
+  return { prefer: preference as Preference, filters: filters.value };
+}
+
+async function sync(input: AdoCommandInput): Promise<AdoResult> {
+  const { flags } = input;
+  if (flags.pullOnly && flags.pushOnly) return { code: 1, stdout: 'Not applied: --pull-only and --push-only cannot be given together' };
+  const options = pullOptions(flags);
+  if ('code' in options) return options;
+  const pre = syncPreconditions(input);
+  if ('code' in pre) return pre;
+  return syncMain(pre.connection, pre.projects, pre.session, input.env, {
+    dryRun: flags.dryRun === true,
+    pullOnly: flags.pullOnly === true,
+    pushOnly: flags.pushOnly === true,
+    reconcile: flags.reconcile === true,
+    ...options,
+  });
+}
+
 async function pull(input: AdoCommandInput): Promise<AdoResult> {
   const { flags } = input;
   if (flags.pushOnly || flags.reconcile) {
     return { code: 1, stdout: 'Not applied: --push-only and --reconcile do not apply to pull' };
   }
-  const preference = flags.prefer?.[0] ?? 'newer';
-  if (!PREFERENCES.includes(preference)) return { code: 1, stdout: USAGE };
-  const filters = parseFilters(flags);
-  if (!filters.ok) return { code: 1, stdout: `Not applied: ${filters.reason}` };
+  const options = pullOptions(flags);
+  if ('code' in options) return options;
   const pre = syncPreconditions(input);
   if ('code' in pre) return pre;
-  return pullList(pre.connection, pre.projects, pre.session, input.env, {
-    dryRun: flags.dryRun === true,
-    prefer: preference as Preference,
-    filters: filters.value,
-  });
+  return pullList(pre.connection, pre.projects, pre.session, input.env, { dryRun: flags.dryRun === true, ...options });
 }

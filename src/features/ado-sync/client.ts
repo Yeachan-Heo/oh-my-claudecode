@@ -201,6 +201,16 @@ export class AdoClient {
     return found;
   }
 
+  /** One work item. A deleted one is a 404, one the token cannot read a 403. */
+  async workItem(project: string, id: number): Promise<WorkItemData> {
+    const body = await this.send({
+      method: 'GET',
+      path: `/${encodeURIComponent(project)}/_apis/wit/workitems/${id}`,
+      query: { fields: READ_FIELDS },
+    });
+    return workItemOf(body);
+  }
+
   /** Sets the state of a work item. */
   async setState(project: string, id: number, state: string): Promise<WorkItemRef> {
     const where = `PATCH /${project}/_apis/wit/workitems/${id}`;

@@ -1,0 +1,237 @@
+/**
+ * `omc tasks ado sync` (03.4): pull, then push, with the reconciliation scan every ado.reconcile_interval syncs (10 by default) or when
+ * --reconcile is given. A work item the service no longer has drops its link and abandons its task. The service is a fake on the
+ * loopback interface; nothing reaches a real endpoint.
+ */
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import * as L from '../../../../scripts/lib/jev-task-list.mjs';
+import { tasksCommand } from '../../../cli/commands/tasks.js';
+import type { AdoFlags } from '../command.js';
+import { type FakeAdo, type FakeRequest, type FakeResponse, startFakeAdo } from './fake-ado.js';
+
+const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+const PAT = 'pat-sync-test-1122334455';
+const PROJECT = 'Alpha';
+
+interface Remote {
+  id: number;
+  rev: number;
+  title: string;
+  state: string;
+  changed: string;
+}
+
+let TMP: string;
+let counter = 0;
+let HOME: string;
+let CWD: string;
+let LOGS: string;
+let server: FakeAdo;
+let remote: Map<number, Remote>;
+/** Work items the service refuses to return (403). */
+let forbidden: Set<number>;
+
+function processEnv(): NodeJS.ProcessEnv {
+  return {
+    OMC_TASK_ADO: '1',
+    OMC_TASK_LIST: '1',
+    OMC_TASK_LIST_LOG_DIR: LOGS,
+    HOME,
+    AZURE_DEVOPS_URL: server.url,
+    AZURE_DEVOPS_PAT: PAT,
+    AZURE_DEVOPS_PROJECT: PROJECT,
+  };
+}
+
+const session = () => `sync-${process.pid}-${++counter}`;
+
+function saveList(sid: string, items: Array<{ content: string; status: string }>) {
+  return L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { items }, edited_by: 'user' }, processEnv());
+}
+
+function mainList(sid: string) {
+  return L.readList(sid, L.MAIN, processEnv())?.items ?? [];
+}
+
+function sync(sid: string, flags: AdoFlags = {}) {
+  return tasksCommand(['ado', 'sync'], { session: sid, cwd: CWD, processEnv: processEnv(), ado: flags });
+}
+
+const workItem = (r: Remote) => ({
+  id: r.id,
+  rev: r.rev,
+  fields: { 'System.Title': r.title, 'System.State': r.state, 'System.ChangedDate': r.changed },
+});
+
+const ONE_ITEM = /^\/Alpha\/_apis\/wit\/workitems\/(\d+)$/;
+
+function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
+  return (request) => {
+    if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/wiql`) {
+      return { status: 200, json: { workItems: [...remote.keys()].map((id) => ({ id, url: '' })) } };
+    }
+    if (request.method === 'GET' && request.path === `/${PROJECT}/_apis/wit/workitems`) {
+      const ids = (request.query.get('ids') ?? '').split(',').filter((id) => id !== '').map(Number);
+      const value = ids.flatMap((id) => (remote.has(id) ? [workItem(remote.get(id) as Remote)] : []));
+      return { status: 200, json: { count: value.length, value } };
+    }
+    const single = ONE_ITEM.exec(request.path);
+    if (request.method === 'GET' && single) {
+      const id = Number(single[1]);
+      if (forbidden.has(id)) return { status: 403, json: { message: 'no access' } };
+      const found = remote.get(id);
+      return found ? { status: 200, json: workItem(found) } : { status: 404, json: { message: 'gone' } };
+    }
+    if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/workitems/$Task`) {
+      return { status: 200, json: { id: 500, rev: 1, fields: {} } };
+    }
+    if (request.method === 'PATCH') return { status: 200, json: { id: 1, rev: 9, fields: {} } };
+    return undefined;
+  };
+}
+
+const writes = () => server.requests.filter((request) => request.method !== 'GET' && !request.path.endsWith('/wit/wiql'));
+const singleReads = () => server.requests.filter((request) => request.method === 'GET' && ONE_ITEM.test(request.path));
+
+beforeAll(() => {
+  TMP = mkdtempSync(join(tmpdir(), 'omc-ado-sync-'));
+});
+
+afterAll(() => {
+  rmSync(TMP, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  const dir = join(TMP, `case-${++counter}`);
+  HOME = join(dir, 'home');
+  CWD = join(dir, 'project');
+  LOGS = join(dir, 'logs');
+  mkdirSync(HOME, { recursive: true });
+  mkdirSync(CWD, { recursive: true });
+  remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'Active', changed: '2026-12-01T10:00:00Z' }]]);
+  forbidden = new Set();
+  server = await startFakeAdo(serviceRoute());
+});
+
+afterEach(async () => {
+  await server.close();
+});
+
+describe('omc tasks ado sync', () => {
+  it('pulls first and then pushes: the work item lands in the list, the local task is created', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
+      ['Local', 'pending'],
+      ['Alpha', 'in_progress'],
+    ]);
+    const posts = writes().filter((request) => request.method === 'POST');
+    expect(posts.map((request) => request.body)).toEqual([[{ op: 'add', path: '/fields/System.Title', value: 'Local' }]]);
+  });
+
+  it('with --pull-only sends nothing', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+
+    const result = await sync(sid, { pullOnly: true });
+
+    expect(result.code).toBe(0);
+    expect(writes()).toHaveLength(0);
+    expect(mainList(sid).map((item) => item.content)).toEqual(['Local', 'Alpha']);
+  });
+
+  it('with --push-only reads nothing from the query and sends the local task', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+
+    const result = await sync(sid, { pushOnly: true });
+
+    expect(result.code).toBe(0);
+    expect(server.requests.some((request) => request.path.endsWith('/wit/wiql'))).toBe(false);
+    expect(writes()).toHaveLength(1);
+    expect(mainList(sid).map((item) => item.content)).toEqual(['Local']);
+  });
+
+  it('with --dry-run changes neither the list nor the service', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+
+    const result = await sync(sid, { dryRun: true });
+
+    expect(result.code).toBe(0);
+    expect(writes()).toHaveLength(0);
+    expect(mainList(sid).map((item) => item.content)).toEqual(['Local']);
+  });
+
+  it('runs the reconciliation scan on the tenth sync and not before, counting syncs in the link file', async () => {
+    const sid = session();
+    for (let run = 1; run <= 9; run += 1) await sync(sid);
+    expect(singleReads()).toHaveLength(0);
+
+    const tenth = await sync(sid);
+
+    expect(singleReads()).toHaveLength(1);
+    expect(tenth.stdout).toContain('Reconciled 1 linked work items');
+  });
+
+  it('runs the reconciliation scan at once with --reconcile', async () => {
+    const sid = session();
+
+    const result = await sync(sid, { reconcile: true });
+
+    expect(singleReads()).toHaveLength(1);
+    expect(result.stdout).toContain('Reconciled 1 linked work items');
+  });
+
+  it('abandons the task of a work item the service no longer has, drops its link, and sends nothing for it', async () => {
+    const sid = session();
+    await sync(sid);
+    remote.delete(1);
+    const before = writes().length;
+
+    const result = await sync(sid, { reconcile: true });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('#1');
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('abandoned');
+    expect(writes()).toHaveLength(before);
+  });
+
+  it('reports a work item the token cannot read, and keeps its link and its task', async () => {
+    const sid = session();
+    await sync(sid);
+    forbidden.add(1);
+
+    const result = await sync(sid, { reconcile: true });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('unreadable #1');
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('in_progress');
+  });
+
+  it('stops before the push when the pull is refused', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+    remote = new Map(Array.from({ length: 51 }, (_, index) => [index + 1, { id: index + 1, rev: 1, title: `Task ${index + 1}`, state: 'New', changed: '2026-12-01T00:00:00Z' }]));
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('at most 50');
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('refuses --pull-only together with --push-only', async () => {
+    const result = await sync(session(), { pullOnly: true, pushOnly: true });
+
+    expect(result.code).toBe(1);
+    expect(server.requests).toHaveLength(0);
+  });
+});
