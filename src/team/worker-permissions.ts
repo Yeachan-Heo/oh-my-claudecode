@@ -33,9 +33,12 @@ export function parseWorkerPermissionSwitch(value: string | undefined): WorkerPe
   throw new Error(`Invalid OMC_TEAM_WORKER_PERMISSIONS value "${trimmed}": use bypass, guarded or probe`);
 }
 
+function readWorkerPermissionSwitch(env: NodeJS.ProcessEnv): WorkerPermissionSwitch {
+  return parseWorkerPermissionSwitch(env.OMC_TEAM_WORKER_PERMISSIONS);
+}
+
 export function resolveWorkerPermission(request: WorkerPermissionRequest): WorkerPermission {
-  const env = request.env ?? process.env;
-  const switchValue = parseWorkerPermissionSwitch(env.OMC_TEAM_WORKER_PERMISSIONS);
+  const switchValue = readWorkerPermissionSwitch(request.env ?? process.env);
   if (switchValue === 'bypass') {
     return { mode: 'bypass', flags: [], reason: 'OMC_TEAM_WORKER_PERMISSIONS is unset or bypass' };
   }
