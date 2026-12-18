@@ -7,8 +7,9 @@
  */
 
 import { Command } from 'commander';
-import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
+import { getRuntimePackageRoot } from '../../installer/index.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { checkInstructionBytes, chooseInstructionTarget, InstructionsError } from '../../lib/instructions/file.js';
@@ -101,6 +102,33 @@ export async function instructionsProposeCommand(options: InstructionsOptions, l
   }
 }
 
+const WORKFLOW_FILE = 'omc-instructions-closed.yml';
+
+/**
+ * Write the closed-PR workflow into .github/workflows. Refuses to replace a file with other content.
+ */
+export function instructionsInstallWorkflowCommand(options: { cwd: string }, logger: LoggerLike = console): number {
+  if (!instructionsEnabled(logger)) return 2;
+  try {
+    const root = repositoryRoot(options.cwd);
+    const template = readFileSync(join(getRuntimePackageRoot(), 'templates', 'github', WORKFLOW_FILE), 'utf8');
+    const target = join(root, '.github', 'workflows', WORKFLOW_FILE);
+    if (existsSync(target)) {
+      if (readFileSync(target, 'utf8') === template) {
+        logger.log(`.github/workflows/${WORKFLOW_FILE} is up to date.`);
+        return 0;
+      }
+      throw new InstructionsError(2, `.github/workflows/${WORKFLOW_FILE} already exists with other content; remove it to install this one.`);
+    }
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, template);
+    logger.log(`Wrote .github/workflows/${WORKFLOW_FILE}.`);
+    return 0;
+  } catch (error) {
+    return reportError(error, logger);
+  }
+}
+
 export function instructionsCommand(): Command {
   const command = new Command('instructions')
     .description('Propose rules from project memory for AGENTS.md or CLAUDE.md as a reviewed PR (needs OMC_INSTRUCTIONS=1)');
@@ -111,6 +139,14 @@ export function instructionsCommand(): Command {
     .option('--target <file>', 'AGENTS.md or CLAUDE.md')
     .action(async (options: { target?: string }) => {
       const code = await instructionsPlanCommand({ cwd: process.cwd(), target: options.target });
+      if (code !== 0) process.exit(code);
+    });
+
+  command
+    .command('install-workflow')
+    .description('Write .github/workflows/omc-instructions-closed.yml, which records declines when a rules PR is closed')
+    .action(() => {
+      const code = instructionsInstallWorkflowCommand({ cwd: process.cwd() });
       if (code !== 0) process.exit(code);
     });
 
