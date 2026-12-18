@@ -1567,6 +1567,18 @@ program
   });
 
 program
+  .command('attention')
+  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .option('--json', 'Print the queue as JSON')
+  .option('--all', 'Keep the items of every directory, not only this one')
+  .action(async (options) => {
+    const { attentionCommand } = await import('./commands/attention.js');
+    const result = await attentionCommand({ json: options.json ?? false, all: options.all ?? false });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+program
   .command('mission-board')
   .description('Render the opt-in mission board snapshot for the current workspace')
   .option('--json', 'Print raw mission-board JSON')
