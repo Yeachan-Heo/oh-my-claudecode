@@ -3,7 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { addCache, ageVersions, backupDir, bashBlocks, commands, guideSection, makeCache, movedAside, PLUGIN_ID, realEntries, runBlock, runCommand, runnable, SCRIPT, skillText, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, ageVersions, backupDir, bashBlocks, commands, guideSection, guideText, makeCache, movedAside, PLUGIN_ID, realEntries, runBlock, runCommand, runnable, SCRIPT, skillAndGuide, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // Where a version is moved aside is as much a part of "reversible and outside the cache" as the version that is moved: a
 // link in the way of the backup directory (plugins/backups, or its child oh-my-claudecode) may lead into a cached
@@ -654,7 +654,7 @@ fs.renameSync = function (...args) {
 // The destination of both is a name that did not exist, directly in the configuration directory, so no link can lead it
 // anywhere; what can lead somewhere is the source of the list form, a name that is a link to another directory.
 describe.skipIf(!posix)('omc-doctor: the shell blocks that move a file aside', { timeout: 120_000 }, () => {
-  const legacy = bashBlocks().filter((block) => block.includes('# Never rm -rf here'))[0] ?? '';
+  const legacy = bashBlocks(guideText).filter((block) => block.includes('# Never rm -rf here'))[0] ?? '';
   const defs = runnable(legacy).split('\n').filter((line) => line && !line.startsWith('#')).join('\n');
   const bash = (dir: string, script: string) => spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CLAUDE_CONFIG_DIR: dir, HOME: dir } });
   // A configuration directory whose commands is a link to a directory inside the pinned cache version.
@@ -716,13 +716,13 @@ describe.skipIf(!posix)('omc-doctor: the shell blocks that move a file aside', {
   });
 
   test('the rules are written where the model reads them: the skill, the guide, the CLAUDE.md copy and K', () => {
-    expect(skillText).toContain('The command resolves that directory through every link on the way before the first move and refuses (exit code 1, nothing moved) when it is, lies inside or contains a cache, marketplace, plugin root, occupancy or registered install tree, or cannot be resolved');
-    expect(skillText).toContain('outside `plugins/cache/` and resolved before the first move');
+    expect(skillAndGuide).toContain('The command resolves that directory through every link on the way before the first move and refuses (exit code 1, nothing moved) when it is, lies inside or contains a cache, marketplace, plugin root, occupancy or registered install tree, or cannot be resolved');
+    expect(skillAndGuide).toContain('outside `plugins/cache/` and resolved before the first move');
     expect(guideSection('cache-guard')).toContain('The backup directory is settled before the first move.');
     expect(guideSection('cache-guard')).toContain('every `installPath` of the registry');
     expect(guideSection('cache-guard')).toContain('with no link involved (a plugin root that is the configuration directory itself), is no reason to refuse');
-    expect(skillText).toContain('The copy is a new regular file in the configuration directory itself, also when CLAUDE.md is a link');
-    expect(skillText).toContain('If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads');
+    expect(skillAndGuide).toContain('The copy is a new regular file in the configuration directory itself, also when CLAUDE.md is a link');
+    expect(skillAndGuide).toContain('If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads');
     expect(defs).toContain('[ ! -L "$C/$N" ]');
   });
 });

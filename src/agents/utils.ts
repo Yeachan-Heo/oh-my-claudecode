@@ -281,9 +281,12 @@ export function validateAgentConfig(config: AgentConfig): string[] {
 }
 
 /**
- * Parse disallowedTools from agent markdown frontmatter
+ * Read a bundled agent's markdown frontmatter list with `extract`.
  */
-export function parseDisallowedTools(agentName: string): string[] | undefined {
+function parseAgentFrontmatterList(
+  agentName: string,
+  extract: (content: string) => string[] | undefined,
+): string[] | undefined {
   // Security: Validate agent name contains only safe characters (alphanumeric and hyphens)
   if (!/^[a-z0-9-]+$/i.test(agentName)) {
     return undefined;
@@ -303,10 +306,43 @@ export function parseDisallowedTools(agentName: string): string[] | undefined {
 
     const content = readFileSync(agentPath, 'utf-8');
 
-    return extractDisallowedTools(content);
+    return extract(content);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Parse disallowedTools from agent markdown frontmatter
+ */
+export function parseDisallowedTools(agentName: string): string[] | undefined {
+  return parseAgentFrontmatterList(agentName, extractDisallowedTools);
+}
+
+/**
+ * Prefix of the MCP server names that exist only inside a plugin session.
+ * SDK sessions name the same server `mcp__t__`.
+ */
+const PLUGIN_MCP_TOOL_PREFIX = 'mcp__plugin_oh-my-claudecode_';
+
+/**
+ * Parse the tools allowlist from agent markdown frontmatter for the SDK path.
+ * Plugin-session MCP names are dropped because SDK sessions do not recognise them;
+ * the SDK-form names remain in the list.
+ */
+export function parseTools(agentName: string): string[] | undefined {
+  return parseAgentFrontmatterList(agentName, extractTools)?.filter(
+    (tool) => !tool.startsWith(PLUGIN_MCP_TOOL_PREFIX),
+  );
+}
+
+/**
+ * Read the comma-separated tools allowlist from agent frontmatter.
+ */
+export function extractTools(content: string): string[] | undefined {
+  const value = parseFrontmatter(content).metadata.tools;
+  if (!value) return undefined;
+  return value.split(',').map(t => t.trim()).filter(Boolean);
 }
 
 /**
