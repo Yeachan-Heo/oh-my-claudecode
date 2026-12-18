@@ -1,0 +1,231 @@
+// Behaviour of scripts/lib/keep-awake.mjs and its holder scripts/keep-awake-holder.mjs: a session lease keeps one OS sleep
+// inhibitor running, the holder and the inhibitor end once no lease is live, a killed holder releases the inhibitor, and a
+// missing inhibitor is reported once. The inhibitor is a fake `systemd-inhibit` on PATH that records its argv and runs its last
+// argument, so nothing touches the real power state. The process tests run on Linux only.
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ensureHolder,
+  graceLease,
+  inhibitorCommand,
+  releaseLease,
+  touchLease,
+} from '../../scripts/lib/keep-awake.mjs';
+
+const LINUX = process.platform === 'linux';
+const ORIGINAL_PATH = process.env.PATH ?? '';
+const ORIGINAL_ENV = { ...process.env };
+
+let base: string;
+let configDir: string;
+let binDir: string;
+
+function leaseDir(): string {
+  return join(configDir, 'keep-awake');
+}
+
+function writeLease(sessionId: string, until: number): void {
+  mkdirSync(leaseDir(), { recursive: true });
+  writeFileSync(join(leaseDir(), `${sessionId}.json`), JSON.stringify({ until }));
+}
+
+function readUntil(sessionId: string): number {
+  return JSON.parse(readFileSync(join(leaseDir(), `${sessionId}.json`), 'utf8')).until;
+}
+
+function holderPid(): number {
+  try {
+    return Number(JSON.parse(readFileSync(join(leaseDir(), 'holder.json'), 'utf8')).pid);
+  } catch {
+    return 0;
+  }
+}
+
+/** True while the process exists and is not a zombie (an unreaped child that has already exited). */
+function alive(pid: number): boolean {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+  } catch {
+    return true;
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Polls `check` every 50 ms until it holds or `ms` have passed. */
+async function until(check: () => boolean, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return true;
+    await sleep(50);
+  }
+  return check();
+}
+
+/** Puts a fake `systemd-inhibit` first on PATH; it records its argv and pid, then runs its last argument. */
+function fakeInhibitor(): { log: string; pidFile: string } {
+  const log = join(base, 'inhibit-argv.txt');
+  const pidFile = join(base, 'inhibit-pid.txt');
+  const path = join(binDir, 'systemd-inhibit');
+  writeFileSync(path, [
+    '#!/bin/sh',
+    `printf '%s\\n' "$@" > "${log}"`,
+    `echo $$ > "${pidFile}"`,
+    'for last in "$@"; do :; done',
+    'exec sh -c "$last"',
+    '',
+  ].join('\n'));
+  chmodSync(path, 0o755);
+  process.env.PATH = `${binDir}${delimiter}${ORIGINAL_PATH}`;
+  return { log, pidFile };
+}
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'keep-awake-'));
+  configDir = join(base, 'config');
+  binDir = join(base, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  process.env.CLAUDE_CONFIG_DIR = configDir;
+  process.env.OMC_KEEP_AWAKE = '1';
+  process.env.OMC_KEEP_AWAKE_POLL_MS = '100';
+});
+
+afterEach(async () => {
+  const pid = holderPid();
+  // Removing the leases lets the holder end on its next poll; a holder that does not end is killed.
+  rmSync(leaseDir(), { recursive: true, force: true });
+  if (!(await until(() => !alive(pid), 5000)) && alive(pid)) process.kill(pid, 'SIGKILL');
+  for (const key of Object.keys(process.env)) {
+    if (!(key in ORIGINAL_ENV)) delete process.env[key];
+  }
+  Object.assign(process.env, ORIGINAL_ENV);
+  rmSync(base, { recursive: true, force: true });
+});
+
+describe('inhibitorCommand', () => {
+  it('builds the argv of each platform around the holder pid and returns null elsewhere', () => {
+    expect(inhibitorCommand('darwin', 4242)).toEqual(['caffeinate', '-i', '-w', '4242']);
+    expect(inhibitorCommand('linux', 4242)).toEqual([
+      'systemd-inhibit',
+      '--what=sleep',
+      '--who=OMC',
+      '--why=OMC session busy',
+      '--mode=block',
+      'sh',
+      '-c',
+      'while kill -0 4242; do sleep 5; done',
+    ]);
+    const windows = inhibitorCommand('win32', 4242) ?? [];
+    expect(windows[0]).toBe('powershell');
+    const script = windows[windows.length - 1];
+    expect(script).toContain('SetThreadExecutionState(0x80000001)');
+    expect(script).toContain('Wait-Process -Id 4242');
+    expect(inhibitorCommand('freebsd', 4242)).toBeNull();
+  });
+});
+
+describe('keep-awake: nothing happens without OMC_KEEP_AWAKE=1', () => {
+  it('writes no lease, starts no holder and reports nothing', () => {
+    delete process.env.OMC_KEEP_AWAKE;
+    fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(graceLease('s1', 90)).toBeNull();
+    expect(existsSync(leaseDir())).toBe(false);
+  });
+});
+
+describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () => {
+  it('a touched lease starts a holder that runs the inhibitor with the sleep and block options', async () => {
+    const fake = fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    const remaining = readUntil('s1') - Date.now();
+    expect(remaining).toBeGreaterThan(889_000);
+    expect(remaining).toBeLessThanOrEqual(900_000);
+    expect(await until(() => existsSync(fake.log), 5000)).toBe(true);
+    expect(alive(holderPid())).toBe(true);
+    const argv = readFileSync(fake.log, 'utf8').split('\n');
+    expect(argv).toContain('--what=sleep');
+    expect(argv).toContain('--mode=block');
+  });
+
+  it('the holder and the inhibitor end once the lease has run out', async () => {
+    const fake = fakeInhibitor();
+    writeLease('s1', Date.now() + 1000);
+    expect(ensureHolder()).toBeNull();
+    const pid = holderPid();
+    expect(alive(pid)).toBe(true);
+    expect(await until(() => existsSync(fake.pidFile), 5000)).toBe(true);
+    const inhibitorPid = Number(readFileSync(fake.pidFile, 'utf8'));
+    expect(await until(() => !alive(pid) && !alive(inhibitorPid), 3000)).toBe(true);
+    expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
+  });
+
+  it('the holder keeps running until the later of two leases has run out', async () => {
+    fakeInhibitor();
+    writeLease('s1', Date.now() + 1000);
+    writeLease('s2', Date.now() + 3000);
+    expect(ensureHolder()).toBeNull();
+    const pid = holderPid();
+    await sleep(2000);
+    expect(alive(pid)).toBe(true);
+    expect(await until(() => !alive(pid), 4000)).toBe(true);
+  });
+
+  it('a killed holder releases the inhibitor within a few seconds', async () => {
+    const fake = fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => existsSync(fake.pidFile), 5000)).toBe(true);
+    const inhibitorPid = Number(readFileSync(fake.pidFile, 'utf8'));
+    process.kill(holderPid(), 'SIGKILL');
+    expect(await until(() => !alive(inhibitorPid), 8000)).toBe(true);
+  });
+
+  it('a second touch within the margin does not rewrite the lease', async () => {
+    fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    const file = join(leaseDir(), 's1.json');
+    const first = statSync(file).mtimeMs;
+    await sleep(1000);
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(statSync(file).mtimeMs).toBe(first);
+  });
+
+  it('releaseLease removes the lease of its session', async () => {
+    fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    releaseLease('s1');
+    expect(existsSync(join(leaseDir(), 's1.json'))).toBe(false);
+    expect(await until(() => !alive(holderPid()), 5000)).toBe(true);
+  });
+
+  it('graceLease never shortens an existing lease', async () => {
+    fakeInhibitor();
+    const later = Date.now() + 10_000_000;
+    writeLease('s1', later);
+    expect(graceLease('s1', 90)).toBeNull();
+    expect(readUntil('s1')).toBe(later);
+  });
+
+  it('a missing inhibitor is reported once and starts no holder', () => {
+    process.env.PATH = join(base, 'empty');
+    mkdirSync(process.env.PATH, { recursive: true });
+    const first = touchLease('s1', 900);
+    expect(first).toContain('systemd-inhibit');
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
+    expect(existsSync(join(leaseDir(), 'unavailable.json'))).toBe(true);
+  });
+});
