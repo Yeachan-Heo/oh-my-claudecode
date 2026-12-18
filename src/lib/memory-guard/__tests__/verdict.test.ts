@@ -108,6 +108,14 @@ describe('selectCandidates', () => {
     expect(selected[1].id).toBe('wiki:p1');
   });
 
+  it('compares an untagged write with any candidate that shares a word', () => {
+    const selected = selectCandidates(
+      { kind: 'notepad', title: 'Priority Context', text: 'thursday', tags: [] },
+      [candidate({ id: 'wiki:x', title: 'Database', text: 'postgres thursday', tags: ['db'], category: 'reference' })],
+    );
+    expect(selected.map(entry => entry.id)).toEqual(['wiki:x']);
+  });
+
   it('drops a candidate with a shared tag but no shared word', () => {
     const selected = selectCandidates(
       input({ title: 'Deploy', text: 'thursday' }),

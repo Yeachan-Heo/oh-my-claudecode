@@ -97,13 +97,17 @@ function compareTokens(newTokens: Set<string>, oldTokens: Set<string>): WriteVer
 
 /**
  * The candidates that may relate to a write: they share a tag or the category,
- * and at least one word with the write. Best overlap first, at most CANDIDATE_LIMIT.
+ * and at least one word with the write. A write with neither tags nor a category
+ * (notepad) has no tag or category to share, so only the shared words count.
+ * Best overlap first, at most CANDIDATE_LIMIT.
  */
 export function selectCandidates(input: WriteInput, candidates: WriteCandidate[]): WriteCandidate[] {
   const inputTokens = guardTokens(`${input.title} ${input.text}`);
   const inputTags = new Set(input.tags.map(tag => tag.toLowerCase()));
+  const untagged = input.tags.length === 0 && input.category == null;
   return candidates
-    .filter(candidate => candidate.tags.some(tag => inputTags.has(tag.toLowerCase()))
+    .filter(candidate => untagged
+      || candidate.tags.some(tag => inputTags.has(tag.toLowerCase()))
       || (input.category != null && candidate.category === input.category))
     .map(candidate => ({
       candidate,
