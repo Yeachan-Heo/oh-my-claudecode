@@ -28,6 +28,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
+import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -1942,8 +1943,19 @@ async function getAgentTrackingInfo(stateDir, directory, sessionId = '') {
   return { running: 0, total: 0 };
 }
 
-// Get todo status from project-local todos only
-async function getTodoStatus(directory) {
+// Get todo status. With OMC_TASK_LIST=1 and a list for the calling agent (agent_id, else the main thread) the counts come from
+// that list only; otherwise from project-local todos only.
+async function getTodoStatus(directory, data) {
+  if (process.env.OMC_TASK_LIST === '1' && isValidSessionId(data?.session_id)) {
+    const lib = await import('./lib/jev-task-list.mjs');
+    const record = lib.readList(data.session_id, lib.agentKey(data), await lib.hookEnv(data));
+    if (record) {
+      const pending = record.items.filter(item => item.status === 'pending').length;
+      const inProgress = record.items.filter(item => item.status === 'in_progress').length;
+      return pending + inProgress > 0 ? `[${inProgress} active, ${pending} pending] ` : '';
+    }
+  }
+
   let pending = 0;
   let inProgress = 0;
 
@@ -3114,7 +3126,7 @@ function planWritePathAllowed(filePath, cwd) {
 }
 
 // One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
-function appendGuardLogRow(data, toolName, stateDir, point, row) {
+function appendGuardRow(point, data, toolName, stateDir, row) {
   try {
     const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(logDir, { recursive: true });
@@ -3131,7 +3143,7 @@ function appendGuardLogRow(data, toolName, stateDir, point, row) {
 }
 
 function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
-  appendGuardLogRow(data, toolName, stateDir, 'plan-write-guard', row);
+  appendGuardRow('plan-write-guard', data, toolName, stateDir, row);
 }
 
 function planWriteTargets(data) {
@@ -3174,6 +3186,30 @@ function evaluateGeneratedFileGuard(toolName, data, directory) {
       },
     };
   } catch { return null; }
+}
+
+// Opt-in review records guard (OMC_ULTRAGOAL_STRICT_GATE=1): review-records.jsonl is written by the SubagentStop hook only,
+// so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
+const REVIEW_RECORDS_FILE = 'review-records.jsonl';
+
+function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
+  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const filePaths = [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
+    .filter((value) => typeof value === 'string' && value.trim() !== '');
+  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  if (recordsPath === undefined) return null;
+  appendGuardRow('review-records-guard', data, toolName, stateDir, { decision: 'deny', path: recordsPath.slice(0, 300) });
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[REVIEW RECORDS GUARD] ${REVIEW_RECORDS_FILE} is written only by the SubagentStop hook (denied: "${recordsPath.slice(0, 200)}").`,
+    },
+  };
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
@@ -3226,10 +3262,10 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
   try {
     const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput);
     if (verdict.ok) {
-      appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
+      appendGuardRow('role-bash-guard', data, toolName, stateDir, { ...base, decision: 'allow' });
       return null;
     }
-    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: mode === 'deny' ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
+    appendGuardRow('role-bash-guard', data, toolName, stateDir, { ...base, decision: mode === 'deny' ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
     if (mode !== 'deny') return null;
     const shell = profile === 'readonly' ? 'a read-only shell' : 'a restricted shell';
     return {
@@ -3242,7 +3278,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
     };
   } catch (error) {
     // a failure of the guard passes the call, and the row says so
-    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+    appendGuardRow('role-bash-guard', data, toolName, stateDir, { ...base, decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
     return null;
   }
 }
@@ -3424,6 +3460,12 @@ async function main() {
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
+      if (reviewRecordsDeny) {
+        reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(reviewRecordsDeny, data);
+        return;
+      }
       const planWriteDeny = evaluatePlanWriteGuard(toolName, data, directory, stateDir);
       if (planWriteDeny) {
         planWriteDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-write-guard', planWriteDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
@@ -3593,7 +3635,7 @@ async function main() {
     const bashInput = data.toolInput || data.tool_input || {};
     const bashCommand = typeof bashInput.command === 'string' ? bashInput.command : '';
     if (bashIntercept?.conflict) {
-      appendGuardLogRow(data, toolName, stateDir, 'bash-intercept', { decision: 'warn', reason: 'tail-strip is off: tail is listed in OMC_BASH_INTERCEPT' });
+      appendGuardRow('bash-intercept', data, toolName, stateDir, { decision: 'warn', reason: 'tail-strip is off: tail is listed in OMC_BASH_INTERCEPT' });
     }
     if (bashIntercept && bashIntercept.rules.size > 0) {
       const denial = denyBashCommand(bashCommand, bashIntercept.rules);
@@ -3768,6 +3810,14 @@ async function main() {
       // OMC_JEV_MAX_EFFORT_ALWAYS=1: the cap holds whether or not Jev set the effort.
       const effortCapped = capExplicitEffort(updatedToolInput || toolInput);
       if (effortCapped) updatedToolInput = effortCapped;
+      // model-overlay (opt-in OMC_MODEL_OVERLAY=1): record the model of this Agent call for the subagent overlay.
+      if (isModelOverlayEnabled() && toolInput.subagent_type) {
+        try {
+          const agentModel = (updatedToolInput || toolInput).model;
+          const agentSessionDir = sessionDirFor(await resolveOmcStateRoot(directory), data.session_id || data.sessionId || '');
+          if (agentSessionDir && agentModel) rememberAgentCallModel(agentSessionDir, toolInput.subagent_type, agentModel);
+        } catch { /* best-effort */ }
+      }
     }
 
     // Send notification when AskUserQuestion is about to execute (user input needed)
@@ -3795,7 +3845,7 @@ async function main() {
       }
     }
 
-    const todoStatus = await getTodoStatus(directory);
+    const todoStatus = await getTodoStatus(directory, data);
 
     // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
     // preflight blocks Task/Agent spawning when context is exhausted, this

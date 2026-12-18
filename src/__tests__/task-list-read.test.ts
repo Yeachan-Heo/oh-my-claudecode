@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
+import { createCompactCheckpoint } from '../hooks/pre-compact/index.js';
 import { renderTodosWithCurrent } from '../hud/elements/todos.js';
 import {
   hudTodos,
@@ -122,7 +123,8 @@ describe('hudTodos', () => {
 
     const fromTranscript = [{ content: 'From transcript', status: 'in_progress' as const }];
     expect(await hudTodos(fromTranscript, CWD, sid, null, processEnv)).toEqual(fromTranscript);
-    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'pending' }]);
+    // The list call auto-starts the first pending task, so it is in progress.
+    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'in_progress' }]);
     expect(await hudTodos([], CWD, null, null, processEnv)).toEqual([]);
   });
 });
@@ -148,6 +150,64 @@ describe('openListItems', () => {
 
     expect(openListItems(record, sid).map((item) => item.content)).toEqual(['Plain pending', 'Plain working', 'Open task']);
     expect(openListItems(null, sid)).toEqual([]);
+  });
+});
+
+describe('todo summary of the compact checkpoint', () => {
+  const todoSummary = async (sid: string) => (await createCompactCheckpoint(CWD, 'auto', sid)).todo_summary;
+  const writeNativeTask = (sid: string, id: string, status: string) => {
+    const dir = join(CONFIG, 'tasks', sid);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, subject: `Task ${id}`, status }));
+  };
+
+  it('counts the list items without a task id, and the native tasks, when the switch is on', async () => {
+    vi.stubEnv('OMC_TASK_LIST', '1');
+    vi.stubEnv('OMC_TASK_LIST_LOG_DIR', LOGS);
+    const sid = session();
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'in_progress' },
+      { content: 'Gamma', status: 'pending' },
+      { content: 'Delta', status: 'pending' },
+    ]);
+
+    expect(await todoSummary(sid)).toEqual({ pending: 2, in_progress: 1, completed: 1 });
+  });
+
+  it('counts the native tasks without the switch: completed ones, and pending or in progress ones that are incomplete', async () => {
+    vi.stubEnv('OMC_TASK_LIST', '');
+    const sid = session();
+    writeNativeTask(sid, '1', 'pending');
+    writeNativeTask(sid, '2', 'completed');
+    writeNativeTask(sid, '3', 'deleted');
+
+    expect(await todoSummary(sid)).toEqual({ pending: 1, in_progress: 0, completed: 1 });
+  });
+
+  it('counts a task once when the list has a mirror of it (an item with a task id) and the native store has the task', async () => {
+    vi.stubEnv('OMC_TASK_LIST', '1');
+    vi.stubEnv('OMC_TASK_LIST_LOG_DIR', LOGS);
+    const sid = session();
+    L.recordListCall(
+      { session_id: sid, tool_name: 'TaskCreate', tool_input: { subject: 'Task 1' }, tool_response: 'Task #1 created successfully: Task 1' },
+      writerEnv(),
+    );
+    writeNativeTask(sid, '1', 'pending');
+
+    expect(await todoSummary(sid)).toEqual({ pending: 1, in_progress: 0, completed: 0 });
+  });
+
+  it('keeps the old todos.json count when the lists and the native store have no task', async () => {
+    vi.stubEnv('OMC_TASK_LIST', '1');
+    vi.stubEnv('OMC_TASK_LIST_LOG_DIR', LOGS);
+    mkdirSync(join(CWD, '.claude'), { recursive: true });
+    writeFileSync(
+      join(CWD, '.claude', 'todos.json'),
+      JSON.stringify([{ status: 'pending' }, { status: 'completed' }]),
+    );
+
+    expect(await todoSummary(session())).toEqual({ pending: 1, in_progress: 0, completed: 1 });
   });
 });
 

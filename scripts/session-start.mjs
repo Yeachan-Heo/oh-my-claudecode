@@ -14,6 +14,9 @@ import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
+import { isModelOverlayEnabled, prepareOverlay, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1040,6 +1043,10 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
+    /<handoff-context/,
+    /<session-restore kind="plan"/,
+    /<model-overlay/,
+    /<workspace-tree/,
   ];
   const prioritized = [];
   const remaining = [];
@@ -1789,12 +1796,16 @@ async function main() {
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !(compaction.context || '').includes('Open tasks: ')) {
+    let listLineAdded = (compaction.context || '').includes('Open tasks: ');
+    if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         const key = lib.agentKey({ agent_id: lib.transcriptAgent(data.transcript_path) ?? data.agent_id });
         const line = lib.openTasksLine(lib.readList(sessionId, key, await lib.hookEnv(data)));
-        if (line) messages.push(`<session-restore>\n\n${cleanBlock(line)}\n\n</session-restore>\n\n---\n`);
+        if (line) {
+          messages.push(`<session-restore>\n\n${cleanBlock(line)}\n\n</session-restore>\n\n---\n`);
+          listLineAdded = true;
+        }
       } catch { /* the list line is advisory: session start goes on without it */ }
     }
     if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
@@ -1802,6 +1813,21 @@ async function main() {
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
     if (retiredIntent) userMessages.push(retiredIntent);
+
+    // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
+    // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
+    let handoffClaim = null;
+    if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
+      try {
+        const { prepareHandoffClaim } = await import(
+          pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href
+        );
+        handoffClaim = prepareHandoffClaim(omcRoot, directory, data);
+        if (handoffClaim?.notice) userMessages.push(handoffClaim.notice);
+      } catch {
+        // Handoff is advisory: never break session start on a handoff error.
+      }
+    }
 
     // Fire sibling-retrofit warning once per session (lifted off getOmcRoot hot path)
     try {
@@ -1937,7 +1963,7 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
       }
     }
 
-    if (incompleteCount > 0) {
+    if (incompleteCount > 0 && !listLineAdded) {
       messages.push(`<session-restore>
 
 [PENDING TASKS DETECTED]
@@ -2185,6 +2211,37 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // The handoff block is fitted before the advisories, so the advisories never take its place.
+    const handoffDelivered = handoffClaim?.block
+      ? fitStartBlocks(messages, [handoffClaim.block], resolveSessionStartContextBudget())
+      : [];
+    if (handoffDelivered.length > 0) {
+      messages = [...messages, ...handoffDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
+    // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
+    // blocks, once the final context carries it (see below).
+    let overlayBlock = null;
+    const overlaySessionDir = sessionDirFor(omcRoot, sessionId);
+    if (isModelOverlayEnabled() && overlaySessionDir) {
+      const overlayStateDir = join(omcRoot, 'state');
+      const overlayModel = resolveStartModel(data, overlayStateDir, getSessionModelId());
+      if (typeof data.model === 'string' && data.model.trim()) {
+        writeHostModel(overlayStateDir, resolveSessionOwnerPid(), data.model.trim());
+      }
+      if (overlayModel) writeSessionModel(overlaySessionDir, overlayModel);
+      overlayBlock = overlayModel
+        ? prepareOverlay({ sessionDir: overlaySessionDir, source: data.source, model: overlayModel, role: 'main' })
+        : null;
+    }
+    const overlayDelivered = overlayBlock ? fitStartBlocks(messages, [overlayBlock], resolveSessionStartContextBudget()) : [];
+    if (overlayDelivered.length > 0) {
+      messages = [...messages, ...overlayDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+    // end model-overlay
+
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
@@ -2197,6 +2254,14 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // Claim only what the final context carries (after the context is built, as the restore claim is).
+    if (handoffDelivered.length > 0) {
+      commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
+    }
+    if (overlayDelivered.length > 0) {
+      commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
     }
 
     if (messages.length > 0 || userMessages.length > 0) {

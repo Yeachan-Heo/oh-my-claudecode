@@ -29,12 +29,21 @@ import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { recordAgentStart, recordAgentStop, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
+import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
 import {
   collectWorktreeDirtyEvidence,
   EVIDENCE_DEADLINE_MS,
   isAbnormalTermination,
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
+import { resolveSubagentReport } from './report-source.js';
+import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js';
+import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
+import { appendReviewRecord } from '../../ultragoal/review-records.js';
+
+// scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
+// and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
+export { resolveSubagentReport };
 
 // ============================================================================
 // Types
@@ -65,6 +74,10 @@ export interface SubagentInfo {
   telemetry_note?: string;
   /** Bounded dirty-worktree evidence recorded on abnormal termination (#3663). */
   worktree_evidence?: WorktreeDirtyEvidence;
+  /** Completion-gate reminders already sent for this agent (OMC_SUBAGENT_STOP_GATE=1). */
+  stop_gate_attempts?: number;
+  /** Tree binding at the start of a reviewer agent (code-reviewer, architect, critic); the stop compares it. */
+  startBinding?: TreeBinding;
 }
 
 export interface ToolUsageEntry {
@@ -157,6 +170,8 @@ export interface HookOutput {
     stale_agents?: string[];
   };
   suppressOutput?: boolean;
+  decision?: "block";
+  reason?: string;
   systemMessage?: string;
 }
 
@@ -697,6 +712,10 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
   const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
+  // The tree a reviewer starts on: the stop compares it with the tree it ends on. Read outside the lock.
+  const startBinding = verdictRoleOf(input.agent_type) !== undefined
+    ? currentTreeBinding(input.cwd, TREE_BINDING_BUDGET_MS)
+    : undefined;
 
   try {
     return withFileLockSync(lockPath, () => {
@@ -734,6 +753,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
           // older lifecycle.
           existingAgent.worktree_evidence = undefined;
           existingAgent.token_limit_exceeded = undefined;
+          existingAgent.startBinding = startBinding;
           state.total_spawned++;
         }
         trackedAgent = existingAgent;
@@ -749,6 +769,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
           model: input.model,
           name: agentName,
           description: agentDescription,
+          startBinding,
         };
 
         // Add to state
@@ -781,11 +802,21 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
       // Check for stale agents
       const staleAgents = getStaleAgents(state);
 
+      // model-overlay (opt-in OMC_MODEL_OVERLAY=1): the overlay of the agent's model, appended to the start context.
+      let overlayContext = "";
+      if (isModelOverlayEnabled() && sessionId) {
+        try {
+          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, input.cwd).sessionScoped);
+          const overlay = subagentOverlay({ sessionDir, agentType: input.agent_type, now: Date.now() });
+          if (overlay) overlayContext = `\n\n${overlay.full}`;
+        } catch { /* advisory: the start context stays as it is */ }
+      }
+
       return {
         continue: true,
         hookSpecificOutput: {
           hookEventName: "SubagentStart",
-          additionalContext: `Agent ${input.agent_type} started (${input.agent_id})`,
+          additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}`,
           agent_count: state.agents.filter((a) => a.status === "running").length,
           stale_agents: staleAgents.map((a) => a.agent_id),
         },
@@ -1025,6 +1056,12 @@ export function processSubagentStop(
   const tokenLimitExceeded =
     tokenUsage !== undefined && tokenLimit > 0 && tokenTotal(tokenUsage) > tokenLimit;
 
+  // Tree at the stop, for the review record. Read for a reviewer stop, or for a stop that names no
+  // agent type (the tracked entry supplies it), within what is left of the pre-lock budget.
+  const stopBinding = input.agent_id && (verdictRoleOf(input.agent_type) !== undefined || !input.agent_type)
+    ? currentTreeBinding(input.cwd, Math.max(0, Math.min(TREE_BINDING_BUDGET_MS, preLockDeadline - now())))
+    : undefined;
+
   try {
     return withFileLockSync(lockPath, () => {
       const state = readTrackingState(input.cwd, sessionId);
@@ -1051,6 +1088,25 @@ export function processSubagentStop(
       // so the running entry cannot leak as "running" forever.
       if (agentIndex === -1 && input.agent_id) {
         agentIndex = findReconcilableRunningAgent(state, input.agent_type);
+      }
+
+      // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
+      // stop without a tracked entry is not gated: it could never reach the reminder limit.
+      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
+        const gated = state.agents[agentIndex];
+        const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const verdict = evaluateStopGate({
+          report: report.text,
+          agentType: gated.agent_type || input.agent_type,
+          attempts: gated.stop_gate_attempts ?? 0,
+          abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
+          openTasks: [],
+        });
+        if (verdict.decision === "remind") {
+          gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
+          writeTrackingStateLocked(input.cwd, state, sessionId);
+          return { continue: true, decision: "block", reason: verdict.reason };
+        }
       }
 
       if (agentIndex !== -1) {
@@ -1167,6 +1223,32 @@ export function processSubagentStop(
       // atomic write under the lock this frame already holds, so the state is
       // durable and merged with no reacquisition and no fallback path.
       writeTrackingStateLocked(input.cwd, state, sessionId);
+
+      // Review record for the strict final gate, written after the durable state and only for a stop that
+      // was not held back. A record without a tree binding is kept and marked invalid.
+      const reviewType = stoppedAgent?.agent_type || input.agent_type;
+      const reviewRole = verdictRoleOf(reviewType);
+      if (input.agent_id && stopBinding !== undefined && reviewType && reviewRole !== undefined) {
+        try {
+          const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+          const startDirtyHash = stoppedAgent?.startBinding?.dirtyHash ?? null;
+          const dirtyHash = stopBinding.dirtyHash;
+          const valid = startDirtyHash !== null && dirtyHash !== null && startDirtyHash === dirtyHash;
+          appendReviewRecord(input.cwd, {
+            ts: nowIso,
+            session_id: input.session_id,
+            agent_id: input.agent_id,
+            agent_type: reviewType,
+            head: stopBinding.head,
+            dirtyHash,
+            startDirtyHash,
+            verdict: reviewVerdictOf(reviewRole, report.text),
+            source: report.source,
+            valid,
+            invalidReason: valid ? null : startDirtyHash === null || dirtyHash === null ? 'no_binding' : 'tree_changed_during_review',
+          });
+        } catch { /* best-effort: the stop is answered already */ }
+      }
 
       if (input.agent_id) {
         // Record to session replay JSONL for /trace

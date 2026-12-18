@@ -156,6 +156,7 @@ describe('Builtin Skills', () => {
         'get-pr-comments',
         'graph',
         'guard',
+        'handoff',
         'harbor',
         'hillclimb',
         'how',
