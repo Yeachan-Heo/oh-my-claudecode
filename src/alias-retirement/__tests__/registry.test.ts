@@ -102,10 +102,10 @@ describe('alias-retirement registry', () => {
     // Raised 85 -> 86 canonical when pathfinder shipped as a real skill
     // directory; this is an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(88);
+    expect(all).toHaveLength(89);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(86);
+    expect(canonical).toHaveLength(87);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

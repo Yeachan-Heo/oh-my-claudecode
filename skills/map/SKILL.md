@@ -57,6 +57,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Tests should drive the implementation | `tdd` |
 | The codebase is getting harder to change | `architecture-survey` |
 | Features need a function-level map and duplicated concerns found before a refactor | `pathfinder` |
+| A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |

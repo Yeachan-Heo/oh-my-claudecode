@@ -30,6 +30,7 @@
     "./skills/blast-radius/",
     "./skills/bro/",
     "./skills/cancel/",
+    "./skills/code-wiki/",
     "./skills/configure-notifications/",
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
