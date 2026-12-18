@@ -62,7 +62,9 @@ function propertyNameText(name: ts.PropertyName): string | undefined {
 
 export function findUltragoalStatusWriters(options: FindStatusWritersOptions): StatusWriter[] {
   const cwd = resolve(options.cwd);
-  const overlay = new Map(Object.entries(options.overlay ?? {}).map(([file, text]) => [toPosix(join(cwd, file)), text]));
+  const overlay = new Map<string, string>(
+    Object.entries(options.overlay ?? {}).map(([file, text]): [string, string] => [toPosix(join(cwd, file)), text]),
+  );
   const rootNames = options.files.map((file) => toPosix(join(cwd, file)));
   const compilerOptions: ts.CompilerOptions = { noEmit: true, skipLibCheck: true, types: [], allowJs: false };
 
