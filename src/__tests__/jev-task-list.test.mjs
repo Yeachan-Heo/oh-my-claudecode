@@ -1871,6 +1871,6 @@ describe('task list: the open tasks line of SessionStart', () => {
     mkdirSync(home, { recursive: true });
     const env = envFor({ HOME: home, USERPROFILE: home });
     const out = await sessionStart(sid, 'compact', env, join(TMP, sid, 'subagents', 'agent-a1b2.jsonl'));
-    expect(contextOf(out)).toContain('Open tasks: [pending] Sub task');
+    expect(contextOf(out)).toContain('Open tasks: [in progress] Sub task'); // the only pending task of the list starts by itself
   });
 });
