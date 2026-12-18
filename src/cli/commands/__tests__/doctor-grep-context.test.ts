@@ -1,13 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { doctorGrepContextCommand } from '../doctor-grep-context.js';
 
 let tmp: string;
 let savedTmp: string | undefined;
 let savedSwitch: string | undefined;
-let log: ReturnType<typeof vi.spyOn>;
+let log: MockInstance<typeof console.log>;
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'omc-doctor-grep-'));
