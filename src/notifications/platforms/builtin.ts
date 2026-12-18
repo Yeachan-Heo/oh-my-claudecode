@@ -2,6 +2,11 @@
 
 import type { PlatformAdapter } from "./registry.js";
 import { ircAdapter } from "./irc.js";
+import { mattermostAdapter } from "./mattermost.js";
 import { ntfyAdapter } from "./ntfy.js";
 
-export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter, ircAdapter];
+export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
+  ntfyAdapter,
+  ircAdapter,
+  mattermostAdapter,
+];

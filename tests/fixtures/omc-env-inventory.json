@@ -394,6 +394,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_MATTERMOST_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_CHANNEL_PROMPTS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_MAX_BACKGROUND_TASKS",
       "class": "internal"
     },
