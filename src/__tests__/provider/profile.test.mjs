@@ -130,7 +130,7 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(profile.testBaseUrl({ OMC_PROVIDER_BASE_URL: 'http://127.0.0.1:9', OMC_PROVIDER_API_KEY_FILE: '/fixture/k' })).toBe('http://127.0.0.1:9');
     const loaded = profile.loadProfile({ ...env, OMC_PROVIDER_BASE_URL: 'http://localhost:9', OMC_PROVIDER_API_KEY_FILE: '/fixture/k' });
     expect(loaded.profile.baseUrl).toBe('http://localhost:9');
-    expect(loaded.profile.apiKey).toEqual({ file: '/fixture/k' });
+    expect(profile.accountsOf(loaded.profile)).toEqual([{ id: 'default', label: 'default', type: 'api-key', key: { file: '/fixture/k' } }]);
   });
 
   it('a profile base URL without a loopback restriction is accepted from the file', () => {
@@ -201,7 +201,7 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
   it('expands ~ in path fields', () => {
     const { env } = writeProfile(join(tmp.dir, 'tilde'), { apiKey: { file: '~/fixture-key' }, stateDir: '~/fixture-state' });
     const loaded = profile.loadProfile(env);
-    expect(loaded.profile.apiKey.file).toBe(join(homedir(), 'fixture-key'));
+    expect(profile.accountsOf(loaded.profile)[0].key.file).toBe(join(homedir(), 'fixture-key'));
     expect(loaded.profile.stateDir).toBe(join(homedir(), 'fixture-state'));
   });
 
