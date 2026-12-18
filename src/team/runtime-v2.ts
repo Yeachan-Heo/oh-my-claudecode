@@ -6615,6 +6615,10 @@ export interface TeamStartupPlan {
   missingBinaryReasons: Array<{ agentType: CliAgentType; reason: string }>;
 }
 
+function readWorktreeModeEnv(env: NodeJS.ProcessEnv): string | undefined {
+  return env.OMC_TEAM_WORKTREE_MODE;
+}
+
 /**
  * Resolve every startup decision that precedes the first team side effect:
  * input validation, instance binding, routing snapshot, worktree mode, startup
@@ -6676,7 +6680,7 @@ export function resolveTeamStartupPlan(
   const pluginCfg = deps.pluginConfig;
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
-    deps.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
+    readWorktreeModeEnv(deps.env) ?? pluginCfg.team?.ops?.worktreeMode,
   );
 
   // Auto-merge gate (M5 + M3 hardening). Forces worktreeMode='named' so each
