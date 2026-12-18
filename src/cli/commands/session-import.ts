@@ -1,5 +1,10 @@
 import { resolve } from 'path';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import {
+  discoverClaudeSessions,
+  discoverCodexSessions,
+  type DiscoveredSession,
+} from '../../features/session-import/discover.js';
 import { importSessionFile, SessionImportError, type SessionImportResult } from '../../features/session-import/service.js';
 import type { ImportProviderOption } from '../../features/session-import/types.js';
 
@@ -7,10 +12,14 @@ export interface SessionImportCommandOptions {
   cwd: string;
   provider?: ImportProviderOption;
   conversationId?: string;
+  discover?: 'codex' | 'claude';
   json?: boolean;
 }
 
-const USAGE = 'Usage: omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--json]';
+const USAGE = [
+  'Usage: omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--json]',
+  '       omc session import --discover codex|claude [--json]',
+].join('\n');
 
 const USAGE_CODES = new Set(['unsupported_format', 'format_mismatch', 'conversation_required', 'invalid_request']);
 
@@ -27,11 +36,33 @@ function printResult(result: SessionImportResult, json: boolean | undefined): vo
   if (result.quarantinePath) console.log(`Quarantine: ${result.quarantinePath}`);
 }
 
-/** `omc session import <file>`: returns the process exit code. */
+function printDiscovered(sessions: DiscoveredSession[], json: boolean | undefined): void {
+  if (json) {
+    console.log(JSON.stringify(sessions));
+    return;
+  }
+  if (sessions.length === 0) {
+    console.log('No sessions found for this directory.');
+    return;
+  }
+  for (const session of sessions) console.log(`${session.modified}  ${session.sessionId}  ${session.path}`);
+}
+
+/** `omc session import <file>` or `omc session import --discover <kind>`: returns the process exit code. */
 export async function sessionImportCommand(
   file: string | undefined,
   options: SessionImportCommandOptions,
 ): Promise<number> {
+  if (options.discover !== undefined) {
+    if (file !== undefined) {
+      console.error(USAGE);
+      return 2;
+    }
+    const sessions =
+      options.discover === 'codex' ? discoverCodexSessions(options.cwd) : discoverClaudeSessions(options.cwd);
+    printDiscovered(sessions, options.json);
+    return 0;
+  }
   if (!file) {
     console.error(USAGE);
     return 2;
