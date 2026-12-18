@@ -9,7 +9,7 @@ import { runWikiGraph } from '../hooks/wiki/graph.js';
 import { runWikiRelationAudit } from '../hooks/wiki/audit.js';
 import { runWikiMerge } from '../hooks/wiki/merge.js';
 import type { ToolDefinition } from './types.js';
-import { resolveWikiRoot } from './wiki-tools.js';
+import { resolveWikiRoot } from './wiki-root.js';
 
 // ============================================================================
 // wiki_graph
