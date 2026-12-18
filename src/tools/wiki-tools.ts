@@ -240,7 +240,7 @@ export const wikiQueryTool: ToolDefinition<{
       }
       const root = resolved.root;
       // With OMC_MEMORY_INDEX=1 the FTS index answers; null means it is unusable and the keyword search runs.
-      const indexed = memoryIndexEnabled()
+      const search = memoryIndexEnabled()
         ? await searchMemoryWiki(root, args.query, {
           tags: args.tags,
           category: args.category as WikiCategory | undefined,
@@ -248,6 +248,7 @@ export const wikiQueryTool: ToolDefinition<{
           mode: args.mode,
         })
         : null;
+      const indexed = search?.matches ?? null;
       const matches: QueryRow[] = indexed
         ? indexed.map(m => ({
           filename: basename(m.doc.path),
@@ -276,11 +277,12 @@ export const wikiQueryTool: ToolDefinition<{
           lines: [`**Snippet:** ${m.snippet}`],
         }));
 
+      const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
       if (matches.length === 0) {
         return {
           content: [{
             type: 'text' as const,
-            text: `No wiki pages match "${args.query}".${searchedSuffix(root, listPages(root).length)}`,
+            text: `${pausedNote}No wiki pages match "${args.query}".${searchedSuffix(root, listPages(root).length)}`,
           }],
         };
       }
@@ -294,7 +296,7 @@ export const wikiQueryTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `## Wiki Query: "${args.query}"\n\n${matches.length} results:\n\n${results.join('\n\n')}`,
+          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}`,
         }],
       };
     } catch (error) {
@@ -316,11 +318,21 @@ const wikiQueryIndexSchema = {
   ),
 };
 
-/** wiki_query with the match-mode argument; registered only when OMC_MEMORY_INDEX=1. */
-export const wikiQueryIndexTool: ToolDefinition<typeof wikiQueryIndexSchema> = {
-  ...wikiQueryTool,
-  schema: wikiQueryIndexSchema,
-};
+/**
+ * wiki_query with the match-mode argument; registered only when OMC_MEMORY_INDEX=1. With
+ * OMC_EMBED_URL set, its description says that vector similarity is used too.
+ */
+export function wikiQueryIndexToolFor(vectors: boolean): ToolDefinition<typeof wikiQueryIndexSchema> {
+  return {
+    ...wikiQueryTool,
+    description: vectors
+      ? 'Search across all wiki pages by keywords, tags and, when an embedding endpoint is configured, by vector similarity. Returns matching pages with previews and citations. YOU synthesize answers with citations from the results — the tool returns raw matches only.'
+      : wikiQueryTool.description,
+    schema: wikiQueryIndexSchema,
+  };
+}
+
+export const wikiQueryIndexTool = wikiQueryIndexToolFor(false);
 
 // ============================================================================
 // wiki_lint
@@ -834,14 +846,14 @@ export const wikiTools = [
  * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add takes aliases,
  * and wiki_lookup is added.
  */
-export function wikiToolsFor(graphMode: boolean, memoryIndex = false) {
+export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false) {
   const base = graphMode
     ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
     : wikiTools;
   if (!memoryIndex) return base;
   return [
     ...base.map(tool => {
-      if (tool === wikiQueryTool) return wikiQueryIndexTool;
+      if (tool === wikiQueryTool) return wikiQueryIndexToolFor(vectors);
       if (tool === wikiAddTool) return wikiAddIndexTool;
       if (tool === wikiReadTool) return wikiReadIndexTool;
       return tool;

@@ -1,6 +1,7 @@
 /**
  * Memory index (E03-01): a derived SQLite FTS5 database per project over wiki
- * pages, project memory notes and directives, and the notepad.
+ * pages, project memory notes and directives, and the notepad. With
+ * OMC_EMBED_URL set, it also keeps one vector per text.
  *
  * The index is read only when OMC_MEMORY_INDEX=1. It is rebuilt when the source
  * files change (count and newest mtime), into a temporary file that then
@@ -13,6 +14,7 @@ import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync
 import { join } from 'path';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
+import { embedTexts, readEmbedConfig, type EmbedConfig } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
 import { getWikiDir, isPageFilename, readAllPages } from './storage.js';
@@ -24,14 +26,36 @@ export const MEMORY_INDEX_SCHEMA_VERSION = 1;
 /** BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content. */
 const BM25_WEIGHTS = '8.0, 6.0, 4.0, 1.0';
 
-/** Candidates read from FTS before tags, category and the final limit are applied. */
+/** Candidates read from FTS and vectors before tags, category and the final limit are applied. */
 const CANDIDATE_MINIMUM = 50;
+
+/** Reciprocal-rank fusion constant between the BM25 and the vector rankings. */
+const RRF_K = 60;
+
+/** Texts per embedding request while the index is built. */
+const EMBED_BATCH = 32;
 
 /** Preview window: at most this many characters, with this many of them before the hit. */
 const PREVIEW_CHARS = 500;
 const PREVIEW_BEFORE = 200;
 /** Citation snippet length from the hit. */
 const SNIPPET_CHARS = 480;
+
+/** Freshness halves every 90 days. */
+const FRESHNESS_HALF_LIFE_DAYS = 90;
+const DAY_MS = 86_400_000;
+
+/** MMR trade-off: 1 is pure relevance, 0 is pure diversity. */
+const MMR_LAMBDA = 0.7;
+
+/** Default weight of each origin; OMC_MEMORY_WEIGHT_<ORIGIN> overrides it. */
+const DEFAULT_ORIGIN_WEIGHTS: Record<MemoryOrigin, number> = {
+  stated: 1.0,
+  unknown: 0.8,
+  inferred: 0.7,
+  imported: 0.6,
+  tool: 0.5,
+};
 
 export type MemoryKind = 'wiki' | 'note' | 'directive' | 'notepad';
 export type MemoryMatchMode = 'any' | 'all' | 'phrase';
@@ -88,107 +112,19 @@ export interface MemoryWikiOptions {
   limit: number;
 }
 
-let warnedUnavailable = false;
-const warnedWeights = new Set<string>();
-
-/** Freshness halves every 90 days. */
-const FRESHNESS_HALF_LIFE_DAYS = 90;
-const DAY_MS = 86_400_000;
-
-/** MMR trade-off: 1 is pure relevance, 0 is pure diversity. */
-const MMR_LAMBDA = 0.7;
-
-/** Default weight of each origin; OMC_MEMORY_WEIGHT_<ORIGIN> overrides it. */
-const DEFAULT_ORIGIN_WEIGHTS: Record<MemoryOrigin, number> = {
-  stated: 1.0,
-  unknown: 0.8,
-  inferred: 0.7,
-  imported: 0.6,
-  tool: 0.5,
-};
-
-/** Weight of an origin: the default, or the OMC_MEMORY_WEIGHT_<ORIGIN> value when it is a finite number >= 0. */
-export function originWeight(origin: MemoryOrigin): number {
-  const env = process.env;
-  const raw = origin === 'stated' ? env.OMC_MEMORY_WEIGHT_STATED
-    : origin === 'unknown' ? env.OMC_MEMORY_WEIGHT_UNKNOWN
-      : origin === 'inferred' ? env.OMC_MEMORY_WEIGHT_INFERRED
-        : origin === 'imported' ? env.OMC_MEMORY_WEIGHT_IMPORTED
-          : env.OMC_MEMORY_WEIGHT_TOOL;
-  if (raw === undefined || raw === '') return DEFAULT_ORIGIN_WEIGHTS[origin];
-  const value = Number(raw);
-  if (Number.isFinite(value) && value >= 0) return value;
-  if (!warnedWeights.has(origin)) {
-    warnedWeights.add(origin);
-    console.warn(`[omc] ignoring OMC_MEMORY_WEIGHT_${origin.toUpperCase()}: not a number >= 0`);
-  }
-  return DEFAULT_ORIGIN_WEIGHTS[origin];
+export interface MemoryWikiSearch {
+  matches: MemoryWikiMatch[];
+  /** True when the endpoint or the model no longer matches the stored vectors; run `omc memory index --force`. */
+  vectorPaused: boolean;
 }
 
-/** Freshness in (0, 1]: 1 when updated now, 0.5 after one half-life. */
-export function freshness(updatedAt: number, now: number): number {
-  const ageDays = Math.max(0, now - updatedAt) / DAY_MS;
-  return 0.5 ** (ageDays / FRESHNESS_HALF_LIFE_DAYS);
-}
+const warnedKeys = new Set<string>();
 
-/** Similarity of two documents by the Jaccard index of their token sets. */
-export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
-  if (a.size === 0 && b.size === 0) return 0;
-  let shared = 0;
-  for (const token of a) if (b.has(token)) shared++;
-  return shared / (a.size + b.size - shared);
-}
-
-interface RankCandidate {
-  doc: MemoryDoc;
-  relevance: number;
-  tokens: Set<string>;
-}
-
-/**
- * Order candidates by relevance x freshness x origin weight. With MMR on, the
- * next pick maximises lambda x score - (1 - lambda) x the largest similarity
- * to the picks so far, so a near-copy of a picked page yields to a different one.
- */
-export function rankMatches(
-  candidates: RankCandidate[],
-  options: { limit: number; now: number; mmr: boolean; tokens: readonly string[] },
-): MemoryWikiMatch[] {
-  const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
-  const scored = candidates.map(c => ({
-    ...c,
-    score: (maxRelevance > 0 ? c.relevance / maxRelevance : 0)
-      * freshness(c.doc.updatedAt, options.now)
-      * originWeight(c.doc.origin),
-  }));
-  scored.sort((a, b) => b.score - a.score);
-
-  const picked: typeof scored = [];
-  const rest = [...scored];
-  while (picked.length < options.limit && rest.length > 0) {
-    let best = 0;
-    if (options.mmr && picked.length > 0) {
-      let bestValue = -Infinity;
-      rest.forEach((candidate, index) => {
-        const similarity = Math.max(...picked.map(p => jaccard(candidate.tokens, p.tokens)));
-        const value = MMR_LAMBDA * candidate.score - (1 - MMR_LAMBDA) * similarity;
-        if (value > bestValue) {
-          bestValue = value;
-          best = index;
-        }
-      });
-    }
-    picked.push(rest.splice(best, 1)[0]);
-  }
-  return picked.map((c) => {
-    const hit = hitOffset(c.doc.content, options.tokens);
-    return {
-      doc: c.doc,
-      score: Math.round(c.score * 1000) / 1000,
-      preview: previewOf(c.doc.content, hit),
-      citation: citationOf(c.doc, hit),
-    };
-  });
+/** Print a warning once per process under a key. */
+function warnOnce(key: string, message: string): void {
+  if (warnedKeys.has(key)) return;
+  warnedKeys.add(key);
+  console.warn(message);
 }
 
 /** True when the switch OMC_MEMORY_INDEX=1 is set. */
@@ -355,17 +291,68 @@ function fingerprintOf(root: string): string {
   return `${files.length}:${newest}`;
 }
 
+/** Weight of an origin: the default, or the OMC_MEMORY_WEIGHT_<ORIGIN> value when it is a finite number >= 0. */
+export function originWeight(origin: MemoryOrigin): number {
+  const env = process.env;
+  const raw = origin === 'stated' ? env.OMC_MEMORY_WEIGHT_STATED
+    : origin === 'unknown' ? env.OMC_MEMORY_WEIGHT_UNKNOWN
+      : origin === 'inferred' ? env.OMC_MEMORY_WEIGHT_INFERRED
+        : origin === 'imported' ? env.OMC_MEMORY_WEIGHT_IMPORTED
+          : env.OMC_MEMORY_WEIGHT_TOOL;
+  if (raw === undefined || raw === '') return DEFAULT_ORIGIN_WEIGHTS[origin];
+  const value = Number(raw);
+  if (Number.isFinite(value) && value >= 0) return value;
+  warnOnce(`weight:${origin}`, `[omc] ignoring OMC_MEMORY_WEIGHT_${origin.toUpperCase()}: not a number >= 0`);
+  return DEFAULT_ORIGIN_WEIGHTS[origin];
+}
+
+/** Freshness in (0, 1]: 1 when updated now, 0.5 after one half-life. */
+export function freshness(updatedAt: number, now: number): number {
+  const ageDays = Math.max(0, now - updatedAt) / DAY_MS;
+  return 0.5 ** (ageDays / FRESHNESS_HALF_LIFE_DAYS);
+}
+
+/** Similarity of two token sets by the Jaccard index. */
+export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 && b.size === 0) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared++;
+  return shared / (a.size + b.size - shared);
+}
+
+/** Cosine similarity of two vectors; 0 when either is the zero vector. */
+export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  return normA > 0 && normB > 0 ? dot / Math.sqrt(normA * normB) : 0;
+}
+
+/** The text a document is embedded from. */
+function textOf(doc: MemoryDoc): string {
+  return [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n');
+}
+
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS documents (
      key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
      aliases TEXT NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL,
      category TEXT, confidence TEXT, origin TEXT NOT NULL, sha256 TEXT NOT NULL,
-     path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL
+     text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL
    )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
      title, aliases, tags, content, doc_key UNINDEXED, tokenize = 'unicode61'
    )`,
   'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  `CREATE TABLE IF NOT EXISTS vectors (
+     text_sha256 TEXT NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL,
+     PRIMARY KEY (text_sha256, model)
+   )`,
 ];
 
 interface IndexState {
@@ -389,10 +376,19 @@ function readState(dbPath: string): IndexState | null {
   }
 }
 
+function metaValue(db: FtsDatabase['db'], key: string): string | null {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+function setMeta(db: FtsDatabase['db'], key: string, value: string): void {
+  db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value);
+}
+
 function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   const insertDoc = db.prepare(`INSERT INTO documents
-    (key, id, kind, title, aliases, tags, content, category, confidence, origin, sha256, path, line_start, updated_at)
-    VALUES (@key, @id, @kind, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @path, @lineStart, @updatedAt)`);
+    (key, id, kind, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at)
+    VALUES (@key, @id, @kind, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt)`);
   const insertFts = db.prepare(
     'INSERT INTO memory_fts (title, aliases, tags, content, doc_key) VALUES (?, ?, ?, ?, ?)',
   );
@@ -410,6 +406,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         confidence: doc.confidence,
         origin: doc.origin,
         sha256: doc.sha256,
+        textSha256: sha256Hex(textOf(doc)),
         path: doc.path,
         lineStart: doc.lineStart,
         updatedAt: doc.updatedAt,
@@ -426,9 +423,75 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   write(docs);
 }
 
+/** Float32 bytes of a vector, the BLOB form. */
+function encodeVector(vector: ArrayLike<number>): Buffer {
+  return Buffer.from(Float32Array.from(vector).buffer);
+}
+
+function decodeVector(blob: Buffer): Float32Array {
+  return new Float32Array(new Uint8Array(blob).buffer);
+}
+
+/** The embedding configuration, or null when vectors are off. A bad configuration turns them off with one warning. */
+function configuredEmbedding(): EmbedConfig | null {
+  try {
+    return readEmbedConfig();
+  } catch (error) {
+    warnOnce('embed-config', `[omc] vector search is off: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
+/**
+ * Embed the documents that have no vector yet for the configured model. A stored
+ * model that differs from the configured one is not re-embedded here: a model
+ * change waits for `omc memory index --force`.
+ */
+async function fillVectors(db: FtsDatabase['db'], docs: MemoryDoc[]): Promise<void> {
+  const config = configuredEmbedding();
+  if (!config) return;
+  const storedModel = metaValue(db, 'embed_model');
+  if (storedModel !== null && storedModel !== config.model) return;
+
+  const cached = new Set(
+    (db.prepare('SELECT text_sha256 FROM vectors WHERE model = ?').all(config.model) as Array<{ text_sha256: string }>)
+      .map(row => row.text_sha256),
+  );
+  const pending = new Map<string, string>();
+  for (const doc of docs) {
+    const sha = sha256Hex(textOf(doc));
+    if (!cached.has(sha) && !pending.has(sha)) pending.set(sha, textOf(doc));
+  }
+  const entries = [...pending.entries()];
+  const insert = db.prepare('INSERT OR REPLACE INTO vectors (text_sha256, model, dim, vec) VALUES (?, ?, ?, ?)');
+  for (let start = 0; start < entries.length; start += EMBED_BATCH) {
+    const batch = entries.slice(start, start + EMBED_BATCH);
+    let vectors: number[][];
+    try {
+      vectors = await embedTexts(config, batch.map(([, text]) => text));
+    } catch (error) {
+      warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
+      return;
+    }
+    const storedDim = metaValue(db, 'embed_dim');
+    const dim = vectors[0].length;
+    if (storedDim !== null && Number(storedDim) !== dim) return;
+    db.transaction(() => {
+      batch.forEach(([sha], index) => insert.run(sha, config.model, dim, encodeVector(vectors[index])));
+    })();
+    setMeta(db, 'embed_model', config.model);
+    setMeta(db, 'embed_dim', String(dim));
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Build the index into a temporary file and move it over the old one.
  * A same-version index is copied first, so its vector cache survives a rebuild.
+ * A forced build starts from nothing, which also drops the vectors.
  */
 async function buildIndex(root: string, fingerprint: string, force: boolean): Promise<void> {
   const dbPath = memoryIndexPath(root);
@@ -440,13 +503,14 @@ async function buildIndex(root: string, fingerprint: string, force: boolean): Pr
   try {
     const db = store.db;
     if (!previous || previous.version !== MEMORY_INDEX_SCHEMA_VERSION) {
-      db.exec('DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta;');
+      db.exec('DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors;');
     } else {
       db.exec('DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts;');
     }
     for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
     insertDocs(db, docs);
-    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fingerprint', ?)").run(fingerprint);
+    await fillVectors(db, docs);
+    setMeta(db, 'fingerprint', fingerprint);
     db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
   } catch (error) {
     store.close();
@@ -518,6 +582,65 @@ function docFromRow(row: DocumentRow): MemoryDoc {
   };
 }
 
+interface RankCandidate {
+  doc: MemoryDoc;
+  relevance: number;
+  tokens: Set<string>;
+  vector?: Float32Array;
+}
+
+/** Cosine of two vectors when both are known, otherwise the Jaccard index of the tokens. */
+function pairSimilarity(a: RankCandidate, b: RankCandidate): number {
+  if (a.vector && b.vector) return cosine(a.vector, b.vector);
+  return jaccard(a.tokens, b.tokens);
+}
+
+/**
+ * Order candidates by relevance x freshness x origin weight. With MMR on, the
+ * next pick maximises lambda x score - (1 - lambda) x the largest similarity
+ * to the picks so far, so a near-copy of a picked page yields to a different one.
+ */
+export function rankMatches(
+  candidates: RankCandidate[],
+  options: { limit: number; now: number; mmr: boolean; tokens: readonly string[] },
+): MemoryWikiMatch[] {
+  const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
+  const scored = candidates.map(c => ({
+    ...c,
+    score: (maxRelevance > 0 ? c.relevance / maxRelevance : 0)
+      * freshness(c.doc.updatedAt, options.now)
+      * originWeight(c.doc.origin),
+  }));
+  scored.sort((a, b) => b.score - a.score);
+
+  const picked: typeof scored = [];
+  const rest = [...scored];
+  while (picked.length < options.limit && rest.length > 0) {
+    let best = 0;
+    if (options.mmr && picked.length > 0) {
+      let bestValue = -Infinity;
+      rest.forEach((candidate, index) => {
+        const similarity = Math.max(...picked.map(p => pairSimilarity(candidate, p)));
+        const value = MMR_LAMBDA * candidate.score - (1 - MMR_LAMBDA) * similarity;
+        if (value > bestValue) {
+          bestValue = value;
+          best = index;
+        }
+      });
+    }
+    picked.push(rest.splice(best, 1)[0]);
+  }
+  return picked.map((c) => {
+    const hit = hitOffset(c.doc.content, options.tokens);
+    return {
+      doc: c.doc,
+      score: Math.round(c.score * 1000) / 1000,
+      preview: previewOf(c.doc.content, hit),
+      citation: citationOf(c.doc, hit),
+    };
+  });
+}
+
 /** Character offset of the first query token in the content, or 0 when none is found. */
 function hitOffset(content: string, tokens: readonly string[]): number {
   const { folded, starts } = foldWithOffsets(content);
@@ -563,25 +686,69 @@ export async function findMemoryDoc(root: string, id: string): Promise<MemoryDoc
   return docs.find(doc => doc.id === id) ?? null;
 }
 
+interface QueryVector {
+  vector: Float32Array | null;
+  paused: boolean;
+  model: string | null;
+}
+
+/**
+ * Embed the query for vector search. Paused when the stored model or dimension
+ * differs from the configured one; a failed request gives no vector, with one warning.
+ */
+async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<QueryVector> {
+  const config = configuredEmbedding();
+  if (!config) return { vector: null, paused: false, model: null };
+  const storedModel = metaValue(db, 'embed_model');
+  if (storedModel !== null && storedModel !== config.model) {
+    return { vector: null, paused: true, model: config.model };
+  }
+  let vector: number[];
+  try {
+    [vector] = await embedTexts(config, [queryText]);
+  } catch (error) {
+    warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
+    return { vector: null, paused: false, model: config.model };
+  }
+  const storedDim = metaValue(db, 'embed_dim');
+  if (storedDim !== null && Number(storedDim) !== vector.length) {
+    return { vector: null, paused: true, model: config.model };
+  }
+  return { vector: Float32Array.from(vector), paused: false, model: config.model };
+}
+
+/** Every wiki vector stored for a model, with its cosine to the query. */
+function vectorsFor(db: FtsDatabase['db'], model: string, query: Float32Array): Map<string, { cos: number; vector: Float32Array }> {
+  const rows = db.prepare(`
+    SELECT d.key AS key, v.vec AS vec
+    FROM documents d JOIN vectors v ON v.text_sha256 = d.text_sha256 AND v.model = ?
+    WHERE d.kind = 'wiki'
+  `).all(model) as Array<{ key: string; vec: Buffer }>;
+  const result = new Map<string, { cos: number; vector: Float32Array }>();
+  for (const row of rows) {
+    const vector = decodeVector(row.vec);
+    result.set(row.key, { cos: cosine(query, vector), vector });
+  }
+  return result;
+}
+
 /**
  * Search wiki pages through the index. Returns null when the index cannot be
  * used (no better-sqlite3 binding or no FTS5); the caller then keeps the
- * keyword search and the one-line warning is printed once per process.
+ * keyword search, and the one-line warning is printed once per process.
+ * With OMC_EMBED_URL set, BM25 and cosine rankings are fused by reciprocal rank.
  */
 export async function searchMemoryWiki(
   root: string,
   queryText: string,
   options: MemoryWikiOptions,
-): Promise<MemoryWikiMatch[] | null> {
+): Promise<MemoryWikiSearch | null> {
   let store: FtsDatabase;
   try {
     store = await openMemoryIndex(root);
   } catch (error) {
     if (error instanceof FtsUnavailableError) {
-      if (!warnedUnavailable) {
-        warnedUnavailable = true;
-        console.warn(`[omc] memory index unavailable, using keyword search: ${error.message}`);
-      }
+      warnOnce('unavailable', `[omc] memory index unavailable, using keyword search: ${error.message}`);
       return null;
     }
     throw error;
@@ -589,32 +756,63 @@ export async function searchMemoryWiki(
   try {
     const queryTokens = tokensOf(foldText(queryText));
     const match = matchExpression(queryTokens, options.mode ?? 'any');
-    if (match === null) return [];
-    const rows = store.db.prepare(`
+    const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
+    const query = await embedQuery(store.db, queryText);
+
+    const rows = match === null ? [] : store.db.prepare(`
       SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
       FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
       WHERE memory_fts MATCH ? AND d.kind = 'wiki'
       ORDER BY relevance DESC
       LIMIT ?
-    `).all(match, Math.max(options.limit * 5, CANDIDATE_MINIMUM)) as Array<DocumentRow & { relevance: number }>;
+    `).all(match, poolSize) as Array<DocumentRow & { relevance: number }>;
+
+    const vectors = query.vector && query.model
+      ? vectorsFor(store.db, query.model, query.vector)
+      : null;
+    const relevanceByKey = new Map<string, { doc: MemoryDoc; relevance: number }>();
+    if (vectors === null) {
+      for (const row of rows) relevanceByKey.set(row.key, { doc: docFromRow(row), relevance: row.relevance });
+    } else {
+      const bm25Rank = new Map(rows.map((row, index) => [row.key, index + 1]));
+      const vectorRank = new Map(
+        [...vectors.entries()]
+          .sort((a, b) => b[1].cos - a[1].cos)
+          .slice(0, poolSize)
+          .map(([key], index) => [key, index + 1]),
+      );
+      const docs = new Map(rows.map(row => [row.key, docFromRow(row)]));
+      for (const key of new Set([...bm25Rank.keys(), ...vectorRank.keys()])) {
+        const relevance = (bm25Rank.has(key) ? 1 / (RRF_K + (bm25Rank.get(key) ?? 0)) : 0)
+          + (vectorRank.has(key) ? 1 / (RRF_K + (vectorRank.get(key) ?? 0)) : 0);
+        let doc = docs.get(key);
+        if (!doc) {
+          const row = store.db.prepare('SELECT * FROM documents WHERE key = ?').get(key) as DocumentRow | undefined;
+          if (!row) continue;
+          doc = docFromRow(row);
+        }
+        relevanceByKey.set(key, { doc, relevance });
+      }
+    }
 
     const candidates: RankCandidate[] = [];
-    for (const row of rows) {
-      const doc = docFromRow(row);
+    for (const { doc, relevance } of relevanceByKey.values()) {
       if (options.category && doc.category !== options.category) continue;
       if (options.tags && options.tags.length > 0 && !options.tags.some(tag => doc.tags.includes(tag))) continue;
       candidates.push({
         doc,
-        relevance: row.relevance,
+        relevance,
         tokens: new Set(tokensOf(foldText(`${doc.title} ${doc.content}`))),
+        vector: vectors?.get(doc.key)?.vector,
       });
     }
-    return rankMatches(candidates, {
+    const matches = rankMatches(candidates, {
       limit: options.limit,
       now: Date.now(),
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
     });
+    return { matches, vectorPaused: query.paused };
   } finally {
     store.close();
   }
