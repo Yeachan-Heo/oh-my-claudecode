@@ -886,7 +886,15 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
       "class": "internal"
     },
     {

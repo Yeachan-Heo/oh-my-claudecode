@@ -81,6 +81,10 @@ Environment:
     (unset, empty or invalid: 10; 0: no limit). Past the limit, hand the decision to the user.
   OMC_ULTRAGOAL_STRICT_GATE=1       the final checkpoint (and complete-goals handoff) requires code-reviewer
     APPROVE and architect CLEAR records bound to the committed tree; same as checkpoint --strict.
+  OMC_ULTRAGOAL_STRICT_REVIEWERS=<list>  roles the strict gate requires, comma-separated from code-reviewer,
+    architect and critic (default: code-reviewer,architect; critic needs VERDICT: APPROVE).
+  OMC_ULTRAGOAL_BOUNDARY_REVIEW=1   every complete checkpoint, not only the final one, requires the same reviewer
+    records bound to the committed tree; the names of the missing roles are printed.
   OMC_ULTRAGOAL_GOAL_MAX_TURNS=<n>  positive <n> adds "or stop after <n> turns" to the aggregate /goal
     condition of new plans (unset or 0: no turn clause).
 `;

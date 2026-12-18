@@ -809,15 +809,42 @@ export async function startNextUltragoal(cwd: string, options: StartNextOptions 
 }
 
 const STRICT_GATE_ENV = 'OMC_ULTRAGOAL_STRICT_GATE';
+const STRICT_REVIEWERS_ENV = 'OMC_ULTRAGOAL_STRICT_REVIEWERS';
+const BOUNDARY_REVIEW_ENV = 'OMC_ULTRAGOAL_BOUNDARY_REVIEW';
 
-/** Reviews the strict final gate needs: the role, and the verdict its record must carry. */
-const REQUIRED_REVIEWS: ReadonlyArray<{ role: string; verdict: string }> = [
-  { role: 'code-reviewer', verdict: 'APPROVE' },
-  { role: 'architect', verdict: 'CLEAR' },
-];
+/** The verdict each reviewer role's record must carry. */
+const REVIEWER_VERDICTS: ReadonlyMap<string, string> = new Map([
+  ['code-reviewer', 'APPROVE'],
+  ['architect', 'CLEAR'],
+  ['critic', 'APPROVE'],
+]);
+const DEFAULT_STRICT_REVIEWERS = 'code-reviewer,architect';
+
+/**
+ * Reviews the strict gate needs: the role, and the verdict its record must carry. OMC_ULTRAGOAL_STRICT_REVIEWERS
+ * lists the roles, comma-separated; the default is code-reviewer and architect, and critic adds the critic's verdict.
+ */
+function requiredReviews(): Array<{ role: string; verdict: string }> {
+  const listed = (process.env[STRICT_REVIEWERS_ENV]?.trim() || DEFAULT_STRICT_REVIEWERS)
+    .split(',')
+    .map((role) => role.trim())
+    .filter(Boolean);
+  return listed.map((role) => {
+    const verdict = REVIEWER_VERDICTS.get(role);
+    if (verdict === undefined) {
+      throw new UltragoalError(`${STRICT_REVIEWERS_ENV} names ${role}; expected code-reviewer, architect or critic.`);
+    }
+    return { role, verdict };
+  });
+}
 
 export function strictGateFromEnv(): boolean {
   return process.env[STRICT_GATE_ENV] === '1';
+}
+
+/** Boundary review (OMC_ULTRAGOAL_BOUNDARY_REVIEW=1): every complete checkpoint, not only the final one, needs bound reviewer records. */
+export function boundaryReviewFromEnv(): boolean {
+  return process.env[BOUNDARY_REVIEW_ENV] === '1';
 }
 
 /**
@@ -836,7 +863,7 @@ function assertReviewRecordsBound(cwd: string, tree: TreeBinding): void {
     throw new UltragoalError('Strict final gate: commit first. The tree cannot be bound to a review outside git or when git does not answer in time.');
   }
   const records = readReviewRecords(cwd);
-  const missing = REQUIRED_REVIEWS.filter(({ role, verdict }) =>
+  const missing = requiredReviews().filter(({ role, verdict }) =>
     !records.some((record) => isBoundReviewRecord(cwd, record, tree, role, verdict)));
   if (missing.length === 0) return;
   const roles = missing.map(({ role, verdict }) => `${role} (${verdict})`).join(' and ');
@@ -940,8 +967,10 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     ? validateQualityGate(options.qualityGate)
     : undefined;
   // The final gate is bound to the tree it judges; the strict gate refuses without reviews bound to that tree.
-  const boundTo = qualityGate === undefined ? undefined : currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
-  if (boundTo && (options.strict === true || strictGateFromEnv())) assertReviewRecordsBound(cwd, boundTo);
+  // The boundary review binds every complete checkpoint the same way, so a middle goal cannot pass unreviewed.
+  const boundaryReview = options.status === 'complete' && boundaryReviewFromEnv();
+  const boundTo = qualityGate === undefined && !boundaryReview ? undefined : currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
+  if (boundTo && (options.strict === true || strictGateFromEnv() || boundaryReview)) assertReviewRecordsBound(cwd, boundTo);
   if (aggregateCompletion) {
     plan.aggregateCompletion = aggregateCompletion;
     if (plan.activeGoalId === goal.id) delete plan.activeGoalId;
