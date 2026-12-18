@@ -12,6 +12,7 @@ import { Command } from 'commander';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getNotificationConfig } from '../../notifications/config.js';
 import { redactTokens } from '../../notifications/redact.js';
 import type { IntakeRunner } from './intake.js';
 import { generateTeamReport } from '../../team-report/generate.js';
@@ -19,10 +20,12 @@ import { REPORT_PERIODS, type ReportPeriod } from '../../team-report/collect-git
 import { renderTeamReport } from '../../team-report/template.js';
 import { TeamReportStore } from '../../team-report/store.js';
 
-/** Host seams: tests point the store at a temp file and inject the gh runner and the clock. */
+/** Host seams: tests point the store at a temp file and inject the gh runner, the Discord fetch, the token and the clock. */
 export interface TeamReportDeps {
   storePath: () => string;
   runner?: IntakeRunner;
+  fetchImpl?: typeof fetch;
+  discordToken: () => string | undefined;
   now: () => Date;
 }
 
@@ -30,7 +33,12 @@ export function defaultStorePath(): string {
   return join(homedir(), '.omc', 'team-reports', 'reports.sqlite');
 }
 
-const defaultDeps: TeamReportDeps = { storePath: defaultStorePath, now: () => new Date() };
+/** The bot token of the discord-bot notification profile (the profile also reads OMC_DISCORD_NOTIFIER_BOT_TOKEN). */
+function defaultDiscordToken(): string | undefined {
+  return getNotificationConfig()?.['discord-bot']?.botToken || undefined;
+}
+
+const defaultDeps: TeamReportDeps = { storePath: defaultStorePath, discordToken: defaultDiscordToken, now: () => new Date() };
 
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
@@ -71,13 +79,23 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
     .requiredOption('--period <period>', 'day, week or month (rolling window ending now)')
     .option('--org <org>', 'GitHub organisation whose repositories are counted (repeatable)', collect, [] as string[])
     .option('--repo <owner/name>', 'one repository to count (repeatable)', collect, [] as string[])
+    .option('--discord-channel <id>', 'also count messages in this Discord channel (bot token from the discord-bot profile)')
+    .option('--include-text', 'keep Discord message text in the stored report (needs --discord-channel)')
     .option('--json', 'print the stored data as JSON instead of Markdown')
-    .action(async (options: { period: string; org: string[]; repo: string[]; json?: boolean }) => {
+    .action(async (options: { period: string; org: string[]; repo: string[]; discordChannel?: string; includeText?: boolean; json?: boolean }) => {
       await withStore(deps, async (store) => {
-        const { id, data } = generateTeamReport(
-          { period: parsePeriod(options.period), orgs: options.org, repos: options.repo, now: deps.now() },
+        if (options.includeText && !options.discordChannel) throw new Error('--include-text needs --discord-channel');
+        const { id, data } = await generateTeamReport(
+          {
+            period: parsePeriod(options.period),
+            orgs: options.org,
+            repos: options.repo,
+            discordChannel: options.discordChannel,
+            includeText: options.includeText === true,
+            now: deps.now(),
+          },
           store,
-          deps.runner,
+          { runner: deps.runner, fetchImpl: deps.fetchImpl, discordToken: deps.discordToken },
         );
         if (options.json) console.log(JSON.stringify({ id, ...data }, null, 2));
         else process.stdout.write(renderTeamReport(id, data));

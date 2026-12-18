@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IntakeExecResult, IntakeRunner } from '../intake.js';
 import { teamReportCommand } from '../team-report.js';
+import { DISCORD_CHANNEL, DISCORD_TOKEN, twoPageChannel } from '../../../team-report/__tests__/discord-fixture.js';
 
 const NOW = new Date('2026-12-19T00:00:00.000Z');
 
@@ -46,6 +47,8 @@ describe('omc team-report', () => {
   let logged: string[];
   let written: string[];
   let runner: IntakeRunner;
+  let discordToken: string | undefined;
+  let fetchImpl: ReturnType<typeof twoPageChannel>;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-team-report-'));
@@ -53,6 +56,8 @@ describe('omc team-report', () => {
     logged = [];
     written = [];
     runner = healthyGh();
+    discordToken = DISCORD_TOKEN;
+    fetchImpl = twoPageChannel();
     process.exitCode = 0;
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       logged.push(args.map(String).join(' '));
@@ -74,7 +79,13 @@ describe('omc team-report', () => {
 
   async function run(args: string[]): Promise<number> {
     process.exitCode = 0;
-    const command = teamReportCommand({ storePath: () => storePath, runner: (...a) => runner(...a), now: () => NOW });
+    const command = teamReportCommand({
+      storePath: () => storePath,
+      runner: (...a) => runner(...a),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      discordToken: () => discordToken,
+      now: () => NOW,
+    });
     await command.parseAsync(args, { from: 'user' });
     const code = Number(process.exitCode ?? 0);
     process.exitCode = 0;
@@ -114,6 +125,38 @@ describe('omc team-report', () => {
     logged = [];
     await run(['list']);
     expect(logged).toHaveLength(1);
+  });
+
+  it('generate --discord-channel counts the channel messages and stores no text by default', async () => {
+    expect(await run(['generate', '--period', 'day', '--org', 'acme', '--discord-channel', DISCORD_CHANNEL, '--json'])).toBe(0);
+    const report = JSON.parse(logged.join('\n')) as {
+      totals: { messages: number };
+      discord: { channelId: string; messages: number; texts?: unknown };
+      people: Array<{ person: string; messages: number }>;
+    };
+    expect(report.discord.channelId).toBe(DISCORD_CHANNEL);
+    expect(report.discord.messages).toBe(150);
+    expect(report.totals.messages).toBe(150);
+    expect(report.discord.texts).toBeUndefined();
+    expect(report.people.find((p) => p.person === 'alice')?.messages).toBe(75);
+  });
+
+  it('generate --include-text stores message text; it needs a channel', async () => {
+    expect(await run(['generate', '--period', 'day', '--org', 'acme', '--discord-channel', DISCORD_CHANNEL, '--include-text', '--json'])).toBe(0);
+    const report = JSON.parse(logged.join('\n')) as { discord: { texts: Array<{ content: string }> } };
+    expect(report.discord.texts[0].content).toBe('message 1');
+    logged = [];
+    expect(await run(['generate', '--period', 'day', '--org', 'acme', '--include-text'])).toBe(1);
+    expect(logged.join('\n')).toContain('--include-text needs --discord-channel');
+  });
+
+  it('generate with a channel but no notification token fails and stores nothing', async () => {
+    discordToken = undefined;
+    expect(await run(['generate', '--period', 'day', '--org', 'acme', '--discord-channel', DISCORD_CHANNEL])).toBe(1);
+    expect(logged.join('\n')).toContain('no discord-bot token');
+    logged = [];
+    await run(['list']);
+    expect(logged).toEqual(['no team reports stored']);
   });
 
   it('refuses a scope without --org or --repo, and an unknown period', async () => {

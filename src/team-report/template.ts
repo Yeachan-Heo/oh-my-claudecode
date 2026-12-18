@@ -24,11 +24,18 @@ export function renderTeamReport(id: number | undefined, data: TeamReportData, s
   lines.push(`- Commits: ${data.totals.commits}`);
   lines.push(`- Pull requests: ${data.totals.prs}`);
   lines.push(`- Issues: ${data.totals.issues}`);
+  if (data.discord) lines.push(`- Discord messages: ${data.discord.messages} (channel ${data.discord.channelId})`);
   lines.push('');
 
   lines.push('## People', '');
   if (data.people.length === 0) {
     lines.push('No activity in the window.', '');
+  } else if (data.discord) {
+    lines.push('| Person | Commits | PRs | Issues | Messages | First | Last |', '|---|---:|---:|---:|---:|---|---|');
+    for (const row of data.people) {
+      lines.push(`| ${cell(row.person)} | ${row.commits} | ${row.prs} | ${row.issues} | ${row.messages} | ${row.firstAt} | ${row.lastAt} |`);
+    }
+    lines.push('');
   } else {
     lines.push('| Person | Commits | PRs | Issues | First | Last |', '|---|---:|---:|---:|---|---|');
     for (const row of data.people) {
