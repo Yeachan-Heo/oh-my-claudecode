@@ -210,7 +210,7 @@ describe("debounceMsFromEnv", () => {
 
 describe("ChatActivation", () => {
   const ROUTE = parseReplyRoutes([
-    { ...TELEGRAM_ROUTE, chat: "-100", allowFrom: ["42"], mentionPatterns: ["@omc_bot"] },
+    { ...TELEGRAM_ROUTE, chat: "-100", allowFrom: ["42"], activation: "mention", mentionPatterns: ["@omc_bot"] },
   ])[0];
   const MATCH = { route: ROUTE, key: "telegram:-100", paneId: "%7" };
   const from = (sender: string, senderId: string, text: string): InboundMessage =>
@@ -238,7 +238,14 @@ describe("ChatActivation", () => {
   it("drops the oldest context so the injection fits maxInjectChars and keeps the current message", () => {
     const activation = new ChatActivation();
     const route = parseReplyRoutes([
-      { ...TELEGRAM_ROUTE, chat: "-100", allowFrom: ["42"], mentionPatterns: ["@omc_bot"], maxInjectChars: 4000 },
+      {
+        ...TELEGRAM_ROUTE,
+        chat: "-100",
+        allowFrom: ["42"],
+        activation: "mention",
+        mentionPatterns: ["@omc_bot"],
+        maxInjectChars: 4000,
+      },
     ])[0];
     const matchWide = { route, key: "telegram:-100", paneId: "%7" };
     for (let index = 0; index < 60; index++) {
