@@ -291,9 +291,9 @@ describe('hub mutations', () => {
 
   it('starts a session with the listed fields only and no permission the body adds', async () => {
     const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
-    const reply = await send(port, 'POST', '/api/sessions', auth, { cwd: '/root/projekt', prompt: 'go', name: 'n1', evil: 'x' });
+    const reply = await send(port, 'POST', '/api/sessions', auth, { cwd: '/work/projekt', prompt: 'go', name: 'n1', evil: 'x' });
     expect(reply.status).toBe(200);
-    expect(backend.calls.find((call) => call.name === 'start_session')?.args).toEqual({ cwd: '/root/projekt', prompt: 'go', name: 'n1' });
+    expect(backend.calls.find((call) => call.name === 'start_session')?.args).toEqual({ cwd: '/work/projekt', prompt: 'go', name: 'n1' });
   });
 
   it('stops a session by its id', async () => {
