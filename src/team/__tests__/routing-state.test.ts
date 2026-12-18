@@ -33,7 +33,20 @@ describe('loadTeamRoutingState', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-routing-empty-'));
 
     await expect(loadTeamRoutingState(cwd, { OMC_TEAM_TRACK_RECORD: '1' }))
-      .resolves.toEqual({ profiles: {} });
+      .resolves.toEqual({ profiles: {}, trackRecord: {} });
+  });
+
+  it('reads the track record alongside the profiles when the switch is on', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-routing-record-'));
+    mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
+    writeFileSync(
+      join(cwd, '.omc', 'state', 'team-track-record.json'),
+      JSON.stringify({ 'codex:executor': { completions: 5, failures: 0, reopened: 0, total_ms: 0 } }),
+    );
+
+    const state = await loadTeamRoutingState(cwd, { OMC_TEAM_TRACK_RECORD: '1' });
+
+    expect(state?.trackRecord['codex:executor']?.completions).toBe(5);
   });
 
   it('rejects a profiles file whose root is not an object', async () => {

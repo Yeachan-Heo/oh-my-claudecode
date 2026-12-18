@@ -169,6 +169,42 @@ describe('allocation-policy', () => {
       });
     });
 
+    describe('trust routing', () => {
+      const workers: WorkerAllocationInput[] = [
+        { name: 'w1', role: 'executor', currentLoad: 0, trust: 'proven' },
+        { name: 'w2', role: 'executor', currentLoad: 0, trust: 'tentative' },
+      ];
+
+      it('sends a critical task to the proven worker', () => {
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Migrate schema', description: 'Migrate schema', risk: 'critical' }],
+          workers,
+        );
+        expect(results[0].workerName).toBe('w1');
+      });
+
+      it('sends a low-risk task to the tentative worker', () => {
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Rename label', description: 'Rename label', risk: 'low' }],
+          workers,
+        );
+        expect(results[0].workerName).toBe('w2');
+      });
+
+      it('falls back to the best worker and names the gap when no worker is proven', () => {
+        const unproven: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, trust: 'tentative' },
+          { name: 'w2', role: 'executor', currentLoad: 0, trust: 'operational' },
+        ];
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Migrate schema', description: 'Migrate schema', risk: 'critical' }],
+          unproven,
+        );
+        expect(results[0].workerName).toBe('w1');
+        expect(results[0].reason).toContain('no_proven_worker');
+      });
+    });
+
     it('includes reason string in all results', () => {
       const tasks = [makeTask('t1'), makeTask('t2', 'executor')];
       const workers = [makeWorker('w1', 'executor'), makeWorker('w2', 'test-engineer')];
