@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console */
 
 /**
  * PostToolUse Hook: Rules and directory context (issue #2577 bug 2, issue #4006 finding 1)
