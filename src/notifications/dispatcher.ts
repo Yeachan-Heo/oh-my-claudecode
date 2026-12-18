@@ -40,6 +40,9 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
+import { sendApprovalCard } from "./lark-cards.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import { getOmcRoot } from "../lib/worktree-paths.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -797,6 +800,22 @@ export async function sendFeishu(
       domain,
       now: Date.now(),
     });
+    // An approval gate is a card with two buttons; the click decides it (lark-cards.ts)
+    if (payload.approval && larkProviderEnabled(process.env)) {
+      const messageId = await sendApprovalCard({
+        stateDir: getOmcRoot(),
+        domain,
+        token,
+        appId,
+        chatId,
+        operators: config.authorizedOpenIds ?? [],
+        approvalRef: payload.approval,
+        title: "Approval requested",
+        summary: payload.message,
+        nowMs: Date.now(),
+      });
+      return { platform: "feishu", success: true, messageId };
+    }
     const text = config.mention
       ? `${config.mention} ${payload.message}`
       : payload.message;

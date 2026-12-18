@@ -74,6 +74,7 @@ import {
   startLarkEventConsumer,
   type LarkConsumerHandle,
 } from "./lark-consume.js";
+import { handleCardAction, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
@@ -1713,6 +1714,38 @@ function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListen
     larkRealtime = null;
     log(`lark-cli consumer exited with code ${code}`);
   });
+
+  // Approval cards: a click is a card.action.trigger event of its own consumer
+  startLarkEventConsumer({
+    command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+    args: ["event", "consume", "card.action.trigger"],
+    onEvent: (event) => {
+      const outcome = handleCardAction(event, {
+        stateDir: getOmcRoot(),
+        appId: target.appId,
+        nowMs: Date.now(),
+        decide: (ref, decision) => {
+          handleApprovalReply(ref, decision === "approved" ? "approve" : "deny", "feishu-card");
+        },
+      });
+      if (outcome.status === "decided") {
+        log(`Approval ${outcome.decision} from a Lark card`);
+        void finishLarkCard(target, outcome.messageId, outcome.decision);
+      }
+    },
+    onError: (error) => log(`WARN: lark-cli card consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  });
+}
+
+/** Replaces the decided approval card by its result card; the readback is logged, not retried. */
+async function finishLarkCard(target: FeishuTarget, messageId: string, decision: ApprovalDecision): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const verified = await patchResultCard({ domain: target.domain, token, messageId, decision });
+    if (!verified) log("WARN: Lark result card did not read back");
+  } catch (error) {
+    log(`WARN: Lark result card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
 }
 
 /** Confirmation text sent to the Feishu chat after a reply was injected */
