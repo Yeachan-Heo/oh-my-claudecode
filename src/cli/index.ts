@@ -53,6 +53,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
@@ -1303,6 +1304,34 @@ Examples:
 `)
   .action(async () => {
     const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
+  });
+
+/**
+ * Hook integrity command: verify or store the SHA-256 baseline of the plugin hook scripts
+ */
+const hookIntegrityCmd = program
+  .command('hook-integrity')
+  .description('Verify or store the baseline of the hook scripts (OMC_HOOK_INTEGRITY)');
+
+hookIntegrityCmd
+  .command('verify')
+  .description('Compare every hook script with its baseline (exit 1 when one is tampered)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc hook-integrity verify
+  $ omc hook-integrity verify --json`)
+  .action(async (options) => {
+    const exitCode = await hookIntegrityVerifyCommand({ json: options.json === true });
+    process.exit(exitCode);
+  });
+
+hookIntegrityCmd
+  .command('store')
+  .description('Write the baseline of the hook scripts, replacing an existing one')
+  .action(async () => {
+    const exitCode = await hookIntegrityStoreCommand();
     process.exit(exitCode);
   });
 
