@@ -19,9 +19,23 @@ const ROUTE_BOUNDARIES: Readonly<Record<string, Boundary>> = {
   bilibili: 'public_no_login',
 };
 
+/** The routes of the boundary table, in table order. */
+export const KNOWN_ROUTES: readonly string[] = Object.keys(ROUTE_BOUNDARIES);
+
 /** The boundary of a channel reported by Agent-Reach. A channel outside the table needs review before any read. */
 export function routeBoundary(channel: string): Boundary {
   return ROUTE_BOUNDARIES[channel] ?? 'private_needs_review';
+}
+
+/**
+ * Maturity 0-3 of a GitHub repository from its stars: 1000 or more is mature (3), 100 or more emerging (2),
+ * 10 or more weak but visible (1), fewer is exploratory (0). Scale from the loopx source map.
+ */
+export function githubMaturityScore(stars: number): 0 | 1 | 2 | 3 {
+  if (stars >= 1000) return 3;
+  if (stars >= 100) return 2;
+  if (stars >= 10) return 1;
+  return 0;
 }
 
 /** The owner-facing gate text for a route, or null when the route may be read as it is. */
