@@ -25,6 +25,8 @@ import { configureCustomTools, reloadCustomTools } from '../tools/custom/state.j
 import { configureExtManager, isExtManagerEnabled } from './ext-manager.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
 
@@ -49,18 +51,22 @@ const extManagerEnabled = isExtManagerEnabled(process.env);
 const announcesListChanges = customToolsEnabled || extManagerEnabled;
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
     version: '1.0.0',
   },
   {
-    capabilities: {
-      tools: announcesListChanges ? { listChanged: true } : {},
-    },
+    capabilities: serverCapabilities(sessionResources, announcesListChanges),
     ...(instructions ? { instructions } : {}),
   }
 );
+
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+}
 
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
