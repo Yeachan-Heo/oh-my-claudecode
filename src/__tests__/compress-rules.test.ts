@@ -15,9 +15,9 @@ import {
   applyCompressRules,
   claimCompressNotice,
   loadCompressRules,
+  readRulesFile,
   ruleFilePaths,
   trustRuleFile,
-  validateRuleFile,
 } from '../../scripts/lib/compress-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
@@ -47,6 +47,11 @@ const writeRules = (file: string, rules: unknown[]) => {
 };
 const trustProject = () => trustRuleFile(projectFile(), trustFile());
 const load = () => loadCompressRules(ruleFilePaths({ projectDir: project }));
+// The applied rule; a test fails at this line when no rule applied.
+const applied = (result: ReturnType<typeof applyCompressRules>) => {
+  if (result === null) throw new Error('no rule applied');
+  return result;
+};
 const bashData = (session: string, stdout: string) => ({
   tool_name: 'Bash',
   session_id: session,
@@ -91,7 +96,7 @@ describe('compress rules: trust gate of the project file', () => {
     trustProject();
     const { rules, notices } = load();
     expect(notices).toEqual([]);
-    const result = applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() });
+    const result = applied(applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() }));
     expect(result.id).toBe('project#1');
     const lines = result.text.split('\n');
     expect(lines).toHaveLength(11);
@@ -124,7 +129,7 @@ describe('compress rules: order and passthrough', () => {
     trustProject();
     const { rules } = load();
     expect(rules.map((rule: { id: string }) => rule.id)).toEqual(['user#1', 'project#1']);
-    const result = applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() });
+    const result = applied(applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() }));
     expect(result.id).toBe('user#1');
     expect(result.text.split('\n')).toHaveLength(5);
   });
@@ -150,7 +155,7 @@ describe('compress rules: methods', () => {
     writeRules(userFile(), [{ match: { tool: 'Bash' }, chain: [{ 'errors-only': 'ERROR' }] }]);
     const { rules } = load();
     const text = 'build step\nERROR one\nok\nERROR two\nok';
-    expect(applyCompressRules(rules, { tool: 'Bash', command: 'make', text }).text).toBe('ERROR one\nERROR two');
+    expect(applied(applyCompressRules(rules, { tool: 'Bash', command: 'make', text })).text).toBe('ERROR one\nERROR two');
     expect(applyCompressRules(rules, { tool: 'Bash', command: 'make', text: 'ok\nok' })).toBeNull();
   });
 
@@ -158,7 +163,7 @@ describe('compress rules: methods', () => {
     writeRules(userFile(), [{ match: { tool: 'Grep' }, chain: ['grep-group'] }]);
     const { rules } = load();
     const text = 'src/a.ts:1:foo\nsrc/a.ts:2:bar\nsrc/a.ts:9:baz\nREADME: note';
-    expect(applyCompressRules(rules, { tool: 'Grep', command: null, text }).text).toBe(
+    expect(applied(applyCompressRules(rules, { tool: 'Grep', command: null, text })).text).toBe(
       'src/a.ts\n  1:foo\n  2:bar\n  9:baz\nREADME: note',
     );
   });
@@ -166,14 +171,14 @@ describe('compress rules: methods', () => {
   it('rejects a method argument of the wrong shape with the rule number and the chain position', () => {
     const path = userFile();
     writeRules(path, [MAKE_RULE, { match: { tool: 'Bash' }, chain: ['ansi', { cap: { head: -1, tail: 2 } }] }]);
-    expect(() => validateRuleFile(path)).toThrow(/rule 2.*chain item 2.*cap/);
+    expect(() => readRulesFile(path, 'user')).toThrow(/rule 2.*chain item 2.*cap/);
   });
 });
 
 describe('compress rules: validate, explain and trust commands', () => {
   it('validate names the unknown method and the rule number', () => {
     writeRules(projectFile(), [MAKE_RULE, { match: { tool: 'Bash' }, chain: ['cutt'] }]);
-    expect(() => validateRuleFile(projectFile())).toThrow(/rule 2.*unknown method "cutt"/);
+    expect(() => readRulesFile(projectFile(), 'project')).toThrow(/rule 2.*unknown method "cutt"/);
   });
 
   it('the validate command prints the error and returns 1', () => {

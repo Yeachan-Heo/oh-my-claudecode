@@ -112,7 +112,7 @@ export function isCompressedOutput(text) {
   return text.includes(MARKER_PREFIX);
 }
 
-const safeSegment = (session) => String(session ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'session';
+export const safeSegment = (session) => String(session ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'session';
 
 // Strips ANSI sequences, keeps the last state of a progress line (text after the last carriage return), drops spinner-only
 // lines and collapses a run of identical lines into one line with its count.

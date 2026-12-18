@@ -29,6 +29,7 @@ import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { compressToolOutput, compressedMarker, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
+import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
@@ -1231,36 +1232,41 @@ function bashCommand(data) {
 }
 
 /**
- * Cuts the text of a masked result. A Bash result goes first through the filter of its command (scripts/lib/command-filters/,
- * rule id in the saving), then through the generic compressor. In `on` mode the masked original goes to
+ * Cuts the text of a masked result. The first matching rule of the rules file (scripts/lib/compress-rules.mjs, trusted project
+ * rules included) cuts it first; a Bash result then goes through the filter of its command (scripts/lib/command-filters/), then
+ * through the generic compressor. The saving names the rule and the filter in `rule`. In `on` mode the masked original goes to
  * `<stateRoot>/state/compress/<session>/`, the cut text (with its marker) replaces the text in `composed.updatedToolOutput`,
- * and the saving is added to `composed.savings`. In `shadow` mode only the saving is added. Throws on a failure;
- * composeToolOutput keeps the result as it was then.
+ * and the saving is added to `composed.savings`. In `shadow` mode only the saving is added. A passthrough rule leaves the result.
+ * Throws on a failure; composeToolOutput keeps the result as it was then.
  */
-function compressResult(composed, toolName, value, data, mode, stateRoot) {
+function compressResult(composed, toolName, value, data, mode, stateRoot, rules) {
   const shape = resultText(toolName, value);
   if (!shape || isCompressedOutput(shape.text)) return;
   if (mode === 'on' && !stateRoot) throw new Error('tool-result compression needs a state root');
   const session = data.session_id || data.sessionId || 'unknown';
   const before = Buffer.byteLength(shape.text, 'utf8');
-  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), shape.text) : null;
-  // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
+  const command = toolName === 'Bash' ? bashCommand(data) : null;
+  const ruled = applyCompressRules(rules, { tool: toolName, command, text: shape.text });
+  if (ruled && ruled.passthrough) return;
+  const filter = toolName === 'Bash' ? runCommandFilter(command, ruled ? ruled.text : shape.text) : null;
+  // The generic compressor takes a filtered or rule-cut text as its input; its original is stored below, so it gets no store there.
   const cut = compressToolOutput({
     toolName,
-    text: filter ? filter.text : shape.text,
-    store: mode === 'on' && !filter ? { stateRoot, session } : null,
+    text: filter ? filter.text : ruled ? ruled.text : shape.text,
+    store: mode === 'on' && !filter && !ruled ? { stateRoot, session } : null,
   });
-  if (!filter && !cut) return;
+  if (!filter && !cut && !ruled) return;
 
-  const kind = cut ? cut.kind : 'filter';
-  let text = cut ? cut.text : filter.text;
+  const kind = cut ? cut.kind : filter ? 'filter' : 'rule';
+  let text = cut ? cut.text : filter ? filter.text : ruled.text;
+  const rule = [ruled && ruled.id, filter && filter.id].filter(Boolean).join('+') || null;
   const saving = (after) => ({
     ts: new Date().toISOString(),
     session,
     agent: data.agent_id || data.agentId || null,
     tool: toolName,
     kind,
-    rule: filter ? filter.id : null,
+    rule,
     before,
     after,
     shadow: mode === 'shadow',
@@ -1271,8 +1277,9 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
     return;
   }
 
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
-  if (kind !== 'json') {
+  // A JSON result that only a lossless step cut carries no marker. Any other cut, and any cut after a filter or a rule,
+  // keeps the masked original and gets the marker.
+  if (kind !== 'json' || filter || ruled) {
     const { path } = storeOriginal(stateRoot, session, shape.text);
     const compressedBytes = Buffer.byteLength(text, 'utf8');
     text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path })}`;
@@ -1298,6 +1305,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
+  let ruleNotice = null;
   // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text.
   let masked = null;
   try {
@@ -1320,8 +1328,17 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   if (mode && masked && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
+    let rules = [];
     try {
-      compressResult(composed, toolName, masked.value, data, mode, stateRoot);
+      const loaded = loadCompressRules(ruleFilePaths({ projectDir: data.cwd || process.cwd() }));
+      rules = loaded.rules;
+      const session = data.session_id || data.sessionId || 'unknown';
+      if (loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');
+    } catch {
+      // fail-open: without the rules file the cut runs with the filters and the generic compressor only
+    }
+    try {
+      compressResult(composed, toolName, masked.value, data, mode, stateRoot, rules);
     } catch {
       // fail-open: the result stays as it was, with the masking replacement if masking changed it
     }
@@ -1335,6 +1352,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
     composed.message = combineMessages(composed.message, ...notices);
   }
+  if (ruleNotice) composed.message = combineMessages(composed.message, ruleNotice);
   return composed;
 }
 
