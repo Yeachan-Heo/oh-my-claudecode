@@ -2,8 +2,12 @@
  * OMC as an ACP agent: JSON-RPC 2.0 over stdio, one JSON object per line. The editor is the client.
  * Everything except protocol messages goes to stderr, so stdout stays a clean protocol stream.
  */
+import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
 import { ACP_PROTOCOL_VERSION } from './config.js';
+import { type AgentEvent, AgentSession } from './engine.js';
 import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc.js';
 
 export interface AcpAgentIo {
@@ -31,6 +35,7 @@ export function runAcpAgent(io: AcpAgentIo): Promise<void> {
 
 class AcpAgentServer {
   private readonly peer: JsonRpcPeer;
+  private readonly sessions = new Map<string, AgentSession>();
 
   constructor(input: Readable, output: Writable, limit: number, onFatal: (error: AcpError) => void) {
     this.peer = new JsonRpcPeer(
@@ -48,17 +53,116 @@ class AcpAgentServer {
   private async dispatch(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case 'initialize':
-        return this.initialize(params);
+        return this.initialize();
+      case 'session/new':
+        return this.newSession(params);
+      case 'session/prompt':
+        return this.prompt(params);
       default:
         throw new JsonRpcError(-32601, `method not found: ${method}`);
     }
   }
 
-  private initialize(_params: unknown): unknown {
+  private initialize(): unknown {
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
       agentCapabilities: { loadSession: false },
       authMethods: [],
     };
   }
+
+  private newSession(params: unknown): unknown {
+    const cwd = requireString(params, 'cwd');
+    if (!isAbsolute(cwd)) throw new JsonRpcError(-32602, 'cwd must be an absolute path');
+    const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
+    const sessionId = randomUUID();
+    this.sessions.set(sessionId, new AgentSession({ cwd, mcpServers }));
+    return { sessionId };
+  }
+
+  private async prompt(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const session = this.sessionFor(sessionId);
+    const text = promptText(recordOf(params).prompt);
+    const stopReason = await session.prompt(text, {
+      onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
+      onPermission: () => Promise.resolve(false),
+    });
+    return { stopReason };
+  }
+
+  private sessionFor(sessionId: string): AgentSession {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
+    return session;
+  }
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function requireString(params: unknown, key: string): string {
+  const value = recordOf(params)[key];
+  if (typeof value !== 'string' || value === '') throw new JsonRpcError(-32602, `${key} must be a non-empty string`);
+  return value;
+}
+
+/** The text of a prompt: its text content blocks, in order. */
+function promptText(prompt: unknown): string {
+  if (!Array.isArray(prompt)) throw new JsonRpcError(-32602, 'prompt must be an array of content blocks');
+  const text = prompt
+    .filter((block) => recordOf(block).type === 'text' && typeof recordOf(block).text === 'string')
+    .map((block) => recordOf(block).text as string)
+    .join('\n');
+  if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text block');
+  return text;
+}
+
+/** ACP session/update payload for one engine event. */
+function eventUpdate(event: AgentEvent): Record<string, unknown> {
+  switch (event.type) {
+    case 'text':
+      return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: event.text } };
+    case 'tool_call':
+      return { sessionUpdate: 'tool_call', toolCallId: event.id, title: event.name, status: 'in_progress', rawInput: event.input };
+    case 'tool_call_update':
+      return {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: event.id,
+        status: event.status,
+        ...(event.output !== undefined ? { content: [{ type: 'content', content: { type: 'text', text: event.output } }] } : {}),
+      };
+  }
+}
+
+/** ACP mcpServers (stdio, http or sse) mapped to the SDK's server configs. */
+export function toSdkMcpServers(list: unknown): Record<string, McpServerConfig> {
+  const servers: Record<string, McpServerConfig> = {};
+  if (list === undefined) return servers;
+  if (!Array.isArray(list)) throw new JsonRpcError(-32602, 'mcpServers must be an array');
+  for (const entry of list) {
+    const server = recordOf(entry);
+    if (typeof server.name !== 'string' || server.name === '') throw new JsonRpcError(-32602, 'mcpServers entries need a name');
+    if (typeof server.url === 'string') {
+      const type = server.type === 'sse' ? 'sse' : 'http';
+      servers[server.name] = { type, url: server.url, headers: pairs(server.headers) };
+    } else if (typeof server.command === 'string') {
+      const args = Array.isArray(server.args) ? (server.args as string[]) : [];
+      servers[server.name] = { type: 'stdio', command: server.command, args, env: pairs(server.env) };
+    } else {
+      throw new JsonRpcError(-32602, `mcpServers.${server.name} needs a command or a url`);
+    }
+  }
+  return servers;
+}
+
+function pairs(list: unknown): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!Array.isArray(list)) return result;
+  for (const pair of list) {
+    const { name, value } = recordOf(pair);
+    if (typeof name === 'string' && typeof value === 'string') result[name] = value;
+  }
+  return result;
 }
