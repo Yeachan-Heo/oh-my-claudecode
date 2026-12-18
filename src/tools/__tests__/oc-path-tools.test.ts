@@ -136,9 +136,25 @@ describe('oc_path tool', () => {
     expect(readFileSync(join(root, 'bad.json'), 'utf8')).toBe('{ "a": 1,, }\n');
   });
 
-  it('refuses a file kind other than JSON and JSONC', async () => {
-    writeFileSync(join(root, 'plan.yaml'), 'a: 1\n');
-    const result = await call({ action: 'resolve', address: 'oc://plan.yaml/a' });
+  it('refuses a file kind it does not handle', async () => {
+    writeFileSync(join(root, 'notes.txt'), 'a: 1\n');
+    const result = await call({ action: 'resolve', address: 'oc://notes.txt/a' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('set on a YAML field keeps the comment on the line', async () => {
+    writeFileSync(join(root, 'plan.yaml'), 'steps:\n  - id: a # c\n    cmd: x\n');
+    const result = await call({ action: 'set', address: 'oc://plan.yaml/steps/0/cmd', value: 'y' });
+    expect(result.isError).toBeUndefined();
+    const after = readFileSync(join(root, 'plan.yaml'), 'utf8');
+    expect(after).toContain('# c');
+    expect(after).toContain('cmd: y');
+    expect(after).not.toContain('cmd: x');
+  });
+
+  it('validate reports a YAML parse error', async () => {
+    writeFileSync(join(root, 'bad.yaml'), 'key: value\n  bad indent: oops\n');
+    const result = await call({ action: 'validate', address: 'oc://bad.yaml' });
     expect(result.isError).toBe(true);
   });
 

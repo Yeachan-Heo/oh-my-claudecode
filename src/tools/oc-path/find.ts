@@ -3,6 +3,7 @@
  * Ported from openclaw extensions/oc-path/src/oc-path/find.ts (MIT License): the JSON, JSONC and JSONL walkers.
  */
 
+import { isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
 import type { JsoncValue } from "./jsonc/ast.js";
 import { resolveJsoncPositionalSegment } from "./jsonc/resolve-value.js";
 import type { JsonlAst, JsonlLine } from "./jsonl/ast.js";
@@ -29,6 +30,7 @@ import {
 } from "./oc-path.js";
 import type { OcAst, OcMatch } from "./universal.js";
 import { resolveOcPath } from "./universal.js";
+import { derefYamlNode, resolveYamlPositionalSegment } from "./yaml/resolve.js";
 
 export interface OcPathMatch {
   readonly path: OcPath;
@@ -70,7 +72,7 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
   const onMatch: OnMatch = (slotSubs) => {
     const path = repackSlotSubs(pattern, slotSubs, ast.kind);
     const key = JSON.stringify(
-      ast.kind === "jsonc"
+      ast.kind === "jsonc" || ast.kind === "yaml"
         ? slotSubs.map(({ value }) => unquoteSeg(value))
         : [path.section, splitOcPathSlots(path.item, path.field).map(unquoteSeg)],
     );
@@ -80,12 +82,25 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
     }
   };
   const context: WalkContext = { onMatch, visited: new WeakMap(), kind: ast.kind };
-  if (ast.kind === "jsonc") {
-    if (ast.root !== null) {
-      jsoncOps.walk(ast.root, subs, 0, [], context);
-    }
-  } else {
-    walkJsonl(ast, subs, 0, [], context);
+  switch (ast.kind) {
+    case "jsonc":
+      if (ast.root !== null) {
+        jsoncOps.walk(ast.root, subs, 0, [], context);
+      }
+      break;
+    case "jsonl":
+      walkJsonl(ast, subs, 0, [], context);
+      break;
+    case "yaml":
+      if (ast.doc.contents !== null) {
+        yamlDoc = ast.doc;
+        try {
+          yamlOps.walk(ast.doc.contents, subs, 0, [], context);
+        } finally {
+          yamlDoc = undefined;
+        }
+      }
+      break;
   }
 
   const out: OcPathMatch[] = [];
@@ -189,7 +204,7 @@ function dispatchSeg<T extends object, Child extends object>(
   }
   const remaining = subs.slice(i);
   let key: string;
-  if (context.kind === "jsonc") {
+  if (context.kind === "jsonc" || context.kind === "yaml") {
     key = JSON.stringify([
       remaining.map(({ value }) => value),
       walked.map(({ value }) => unquoteSeg(value)),
@@ -400,4 +415,100 @@ function jsoncChildFieldText(
     return String(v.value);
   }
   return v.kind === "null" ? nullText : null;
+}
+
+/** The document the yaml walker reads aliases through; set for the duration of one findOcPaths call. */
+let yamlDoc: Document | undefined;
+
+const yamlOps: WalkOps<Node> = {
+  *enumerate(node, matches) {
+    if (isMap(node)) {
+      for (const p of (node as { items: readonly Pair[] }).items) {
+        const k = isScalar(p.key) ? p.key.value : p.key;
+        const child = derefYamlNode(yamlDoc, p.value);
+        if (child !== null && (!matches || matches(child))) {
+          yield { keySub: quoteSeg(String(k)), child };
+        }
+      }
+    } else if (isSeq(node)) {
+      for (let idx = 0; idx < node.items.length; idx++) {
+        const child = derefYamlNode(yamlDoc, node.items[idx]);
+        if (child !== null && (!matches || matches(child))) {
+          yield { keySub: String(idx), child };
+        }
+      }
+    }
+  },
+  lookup(node, key) {
+    if (isMap(node)) {
+      const lookupKey = unquoteSeg(key);
+      const pair = (node as { items: readonly Pair[] }).items.find((p) => {
+        const k = isScalar(p.key) ? p.key.value : p.key;
+        return String(k) === lookupKey;
+      });
+      const child = derefYamlNode(yamlDoc, pair?.value);
+      return child === null
+        ? null
+        : { keySub: key === lookupKey ? quoteSeg(lookupKey) : key, child };
+    }
+    if (isSeq(node)) {
+      const idx = parseArrayIndexSegment(unquoteSeg(key), node.items.length);
+      if (idx === null) {
+        return null;
+      }
+      const child = derefYamlNode(yamlDoc, node.items[idx]);
+      return child === null ? null : { keySub: key, child };
+    }
+    return null;
+  },
+  positional(node, seg) {
+    const concrete = resolveYamlPositionalSegment(node, seg);
+    if (concrete === null) {
+      return null;
+    }
+    return yamlOps.lookup(node, isMap(node) ? quoteSeg(concrete) : concrete);
+  },
+  *predicate(node, pred) {
+    yield* yamlOps.enumerate(node, (child) =>
+      evaluatePredicate(yamlChildFieldText(child, pred.key), pred),
+    );
+  },
+  walk(node, subs, i, walked, context) {
+    checkDepth(walked);
+    dispatchSeg(node, yamlOps, subs, i, walked, context);
+  },
+};
+
+function yamlChildFieldText(node: Node, key: string): string | null {
+  if (!isMap(node)) {
+    return null;
+  }
+  const pair = (node as { items: readonly Pair[] }).items.find((p) => {
+    const k = isScalar(p.key) ? p.key.value : p.key;
+    return String(k) === key;
+  });
+  return pair === undefined ? null : yamlScalarToText(derefYamlNode(yamlDoc, pair.value));
+}
+
+function yamlScalarToText(value: unknown): string | null {
+  if (!isScalar(value)) {
+    return null;
+  }
+  const scalar = value.value;
+  if (typeof scalar === "string") {
+    return scalar;
+  }
+  if (typeof scalar === "number" || typeof scalar === "boolean") {
+    return String(scalar);
+  }
+  if (scalar === null) {
+    return "null";
+  }
+  if (typeof scalar === "bigint" || typeof scalar === "symbol") {
+    return scalar.toString();
+  }
+  if (scalar instanceof Date) {
+    return scalar.toISOString();
+  }
+  return JSON.stringify(scalar) ?? null;
 }
