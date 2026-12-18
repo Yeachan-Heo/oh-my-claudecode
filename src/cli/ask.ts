@@ -13,6 +13,7 @@ export const ASK_USAGE = [
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --prompt "<prompt>"',
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt <role> "<prompt>"',
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"',
+  'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
 ].join('\n');
 
 const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse'] as const;
@@ -21,6 +22,18 @@ const ASK_PROVIDER_SET = new Set<string>(ASK_PROVIDERS);
 
 const ASK_AGENT_PROMPT_FLAG = '--agent-prompt';
 const ASK_READ_ONLY_FLAG = '--read-only';
+const ASK_ALLOW_WRITE_FLAG = '--allow-write';
+// Roles whose advisor runs read-only unless the caller passes --allow-write. Same seven roles as the
+// `readonly` profile. verifier and scientist are not listed: verifier runs tests itself.
+export const ASK_READ_ONLY_ROLES: ReadonlySet<string> = new Set([
+  'analyst',
+  'architect',
+  'code-reviewer',
+  'critic',
+  'document-specialist',
+  'explore',
+  'security-reviewer',
+]);
 const SAFE_ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
 const ASK_ADVISOR_SCRIPT_ENV = 'OMC_ASK_ADVISOR_SCRIPT';
 const ASK_ADVISOR_SCRIPT_ENV_ALIAS = 'OMX_ASK_ADVISOR_SCRIPT';
@@ -133,13 +146,19 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   }
 
   let agentPromptRole: string | undefined;
-  let readOnly = false;
+  let explicitReadOnly = false;
+  let allowWrite = false;
   let prompt = '';
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
     if (token === ASK_READ_ONLY_FLAG) {
-      readOnly = true;
+      explicitReadOnly = true;
+      continue;
+    }
+
+    if (token === ASK_ALLOW_WRITE_FLAG) {
+      allowWrite = true;
       continue;
     }
 
@@ -180,6 +199,10 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   if (!prompt) {
     throw askUsageError('Missing prompt text.');
   }
+
+  // --allow-write overrides both the explicit --read-only and the role default.
+  const roleReadOnly = agentPromptRole !== undefined && ASK_READ_ONLY_ROLES.has(agentPromptRole.toLowerCase());
+  const readOnly = !allowWrite && (explicitReadOnly || roleReadOnly);
 
   return {
     provider: provider as AskProvider,
