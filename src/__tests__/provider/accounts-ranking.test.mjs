@@ -17,7 +17,7 @@ const { loadProfile } = require(join(LIB, 'profile.cjs'));
 
 const HOUR = 3600_000;
 const T0 = Date.UTC(2026, 11, 16, 12, 0, 0);
-const RECORDING = fileURLToPath(new URL('./fixtures/kd01-headers.jsonl', import.meta.url));
+const RECORDING = fileURLToPath(new URL('./fixtures/answer-headers.jsonl', import.meta.url));
 
 const account = (id, extra = {}) => ({ id, label: `label-${id}`, type: 'api-key', key: { env: `KEY_${id.toUpperCase()}` }, ...extra });
 
@@ -115,8 +115,9 @@ describe.skipIf(process.platform === 'win32')('account pool ranking', () => {
     });
   });
 
-  // The recording is the owner's probe output (KD-01); without it the names stay empty and this check is skipped.
-  it.skipIf(!existsSync(RECORDING))('every header name in the usage table appears in the recorded KD-01 answers', () => {
+  // The recording is the owner's probe output (one row per answer, with responseHeaders). Without it the usage names stay
+  // null and this check is skipped.
+  it.skipIf(!existsSync(RECORDING))('every header name in the usage table appears in the recorded answers', () => {
     const names = new Set();
     for (const line of readFileSync(RECORDING, 'utf8').split('\n').filter(Boolean)) {
       for (const name of Object.keys(JSON.parse(line).responseHeaders ?? {})) names.add(name);
