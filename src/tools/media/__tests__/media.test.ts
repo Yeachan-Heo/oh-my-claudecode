@@ -27,6 +27,7 @@ import {
   requestHashOf,
   updateJob,
 } from '../../../../scripts/lib/media-jobs.mjs';
+import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
 import {
   ADAPTERS,
   isAllowedMediaUrl,
@@ -37,6 +38,8 @@ import {
 } from '../../../../scripts/lib/media-providers.mjs';
 
 const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', import.meta.url));
+const WAKE = fileURLToPath(new URL('../../../../scripts/media-wake.mjs', import.meta.url));
+const HOOKS_JSON = fileURLToPath(new URL('../../../../hooks/hooks.json', import.meta.url));
 
 let root = '';
 let omcRoot = '';
@@ -473,6 +476,91 @@ describe('media tools: registration and input (08.4)', () => {
     expect(schema.safeParse({ action: 'status', job_id: 'x' }).success).toBe(true);
     expect(schema.safeParse({ action: 'list' }).success).toBe(true);
     expect(schema.safeParse({ action: 'cancel' }).success).toBe(false);
+  });
+});
+
+describe('media wake hook (08.5)', { timeout: 20_000 }, () => {
+  const PLUGIN_TOOL = (name: string) => `mcp__plugin_oh-my-claudecode_t__${name}`;
+
+  function wakeEntry(): { matcher: string; hooks: Array<{ command: string; args: string[]; timeout: number; asyncRewake?: boolean }> } {
+    const manifest = JSON.parse(readFileSync(HOOKS_JSON, 'utf8')) as { hooks: { PostToolUse: Array<{ matcher: string; hooks: Array<{ command: string; args: string[]; timeout: number; asyncRewake?: boolean }> }> } };
+    const entry = manifest.hooks.PostToolUse.find((group) => group.hooks.some((hook) => hook.args.some((arg) => arg.endsWith('media-wake.mjs'))));
+    if (!entry) throw new Error('no PostToolUse entry runs media-wake.mjs');
+    return entry;
+  }
+
+  /** Runs the wake hook with a PostToolUse input on stdin and resolves with its exit code and stderr. */
+  function runWake(input: unknown): Promise<{ code: number | null; stderr: string; elapsedMs: number }> {
+    const started = Date.now();
+    return new Promise((resolve) => {
+      const child = spawn(process.execPath, [WAKE], { stdio: ['pipe', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => (stderr += chunk));
+      child.once('exit', (code) => resolve({ code, stderr, elapsedMs: Date.now() - started }));
+      child.stdin.end(JSON.stringify(input));
+    });
+  }
+
+  function hookInput(action: string, jobId: string, cwd: string) {
+    return {
+      session_id: 'test-session',
+      cwd,
+      hook_event_name: 'PostToolUse',
+      tool_name: PLUGIN_TOOL('video_generate'),
+      tool_input: { action, prompt: 'x' },
+      tool_response: { content: [{ type: 'text', text: JSON.stringify({ job_id: jobId, status: 'queued' }) }] },
+    };
+  }
+
+  it('the hooks.json entry matches only the plugin server video and music generate tools', () => {
+    const entry = wakeEntry();
+    const matcher = new RegExp(entry.matcher);
+
+    expect(matcher.test(PLUGIN_TOOL('video_generate'))).toBe(true);
+    expect(matcher.test(PLUGIN_TOOL('music_generate'))).toBe(true);
+    expect(matcher.test('mcp__t__video_generate')).toBe(false);
+    expect(matcher.test(PLUGIN_TOOL('video_status'))).toBe(false);
+  });
+
+  it('the entry is asyncRewake with a 900 s timeout and runs the wake script through run.cjs', () => {
+    const hook = wakeEntry().hooks[0];
+
+    expect(hook).toMatchObject({ command: 'node', asyncRewake: true, timeout: 900 });
+    expect(hook.args[0]).toMatch(/scripts\/run\.cjs$/);
+    expect(hook.args[1]).toMatch(/scripts\/media-wake\.mjs$/);
+  });
+
+  it('status and list exit 0 at once, without waiting for the job', async () => {
+    const stateRoot = await resolveOmcStateRoot(root);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'w', candidates: [] });
+
+    const result = await runWake(hookInput('status', job.id, root));
+
+    expect(result.code).toBe(0);
+    expect(result.elapsedMs).toBeLessThan(1000);
+  });
+
+  it('a generate whose job already succeeded exits 2 with the path on stderr, and marks the job delivered', async () => {
+    const stateRoot = await resolveOmcStateRoot(root);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'done', candidates: [] });
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: join(stateRoot, 'media', `${job.id}.mp4`), finishedAt: Date.now() });
+
+    const result = await runWake(hookInput('generate', job.id, root));
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`media job ${job.id} succeeded: ${join(stateRoot, 'media', `${job.id}.mp4`)}`);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(true);
+  });
+
+  it('a generate whose job is still running waits, then exits 2 when the worker finishes', async () => {
+    const stateRoot = await resolveOmcStateRoot(root);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'slow', candidates: [] });
+    setTimeout(() => updateJob(stateRoot, job.id, { status: 'failed', error: 'timeout', finishedAt: Date.now() }), 1200);
+
+    const result = await runWake(hookInput('generate', job.id, root));
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`media job ${job.id} failed: timeout`);
   });
 });
 
