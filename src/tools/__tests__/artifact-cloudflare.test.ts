@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type Server, type ServerResponse } from 'http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { artifactTools } from '../artifact-tools.js';
 import type { ArtifactProviders } from '../artifact/core.js';
 import { cloudflareProvider } from '../artifact/cloudflare.js';
@@ -113,8 +113,10 @@ function cfEnv(extra: OptInEnv = {}): OptInEnv {
 }
 
 function writeFiles(dir: string, files: Record<string, string>): void {
-  mkdirSync(dir, { recursive: true });
-  for (const [path, content] of Object.entries(files)) writeFileSync(join(dir, path), content);
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), content);
+  }
 }
 
 async function run(env: OptInEnv, name: string, args: Record<string, unknown>) {

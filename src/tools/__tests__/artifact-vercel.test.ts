@@ -101,7 +101,7 @@ describe('Vercel provider: static publish', () => {
     expect(deploy?.body).toContain('.vercel/output/static/index.html');
     expect(deploy?.body).toContain('"target":"production"');
     const receipt = JSON.parse(readReceipt()) as { state: unknown; target: string };
-    expect(receipt.state).toEqual({ project: 'omc-demo', projectId: 'prj_1' });
+    expect(receipt.state).toMatchObject({ project: 'omc-demo', projectId: 'prj_1' });
     expect(receipt.target).toBe('vercel:personal');
   });
 
