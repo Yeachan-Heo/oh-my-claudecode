@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { searchSmitheryRegistry, SmitheryRegistryError } from '../smithery-registry.js';
+import { resolveSmitheryServerConfig, searchSmitheryRegistry, SmitheryRegistryError, toConfigName } from '../smithery-registry.js';
 
 const REGISTRY = 'https://registry.smithery.ai';
 
@@ -113,5 +113,56 @@ describe('smithery registry search', () => {
     for (const [input] of fetchMock.mock.calls) {
       expect(String(input).startsWith(`${REGISTRY}/`)).toBe(true);
     }
+  });
+});
+
+describe('smithery server configuration', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const httpConnection = (deploymentUrl: string) => ({
+    type: 'http' as const,
+    deploymentUrl,
+    configSchema: {},
+  });
+
+  it('uses a direct http connection only when the address passes the public-address guard', async () => {
+    const config = await resolveSmitheryServerConfig(
+      '@acme/demo',
+      httpConnection('https://mcp.example.com/mcp'),
+      { resolver: async () => ['93.184.216.34'] },
+    );
+
+    expect(config).toEqual({ type: 'http', url: 'https://mcp.example.com/mcp' });
+  });
+
+  it('falls back to stdio when the deployment is the cloud metadata address', async () => {
+    const config = await resolveSmitheryServerConfig(
+      '@acme/demo',
+      httpConnection('http://169.254.169.254/'),
+      { resolver: async () => ['93.184.216.34'] },
+    );
+
+    expect(config).toEqual({
+      command: 'npx',
+      args: ['-y', '@smithery/cli', 'run', '@acme/demo', '--config', '{}'],
+    });
+  });
+
+  it('falls back to stdio when the deployment name resolves to a private address', async () => {
+    const config = await resolveSmitheryServerConfig(
+      '@acme/demo',
+      httpConnection('https://mcp.example.com/mcp'),
+      { resolver: async () => ['10.0.0.1'] },
+    );
+
+    expect(config).toMatchObject({ command: 'npx' });
+  });
+
+  it('builds the registry name by lowercasing, dropping the scope marker and joining with dashes', () => {
+    expect(toConfigName('@a/B c')).toBe('a-b-c');
+    expect(toConfigName('@Acme/Mail.Server')).toBe('acme-mail-server');
+    expect(toConfigName('@@@')).toBe('mcp-server');
   });
 });
