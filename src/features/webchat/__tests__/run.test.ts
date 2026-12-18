@@ -1,0 +1,99 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readClipboardText } from '../clipboard.js';
+import { runWebchatLoop, type WebchatRunIo } from '../run.js';
+
+const FENCE = '```';
+
+let root: string;
+let originalPasteCmd: string | undefined;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'webchat-run-'));
+  originalPasteCmd = process.env.OMC_WEBCHAT_PASTE_CMD;
+  writeFileSync(join(root, 'a.txt'), 'one\n');
+});
+
+afterEach(() => {
+  if (originalPasteCmd === undefined) delete process.env.OMC_WEBCHAT_PASTE_CMD;
+  else process.env.OMC_WEBCHAT_PASTE_CMD = originalPasteCmd;
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function fakeIo(overrides: Partial<WebchatRunIo> = {}): WebchatRunIo {
+  return {
+    buildPack: () => 'PACK',
+    copyClipboard: vi.fn(),
+    readClipboard: () => '',
+    fileSignature: () => 'same',
+    nextLine: vi.fn(async () => ''),
+    log: vi.fn(),
+    sleep: async () => {},
+    ...overrides,
+  };
+}
+
+describe('omc webchat run', () => {
+  it('skips the first clipboard read, then applies a block that appears once after an Enter', async () => {
+    // The paste command answers with plain text on its first call and with a block from the second call on.
+    writeFileSync(join(root, 'plain.txt'), 'just a sentence, no block\n');
+    writeFileSync(join(root, 'block.txt'), `a.txt\n${FENCE}\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n${FENCE}\n`);
+    writeFileSync(
+      join(root, 'paste.sh'),
+      'n=$(cat count.txt 2>/dev/null || echo 0)\necho $((n+1)) > count.txt\nif [ "$n" -lt 1 ]; then cat plain.txt; else cat block.txt; fi\n',
+    );
+    process.env.OMC_WEBCHAT_PASTE_CMD = `sh ${join(root, 'paste.sh')}`;
+    const nextLine = vi.fn(async () => '\n');
+    const io = fakeIo({ readClipboard: () => readClipboardText(root), nextLine });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 4 });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('ONE\n');
+    expect(nextLine).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not apply when the answer at the prompt is not an empty line', async () => {
+    let reads = 0;
+    const io = fakeIo({
+      readClipboard: () => {
+        reads += 1;
+        return reads === 1 ? '' : `a.txt\n${FENCE}\nchanged\n${FENCE}\n`;
+      },
+      nextLine: vi.fn(async () => 'n'),
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\n');
+  });
+
+  it('copies the package again when a listed file changes', async () => {
+    let signature = 'before';
+    let sleeps = 0;
+    const io = fakeIo({
+      fileSignature: () => signature,
+      sleep: async () => {
+        sleeps += 1;
+        if (sleeps === 1) signature = 'after';
+      },
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 2 });
+
+    expect(io.copyClipboard).toHaveBeenCalledTimes(2);
+    expect(io.copyClipboard).toHaveBeenCalledWith('PACK');
+    expect(io.log).toHaveBeenCalledWith('Copied code context to clipboard');
+  });
+
+  it('never asks for confirmation for text without a valid block', async () => {
+    const nextLine = vi.fn(async () => '');
+    const io = fakeIo({ readClipboard: () => 'hello there', nextLine });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 2 });
+
+    expect(nextLine).not.toHaveBeenCalled();
+  });
+});
