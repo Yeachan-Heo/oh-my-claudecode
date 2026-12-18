@@ -10,9 +10,11 @@ import {
   bundleFromJson,
   bundleToJson,
   importClaudeAutoMemory,
+  importCodexMemory,
   importMemoryBundle,
   importProviderMemories,
   importWatchRoots,
+  previewCodexMemory,
   isConceptPath,
   lintBundle,
   readBundleDir,
@@ -111,6 +113,27 @@ export interface MemoryImportFromOptions {
   timeoutMs?: number;
   /** mem0, supermemory: the provider origin; tests point it at a local server. */
   baseUrl?: string;
+  /** codex: the folder with MEMORY.md, memory_summary.md and rollout_summaries/. */
+  dir?: string;
+  /** codex: print the sections and the token estimate; write nothing. */
+  preview?: boolean;
+  /** codex: the section numbers to import, as "1,3". */
+  sections?: string;
+  /** codex: condense the sections with a model call per pack of 8. */
+  condense?: boolean;
+  /** codex: the call limit of a condensing job (default 32). */
+  maxCalls?: number;
+  /** codex: resume the condensing job; the packs already done are not called again. */
+  retry?: boolean;
+  /** codex: cancel the condensing job; a later run needs --retry. */
+  cancel?: boolean;
+}
+
+function parseSectionList(value: string | undefined): number[] | undefined {
+  if (value === undefined) return undefined;
+  const numbers = value.split(',').map((item) => Number(item.trim()));
+  if (numbers.some((number) => !Number.isSafeInteger(number) || number < 1)) throw new Error('--sections takes numbers of 1 or more, e.g. 1,3');
+  return numbers;
 }
 
 /**
@@ -160,6 +183,41 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         console.log(`fetched ${report.fetched}, skipped ${report.skipped}, would write ${report.wouldWrite}, unchanged ${report.unchanged}`);
       } else {
         console.log(`fetched ${report.fetched}, skipped ${report.skipped}, written ${report.written}, unchanged ${report.unchanged}`);
+      }
+      return 0;
+    }
+    if (from === 'codex') {
+      if (options.dir === undefined) throw new Error('--dir is required for codex');
+      if (options.preview === true) {
+        const preview = previewCodexMemory(options.dir);
+        for (const section of preview.sections) {
+          console.log(`${section.number}\t${section.source}\t${section.title}\t${section.text.length} chars\t~${section.tokens} tokens`);
+        }
+        console.log(`${preview.sections.length} sections, ~${preview.tokens} tokens; nothing written`);
+        return 0;
+      }
+      const report = await importCodexMemory({
+        projectRoot,
+        dir: options.dir,
+        sections: parseSectionList(options.sections),
+        condense: options.condense === true,
+        maxCalls: options.maxCalls,
+        retry: options.retry === true,
+        cancel: options.cancel === true,
+        env: options.env ?? process.env,
+      });
+      if (report.mode === 'cancelled') {
+        console.log(`job ${report.jobId} cancelled`);
+        return 0;
+      }
+      if (report.mode === 'verbatim') {
+        console.log(`${report.written} written, ${report.unchanged} unchanged`);
+        return 0;
+      }
+      console.log(`condensed: ${report.written} written, ${report.unchanged} packs done before, ${report.calls} calls`);
+      if (report.stopped !== undefined) {
+        console.log(`stopped: ${report.stopped}`);
+        return 1;
       }
       return 0;
     }
@@ -231,6 +289,13 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--documents', 'supermemory: import documents instead of memories')
     .option('--max-records <n>', 'mem0, supermemory: stop after this many records')
     .option('--timeout-ms <n>', 'mem0, supermemory: the deadline of one request in milliseconds')
+    .option('--dir <dir>', 'codex: the Codex memory folder (MEMORY.md, memory_summary.md, rollout_summaries/)')
+    .option('--preview', 'codex: list the sections and token estimates; write nothing')
+    .option('--sections <list>', 'codex: section numbers to import, e.g. 1,3')
+    .option('--condense', 'codex: condense the sections with a model call per pack of 8')
+    .option('--max-calls <n>', 'codex: call limit of a condensing job (default 32)')
+    .option('--retry', 'codex: resume a condensing job without calling the packs already done')
+    .option('--cancel', 'codex: cancel a condensing job')
     .option('--dry-run', 'Only report what would be written')
     .option('--prune', 'Remove elements an earlier import of this bundle wrote and the bundle no longer has')
     .option('--project <dir>', 'Project directory (default: the current one)')
@@ -239,6 +304,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
         ...raw,
         maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
         timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
+        maxCalls: raw.maxCalls === undefined ? undefined : Number(raw.maxCalls),
       } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
       if (options.from !== undefined) {
         process.exitCode = await memoryImportFromCommand(options.from, options);
