@@ -1079,6 +1079,7 @@ function appendJournal(list, last, env) {
   const seqPath = join(dir, 'seq');
   try {
     mkdirSync(dir, { recursive: true });
+    let stored = 0;
     const written = withFileLock(seqPath, () => {
       const seq = nextJournalSeq(dir, seqPath);
       const name = `${String(seq).padStart(12, '0')}.json`;
@@ -1095,10 +1096,52 @@ function appendJournal(list, last, env) {
         try { unlinkSync(tmp); } catch { /* moved by the link, or never created */ }
       }
       atomicWriteFileSync(seqPath, String(seq));
+      stored = seq;
     }, env);
     if (!written) storeEvent('journal_append_failed', seqPath, env);
+    else if (stored % JOURNAL_PRUNE_EVERY === 0) pruneJournal(env);
   } catch {
     storeEvent('journal_append_failed', seqPath, env);
+  }
+}
+
+// Retention of the journal. A record is kept while one of two floors protects it: the newest OMC_TASK_JOURNAL_RETAIN_ROWS records (100000),
+// and the records younger than OMC_TASK_JOURNAL_RETAIN_DAYS days (7). A floor of 0 is off; with both off nothing is removed. Only the oldest
+// records go, up to the first one a floor protects. Runs every JOURNAL_PRUNE_EVERY records and from `omc tasks events prune`. Fail-open.
+export const JOURNAL_PRUNE_EVERY = 1000;
+const JOURNAL_RECORD = /^\d{12}\.json$/;
+const DAY_MS = 24 * 3600 * 1000;
+
+function retainFloor(value, fallback) {
+  if (value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+// The time a record was written (its ts); NaN when the file cannot be read, which leaves it to the rows floor and the age floor alike.
+const recordTime = (path) => {
+  try { return Date.parse(JSON.parse(readFileSync(path, 'utf8')).ts); } catch { return NaN; }
+};
+
+export function pruneJournal(env = process.env, now = Date.now()) {
+  const days = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_DAYS, 7);
+  const rows = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_ROWS, 100000);
+  if (days === 0 && rows === 0) return 0;
+  const dir = journalDir(env);
+  try {
+    const names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort();
+    const cutoff = now - days * DAY_MS;
+    // the first index the rows floor protects (the newest `rows` records); records are sorted by number, and their times too
+    const byRows = rows > 0 ? names.length - rows : Infinity;
+    let first = 0;
+    while (first < names.length && first < byRows && !(days > 0 && recordTime(join(dir, names[first])) >= cutoff)) first += 1;
+    for (const name of names.slice(0, first)) {
+      try { unlinkSync(join(dir, name)); } catch { /* removed by another prune */ }
+    }
+    return first;
+  } catch {
+    storeEvent('journal_prune_failed', dir, env);
+    return 0;
   }
 }
 
