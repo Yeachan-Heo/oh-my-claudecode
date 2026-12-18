@@ -8,8 +8,10 @@
 
 import { Command } from 'commander';
 import { resolve } from 'path';
+import { checkDelegate } from '../../delegate/check.js';
 import { initDelegateFile } from '../../delegate/init.js';
 import { DELEGATE_CONFIG_RELATIVE_PATH } from '../../delegate/schema.js';
+import type { EvidenceOptions } from '../../policy/evidence.js';
 
 export interface DelegateInitCommandOptions {
   cwd?: string;
@@ -42,6 +44,23 @@ export function delegateInitCommand(options: DelegateInitCommandOptions): number
   }
 }
 
+export interface DelegateCheckCommandOptions {
+  cwd?: string;
+  evidence?: EvidenceOptions;
+}
+
+/** Runs `omc delegate check`: prints the report as JSON. Returns the exit code. */
+export function delegateCheckCommand(options: DelegateCheckCommandOptions): number {
+  try {
+    const report = checkDelegate({ cwd: resolve(options.cwd ?? process.cwd()), evidence: options.evidence });
+    console.log(JSON.stringify(report, null, 2));
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    console.error(`delegate: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+}
+
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
@@ -68,6 +87,12 @@ export function buildDelegateCommand(): Command {
         admin: options.admin,
         hardBlock: options.hardBlock,
       });
+    });
+  delegate
+    .command('check')
+    .description('Report the level 3 conditions of .omc/delegate.jsonc (exit 0 ok, 1 missing, 2 error)')
+    .action(() => {
+      process.exitCode = delegateCheckCommand({});
     });
   return delegate;
 }
