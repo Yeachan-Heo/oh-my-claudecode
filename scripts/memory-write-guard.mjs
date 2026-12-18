@@ -14,6 +14,7 @@
  * Output follows the PreToolUse hookSpecificOutput shape, so the host applies the decision.
  */
 
+import { createHash } from 'crypto';
 import { readFileSync, existsSync } from 'fs';
 import { join, resolve, sep, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -114,10 +115,11 @@ async function main() {
     tags: page.frontmatter.tags,
     category: page.frontmatter.category,
   }));
+  const allowed = allowedPairHashes(root);
   for (const text of texts) {
     const judgement = verdict.judgeWrite(
       { kind: 'note', title: basename(filePath), text, tags: [] },
-      candidates,
+      candidates.filter(candidate => !allowed.has(pairKey(text, candidate.text))),
     );
     if (judgement.verdict === 'conflict') {
       emit('ask', `Memory guard: this write conflicts with ${judgement.with.join(', ')}. Confirm the write or resolve the conflict with memory_conflicts.`);
@@ -125,6 +127,21 @@ async function main() {
     }
   }
   process.exit(0);
+}
+
+// The pairs of texts the user allowed (memory_conflicts allow), by the sha256 of each text, as conflicts.ts stores them.
+function allowedPairHashes(root) {
+  const file = join(root, '.omc', 'memory', 'conflict-allowlist.json');
+  const allowed = new Set();
+  if (!existsSync(file)) return allowed;
+  for (const entry of JSON.parse(readFileSync(file, 'utf-8'))) allowed.add(`${entry.a}|${entry.b}`);
+  return allowed;
+}
+
+function pairKey(a, b) {
+  const ha = createHash('sha256').update(a).digest('hex');
+  const hb = createHash('sha256').update(b).digest('hex');
+  return ha < hb ? `${ha}|${hb}` : `${hb}|${ha}`;
 }
 
 function basename(path) {
