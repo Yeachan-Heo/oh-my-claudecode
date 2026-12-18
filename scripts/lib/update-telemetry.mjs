@@ -1,3 +1,4 @@
+/* global process, URL, AbortController, fetch, setTimeout, clearTimeout */
 /**
  * Update telemetry core: allowlisted event shape, install ID and the enable switch.
  *
@@ -8,7 +9,6 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import process from 'node:process';
 import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -108,4 +108,99 @@ function readConfigFile() {
 export function isTelemetryEnabled() {
   if (process.env.OMC_DISABLE_TELEMETRY === '1') return false;
   return readConfigFile().telemetry?.enabled === true;
+}
+
+const SEND_TIMEOUT_MS = 1500;
+const MAX_CONCURRENT_SENDS = 2;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+const sendQueue = [];
+const inFlight = new Set();
+let activeSends = 0;
+
+/** OMC_TELEMETRY_URL overrides telemetry.endpoint from the config file. */
+function configuredEndpoint() {
+  const fromEnv = process.env.OMC_TELEMETRY_URL?.trim();
+  if (fromEnv) return fromEnv;
+  const fromConfig = readConfigFile().telemetry?.endpoint;
+  return typeof fromConfig === 'string' ? fromConfig.trim() : '';
+}
+
+/** https always; plain http only to a loopback host. Anything else sends nothing. */
+function allowedEndpoint(raw) {
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol === 'https:') return url.href;
+  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)) return url.href;
+  return null;
+}
+
+async function postEvent(href, event) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+  try {
+    await fetch(href, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(event),
+      signal: controller.signal,
+    });
+  } catch {
+    // Best-effort: a failed send is dropped and never reaches the update flow.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pumpSends() {
+  while (activeSends < MAX_CONCURRENT_SENDS && sendQueue.length > 0) {
+    const { href, event } = sendQueue.shift();
+    activeSends++;
+    const send = postEvent(href, event).finally(() => {
+      activeSends--;
+      inFlight.delete(send);
+      pumpSends();
+    });
+    inFlight.add(send);
+  }
+}
+
+/** Queue an event for POST to the configured endpoint. No-op without an allowed endpoint. */
+export function sendEvent(event) {
+  const href = allowedEndpoint(configuredEndpoint());
+  if (!href || !event) return;
+  sendQueue.push({ href, event });
+  pumpSends();
+}
+
+function waitForFirstSettle(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    Promise.race(inFlight).then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/** Wait for queued and in-flight sends, for at most maxMs in total. */
+export async function flushUpdateTelemetry(maxMs = SEND_TIMEOUT_MS) {
+  const deadline = Date.now() + maxMs;
+  while (inFlight.size > 0 || sendQueue.length > 0) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    await waitForFirstSettle(remaining);
+  }
+}
+
+/** Build and send one event with the install ID, only when telemetry is enabled. */
+export function emitUpdateTelemetry(input) {
+  if (!isTelemetryEnabled()) return;
+  const installId = getInstallId();
+  if (!installId) return;
+  sendEvent(buildEvent({ ...input, installId }));
 }

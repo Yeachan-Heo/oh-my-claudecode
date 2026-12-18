@@ -37,3 +37,12 @@ export function getInstallId(): string | null;
 
 /** False unless telemetry.enabled is true in the config file; OMC_DISABLE_TELEMETRY=1 always wins. */
 export function isTelemetryEnabled(): boolean;
+
+/** Queue an event for POST to telemetry.endpoint or OMC_TELEMETRY_URL. Only https, or http to loopback. Errors are swallowed. */
+export function sendEvent(event: UpdateTelemetryEvent | null): void;
+
+/** Wait for queued and in-flight sends, for at most maxMs in total (default 1500). */
+export function flushUpdateTelemetry(maxMs?: number): Promise<void>;
+
+/** Build and send one event with the install ID, only when telemetry is enabled. */
+export function emitUpdateTelemetry(input: Omit<UpdateTelemetryEventInput, 'installId'>): void;
