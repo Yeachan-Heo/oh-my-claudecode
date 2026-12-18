@@ -1,58 +1,27 @@
 /**
- * Text of the Office Open XML packages docx, xlsx and pptx, for document_read. A package is a zip: its parts are read
- * through the zip reader of archive-reader.ts, which checks the entry count and the declared sizes, and each part is
- * parsed by the small XML reader below. No XML library is used: the parts need only elements, attributes and text.
+ * Text of the Office Open XML packages docx, xlsx and pptx, for document_read. The parts are read through the package
+ * loader, and each part is parsed by the XML reader in xml.ts. The result is the units of the document (see units.ts).
  *
  * Element names are compared without their namespace prefix (w:p is p). Attribute names are compared as written
  * (r:id, w:val).
  */
-import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
+import type { OpenArchive } from '../archive-reader.js';
+import { partLoader, relationshipsOf, requirePart, type PartLoader } from './package.js';
+import { addSheet, addText, newDocument, markdownTable, type Document } from './units.js';
+import { descendants, elements, plainText, textOf, type XmlElement } from './xml.js';
 
-/** The parts read from one package, in total, before the read is refused. */
-const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
-/** The deepest element nesting of a part. The parts of the packages nest far less. */
-const MAX_XML_DEPTH = 256;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
 
 export type OoxmlKind = 'docx' | 'xlsx' | 'pptx';
 
-interface XmlElement {
-  name: string;
-  attrs: Map<string, string>;
-  children: Array<XmlElement | string>;
-}
-
-type PartLoader = (name: string) => Promise<XmlElement | undefined>;
-
-interface Relationship {
-  id: string;
-  type: string;
-  part: string;
-}
-
-const NO_NAMES: ReadonlySet<string> = new Set<string>();
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
 
-/** The text of a package, as Markdown. The package must be a zip, opened by the caller. */
-export async function readOoxml(archive: OpenArchive, kind: OoxmlKind): Promise<string> {
-  let total = 0;
-  const load: PartLoader = async (name) => {
-    const entry = archive.entries.get(name);
-    if (!entry) return undefined;
-    if (entry.size > MAX_ENTRY_BYTES) {
-      throw new Error(`entry too large: ${name} declares ${entry.size} bytes (limit ${MAX_ENTRY_BYTES})`);
-    }
-    total += entry.size;
-    if (total > MAX_DOCUMENT_BYTES) {
-      throw new Error(`document too large: its parts exceed ${MAX_DOCUMENT_BYTES} bytes`);
-    }
-    const root = elements(parseXml(Buffer.from(await entry.read()).toString('utf8'), name))[0];
-    if (!root) throw malformedXml(name);
-    return root;
-  };
-  const readers: Record<OoxmlKind, (load: PartLoader) => Promise<string>> = {
+/** The units of a package. The package must be a zip, opened by the caller. */
+export async function readOoxml(archive: OpenArchive, kind: OoxmlKind): Promise<Document> {
+  const load = partLoader(archive);
+  const readers: Record<OoxmlKind, (load: PartLoader) => Promise<Document>> = {
     docx: readDocx,
     xlsx: readXlsx,
     pptx: readPptx,
@@ -64,20 +33,20 @@ export async function readOoxml(archive: OpenArchive, kind: OoxmlKind): Promise<
 // docx: word/document.xml. Headings Heading1 to Heading6 become # to ######, tables become Markdown tables.
 // ---------------------------------------------------------------------------
 
-async function readDocx(load: PartLoader): Promise<string> {
+async function readDocx(load: PartLoader): Promise<Document> {
   const doc = await requirePart(load, 'word/document.xml', 'docx');
   const body = descendants(doc, 'body')[0];
   if (!body) throw new Error('Not a docx file: word/document.xml has no body');
-  const blocks: string[] = [];
-  docxBlocks(body, blocks);
-  return blocks.filter((block) => block !== '').join('\n\n');
+  const out = newDocument();
+  docxBlocks(body, out);
+  return out;
 }
 
 /** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
-function docxBlocks(container: XmlElement, out: string[]): void {
+function docxBlocks(container: XmlElement, out: Document): void {
   for (const child of elements(container)) {
-    if (child.name === 'p') out.push(paragraphMarkdown(child));
-    else if (child.name === 'tbl') out.push(tableMarkdown(child));
+    if (child.name === 'p') addText(out, paragraphMarkdown(child));
+    else if (child.name === 'tbl') addText(out, tableMarkdown(child));
     else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, out);
   }
 }
@@ -106,21 +75,20 @@ function tableMarkdown(tbl: XmlElement): string {
 // xlsx: every sheet of the workbook, in workbook order, as a table under its name.
 // ---------------------------------------------------------------------------
 
-async function readXlsx(load: PartLoader): Promise<string> {
+async function readXlsx(load: PartLoader): Promise<Document> {
   const workbookPart = 'xl/workbook.xml';
   const workbook = await requirePart(load, workbookPart, 'xlsx');
   const relations = await relationshipsOf(load, workbookPart);
   const sharedRoot = await load('xl/sharedStrings.xml');
   const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => sharedStringText(si)) : [];
-  const sections: string[] = [];
+  const out = newDocument();
   for (const sheet of descendants(workbook, 'sheet')) {
     const name = sheet.attrs.get('name') ?? '';
     const relation = relations.find((rel) => rel.id === sheet.attrs.get('r:id'));
     if (!relation) throw new Error(`Not an xlsx file: sheet ${name} has no relationship`);
-    const rows = sheetRows(await requirePart(load, relation.part, 'xlsx'), strings);
-    sections.push(`## ${name}\n\n${rows.length === 0 ? '(empty sheet)' : markdownTable(rows)}`);
+    addSheet(out, name, sheetRows(await requirePart(load, relation.part, 'xlsx'), strings));
   }
-  return sections.join('\n\n');
+  return out;
 }
 
 /** The rows of a worksheet that hold a value. Cells are placed by their reference, and gaps are empty cells. */
@@ -172,7 +140,7 @@ function sharedStringText(si: XmlElement): string {
 // pptx: the slides in presentation order, each as a section with its text and its notes.
 // ---------------------------------------------------------------------------
 
-async function readPptx(load: PartLoader): Promise<string> {
+async function readPptx(load: PartLoader): Promise<Document> {
   const presentationPart = 'ppt/presentation.xml';
   const presentation = await requirePart(load, presentationPart, 'pptx');
   const relations = await relationshipsOf(load, presentationPart);
@@ -183,16 +151,17 @@ async function readPptx(load: PartLoader): Promise<string> {
     if (!relation) throw new Error('Not a pptx file: a slide has no relationship');
     return relation.part;
   });
-  const sections: string[] = [];
+  const out = newDocument();
   for (const [index, part] of slideParts.entries()) {
     const slide = await requirePart(load, part, 'pptx');
     const notes = await notesText(load, part);
     const body = paragraphTexts(slide).join('\n');
-    sections.push(
+    addText(
+      out,
       [`## Slide ${index + 1}`, body, notes === '' ? '' : `Notes:\n${notes}`].filter((block) => block !== '').join('\n\n'),
     );
   }
-  return sections.join('\n\n');
+  return out;
 }
 
 async function notesText(load: PartLoader, slidePart: string): Promise<string> {
@@ -206,185 +175,4 @@ function paragraphTexts(root: XmlElement): string[] {
   return descendants(root, 'p')
     .map((p) => textOf(p, 't', FIELDS).trim())
     .filter((text) => text !== '');
-}
-
-// ---------------------------------------------------------------------------
-// Parts and relationships
-// ---------------------------------------------------------------------------
-
-async function requirePart(load: PartLoader, name: string, kind: OoxmlKind): Promise<XmlElement> {
-  const part = await load(name);
-  if (!part) throw new Error(`Not a ${kind} file: ${name} is missing`);
-  return part;
-}
-
-/** The relationships of a part, read from its _rels part. A part without one has none. External targets are left out. */
-async function relationshipsOf(load: PartLoader, source: string): Promise<Relationship[]> {
-  const slash = source.lastIndexOf('/');
-  const rels = await load(`${source.slice(0, slash + 1)}_rels/${source.slice(slash + 1)}.rels`);
-  if (!rels) return [];
-  return descendants(rels, 'Relationship')
-    .filter((rel) => rel.attrs.get('TargetMode') !== 'External')
-    .map((rel) => ({
-      id: rel.attrs.get('Id') ?? '',
-      type: rel.attrs.get('Type') ?? '',
-      part: resolvePart(source, rel.attrs.get('Target') ?? ''),
-    }));
-}
-
-/**
- * The part a relationship target names, relative to the part that holds the relationship. A target that climbs above
- * the package root names no part, and the empty name is then reported as missing.
- */
-function resolvePart(source: string, target: string): string {
-  if (target.startsWith('/')) return target.slice(1);
-  const segments: string[] = [];
-  for (const segment of `${source.slice(0, source.lastIndexOf('/') + 1)}${target}`.split('/')) {
-    if (segment === '' || segment === '.') continue;
-    if (segment !== '..') {
-      segments.push(segment);
-    } else if (segments.length === 0) {
-      return '';
-    } else {
-      segments.pop();
-    }
-  }
-  return segments.join('/');
-}
-
-// ---------------------------------------------------------------------------
-// Markdown
-// ---------------------------------------------------------------------------
-
-/** A Markdown table. The first row is the header, and every row is padded to the widest one. */
-function markdownTable(rows: string[][]): string {
-  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  if (width === 0) return '';
-  const line = (cells: string[]): string =>
-    `| ${Array.from({ length: width }, (_, index) => escapeCell(cells[index] ?? '')).join(' | ')} |`;
-  const [header, ...body] = rows;
-  const divider = `| ${Array.from({ length: width }, () => '---').join(' | ')} |`;
-  return [line(header), divider, ...body.map(line)].join('\n');
-}
-
-function escapeCell(text: string): string {
-  return text.replace(/\r\n|\r|\n/g, ' ').replace(/\|/g, '\\|');
-}
-
-// ---------------------------------------------------------------------------
-// XML tree
-// ---------------------------------------------------------------------------
-
-function malformedXml(part: string): Error {
-  return new Error(`Malformed XML in ${part}`);
-}
-
-/**
- * Parses a part into a tree under a root with an empty name. Comments, processing instructions and declarations are
- * dropped. A closing tag must match the open element, and every element must close before the end of the part.
- */
-function parseXml(xml: string, part: string): XmlElement {
-  const token = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<(\/?)([^\s\/>]+)((?:\s+[^\s=\/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
-  const root: XmlElement = { name: '', attrs: new Map(), children: [] };
-  const open: XmlElement[] = [root];
-  let position = 0;
-  for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
-    if (match.index !== position) throw malformedXml(part);
-    position = token.lastIndex;
-    const [, cdata, closing, qname, attrs, selfClosing, text] = match;
-    const parent = open[open.length - 1];
-    if (text !== undefined) {
-      parent.children.push(decodeEntities(text));
-    } else if (cdata !== undefined) {
-      parent.children.push(cdata);
-    } else if (qname !== undefined) {
-      const name = localName(qname);
-      if (closing) {
-        if (open.length === 1 || parent.name !== name) throw malformedXml(part);
-        open.pop();
-      } else {
-        if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
-        const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
-        parent.children.push(element);
-        if (!selfClosing) open.push(element);
-      }
-    }
-  }
-  if (position !== xml.length || open.length !== 1) throw malformedXml(part);
-  return root;
-}
-
-function localName(qname: string): string {
-  const colon = qname.indexOf(':');
-  return colon < 0 ? qname : qname.slice(colon + 1);
-}
-
-function parseAttributes(text: string): Map<string, string> {
-  const attrs = new Map<string, string>();
-  for (const match of text.matchAll(/([^\s=\/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-    attrs.set(match[1], decodeEntities(match[2] ?? match[3] ?? ''));
-  }
-  return attrs;
-}
-
-const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([
-  ['amp', '&'],
-  ['lt', '<'],
-  ['gt', '>'],
-  ['quot', '"'],
-  ['apos', "'"],
-]);
-
-/** Decodes the five named entities and numeric character references. Any other reference is kept as written. */
-function decodeEntities(text: string): string {
-  if (!text.includes('&')) return text;
-  return text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z]+);/g, (whole: string, body: string) => {
-    if (body.startsWith('#')) {
-      const code = body[1] === 'x' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
-      const valid = !Number.isNaN(code) && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
-      return valid ? String.fromCodePoint(code) : whole;
-    }
-    return NAMED_ENTITIES.get(body) ?? whole;
-  });
-}
-
-/** The direct children of `el` that are elements, optionally only those named `name`. */
-function elements(el: XmlElement, name?: string): XmlElement[] {
-  const found: XmlElement[] = [];
-  for (const child of el.children) {
-    if (typeof child !== 'string' && (name === undefined || child.name === name)) found.push(child);
-  }
-  return found;
-}
-
-/** Every element named `name` under `el`, in document order. */
-function descendants(el: XmlElement, name: string): XmlElement[] {
-  const found: XmlElement[] = [];
-  const visit = (node: XmlElement): void => {
-    for (const child of elements(node)) {
-      if (child.name === name) found.push(child);
-      visit(child);
-    }
-  };
-  visit(el);
-  return found;
-}
-
-/** All character data under `el`, in order. */
-function plainText(el: XmlElement): string {
-  return el.children.map((child) => (typeof child === 'string' ? child : plainText(child))).join('');
-}
-
-/**
- * The character data of the elements named `textName` under `el`, in order. The elements named in `skip` are left
- * out with everything under them.
- */
-function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
-  let text = '';
-  for (const child of el.children) {
-    if (typeof child === 'string') continue;
-    if (child.name === textName) text += plainText(child);
-    else if (!skip.has(child.name)) text += textOf(child, textName, skip);
-  }
-  return text;
 }

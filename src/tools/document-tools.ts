@@ -1,12 +1,12 @@
 /**
- * document_read: reads the text of a docx, xlsx or pptx file without unpacking it to disk. The tool is in the opt-in
- * group `document`.
+ * document_read: reads the text of a docx, xlsx, pptx, odt, ods or odp file without unpacking it to disk. The tool is
+ * in the opt-in group `document`.
  */
 
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
-import { openZip } from './archive-reader.js';
-import { readOoxml, type OoxmlKind } from './document/ooxml.js';
+import { DOCUMENT_EXTENSIONS, documentKindOf, readDocumentUnits } from './document/extract.js';
+import { renderUnits } from './document/units.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
@@ -18,40 +18,25 @@ export const documentReadTool: ToolDefinition<{
 }> = {
   name: 'document_read',
   description:
-    'Reads the text of a docx, xlsx or pptx file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes. Output is capped at 32 KB.',
+    'Reads the text of a docx, xlsx, pptx, odt, ods or odp file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes. Output is capped at 32 KB.',
   annotations: { readOnlyHint: true },
   schema: {
-    path: z.string().describe('Document file path (.docx, .xlsx or .pptx)'),
+    path: z.string().describe(`Document file path (${DOCUMENT_EXTENSIONS})`),
   },
   handler: async (args) => {
     try {
-      const kind = kindOf(args.path);
+      const kind = documentKindOf(args.path);
       if (!kind) {
-        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: .docx, .xlsx, .pptx`);
+        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: ${DOCUMENT_EXTENSIONS}`);
       }
-      const archive = await openZip(resolveToolFile(args.path, { insideProject: false }));
-      try {
-        const text = await readOoxml(archive, kind);
-        const framed = frameUntrusted(capToolText(text, MAX_OUTPUT_BYTES), {
-          tool: 'document_read',
-          source: args.path,
-        });
-        return { content: [{ type: 'text' as const, text: framed }] };
-      } finally {
-        await archive.close();
-      }
+      const doc = await readDocumentUnits(resolveToolFile(args.path, { insideProject: false }), kind);
+      const text = capToolText(renderUnits(doc, 0, doc.units.length), MAX_OUTPUT_BYTES);
+      const framed = frameUntrusted(text, { tool: 'document_read', source: args.path });
+      return { content: [{ type: 'text' as const, text: framed }] };
     } catch (error) {
       return singleErrorBlock(error instanceof Error ? error.message : String(error));
     }
   },
 };
-
-function kindOf(path: string): OoxmlKind | undefined {
-  const lower = path.toLowerCase();
-  if (lower.endsWith('.docx')) return 'docx';
-  if (lower.endsWith('.xlsx')) return 'xlsx';
-  if (lower.endsWith('.pptx')) return 'pptx';
-  return undefined;
-}
 
 export const documentTools = [documentReadTool];

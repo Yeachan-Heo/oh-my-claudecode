@@ -1,0 +1,91 @@
+/**
+ * The units of a document: the paragraphs, table rows, slides and chapters that document_read reads, and the Markdown
+ * they make. A part of a table repeats the header row of its sheet, so every part of a table reads as a table.
+ */
+
+/** The most units one document may have. A document with more is refused. */
+export const MAX_DOCUMENT_UNITS = 200_000;
+
+export type Unit = { kind: 'text'; text: string } | { kind: 'row'; sheet: number; header: boolean; cells: string[] };
+
+export interface Sheet {
+  name: string;
+  /** The first row of the sheet, the header of its table. */
+  header: string[];
+}
+
+export interface Document {
+  units: Unit[];
+  sheets: Sheet[];
+}
+
+export function newDocument(): Document {
+  return { units: [], sheets: [] };
+}
+
+export function tooManyUnits(): Error {
+  return new Error(`Document has more than ${MAX_DOCUMENT_UNITS} units. Extract a part of it with a dedicated tool.`);
+}
+
+function pushUnit(doc: Document, unit: Unit): void {
+  if (doc.units.length >= MAX_DOCUMENT_UNITS) throw tooManyUnits();
+  doc.units.push(unit);
+}
+
+/** Adds a text unit. Empty text is not a unit. */
+export function addText(doc: Document, text: string): void {
+  if (text !== '') pushUnit(doc, { kind: 'text', text });
+}
+
+/**
+ * Adds a sheet: its rows become row units, the first row being the header. A sheet without rows is one text unit that
+ * says so.
+ */
+export function addSheet(doc: Document, name: string, rows: string[][]): void {
+  if (rows.length === 0) {
+    addText(doc, `## ${name}\n\n(empty sheet)`);
+    return;
+  }
+  const sheet = doc.sheets.length;
+  doc.sheets.push({ name, header: rows[0] });
+  rows.forEach((cells, index) => pushUnit(doc, { kind: 'row', sheet, header: index === 0, cells }));
+}
+
+/** The Markdown of the units from `from` up to `to` (exclusive). Units are joined by a blank line. */
+export function renderUnits(doc: Document, from: number, to: number): string {
+  const parts: string[] = [];
+  let index = from;
+  while (index < to) {
+    const unit = doc.units[index];
+    if (unit.kind === 'text') {
+      parts.push(unit.text);
+      index++;
+      continue;
+    }
+    const sheet = doc.sheets[unit.sheet];
+    const body: string[][] = [sheet.header];
+    while (index < to) {
+      const row = doc.units[index];
+      if (row.kind !== 'row' || row.sheet !== unit.sheet) break;
+      if (!row.header) body.push(row.cells);
+      index++;
+    }
+    parts.push(`## ${sheet.name}\n\n${markdownTable(body)}`);
+  }
+  return parts.join('\n\n');
+}
+
+/** A Markdown table. The first row is the header, and every row is padded to the widest one. */
+export function markdownTable(rows: string[][]): string {
+  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  if (width === 0) return '';
+  const line = (cells: string[]): string =>
+    `| ${Array.from({ length: width }, (_, index) => escapeCell(cells[index] ?? '')).join(' | ')} |`;
+  const [header, ...body] = rows;
+  const divider = `| ${Array.from({ length: width }, () => '---').join(' | ')} |`;
+  return [line(header), divider, ...body.map(line)].join('\n');
+}
+
+function escapeCell(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, ' ').replace(/\|/g, '\\|');
+}
