@@ -1,3 +1,4 @@
+/* global console, process */
 /**
  * Loader of the memory recall bridge bundle (dist/hooks/memory-recall-bridge.cjs, built by scripts/build-memory-recall-bridge.mjs)
  * for the hook scripts that need it. Returns null when the bundle is missing: the hook then does nothing new.

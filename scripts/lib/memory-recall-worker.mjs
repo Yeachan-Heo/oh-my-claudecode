@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 
 /**
  * Background worker of the recall hook (OMC_MEMORY_RECALL_DELIVERY=async). The prompt hook starts it detached and writes the
