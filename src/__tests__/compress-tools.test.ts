@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 import { ctxCompressTool, ctxStatsTool } from '../tools/compress-tools.js';
-import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 
 const sandbox = vi.hoisted(() => ({ root: '' }));
 
