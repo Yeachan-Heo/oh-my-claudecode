@@ -4,6 +4,8 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBuiltinSkills, clearSkillsCache } from '../features/builtin-skills/skills.js';
+import { parseTools } from '../agents/utils.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const requireFromHere = createRequire(import.meta.url);
 const yaml = requireFromHere('js-yaml') as { load: (source: string) => unknown };
@@ -112,6 +114,55 @@ describe('shipped skill frontmatter', () => {
       agentDescriptionChars += (description as string).length;
     }
     expect(agentDescriptionChars, 'agent description characters').toBeLessThanOrEqual(ALWAYS_ON_AGENT_DESCRIPTION_CHARS);
+  });
+});
+
+const READ_ONLY_TOOL_AGENTS = [
+  'analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'scientist',
+  'security-reviewer', 'verifier',
+];
+const DELEGATING_AGENTS = ['architect', 'code-reviewer', 'security-reviewer'];
+const MCP_TOOL_NAMES = ['mcp__plugin_oh-my-claudecode_t__*', 'mcp__t__*'];
+const TEAM_TOOL_NAMES = ['SendMessage', 'TaskList', 'TaskGet', 'TaskUpdate'];
+
+function agentToolsList(name: string): string[] | undefined {
+  const value = parseFrontmatter(readFileSync(join(AGENTS_DIR, `${name}.md`), 'utf-8')).metadata.tools;
+  return value?.split(',').map((tool) => tool.trim());
+}
+
+describe('bundled agent tools allowlist', () => {
+  it.each(READ_ONLY_TOOL_AGENTS)('%s allows the OMC MCP and team tools but not Write or Edit', (name) => {
+    const tools = agentToolsList(name);
+    expect(tools, `${name} tools`).toBeDefined();
+    expect(tools, `${name} Write`).not.toContain('Write');
+    expect(tools, `${name} Edit`).not.toContain('Edit');
+    for (const tool of [...MCP_TOOL_NAMES, ...TEAM_TOOL_NAMES]) {
+      expect(tools, `${name} ${tool}`).toContain(tool);
+    }
+  });
+
+  it.each(DELEGATING_AGENTS)('%s can delegate through Agent and Task', (name) => {
+    const tools = agentToolsList(name);
+    expect(tools, `${name} Agent`).toContain('Agent');
+    expect(tools, `${name} Task`).toContain('Task');
+  });
+
+  it('keeps the browser tool for verifier', () => {
+    expect(agentToolsList('verifier')).toContain('mcp__Claude_Browser__*');
+  });
+
+  it('leaves the other agents without a tools allowlist', () => {
+    for (const file of markdownFiles(AGENTS_DIR)) {
+      const name = file.slice(0, -'.md'.length);
+      if (READ_ONLY_TOOL_AGENTS.includes(name)) continue;
+      expect(agentToolsList(name), `${name} tools`).toBeUndefined();
+    }
+  });
+
+  it('gives the SDK path the SDK form of the OMC MCP server name only', () => {
+    const tools = parseTools('explore');
+    expect(tools).toContain('mcp__t__*');
+    expect(tools).not.toContain('mcp__plugin_oh-my-claudecode_t__*');
   });
 });
 
