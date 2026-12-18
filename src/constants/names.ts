@@ -31,6 +31,7 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  AGENT_RESULT: 'agent-result',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
