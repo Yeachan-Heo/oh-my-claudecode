@@ -1,6 +1,6 @@
 /* global console, process, fetch */
 /**
- * Owner probe for the Cloudflare Pages publish (E29c-05). CI does not run it: it needs a Cloudflare account.
+ * Owner probe for the Cloudflare Pages publish. CI does not run it: it needs a Cloudflare account.
  *
  * Run `npm run build`, export CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pages write) and
  * CLOUDFLARE_PAGES_PROJECT_NAME (and OMC_PUBLISH_CREATE_PROJECT=1 when the project is new), then:
