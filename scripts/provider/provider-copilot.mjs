@@ -12,7 +12,7 @@
 // (default python3). The adapter gets the GitHub token variables and nothing else from the environment, so the
 // BYOK and endpoint overrides of the SDK never reach it. OMC never reads or copies the OAuth token: the SDK keeps it.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -22,11 +22,17 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 
 const require = createRequire(import.meta.url);
-const { stateDirOf } = require('./lib/profile.cjs');
+const { profilesFilePath, stateDirOf } = require('./lib/profile.cjs');
+const { writeProfile } = require('./provider-import.cjs');
 
 const SWITCH = 'OMC_COPILOT_GATEWAY';
 const LOGIN_URL = 'https://github.com/login/device';
+const SELF = fileURLToPath(import.meta.url);
+const PROXY = fileURLToPath(new URL('./provider-proxy.mjs', import.meta.url));
 const BRIDGE = fileURLToPath(new URL('./copilot_bridge.py', import.meta.url));
+const PROFILE_NAME = 'copilot';
+export const DEFAULT_PORT = 33178;
+const START_WAIT_MS = 10 * 1000;
 const CALL_TIMEOUT_MS = 10 * 60 * 1000;
 // Variables the adapter gets. Everything else is left out, which also removes the SDK's BYOK and endpoint overrides.
 const ADAPTER_ENV = [
@@ -48,7 +54,7 @@ class UsageError extends Error {}
 
 // Gateway state: the SDK's own state, the client token and the status file. It lives beside the provider state.
 export function gatewayDir(env = process.env) {
-  return join(stateDirOf({ name: 'copilot', stateDir: null }, env), 'gateway');
+  return join(stateDirOf({ name: PROFILE_NAME, stateDir: null }, env), 'gateway');
 }
 
 function statusPath(dir) {
@@ -161,6 +167,37 @@ function parseFlags(argv) {
   return flags;
 }
 
+function portOf(flags) {
+  const port = flags.port === undefined ? DEFAULT_PORT : Number(flags.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UsageError('--port needs a number from 1 to 65535');
+  return port;
+}
+
+function tiersOf(flags) {
+  return { opus: flags.opus ?? 'auto', sonnet: flags.sonnet ?? 'auto', haiku: flags.haiku ?? 'auto' };
+}
+
+// The copilot profile: the gateway address, the client token file, and every tier on the Chat Completions wire.
+async function writeCopilotProfile(env, dir, port, tiers) {
+  ensureClientToken(dir);
+  const tier = (id) => ({ id, wireApi: 'chat-completions' });
+  const plan = {
+    name: PROFILE_NAME,
+    target: 'providers',
+    file: profilesFilePath(env),
+    entry: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: { file: join(dir, 'client-token') },
+      models: { opus: tier(tiers.opus), sonnet: tier(tiers.sonnet), haiku: tier(tiers.haiku) },
+    },
+  };
+  try {
+    await writeProfile(plan, env, { replace: true });
+  } catch (error) {
+    throw new GatewayError(error.message);
+  }
+}
+
 async function askYes(stdin, stdout, question) {
   const rl = createInterface({ input: stdin, output: stdout });
   const answer = await new Promise((resolve) => rl.question(question, resolve));
@@ -170,6 +207,8 @@ async function askYes(stdin, stdout, question) {
 
 async function commandLogin({ env, stdin, stdout, stderr, flags }) {
   const dir = gatewayDir(env);
+  const port = portOf(flags);
+  const tiers = tiersOf(flags);
   let allow = flags.allowPlaintext;
   if (!allow) {
     if (!stdin.isTTY) {
@@ -188,9 +227,10 @@ async function commandLogin({ env, stdin, stdout, stderr, flags }) {
       stdout.write(`Open ${login.url} and enter the code ${login.code}\n`);
     },
   });
-  writeStatus(dir, { ...readStatus(dir), authenticated: answer.authenticated === true, login: answer.login ?? '' });
   if (answer.authenticated !== true) throw new GatewayError('the sign-in did not finish');
-  stdout.write(`signed in as ${answer.login}\n`);
+  writeStatus(dir, { ...readStatus(dir), authenticated: true, login: answer.login ?? '' });
+  await writeCopilotProfile(env, dir, port, tiers);
+  stdout.write(`signed in as ${answer.login}; profile ${PROFILE_NAME} points at 127.0.0.1:${port}\n`);
   return EXIT.OK;
 }
 
@@ -339,12 +379,14 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
   async function chatCompletion(req, res) {
     const body = parseRequest(await readBody(req));
     const request = { operation: 'call', model: body.model, items: body.messages, tools: declarationsOf(body.tools) };
+    const meta = { id: `chatcmpl-${randomBytes(12).toString('hex')}`, created: Math.floor(Date.now() / 1000), model: body.model };
+    if (body.stream === true) return streamTurn(res, request, meta);
     const answer = await runAdapter({ env: adapterEnvironment, dir, request });
     sendJson(res, 200, {
-      id: `chatcmpl-${randomBytes(12).toString('hex')}`,
+      id: meta.id,
       object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: body.model,
+      created: meta.created,
+      model: meta.model,
       choices: [{
         index: 0,
         message: {
@@ -356,6 +398,28 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
       }],
       usage: usageOf(answer.usage),
     });
+  }
+
+  // One turn as Chat Completions chunks: text deltas as the adapter prints them, then tool calls and usage, then [DONE].
+  async function streamTurn(res, request, meta) {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    const chunk = (delta, finish = null, extra = {}) => {
+      res.write(`data: ${JSON.stringify({ id: meta.id, object: 'chat.completion.chunk', created: meta.created, model: meta.model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
+    };
+    chunk({ role: 'assistant', content: '' });
+    let answer;
+    try {
+      answer = await runAdapter({ env: adapterEnvironment, dir, request, onDelta: (text) => chunk({ content: text }) });
+    } catch (error) {
+      // The 200 status is already sent, so a failed turn ends the stream with an error event.
+      const message = error instanceof GatewayError ? error.message : 'the gateway failed';
+      res.write(`data: ${JSON.stringify(errorBody(message, 'api_error'))}\n\n`);
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    if (answer.tool_calls?.length) chunk({ tool_calls: toolCallsOf(answer.tool_calls, true) });
+    chunk({}, finishOf(answer), { usage: usageOf(answer.usage) });
+    res.end('data: [DONE]\n\n');
   }
 
   async function route(req, res) {
@@ -395,7 +459,70 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
   });
 }
 
-const COMMANDS = { login: commandLogin, logout: commandLogout, status: commandStatus, models: commandModels };
+function gatewayListening(port) {
+  return new Promise((done) => {
+    // Any answer proves the listener is up: without a token the gateway answers 401 and runs no adapter.
+    const req = http.get({ host: '127.0.0.1', port, path: '/v1/models', headers: { host: `127.0.0.1:${port}` }, timeout: 1000 }, (res) => {
+      res.resume();
+      done(true);
+    });
+    req.on('error', () => done(false));
+    req.on('timeout', () => {
+      req.destroy();
+      done(false);
+    });
+  });
+}
+
+async function waitUntil(check, ms) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+// Runs the gateway in the background unless it already listens, then starts the provider proxy on the copilot profile.
+async function commandStart({ env, stdout, stderr, flags }) {
+  const port = portOf(flags);
+  if (await gatewayListening(port)) {
+    stdout.write(`gateway already running on 127.0.0.1:${port}\n`);
+  } else {
+    const child = spawn(process.execPath, [SELF, 'serve', '--port', String(port)], { detached: true, stdio: 'ignore', env });
+    child.unref();
+    if (!(await waitUntil(() => gatewayListening(port), START_WAIT_MS))) {
+      throw new GatewayError(`the gateway did not start on 127.0.0.1:${port}`, 500);
+    }
+    stdout.write(`gateway started on 127.0.0.1:${port}\n`);
+  }
+  const proxy = spawnSync(process.execPath, [PROXY, 'start', '--profile', PROFILE_NAME], { env, stdio: 'inherit' });
+  if (proxy.status !== 0) {
+    stderr.write('provider-copilot: provider-proxy did not start on the copilot profile\n');
+    return EXIT.FAILURE;
+  }
+  return EXIT.OK;
+}
+
+// The gateway in the foreground, until SIGTERM or SIGINT. `start` runs it this way in the background.
+async function commandServe({ env, flags }) {
+  const gateway = await startGateway({ dir: gatewayDir(env), port: portOf(flags), env });
+  await new Promise((done) => {
+    process.once('SIGTERM', done);
+    process.once('SIGINT', done);
+  });
+  await gateway.close();
+  return EXIT.OK;
+}
+
+const COMMANDS = {
+  login: commandLogin,
+  logout: commandLogout,
+  status: commandStatus,
+  models: commandModels,
+  start: commandStart,
+  serve: commandServe,
+};
 
 export async function main(argv, { env = process.env, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr } = {}) {
   if (env[SWITCH] !== '1') {
@@ -404,7 +531,7 @@ export async function main(argv, { env = process.env, stdin = process.stdin, std
   }
   const [command, ...rest] = argv;
   if (!Object.hasOwn(COMMANDS, command)) {
-    stderr.write('usage: provider-copilot.mjs login|logout|status|models [--allow-plaintext] [--port N] [--opus M] [--sonnet M] [--haiku M]\n');
+    stderr.write('usage: provider-copilot.mjs login|logout|status|models|start [--allow-plaintext] [--port N] [--opus M] [--sonnet M] [--haiku M]\n');
     return EXIT.CONFIG;
   }
   try {
@@ -424,7 +551,7 @@ export async function main(argv, { env = process.env, stdin = process.stdin, std
 
 function isMain() {
   try {
-    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(SELF);
   } catch {
     return false;
   }

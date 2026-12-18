@@ -527,7 +527,7 @@ async function main(argv, deps = {}) {
   }
 }
 
-module.exports = { main };
+module.exports = { main, writeProfile };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(
