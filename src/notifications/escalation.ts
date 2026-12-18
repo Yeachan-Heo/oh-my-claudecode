@@ -76,7 +76,8 @@ export function getEscalationSettings(): EscalationSettings {
     raw.routes && typeof raw.routes === "object" ? (raw.routes as Record<string, unknown>) : {};
   const routes = { ...DEFAULT_ROUTES };
   for (const severity of ESCALATION_SEVERITIES) {
-    const configured = configuredRoutes[severity];
+    // Keys in .omc-config.json are the lowercase level names: medium, high, critical.
+    const configured = configuredRoutes[severity.toLowerCase()];
     if (!Array.isArray(configured)) continue;
     routes[severity] = configured.filter(
       (route): route is EscalationRoute =>

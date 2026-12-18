@@ -118,7 +118,7 @@ describe("escalate: state and commands", () => {
     expect(listed[0].id).toBe(entry.id);
   });
 
-  it("ack hides the entry from the unacked list and close hides it from every list", async () => {
+  it("ack hides the entry from the unacked list, and close hides it from the open list", async () => {
     writeConfig();
     const { esc, cli } = await load();
     const file = esc.escalationStorePath();
@@ -137,8 +137,9 @@ describe("escalate: state and commands", () => {
     expect(await run(cli, ["close", String(second.id), "--reason", "done"])).toBe(0);
     logged = [];
     await run(cli, ["list", "--json"]);
-    expect(JSON.parse(logged.join("\n"))).toEqual([]);
+    expect((JSON.parse(logged.join("\n")) as Array<{ id: string }>).map((e) => e.id)).toEqual([first.id]);
     expect(readStore(file)[1].closed_at).not.toBeNull();
+    expect(readStore(file)[1].close_reason).toBe("done");
   });
 
   it("acknowledging an unknown id exits non-zero and changes nothing", async () => {
