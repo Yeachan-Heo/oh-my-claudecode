@@ -77,7 +77,6 @@ beforeEach(() => {
   ]);
   pageFile('people-ana', 'Ana runs the platform team.', '- 2026-12-01: joined');
   pageFile('deals-acme', 'Acme is in negotiation.');
-  pageFile('omc/obs/source/1', 'an own export');
 });
 
 afterEach(() => {
