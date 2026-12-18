@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { detectSessionFormat } from '../detect.js';
+import { boundDocumentBody } from '../render.js';
 import { importSessionFile, SessionImportError } from '../service.js';
 
 const KEY = 'sk-a1B2c3D4e5F6g7H8i9J0k1L2';
@@ -186,5 +187,103 @@ describe('session import: Claude', () => {
     const document = readFileSync(result.documentPath, 'utf8');
     expect(document).toContain('hello b');
     expect(document).not.toContain('hello a');
+  });
+});
+
+describe('session import: limits and errors', () => {
+  let root: string;
+  let importsDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-session-import-limits-'));
+    importsDir = join(root, 'imports');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const codexEvents = (messages: string[]): string =>
+    `${messages.map((message) => JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message } })).join('\n')}\n`;
+
+  it('refuses a source above 64 MiB before reading it', () => {
+    const source = join(root, 'huge.jsonl');
+    writeFileSync(source, '');
+    truncateSync(source, 64 * 1024 * 1024 + 1);
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as SessionImportError).code).toBe('content_too_large');
+    expect((caught as SessionImportError).message).toContain('64 MiB');
+  });
+
+  it('keeps the first 5000 messages of a longer conversation and says in the document that it was cut', () => {
+    const source = join(root, 'long.jsonl');
+    writeFileSync(source, codexEvents(Array.from({ length: 5001 }, (_, index) => `message ${index}`)));
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.messages).toBe(5000);
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document.split('### User').length - 1).toBe(5000);
+    expect(document).toContain('message 4999');
+    expect(document).not.toContain('message 5000\n');
+    expect(document).toContain('5000 messages');
+  });
+
+  it('cuts a message above 16000 characters to 16000 characters in the document, with a note', () => {
+    const source = join(root, 'wide.jsonl');
+    writeFileSync(source, codexEvents(['z'.repeat(20000)]));
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    const kept = document.split('z').length - 1;
+    expect(kept).toBeLessThanOrEqual(16000);
+    expect(kept).toBeGreaterThan(15000);
+    expect(document).toContain('message cut at 16000 characters');
+  });
+
+  it('keeps a head of 20000 characters, a note, and a tail of 100000 characters of a body above 120000 characters', () => {
+    const body = `${'a'.repeat(150000)}${'b'.repeat(150000)}`;
+
+    const bounded = boundDocumentBody(body);
+
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.text.startsWith('a'.repeat(20000))).toBe(true);
+    expect(bounded.text.endsWith('b'.repeat(100000))).toBe(true);
+    expect(bounded.text).toContain('were elided to bound context');
+    expect(bounded.text.length).toBeLessThan(20000 + 100000 + 300);
+  });
+
+  it('leaves a body of 120000 characters or less untouched', () => {
+    const body = 'c'.repeat(120000);
+
+    expect(boundDocumentBody(body)).toEqual({ text: body, truncated: false });
+  });
+
+  it('quarantines a corrupt JSONL line with its reason and imports the rest of the conversation', () => {
+    const source = join(root, 'corrupt.jsonl');
+    writeFileSync(
+      source,
+      [
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'before the break' } }),
+        '{"type":"event_msg", broken',
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'after the break' } }),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2, quarantined: 1 });
+    const quarantined = JSON.parse(readFileSync(result.quarantinePath!, 'utf8').trim()) as Record<string, unknown>;
+    expect(quarantined).toMatchObject({ record: 2, reason: 'invalid_json' });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('before the break');
+    expect(document).toContain('after the break');
   });
 });
