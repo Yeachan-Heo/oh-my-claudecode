@@ -238,7 +238,10 @@ async function runAction(
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
-    executors: [new CommandNodeExecutor(resolvedTarget), new AgentNodeExecutor()],
+    executors: [
+      new CommandNodeExecutor(resolvedTarget),
+      new AgentNodeExecutor(undefined, resolvedTarget?.workspace),
+    ],
     prompter,
     reporter: createAsciiProgressReporter(),
     // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).
