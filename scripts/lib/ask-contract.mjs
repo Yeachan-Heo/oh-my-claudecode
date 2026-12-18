@@ -7,6 +7,7 @@
  *
  * validateAsk returns null for a valid call or { code, hint } for the first failed check.
  */
+import process from 'node:process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
