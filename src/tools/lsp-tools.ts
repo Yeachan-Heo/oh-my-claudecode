@@ -27,6 +27,9 @@ import {
 } from './lsp/index.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
 import { ToolDefinition } from './types.js';
+import { callLspDaemon, isLspDaemonEnabled } from './lsp/daemon/ensure.js';
+import { LspDaemonUnavailableError } from './lsp/daemon/client.js';
+import type { LspToolResult } from './lsp/daemon/protocol.js';
 
 /**
  * Helper to handle LSP errors gracefully.
@@ -488,9 +491,9 @@ export const lspDiagnosticsDirectoryTool: ToolDefinition<{
 };
 
 /**
- * Get all LSP tool definitions
+ * Local LSP tool definitions: each runs in this process with its own client manager.
  */
-export const lspTools = [
+export const lspLocalTools = [
   lspHoverTool,
   lspGotoDefinitionTool,
   lspFindReferencesTool,
@@ -504,3 +507,34 @@ export const lspTools = [
   lspCodeActionsTool,
   lspCodeActionResolveTool
 ];
+
+let daemonFallbackReported = false;
+
+/**
+ * Sends a tool call to the shared LSP daemon. When the daemon is unavailable, the local handler answers
+ * and one line on stderr says why (once per process).
+ */
+function routeThroughDaemon<T extends { name: string; handler: (args: any) => Promise<LspToolResult> }>(tool: T): T {
+  const localHandler = tool.handler;
+  const routed = {
+    ...tool,
+    handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+      try {
+        return await callLspDaemon(tool.name, args, process.cwd());
+      } catch (error) {
+        if (!(error instanceof LspDaemonUnavailableError)) throw error;
+        if (!daemonFallbackReported) {
+          daemonFallbackReported = true;
+          console.error(`LSP daemon unavailable, using local LSP tools: ${error.message}`);
+        }
+        return localHandler(args);
+      }
+    },
+  };
+  return routed as unknown as T;
+}
+
+/**
+ * LSP tool definitions served to clients. With OMC_LSP_DAEMON=1 every tool is routed through the shared daemon.
+ */
+export const lspTools = isLspDaemonEnabled() ? lspLocalTools.map(routeThroughDaemon) : lspLocalTools;

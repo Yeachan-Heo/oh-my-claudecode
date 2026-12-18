@@ -1,13 +1,15 @@
 /**
  * Entry point of the bundled daemon (bridge/lsp-daemon.cjs):
- *   node lsp-daemon.cjs --socket <path> --pid <path>
+ *   node lsp-daemon.cjs --socket <path> --pid <path>   run the daemon
+ *   node lsp-daemon.cjs --status                       print whether the daemon answers, as JSON
  *
  * The daemon runs the local LSP tools with its own lspClientManager, so each language
  * server starts once for every session that shares this daemon.
  */
 
 import { disconnectAll } from '../client.js';
-import { lspTools } from '../../lsp-tools.js';
+import { lspLocalTools } from '../../lsp-tools.js';
+import { readLspDaemonStatus, resolveLspDaemonPaths } from './ensure.js';
 import { startLspDaemonServer, type LspDaemonTool } from './server.js';
 
 function argValue(name: string): string {
@@ -20,11 +22,11 @@ function argValue(name: string): string {
   return value;
 }
 
-async function main(): Promise<void> {
+async function runDaemon(): Promise<void> {
   const server = await startLspDaemonServer({
     socketPath: argValue('--socket'),
     pidPath: argValue('--pid'),
-    tools: lspTools as unknown as LspDaemonTool[],
+    tools: lspLocalTools as unknown as LspDaemonTool[],
     onExit: async () => {
       await disconnectAll();
       process.exit(0);
@@ -37,7 +39,19 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error: unknown) => {
+async function printStatus(): Promise<void> {
+  const paths = resolveLspDaemonPaths();
+  const status = await readLspDaemonStatus(paths);
+  console.log(JSON.stringify({ socket: paths.socketPath, ...status }));
+}
+
+const failed = (error: unknown): void => {
   console.error(`lsp-daemon: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);
-});
+};
+
+if (process.argv.includes('--status')) {
+  printStatus().then(() => process.exit(0), failed);
+} else {
+  runDaemon().catch(failed);
+}

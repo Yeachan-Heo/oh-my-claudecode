@@ -20,6 +20,7 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { closeLspDaemonConnection, isLspDaemonEnabled } from '../tools/lsp/daemon/ensure.js';
 
 hardenWindowsExeSearch();
 
@@ -95,7 +96,12 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await disconnectAllLsp();
+    // With the shared daemon this process owns no language servers; closing its lease is enough.
+    if (isLspDaemonEnabled()) {
+      await closeLspDaemonConnection();
+    } else {
+      await disconnectAllLsp();
+    }
   } catch {
     // Best-effort — do not block exit
   }
