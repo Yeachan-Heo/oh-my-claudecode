@@ -29,6 +29,11 @@ export function findAgentSession(cwd: string, id: string): AgentSessionRecord | 
   return readStore(cwd)[id];
 }
 
+/** The records saved for a working directory, most recently updated first. */
+export function listAgentSessions(cwd: string): AgentSessionRecord[] {
+  return Object.values(readStore(cwd)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 /** Writes one record into the store of its working directory, through a temporary file. */
 export function saveAgentSession(record: AgentSessionRecord): void {
   const file = storeFile(record.cwd);

@@ -13,7 +13,7 @@ import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { ACP_PROTOCOL_VERSION } from './config.js';
 import { type AgentEvent, AgentSession, type PermissionRequest } from './engine.js';
 import { historyUpdates } from './history.js';
-import { type AgentSessionRecord, findAgentSession, saveAgentSession } from './sessions.js';
+import { type AgentSessionRecord, findAgentSession, listAgentSessions, saveAgentSession } from './sessions.js';
 import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc.js';
 
 /** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
@@ -41,6 +41,12 @@ export function runAcpAgent(io: AcpAgentIo): Promise<void> {
       else reject(error);
     });
   });
+}
+
+/** The Claude session a saved record continues: resumed, or forked into a new session. */
+interface Conversation {
+  resume: string;
+  forkSession?: boolean;
 }
 
 /** A session running in this process: its conversation, its saved record and its remembered answers. */
@@ -81,6 +87,14 @@ class AcpAgentServer {
         return this.newSession(params);
       case 'session/load':
         return this.loadSession(params);
+      case 'session/resume':
+        return this.resumeSession(params);
+      case 'session/fork':
+        return this.forkSession(params);
+      case 'session/close':
+        return this.closeSession(params);
+      case 'session/list':
+        return this.listSessions(params);
       case 'session/prompt':
         return this.prompt(params);
       case 'session/set_mode':
@@ -101,7 +115,10 @@ class AcpAgentServer {
   private initialize(): unknown {
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { list: {}, fork: {}, resume: {}, close: {} },
+      },
       authMethods: [],
     };
   }
@@ -120,29 +137,74 @@ class AcpAgentServer {
    * transcript is replayed as session/update; the turns are not run again.
    */
   private async loadSession(params: unknown): Promise<unknown> {
-    const sessionId = requireString(params, 'sessionId');
-    const cwd = absoluteCwd(params);
-    const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
-    const record = findAgentSession(cwd, sessionId);
-    if (record?.sdkSessionId === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
-    if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
-    this.sessions.get(sessionId)?.session.close();
-    this.start(record, mcpServers, record.sdkSessionId);
+    const { record, resume, mcpServers } = this.savedSession(params);
+    this.reopen(record, mcpServers, resume);
     // Claude Code writes each transcript to projects/<encoded working directory>/<session id>.jsonl.
-    const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(cwd), `${record.sdkSessionId}.jsonl`);
+    const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(record.cwd), `${resume}.jsonl`);
     if (existsSync(transcript)) {
       const { entries } = await readTranscript(transcript);
-      for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId, update });
+      for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId: record.id, update });
     }
     return {};
   }
 
+  /** session/resume: continues the saved Claude session like session/load, without replaying its transcript. */
+  private resumeSession(params: unknown): unknown {
+    const { record, resume, mcpServers } = this.savedSession(params);
+    this.reopen(record, mcpServers, resume);
+    return {};
+  }
+
+  /** session/fork: a new session that starts from the saved Claude session and leaves the original as it is. */
+  private forkSession(params: unknown): unknown {
+    const { record: source, resume, mcpServers } = this.savedSession(params);
+    const now = new Date().toISOString();
+    const record: AgentSessionRecord = { id: randomUUID(), cwd: source.cwd, createdAt: now, updatedAt: now };
+    this.start(record, mcpServers, { resume, forkSession: true });
+    return { sessionId: record.id };
+  }
+
+  /** session/close: cancels a running turn and ends the live session. The saved record stays, so it can be loaded again. */
+  private async closeSession(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const { session } = this.sessionFor(sessionId);
+    this.sessions.delete(sessionId);
+    await session.cancel();
+    session.close();
+    return {};
+  }
+
+  /** session/list: the sessions saved for a working directory, most recently updated first. */
+  private listSessions(params: unknown): unknown {
+    const cwd = absoluteCwd(params);
+    const sessions = listAgentSessions(cwd).map((record) => ({ sessionId: record.id, cwd: record.cwd, updatedAt: record.updatedAt }));
+    return { sessions };
+  }
+
+  /** The saved record a session/load, session/resume or session/fork refers to; its Claude session id is required. */
+  private savedSession(params: unknown): { record: AgentSessionRecord; resume: string; mcpServers: Record<string, McpServerConfig> } {
+    const sessionId = requireString(params, 'sessionId');
+    const cwd = absoluteCwd(params);
+    const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
+    const record = findAgentSession(cwd, sessionId);
+    const resume = record?.sdkSessionId;
+    if (record === undefined || resume === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
+    if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
+    return { record, resume, mcpServers };
+  }
+
+  /** Replaces a live session with a new conversation that continues the saved Claude session. */
+  private reopen(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume: string): void {
+    this.sessions.get(record.id)?.session.close();
+    this.start(record, mcpServers, { resume });
+  }
+
   /** Starts the conversation of a session and keeps its record current with the Claude session id. */
-  private start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume?: string): void {
+  private start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, conversation?: Conversation): void {
     const session = new AgentSession({
       cwd: record.cwd,
       mcpServers,
-      ...(resume !== undefined ? { resume } : {}),
+      ...(conversation ?? {}),
       onSessionId: (sdkSessionId) => {
         record.sdkSessionId = sdkSessionId;
         record.updatedAt = new Date().toISOString();

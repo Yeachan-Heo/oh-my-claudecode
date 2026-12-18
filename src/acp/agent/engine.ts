@@ -37,8 +37,10 @@ export interface TurnHandlers {
 
 export interface AgentSessionOptions {
   cwd: string;
-  /** Claude session id to continue (session/load). */
+  /** Claude session id to continue (session/load, session/resume, session/fork). */
   resume?: string;
+  /** With resume: start a new Claude session from the resumed one instead of continuing it (session/fork). */
+  forkSession?: boolean;
   mcpServers?: Record<string, McpServerConfig>;
   /** Called once the SDK reports the Claude session id of this conversation. */
   onSessionId?: (sessionId: string) => void;
@@ -71,6 +73,7 @@ export class AgentSession {
         this.permit(toolName, input, extra.toolUseID),
       mcpServers: { ...base.mcpServers, ...options.mcpServers },
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
+      ...(options.forkSession === true ? { forkSession: true } : {}),
     } as Options;
     this.query = query({ prompt: this.queue, options: sdkOptions });
     void this.pump();
