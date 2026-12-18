@@ -385,7 +385,7 @@ describe('omc doctor mcp', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  // PATH is the given directory alone, so no real claude can run.
+  // The fake claude shadows any real one because it comes first. Without it, PATH is an empty directory.
   function runDoctor(path: string): { status: number | null; stdout: string } {
     const result = spawnSync(process.execPath, ['--import', 'tsx', CLI_ENTRY, 'doctor', 'mcp'], {
       cwd: project,
@@ -404,7 +404,7 @@ describe('omc doctor mcp', () => {
   it('exits 1 and prints the table when a required server failed', () => {
     writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({ mcp: { required: ['gh'] } }));
     const bin = fakeClaude(root, 'bin-doctor', `cat "${FIXTURE}"\nexit 0`);
-    const { status, stdout } = runDoctor(bin);
+    const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
     expect(status).toBe(1);
     expect(stdout).toContain('gh');
     expect(stdout).toContain('failed');
@@ -414,7 +414,7 @@ describe('omc doctor mcp', () => {
   it('exits 0 when only non-required servers failed', () => {
     writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({}));
     const bin = fakeClaude(root, 'bin-doctor-ok', `cat "${FIXTURE}"\nexit 0`);
-    const { status, stdout } = runDoctor(bin);
+    const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
     expect(status).toBe(0);
     expect(stdout).toContain('gh');
   }, 180_000);
