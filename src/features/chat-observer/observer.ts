@@ -1,0 +1,108 @@
+import { QUEUE_LIMIT, QUEUE_MAX_WAIT_MS } from './constants.js';
+import type { ChatEvent } from './types.js';
+import { WindowCollector, WindowQueue, type ChatWindow, type WindowOptions } from './windows.js';
+
+export interface ChatObserverOptions {
+  /** Names the source in log lines. */
+  sourceId: string;
+  windows: WindowOptions;
+  /** Keep one-to-one chats; off by default. */
+  includeDirect: boolean;
+  /** Keep only these chat ids; empty keeps every chat. */
+  onlyChats: string[];
+  /** Takes one handed-over window: extraction and the wiki write. Runs one window at a time. */
+  handle: (window: ChatWindow) => Promise<void>;
+  log: (message: string) => void;
+  now?: () => number;
+}
+
+/**
+ * Feeds chat events into windows and hands the windows to `handle` one at a time. Nothing is kept about a window
+ * once it is handed over; a window the worker cannot take in time is skipped and logged, never saved for later.
+ */
+export class ChatObserver {
+  private readonly collector: WindowCollector;
+  private readonly queue: WindowQueue;
+  private readonly clock: () => number;
+  private pumping = false;
+  private idleWaiters: Array<() => void> = [];
+
+  constructor(private readonly options: ChatObserverOptions) {
+    this.collector = new WindowCollector(options.windows);
+    this.clock = options.now ?? Date.now;
+    this.queue = new WindowQueue(QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, message => options.log(`${options.sourceId}: ${message}`));
+  }
+
+  /** Add one event, after the direct-chat and chat-list filters. A chat without a known name is not written. */
+  accept(event: ChatEvent, now: number = this.clock()): void {
+    if (!event.chatName) {
+      this.options.log(`${this.options.sourceId}: skipped a chat without a known name`);
+      return;
+    }
+    if (event.direct && !this.options.includeDirect) return;
+    if (this.options.onlyChats.length > 0 && !this.options.onlyChats.includes(event.chatId)) return;
+    this.enqueue(this.collector.add(event, now), now);
+  }
+
+  /** Check the open windows against the clock. Call this every few seconds while the source runs. */
+  tick(now: number = this.clock()): void {
+    this.enqueue(this.collector.tick(now), now);
+  }
+
+  /** Hand over every open window, for a clean shutdown. */
+  drain(): void {
+    this.enqueue(this.collector.drain(), this.clock());
+  }
+
+  /** Resolves once the queue is empty and no window is being handled. */
+  async settle(): Promise<void> {
+    while (this.pumping) {
+      await new Promise<void>(resolve => {
+        this.idleWaiters.push(resolve);
+      });
+    }
+  }
+
+  private enqueue(windows: ChatWindow[], now: number): void {
+    if (windows.length === 0) return;
+    for (const window of windows) this.queue.push(window, now);
+    this.kick();
+  }
+
+  private kick(): void {
+    if (this.pumping) return;
+    this.pumping = true;
+    void this.pump();
+  }
+
+  private async pump(): Promise<void> {
+    try {
+      for (;;) {
+        const window = this.queue.take(this.clock());
+        if (!window) return;
+        try {
+          await this.options.handle(window);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          this.options.log(`${this.options.sourceId}: a window was not written: ${reason}`);
+        }
+      }
+    } finally {
+      // Cleared before any other code runs, so an event that arrives now starts a new pump.
+      this.pumping = false;
+      const waiters = this.idleWaiters;
+      this.idleWaiters = [];
+      for (const wake of waiters) wake();
+    }
+  }
+}
+
+/** Replays events in file order: the clock is the event time, and every window closes as the chat would close it. */
+export async function replayEvents(events: ChatEvent[], observer: ChatObserver): Promise<void> {
+  for (const event of events) {
+    observer.tick(event.ts);
+    observer.accept(event, event.ts);
+  }
+  observer.drain();
+  await observer.settle();
+}
