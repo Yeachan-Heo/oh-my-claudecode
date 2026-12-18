@@ -234,8 +234,15 @@ function planFor(entry, file, root) {
   };
 }
 
+function singleLine(text) {
+  return Array.from(String(text ?? ''), (char) => {
+    const code = char.charCodeAt(0);
+    return code < 0x20 || code === 0x7f ? ' ' : char;
+  }).join('').trim();
+}
+
 function clipText(text) {
-  return Array.from(String(text ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()).slice(0, ERROR_TEXT_CHARS).join('');
+  return Array.from(singleLine(text)).slice(0, ERROR_TEXT_CHARS).join('');
 }
 
 function runFormatter(plan, root) {

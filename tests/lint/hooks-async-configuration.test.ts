@@ -87,7 +87,7 @@ describe('hooks async configuration (issue #4204)', () => {
 
   it('post-tool-formatter MUST be sync (returns context after a file is formatted)', () => {
     const hook = findHook(manifest, 'PostToolUse', 'post-tool-formatter.mjs');
-    expect(hook).toBeDefined();
+    expect(hook).not.toBeNull();
     expect(hook?.async).not.toBe(true);
   });
 
