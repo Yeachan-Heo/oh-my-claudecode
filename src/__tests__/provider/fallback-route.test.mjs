@@ -70,10 +70,10 @@ describe('fallback route: model mapping', () => {
     expect(mapModel(from, to, 'unknown-model')).toBeNull();
   });
 
-  it('a profile without a haiku tier uses its sonnet entry for haiku', () => {
+  it('a profile without a haiku tier uses its sonnet entry for haiku, so a sonnet id maps only when both give one target', () => {
     const from = profileOf('acme-large', 'acme-mid');
-    const to = profileOf('beta-large', 'beta-mid', 'beta-small');
-    expect(mapModel(from, to, 'acme-mid')).toBe('beta-mid');
+    expect(mapModel(from, profileOf('beta-large', 'beta-mid'), 'acme-mid')).toBe('beta-mid');
+    expect(mapModel(from, profileOf('beta-large', 'beta-mid', 'beta-small'), 'acme-mid')).toBeNull();
   });
 
   it('an id that names two different target ids is ambiguous and maps to nothing', () => {
