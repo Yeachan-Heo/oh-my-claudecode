@@ -161,27 +161,20 @@ function policyFor(overrides: Record<string, unknown> = {}): Record<string, unkn
 
 describe('ci collect', () => {
   let dir: string;
-  let binDir: string;
-  let originalPath: string | undefined;
+  let restoreGh: () => void;
   let originalFixtures: string | undefined;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'ci-evidence-collect-'));
-    binDir = mkdtempSync(join(tmpdir(), 'ci-evidence-gh-'));
-    writeFileSync(join(binDir, 'gh'), FAKE_GH, { mode: 0o755 });
-    chmodSync(join(binDir, 'gh'), 0o755);
-    originalPath = process.env.PATH;
+    restoreGh = installFakeGh();
     originalFixtures = process.env.FAKE_GH_FIXTURES;
-    process.env.PATH = `${binDir}${delimiter}${originalPath ?? ''}`;
   });
 
   afterEach(() => {
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
+    restoreGh();
     if (originalFixtures === undefined) delete process.env.FAKE_GH_FIXTURES;
     else process.env.FAKE_GH_FIXTURES = originalFixtures;
     rmSync(dir, { recursive: true, force: true });
-    rmSync(binDir, { recursive: true, force: true });
   });
 
   function run(fixtures: Fixtures, policy: Record<string, unknown> = policyFor()): { code: number; out: string } {
@@ -193,7 +186,7 @@ describe('ci collect', () => {
     const out = join(dir, 'b.json');
     const logs: string[] = [];
     const code = ciEvidenceCollect({
-      policyPath, run: '123', attempt: '1', outPath: out, now: NOW, ghBinary: join(binDir, 'gh'), log: (line) => logs.push(line),
+      policyPath, run: '123', attempt: '1', outPath: out, now: NOW, ghBinary: fakeGh, log: (line) => logs.push(line),
     });
     return { code, out, logs };
   }
@@ -296,10 +289,15 @@ describe('ci challenge', () => {
 /** Absolute path of the fake gh of the current test; passed to the commands so that no PATH lookup is needed. */
 let fakeGh = 'gh';
 
-/** Installs the fake gh on PATH and as `fakeGh`; returns the function that restores both and removes it. */
+/**
+ * Installs the fake gh on PATH and as `fakeGh`: a shell wrapper that runs the fake as a CommonJS file with the
+ * current node. Returns the function that restores PATH and removes the files.
+ */
 function installFakeGh(): () => void {
   const binDir = mkdtempSync(join(tmpdir(), 'ci-evidence-gh-'));
-  writeFileSync(join(binDir, 'gh'), FAKE_GH, { mode: 0o755 });
+  const script = join(binDir, 'gh.cjs');
+  writeFileSync(script, FAKE_GH);
+  writeFileSync(join(binDir, 'gh'), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o755 });
   chmodSync(join(binDir, 'gh'), 0o755);
   const originalPath = process.env.PATH;
   process.env.PATH = `${binDir}${delimiter}${originalPath ?? ''}`;
