@@ -101,6 +101,11 @@ if (process.argv[2] !== 'api' || !Object.prototype.hasOwnProperty.call(fixtures,
 process.stdout.write(JSON.stringify(fixtures[endpoint]));
 `;
 
+/** A log sink for steps that must succeed: the refusal message becomes the test failure. */
+function throwLog(line: string): never {
+  throw new Error(line);
+}
+
 const SHA = '1234567890abcdef1234567890abcdef12345678';
 const TREE = '9'.repeat(40);
 const BLOB = '8'.repeat(40);
@@ -186,13 +191,15 @@ describe('ci collect', () => {
     const policyPath = join(dir, 'ci-policy.json');
     writeFileSync(policyPath, JSON.stringify(policy));
     const out = join(dir, 'b.json');
-    const code = ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: out, now: NOW, log: () => {} });
-    return { code, out };
+    const logs: string[] = [];
+    const code = ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: out, now: NOW, log: (line) => logs.push(line) });
+    return { code, out, logs };
   }
 
   it('writes a bundle whose artifact_sha256 is the digest of the canonical bytes without it', () => {
-    const { code, out } = run(successFixtures());
-    expect(code).toBe(0);
+    const result = run(successFixtures());
+    expect(result.code, result.logs.join('\n')).toBe(0);
+    const out = result.out;
     expect(statSync(out).mode & 0o777).toBe(0o600);
     const text = readFileSync(out, 'utf8');
     const { artifact_sha256: digest, ...rest } = JSON.parse(text);
@@ -334,8 +341,8 @@ describe('ci sign', () => {
   function bundleAndChallenge(challengeNow: number = NOW): { bundlePath: string; challengePath: string } {
     const bundlePath = join(dir, 'b.json');
     const challengePath = join(dir, 'c.json');
-    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: () => {} })).toBe(0);
-    expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: challengeNow, log: () => {} })).toBe(0);
+    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: throwLog })).toBe(0);
+    expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: challengeNow, log: throwLog })).toBe(0);
     return { bundlePath, challengePath };
   }
 
@@ -501,9 +508,9 @@ describe('finalize with CI evidence', () => {
     bundlePath = join(dir, 'b.json');
     const challengePath = join(dir, 'c.json');
     signedPath = join(dir, 's.json');
-    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: () => {} })).toBe(0);
-    expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: NOW, log: () => {} })).toBe(0);
-    expect(ciEvidenceSign({ bundlePath, challengePath, keyPath, policyPath, omcRoot, outPath: signedPath, now: NOW, log: () => {} })).toBe(0);
+    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: throwLog })).toBe(0);
+    expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: NOW, log: throwLog })).toBe(0);
+    expect(ciEvidenceSign({ bundlePath, challengePath, keyPath, policyPath, omcRoot, outPath: signedPath, now: NOW, log: throwLog })).toBe(0);
   });
 
   afterEach(() => {
