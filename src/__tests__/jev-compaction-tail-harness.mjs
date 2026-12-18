@@ -49,9 +49,9 @@ export function apiOf(messages) {
 }
 
 /** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult } = {}) {
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork } = {}) {
   const files = new Map();
-  const calls = { fetch: [], compact: 0, usage: 0 };
+  const calls = { fetch: [], compact: 0, usage: 0, fork: [] };
   const form = api ?? apiOf(messages);
   const $ = {
     env: { get: async (name) => env[name] },
@@ -79,6 +79,9 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
       usage: async (opts) => { calls.usage++; return usage ? usage(opts) : { context: { tokens: 130000, window: 200000 } }; },
       messages: async (opts) => (opts?.as === 'api' ? form : messages),
       compact: async () => { calls.compact++; return compactResult ?? {}; },
+    },
+    model: {
+      fork: async (opts) => { calls.fork.push(opts); return fork ? fork(opts) : { isAnswered: true, text: '- decision: keep the harness' }; },
     },
     ui: { log: () => {}, toast: () => {} },
   };
