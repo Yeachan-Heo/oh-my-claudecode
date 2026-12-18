@@ -15,7 +15,7 @@ import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promi
 import { dirname, join } from 'node:path';
 
 import { TeamPaths, absPath } from './state-paths.js';
-import { isStackBaseEnabled } from './git-worktree.js';
+import { advanceWorkerWorktreeToBase, isStackBaseEnabled } from './git-worktree.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
@@ -682,6 +682,16 @@ export async function teamUpdateTask(
   throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
 
+/**
+ * Owner of the base task of a stacked task: undefined when the task has no base, null when the base has no owner yet.
+ */
+async function readStackBaseOwner(teamName: string, taskId: string, cwd: string): Promise<string | null | undefined> {
+  const task = await teamReadTask(teamName, taskId, cwd);
+  if (!task?.base_task_id) return undefined;
+  const base = await teamReadTask(teamName, task.base_task_id, cwd);
+  return base?.owner ?? null;
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -689,6 +699,7 @@ export async function teamClaimTask(
   expectedVersion: number | null,
   cwd: string,
 ): Promise<ClaimTaskResult> {
+  const baseOwner = await readStackBaseOwner(teamName, taskId, cwd);
   const config = await teamReadConfig(teamName, cwd);
   const governance = normalizeTeamGovernance(config?.governance, config?.policy);
   if (governance.plan_approval_required) {
@@ -728,6 +739,16 @@ export async function teamClaimTask(
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
     launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+    prepareWorktree: () => {
+      if (baseOwner === undefined) return true;
+      if (baseOwner === null || !isStackBaseEnabled()) return false;
+      try {
+        advanceWorkerWorktreeToBase(teamName, workerName, cwd, baseOwner);
+        return true;
+      } catch {
+        return false;
+      }
+    },
   });
 }
 

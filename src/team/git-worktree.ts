@@ -620,6 +620,40 @@ export function createWorkerWorktree(
   return info;
 }
 
+function isAncestorCommit(cwd: string, ancestor: string, descendant: string): boolean {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd, stdio: 'pipe', windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast-forward a clean worker worktree onto the branch of the worker that owns its base task, so a stacked
+ * task starts from that worker's commits. Throws stack_base_unavailable when the worktree is missing or dirty,
+ * the base branch does not exist, or HEAD is not an ancestor of the base branch. Never rebases or merges.
+ */
+export function advanceWorkerWorktreeToBase(
+  teamName: string,
+  workerName: string,
+  repoRoot: string,
+  baseWorkerName: string,
+): void {
+  const fail = (reason: string): never => {
+    const error = new Error(`stack_base_unavailable: ${reason}`);
+    (error as Error & { code?: string }).code = 'stack_base_unavailable';
+    throw error;
+  };
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  if (!existsSync(wtPath)) fail(`no worktree for ${workerName}`);
+  if (isWorktreeDirty(wtPath)) fail(`worktree of ${workerName} has uncommitted changes`);
+  const baseBranch = getBranchName(teamName, baseWorkerName);
+  if (!localBranchExists(repoRoot, baseBranch)) fail(`base branch ${baseBranch} does not exist`);
+  if (!isAncestorCommit(wtPath, 'HEAD', baseBranch)) fail(`HEAD of ${workerName} is not an ancestor of ${baseBranch}`);
+  git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
+}
+
 /**
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.

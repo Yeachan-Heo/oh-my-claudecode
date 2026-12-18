@@ -174,6 +174,8 @@ interface ClaimTaskDeps extends TaskReadDeps {
   taskFilePath: (teamName: string, taskId: string, cwd: string) => string;
   writeAtomic: (path: string, data: string) => Promise<void>;
   launchAttemptId?: string;
+  /** Runs under the claim lock before the claim is written; false withdraws the claim (stack_base_unavailable). */
+  prepareWorktree?: (task: TeamTaskV2) => boolean;
 }
 
 export async function claimTask(
@@ -212,6 +214,10 @@ export async function claimTask(
     if (v.status === 'pending' || v.status === 'blocked') {
       if (v.claim) return { ok: false as const, error: 'claim_conflict' as const };
       if (v.owner && v.owner !== workerName) return { ok: false as const, error: 'claim_conflict' as const };
+    }
+
+    if (deps.prepareWorktree && !deps.prepareWorktree(v)) {
+      return { ok: false as const, error: 'stack_base_unavailable' as const };
     }
 
     const claimToken = randomUUID();
