@@ -1,7 +1,7 @@
 /**
  * Alibaba (Bailian) adapter: the synchronous multimodal-generation endpoint. The reply names each image by an OSS URL
  * that is valid for about a day, so each one is downloaded at once. The request and reply shapes follow the Alibaba
- * branch of the source tool (gjc image-gen.ts, MIT licence).
+ * branch of the source tool (gajae-code image-gen.ts, MIT licence).
  */
 
 import { imageFromUrl } from '../download.js';

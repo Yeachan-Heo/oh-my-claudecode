@@ -35,6 +35,7 @@ const ENV_KEYS = [
 const KEY = 'img-test-key-0123456789abcdef';
 const MIB = 1024 * 1024;
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('body')]);
+const WEBP_BYTES = Buffer.concat([Buffer.from('RIFF'), Buffer.from([4, 0, 0, 0]), Buffer.from('WEBPVP8 ')]);
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
 
 let saved: Record<string, string | undefined>;
@@ -75,7 +76,7 @@ afterAll(() => {
 beforeEach(() => {
   projectRoot = mkdtempSync(join(tmpdir(), 'omc-generate-image-'));
   setEnv({ OMC_IMAGE_PROVIDER: 'openai', OMC_IMAGE_MODEL: 'gpt-image-2.6-sunburst', OMC_IMAGE_API_KEY: KEY });
-  fetchMock = vi.fn(async () => imageReply(PNG_BYTES));
+  fetchMock = vi.fn(async () => imageReply(WEBP_BYTES));
   vi.stubGlobal('fetch', fetchMock);
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
 });
@@ -169,6 +170,7 @@ describe('generate_image: OpenAI Images API', () => {
   });
 
   it('sends the size that matches aspect_ratio', async () => {
+    fetchMock.mockResolvedValueOnce(imageReply(PNG_BYTES));
     await tool().handler({ subject: 'a fox', aspect_ratio: '16:9', output_format: 'png' });
     const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<string, unknown>;
     expect(body.size).toBe('1536x1024');
@@ -176,6 +178,7 @@ describe('generate_image: OpenAI Images API', () => {
   });
 
   it('writes the saved file with mode 0600', async () => {
+    fetchMock.mockResolvedValueOnce(imageReply(PNG_BYTES));
     const result = await tool().handler({ subject: 'a fox', output_format: 'png' });
     const path = textOf(result).match(/\/[^\s]*artifacts\/images\/[0-9a-f]{16}\.png/)?.[0];
     expect(path).toBeDefined();

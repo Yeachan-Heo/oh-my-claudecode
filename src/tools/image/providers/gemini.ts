@@ -1,6 +1,6 @@
 /**
  * Gemini adapter: POST <base>/models/<model>:generateContent with the image response modality. The request and reply
- * shapes follow the Gemini branch of the source tool (gjc image-gen.ts, MIT licence).
+ * shapes follow the Gemini branch of the source tool (gajae-code image-gen.ts, MIT licence).
  */
 
 import { inlineImageOf } from '../bytes.js';

@@ -1,6 +1,6 @@
 /**
  * Checks the numeric and combined options of a generate_image call and turns them into the options the providers use.
- * The rules follow the Images API options that the source tool checks (gjc image-gen.ts resolveOpenAIImageOptions and
+ * The rules follow the Images API options that the source tool checks (gajae-code image-gen.ts resolveOpenAIImageOptions and
  * resolveOpenAIImageSize, MIT licence): the same limits, and the same combinations that the API refuses.
  */
 

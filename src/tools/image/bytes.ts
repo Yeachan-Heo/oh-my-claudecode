@@ -1,6 +1,6 @@
 /**
  * Recognises the raster format of image bytes from their signature, so a reply is checked against the format that was
- * asked for. Ported from the signature check of the source tool (gjc image-gen.ts rasterSignature, MIT licence).
+ * asked for. Ported from the signature check of the source tool (gajae-code image-gen.ts rasterSignature, MIT licence).
  */
 
 import type { InlineImage } from './types.js';

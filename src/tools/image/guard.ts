@@ -1,7 +1,7 @@
 /**
  * Limits and the handling of text that comes from an image provider: the size caps, the masking of keys, the cut to
- * 4096 characters and the untrusted frame. Ported from the limits and the prose handling of the source tool (gjc
- * image-gen.ts, MIT licence).
+ * 4096 characters and the untrusted frame. Ported from the limits and the prose handling of the source tool (gajae-code
+ * packages/coding-agent/src/tools/image-gen.ts, MIT licence).
  */
 
 import { redactTokens } from '../../notifications/redact.js';

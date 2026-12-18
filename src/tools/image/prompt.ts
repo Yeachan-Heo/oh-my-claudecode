@@ -1,6 +1,6 @@
 /**
  * Builds the prompt text from the structured fields of a generate_image call. Ported from the prompt assembly of the
- * source tool (gjc image-gen.ts assemblePrompt, MIT licence).
+ * source tool (gajae-code image-gen.ts assemblePrompt, MIT licence).
  */
 
 import type { ImageArgs } from './schema.js';
