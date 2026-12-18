@@ -13,6 +13,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
 export const TDD_STATE_FILE = 'tdd-guard.json';
@@ -98,6 +99,38 @@ export function tddWriteRefusal(mode, state) {
 export function tddFieldsOfWrite(data, cwd) {
   const rel = relativeWritePath(data, cwd);
   return rel !== null && isTestPath(rel) ? ['lastTestEditAt'] : [];
+}
+
+const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+
+/**
+ * True for a single test command: the runners of the test list (npm test, npx vitest, go test, cargo test, bun test, pytest ...).
+ * A command with any shell operator (a pipe, ||, &&, ;, &, a subshell) is not one: its exit code is not the test's.
+ */
+export function isTestCommand(command) {
+  if (typeof command !== 'string' || command.trim() === '') return false;
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0 || tokens.some((token) => token.type === 'op')) return false;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  const [first, second, third] = words;
+  if (first === undefined) return false;
+  if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
+  if (TEST_RUNNERS.has(first)) return true;
+  if (PACKAGE_MANAGERS.has(first) && second === 'test') return true;
+  if ((first === 'go' || first === 'cargo') && second === 'test') return true;
+  return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
+}
+
+/**
+ * The state fields that a finished Bash call sets: `lastRedAt` for a failed test run, `lastGreenAt` for a test run without a
+ * failure. `failed` is true when the PostToolUseFailure event came, or the output shows a non-zero exit or a failure. A
+ * PostToolUse event without a failure marker is an exit code 0: Claude Code reports a non-zero exit as a failure.
+ */
+export function tddFieldsOfBash(command, { failed }) {
+  if (!isTestCommand(command)) return [];
+  return failed ? ['lastRedAt'] : ['lastGreenAt'];
 }
 
 /** The parsed state file; a missing, unreadable or malformed file is an empty state. */
