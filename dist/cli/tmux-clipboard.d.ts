@@ -6,4 +6,3 @@ export declare function configureTmuxClipboardForSession(sessionName: string, op
 export declare function configureTmuxClipboardForCurrentSession(opts?: SyncTmuxClipboardOptions): void;
 export declare function configureTmuxClipboardForSessionAsync(sessionName: string, opts?: AsyncTmuxClipboardOptions): Promise<void>;
 export {};
-//# sourceMappingURL=tmux-clipboard.d.ts.map

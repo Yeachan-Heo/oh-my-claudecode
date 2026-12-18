@@ -140,4 +140,3 @@ export declare function getTeamPhaseDirective(directory: string, sessionId?: str
  */
 export declare function shouldCompleteByPrd(directory: string, sessionId?: string): boolean;
 export type { PRD, PRDStatus, UserStory } from "./prd.js";
-//# sourceMappingURL=loop.d.ts.map

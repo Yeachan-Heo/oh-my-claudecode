@@ -8,7 +8,9 @@
  * raced pathname cleanup is required on Linux, macOS, or Windows.
  */
 import type { CompactCheckpoint } from './index.js';
+/** @deprecated no replacement; removal in the next major */
 export declare const CHECKPOINT_MAX_AGE_MS: number;
+/** @deprecated no replacement; removal in the next major */
 export declare const CHECKPOINT_MAX_BYTES: number;
 export declare const RESTORE_CONTEXT_MAX_CHARS = 1200;
 type MarkerStatus = 'written' | 'existing' | 'contended' | 'unsupported' | 'failed' | 'invalid_session_id';
@@ -17,6 +19,7 @@ export interface RestoredCheckpointContext {
     text: string;
     marker_status: RestoreMarkerStatus;
 }
+/** @deprecated no replacement; removal in the next major */
 export type RestoreCandidate = {
     ok: true;
     checkpoint: CompactCheckpoint;
@@ -29,9 +32,11 @@ export type RestoreCandidate = {
     path?: string;
     detail?: string;
 };
+/** @deprecated no replacement; removal in the next major */
 export declare function markCheckpointRestored(directory: string, sessionId: string, checkpointPath: string, checkpointCreatedAt?: string, checkpointMtimeMs?: number, checkpointSha256?: string): RestoreMarkerStatus;
+/** @deprecated no replacement; removal in the next major */
 export declare function findLatestCheckpointForRestore(directory: string, sessionId: string): RestoreCandidate;
+/** @deprecated no replacement; removal in the next major */
 export declare function formatCheckpointRestoreContext(checkpoint: CompactCheckpoint, path: string): string;
 export declare function restorePreCompactCheckpoint(directory: string, sessionId: string): RestoredCheckpointContext | null;
 export {};
-//# sourceMappingURL=restore.d.ts.map

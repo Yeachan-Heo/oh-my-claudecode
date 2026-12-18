@@ -64,4 +64,3 @@ export declare function readChainStopMarker(intentId: string, stateRoot?: string
 /** Remove a chain's stop marker (after a human re-opens the chain). */
 export declare function clearChainStopMarker(intentId: string, stateRoot?: string): void;
 export {};
-//# sourceMappingURL=guardrails.d.ts.map

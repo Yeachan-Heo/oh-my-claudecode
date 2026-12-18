@@ -14,12 +14,14 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
   createRulesInjectorHook,
   clearInjectedRules,
+  createContentHash,
+  loadInjectedRules,
 } from '../hooks/rules-injector/index.js';
 
 // ---------------------------------------------------------------------------
@@ -227,5 +229,64 @@ describe('Bug 3 – nested worktree isolation: only worktree rules are injected'
     // Access same worktree file again → already injected
     const r2 = hook.processToolExecution('read', join(worktree, 'src', 'feature.ts'), sessionId);
     expect(r2).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Finite budget – a rule that does not fit is skipped and injected later
+// ---------------------------------------------------------------------------
+
+describe('rules-injector finite budget', () => {
+  let dir: string;
+  let sessionId: string;
+
+  beforeEach(() => {
+    dir = tmpDir();
+    makeProjectRoot(dir);
+    sessionId = `budget-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    clearInjectedRules(sessionId);
+  });
+
+  it('names the absolute skipped rule from a nested cwd and uses the full budget on retry', () => {
+    addRule(dir, 'style.md', ruleContent('x'.repeat(8870)));
+    const file = addFile(dir, 'src/foo.ts');
+    const hook = createRulesInjectorHook(join(dir, 'src'));
+    expect(hook.processToolExecution('read', file, sessionId, 500))
+      .toContain(realpathSync(join(dir, '.claude', 'rules', 'style.md')));
+    const retry = hook.processToolExecution('read', file, sessionId, 9000);
+    expect(retry).toContain('x'.repeat(8870));
+    expect(retry.length).toBeLessThanOrEqual(9000);
+  });
+
+  it('skips a rule that does not fit and injects it on a later call after reloading state', () => {
+    const acceptedBody = 'SMALL_RULE_BODY';
+    const deferredBody = '# Style Guide\n' + 'Use single quotes.\n'.repeat(100);
+    addRule(dir, 'small.md', ruleContent(acceptedBody));
+    addRule(dir, 'style.md', ruleContent(deferredBody));
+    const file1 = addFile(dir, 'src/foo.ts');
+    const file2 = addFile(dir, 'src/bar.ts');
+
+    // Persist the small rule while rejecting the larger one under a finite budget.
+    const skippedOutput = createRulesInjectorHook(dir).processToolExecution('read', file1, sessionId, 600);
+    expect(skippedOutput).toContain(acceptedBody);
+    expect(skippedOutput).not.toContain('Style Guide');
+    expect(skippedOutput).toContain('style.md');
+    expect(skippedOutput.length).toBeLessThanOrEqual(600);
+    const rejectedState = loadInjectedRules(sessionId);
+    expect(rejectedState.contentHashes.has(createContentHash(acceptedBody))).toBe(true);
+    expect(rejectedState.contentHashes.has(createContentHash(deferredBody))).toBe(false);
+    expect([...rejectedState.realPaths].some((path) => path.endsWith('/style.md'))).toBe(false);
+
+    // A new hook instance loads the persisted state; the skipped rule was never marked injected.
+    const later = createRulesInjectorHook(dir).processToolExecution('read', file2, sessionId, 9000);
+    expect(later).toContain(deferredBody.trim());
+    expect(later).not.toContain(acceptedBody);
+    expect(later.length).toBeLessThanOrEqual(9000);
+    expect(loadInjectedRules(sessionId).contentHashes.has(createContentHash(deferredBody))).toBe(true);
+    expect(createRulesInjectorHook(dir).processToolExecution('read', file1, sessionId, 9000)).toBe('');
   });
 });

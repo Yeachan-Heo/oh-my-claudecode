@@ -62,4 +62,3 @@ export declare function createLearnedSkillsHook(projectRoot: string | null): {
      */
     isEnabled: typeof isLearnerEnabled;
 };
-//# sourceMappingURL=index.d.ts.map

@@ -79,4 +79,3 @@ export declare function padToWidth(str: string, minWidth: number, padChar?: stri
  * @returns Sliced string
  */
 export declare function sliceByWidth(str: string, startWidth: number, endWidth?: number): string;
-//# sourceMappingURL=string-width.d.ts.map

@@ -96,4 +96,3 @@ export interface ShadowComparisonRecord {
     errorClass?: string;
     recordedAt: string;
 }
-//# sourceMappingURL=types.d.ts.map

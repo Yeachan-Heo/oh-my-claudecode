@@ -104,9 +104,6 @@ function getSkillCount(): number {
 
 // Define file sync configurations
 function getFileSyncConfigs(): FileSync[] {
-  const agentCount = getAgentCount();
-  const skillCount = getSkillCount();
-
   return [
     {
       path: 'README.md',
@@ -148,21 +145,6 @@ function getFileSyncConfigs(): FileSync[] {
             return `## ⚡ NEW in ${major}.${minor}:`;
           },
           description: 'Major.minor version header',
-        },
-      ],
-    },
-    {
-      path: '.github/CLAUDE.md',
-      replacements: [
-        {
-          pattern: /\*\*\d+ specialized agents\*\*/g,
-          replacement: () => `**${agentCount} specialized agents**`,
-          description: 'Agent count',
-        },
-        {
-          pattern: /\*\*\d+ slash commands\*\*/g,
-          replacement: () => `**${skillCount} slash commands**`,
-          description: 'Slash command count',
         },
       ],
     },
@@ -361,7 +343,6 @@ ${color('Description:', colors.cyan)}
 ${color('Files Synced:', colors.cyan)}
   - README.md (npm badges + featured contributors)
   - docs/REFERENCE.md (version badges and headers)
-  - .github/CLAUDE.md (agent/skill counts)
   - docs/ARCHITECTURE.md (version references)
   - CHANGELOG.md (version header verification)
 

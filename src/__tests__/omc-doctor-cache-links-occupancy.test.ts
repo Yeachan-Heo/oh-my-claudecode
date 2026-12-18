@@ -2,7 +2,7 @@ import { describe, test, expect } from 'vitest';
 import { existsSync, lstatSync, lutimesSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { blockOf, commands, GUIDE_GUARD, ageVersions, runBlock, runCommand, digitEntries, digitVersions, backupDir, movedAside, PLUGIN_ID, makeCache, upperBelow, volumeFoldsCase, writeCaseFoldPreload, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { blockOf, commands, GUIDE_GUARD, ageVersions, locatorLine, runBlock, runCommand, digitEntries, digitVersions, backupDir, movedAside, PLUGIN_ID, makeCache, upperBelow, volumeFoldsCase, writeCaseFoldPreload, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 import { deadPid, ownHost, publishOwn, writeRecord } from './helpers/omc-doctor-occupancy-fixture.js';
 
 describe('omc-doctor cache commands on a synthetic config directory (occupancy, links, platforms)', { timeout: 120_000 }, () => {
@@ -766,7 +766,7 @@ fs.lstatSync = function (target, ...rest) {
       const lines = blockOf(command).split('\n');
       expect(lines).toHaveLength(4);
       expect(lines[0].startsWith('# ')).toBe(true);
-      expect(lines[1].startsWith('S=; ')).toBe(true);
+      expect(lines[1]).toBe(locatorLine);
       expect(lines[2]).toBe(GUIDE_GUARD);
       expect(lines[3]).toBe(`node "$S" ${command}`);
     }

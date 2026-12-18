@@ -8,11 +8,7 @@ Core feature modules for oh-my-claudecode - boulder state, context injection, ba
 ## Purpose
 
 This directory contains self-contained feature modules that enhance orchestration:
-- **model-routing/** - Smart routing to Haiku/Sonnet/Opus based on task complexity
 - **boulder-state/** - Plan state persistence and tracking
-- **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
-- **delegation-categories/** - Semantic task categorization
-- **state-manager/** - Standardized state file management
 - **context-injector/** - Context enhancement injection
 - **background-agent/** - Background task concurrency
 - **rate-limit-wait/** - API rate limit handling
@@ -31,11 +27,7 @@ This directory contains self-contained feature modules that enhance orchestratio
 
 | Directory | Purpose |
 |-----------|---------|
-| `model-routing/` | Intelligent model selection based on complexity |
 | `boulder-state/` | Plan state and progress persistence |
-| `notepad-wisdom/` | Plan-scoped knowledge capture |
-| `delegation-categories/` | Task categorization for model/temp selection |
-| `state-manager/` | Standardized state file locations |
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
 | `rate-limit-wait/` | Rate limit detection and waiting |
@@ -44,23 +36,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 ## For AI Agents
 
 ### Working In This Directory
-
-#### Model Routing
-
-Routes tasks to optimal model based on complexity signals:
-
-```typescript
-import { routeToModel, extractComplexitySignals } from './model-routing';
-
-const signals = extractComplexitySignals(prompt);
-const model = routeToModel(signals); // 'haiku' | 'sonnet' | 'opus'
-```
-
-**Signal types:**
-- Code complexity (LOC, cyclomatic complexity)
-- Task keywords (debug, refactor, implement)
-- File count and scope
-- Error/risk indicators
 
 #### Boulder State
 
@@ -78,32 +53,6 @@ if (hasBoulder()) {
 
 **State location:** `.omc/state/boulder.json`
 
-#### Notepad Wisdom
-
-Capture learnings during execution:
-
-```typescript
-import { initPlanNotepad, addLearning, addDecision } from './notepad-wisdom';
-
-initPlanNotepad('my-plan');
-addLearning('my-plan', 'The API requires auth headers');
-addDecision('my-plan', 'Using JWT for authentication');
-```
-
-**Location:** `.omc/notepads/{plan-name}/`
-
-#### Delegation Categories
-
-Semantic categorization for model selection:
-
-```typescript
-import { categorizeTask, getCategoryConfig } from './delegation-categories';
-
-const category = categorizeTask(prompt); // 'ultrabrain' | 'visual-engineering' | etc.
-const config = getCategoryConfig(category);
-// { tier: 'HIGH', temperature: 0.3, thinking: 'max' }
-```
-
 ### Modification Checklist
 
 #### When Adding a New Feature
@@ -111,12 +60,6 @@ const config = getCategoryConfig(category);
 1. Create feature directory with `index.ts`, `types.ts`, `constants.ts`
 2. Update `docs/FEATURES.md` with API documentation
 3. Update `docs/AGENTS.md` if architecture changes
-
-#### When Modifying State File Paths
-
-1. Update `state-manager/` for path standardization
-2. Consider migration logic for existing state files
-3. Document new paths in feature's README or AGENTS.md
 
 ### Common Patterns
 
@@ -150,11 +93,7 @@ npm test -- --grep "features"
 
 | Feature | Purpose | State Location |
 |---------|---------|----------------|
-| model-routing | Smart model selection | N/A (stateless) |
 | boulder-state | Plan progress tracking | `.omc/state/boulder.json` |
-| notepad-wisdom | Knowledge capture | `.omc/notepads/` |
-| delegation-categories | Task categorization | N/A (stateless) |
-| state-manager | File path standardization | `.omc/state/`, `~/.omc/state/` |
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
 | rate-limit-wait | Rate limit handling | `.omc/state/rate-limits.json` |

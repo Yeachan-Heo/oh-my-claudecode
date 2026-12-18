@@ -47,8 +47,6 @@ const SCRIPTS: Record<string, string> = {
   // with TIMING_TEST_MARKER set: announce the start, then wait to be signalled
   'wait-hook.mjs': WAIT_THEN_ANSWER,
   'session-end.mjs': 'process.stdout.write(JSON.stringify({ continue: true }));\n',
-  // the session-end trust check resolves both script names, so both must exist
-  'wiki-session-end.mjs': 'process.stdout.write(JSON.stringify({ continue: true }));\n',
   'git-guardrails.mjs': WAIT_THEN_ANSWER,
 };
 

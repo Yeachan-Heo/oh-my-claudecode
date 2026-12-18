@@ -7,11 +7,12 @@
  *
  * Ported from oh-my-opencode's rules-injector hook.
  */
-import { readFileSync } from 'fs';
+import { readFileSync, realpathSync } from 'fs';
 import { isAbsolute, relative, resolve } from 'path';
 import { findProjectRoot, findRuleFiles } from './finder.js';
 import { createContentHash, isDuplicateByContentHash, isDuplicateByRealPath, shouldApplyRule, } from './matcher.js';
 import { parseRuleFrontmatter } from './parser.js';
+import { packContext } from '../context-limit-notice.js';
 import { clearInjectedRules, loadInjectedRules, saveInjectedRules, } from './storage.js';
 import { TRACKED_TOOLS } from './constants.js';
 // Re-export all submodules
@@ -21,6 +22,17 @@ export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
+/**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch {
+        return path;
+    }
+}
 /**
  * Create a rules injector hook for Claude Code.
  *
@@ -43,16 +55,42 @@ export function createRulesInjectorHook(workingDirectory) {
         return resolve(workingDirectory, filePath);
     }
     /**
-     * Process a file path and return rules to inject.
+     * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+     * case-insensitive on every platform.
      */
-    function processFilePathForRules(filePath, sessionId) {
+    function hasNodeModulesSegment(base, candidate) {
+        return relative(base, candidate)
+            .split(/[\\/]/)
+            .some(segment => segment.toLowerCase() === 'node_modules');
+    }
+    /**
+     * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
+     * so the rules shipped with them are not project rules. The path is checked as given, then its realpath is checked
+     * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+     */
+    function isInNodeModules(path) {
+        if (hasNodeModulesSegment(workingDirectory, path))
+            return true;
+        try {
+            return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * Process a file path and return the rules to inject within maxChars, and the paths of the rules that did not fit.
+     * A rule that does not fit is not marked as injected, so a later tool call can still inject it.
+     */
+    function processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit) {
         const resolved = resolveFilePath(filePath);
-        if (!resolved)
-            return [];
+        if (!resolved || isInNodeModules(resolved))
+            return '';
         const projectRoot = findProjectRoot(resolved);
         const cache = getSessionCache(sessionId);
         const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
-        const toInject = [];
+        const relativePathOf = (path) => (projectRoot ? relative(projectRoot, path) : path);
+        const pending = new Map();
         for (const candidate of ruleFileCandidates) {
             if (isDuplicateByRealPath(candidate.realPath, cache.realPaths))
                 continue;
@@ -72,58 +110,58 @@ export function createRulesInjectorHook(workingDirectory) {
                 const contentHash = createContentHash(body);
                 if (isDuplicateByContentHash(contentHash, cache.contentHashes))
                     continue;
-                const relativePath = projectRoot
-                    ? relative(projectRoot, candidate.path)
-                    : candidate.path;
-                toInject.push({
+                const relativePath = relativePathOf(candidate.path);
+                const rule = {
                     relativePath,
                     matchReason,
                     content: body,
                     distance: candidate.distance,
-                });
-                cache.realPaths.add(candidate.realPath);
-                cache.contentHashes.add(contentHash);
+                };
+                // Mirrored rules share a body, but their rendered paths and match headers can differ in size.
+                const previous = pending.get(contentHash);
+                if (previous && measure(formatRule(previous.rule)) <= measure(formatRule(rule)))
+                    continue;
+                pending.set(contentHash, { rule, realPath: candidate.realPath });
             }
             catch {
                 // Skip files that can't be read
             }
         }
-        if (toInject.length > 0) {
-            // Sort by distance (closest first)
-            toInject.sort((a, b) => a.distance - b.distance);
-            saveInjectedRules(sessionId, cache);
+        const ordered = [...pending].sort((a, b) => a[1].rule.distance - b[1].rule.distance);
+        const entries = ordered.map(([contentHash, { rule, realPath }]) => ({
+            contentHash, path: realPath, block: formatRule(rule),
+        }));
+        const { text, accepted } = packContext(entries, maxChars, measure);
+        if (accepted.length) {
+            scheduleCommit(() => {
+                for (const entry of accepted) {
+                    cache.realPaths.add(entry.path);
+                    cache.contentHashes.add(entry.contentHash);
+                }
+                saveInjectedRules(sessionId, cache);
+            });
         }
-        return toInject;
+        return text;
     }
-    /**
-     * Format rules for injection into output.
-     */
-    function formatRulesForInjection(rules) {
-        if (rules.length === 0)
-            return '';
-        let output = '';
-        for (const rule of rules) {
-            output += `\n\n[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
-        }
-        return output;
+    function formatRule(rule) {
+        return `\n\n[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
     }
     return {
         /**
          * Process a tool execution and inject rules if relevant.
          */
-        processToolExecution: (toolName, filePath, sessionId) => {
+        processToolExecution: (toolName, filePath, sessionId, maxChars = Infinity, measure = text => text.length, scheduleCommit = commit => commit()) => {
             if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
                 return '';
             }
-            const rules = processFilePathForRules(filePath, sessionId);
-            return formatRulesForInjection(rules);
+            return processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit);
         },
         /**
          * Get rules for a specific file without marking as injected.
          */
         getRulesForFile: (filePath) => {
             const resolved = resolveFilePath(filePath);
-            if (!resolved)
+            if (!resolved || isInNodeModules(resolved))
                 return [];
             const projectRoot = findProjectRoot(resolved);
             const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
@@ -146,6 +184,7 @@ export function createRulesInjectorHook(workingDirectory) {
                         ? relative(projectRoot, candidate.path)
                         : candidate.path;
                     rules.push({
+                        realPath: candidate.realPath,
                         relativePath,
                         matchReason,
                         content: body,
@@ -181,4 +220,3 @@ export function getRulesForPath(filePath, workingDirectory) {
     const hook = createRulesInjectorHook(cwd);
     return hook.getRulesForFile(filePath);
 }
-//# sourceMappingURL=index.js.map

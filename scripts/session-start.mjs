@@ -1561,6 +1561,20 @@ async function jevCompactionAfterSessionStart(data, logDirOf) {
 }
 
 /**
+ * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
+ * Printed once per session here; per-prompt hooks and the HUD do not print it.
+ * Returns the notice text or null; any failure leaves session start unchanged.
+ */
+async function jevRetiredIntentAtSessionStart() {
+  try {
+    const { retiredIntentNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-shadow.mjs')).href);
+    return retiredIntentNotice(process.env);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
  * too short for Jev. Any failure leaves session start unchanged.
@@ -1737,6 +1751,20 @@ async function main() {
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
+    // After a compaction the rule files that Claude Code loaded natively are no longer in the context: clear the
+    // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs). Without it the injectors
+    // inject as before.
+    if (data.source === 'compact' && sessionId) {
+      try {
+        const { clearInstructionsLoaded } = await import(
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
+        );
+        clearInstructionsLoaded(sessionId);
+      } catch {
+        // No dist build: the journal writer needs the same build, so there is no journal to clear.
+      }
+    }
+
     // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction
     // (source === 'compact'); never on startup, resume, or clear.
@@ -1760,9 +1788,20 @@ async function main() {
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
+    // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
+    if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !(compaction.context || '').includes('Open tasks: ')) {
+      try {
+        const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
+        const key = lib.agentKey({ agent_id: lib.transcriptAgent(data.transcript_path) ?? data.agent_id });
+        const line = lib.openTasksLine(lib.readList(sessionId, key, await lib.hookEnv(data)));
+        if (line) messages.push(`<session-restore>\n\n${cleanBlock(line)}\n\n</session-restore>\n\n---\n`);
+      } catch { /* the list line is advisory: session start goes on without it */ }
+    }
     if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
+    const retiredIntent = await jevRetiredIntentAtSessionStart();
+    if (retiredIntent) userMessages.push(retiredIntent);
 
     // Fire sibling-retrofit warning once per session (lifted off getOmcRoot hot path)
     try {

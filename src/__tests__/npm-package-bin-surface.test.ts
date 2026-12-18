@@ -58,8 +58,15 @@ const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
   "bridge/mcp-server.cjs",
   "bridge/runtime-cli.cjs",
   "bridge/team-mcp.cjs",
-  "bridge/team.js",
   "dist/hooks/skill-bridge.cjs",
+]);
+// Committed outputs of the deleted src/cli/team.ts. Only the release PR
+// changes tracked dist/, so they stay committed until then, but a clean pack
+// rebuilds dist/ from src/ and lacks them. Remove an entry once the release PR
+// deletes its file.
+const RELEASE_PENDING_DIST_REMOVALS = new Set([
+  "dist/cli/team.d.ts",
+  "dist/cli/team.js",
 ]);
 
 let packedPackageCache: PackedPackage | null = null;
@@ -239,7 +246,9 @@ describe("npm package bin surface regression", () => {
     expect(forbidden).toEqual([]);
   });
 
-  it("keeps the committed plugin runtime closure as a byte-identical npm package subset", () => {
+  it("keeps the rebuilt plugin runtime closure as a byte-identical npm package subset", () => {
+    // The committed dist tree can still contain modules removed since the last release.
+    // Discover required paths after prepack, independently of the tarball file list.
     // The index can still contain last release's outputs for deleted sources.
     // Use the clean prepack build (not the tarball) as the expected dist tree.
     const snapshotDist = join(committedSnapshotCache!, "dist");
@@ -254,14 +263,20 @@ describe("npm package bin surface regression", () => {
     const extractedPackageRoot = join(packDirCache!, "package");
 
     for (const relativePath of surface.requiredPaths) {
+      if (
+        !packedPackageFixture.files.has(relativePath)
+        && RELEASE_PENDING_DIST_REMOVALS.has(relativePath)
+      ) continue;
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
-      if (relativePath.startsWith("bridge/")) continue;
+      const expectedRoot = relativePath.startsWith("dist/") || relativePath.startsWith("bridge/")
+        ? packWorkspaceCache!
+        : committedSnapshotCache!;
       expect(
         sha256(join(extractedPackageRoot, relativePath)),
         relativePath,
-      ).toBe(sha256(join(committedSnapshotCache!, relativePath)));
+      ).toBe(sha256(join(expectedRoot, relativePath)));
     }
   });
 

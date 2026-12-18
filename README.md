@@ -9,6 +9,12 @@ English | [한국어](README.ko.md) | [中文](README.zh.md) | [日本語](READM
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤️-red?style=flat&logo=github)](https://github.com/sponsors/Yeachan-Heo)
 [![Discord](https://img.shields.io/discord/1452487457085063218?color=5865F2&logo=discord&logoColor=white&label=Discord)](https://discord.gg/wSyUQYfhAw)
 
+<p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/oh-my-claudecode">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=trending" /></picture>
+ </a>
+</p>
+
 > **For Codex users:** Check out [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) — the same orchestration experience for OpenAI Codex CLI.
 
 > **Liked OmC but found it a bit overkill? Try [gajae-code](https://github.com/Yeachan-Heo/gajae-code).**
@@ -67,7 +73,7 @@ omc setup
 
 If you run OMC via `omc --plugin-dir <path>` or `claude --plugin-dir <path>`, add `--plugin-dir-mode` to `omc setup` (or export `OMC_PLUGIN_ROOT` before running it) so the installer doesn't duplicate skills/agents that the plugin already provides at runtime. See the [Plugin directory flags section in REFERENCE.md](./docs/REFERENCE.md#plugin-directory-flags) for a complete decision matrix and all available flags.
 
-**Step 3: Build something**
+**Step 3: Build something** (default workflow: Autopilot)
 
 ```bash
 # Inside a Claude Code / OMC session
@@ -141,7 +147,7 @@ The deep interview uses Socratic questioning to clarify your thinking before any
 | BLUE           | [@blue-int](https://github.com/blue-int)       | 20      |
 | Junho Yeo      | [@junhoyeo](https://github.com/junhoyeo)       | 15      |
 
-## Team Mode (Recommended)
+## Team Mode (for parallel work)
 
 Starting in **v4.1.7**, **Team** is the canonical orchestration surface in OMC. The legacy `swarm` keyword/skill has been removed; use `team` directly.
 
@@ -278,10 +284,10 @@ Multiple strategies for different use cases — from Team-backed orchestration t
 
 | Name                                                     | Kind                           | What it is                                                                                                  | Use for / example                                                                                             |
 | -------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| **Team (recommended)**, `/team`                          | Mode, slash skill              | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`)                     | Coordinated Claude agents on a shared task list. Example: `/team 3:executor "fix all TypeScript errors"`    |
+| **Team (parallel work)**, `/team`                        | Mode, slash skill              | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`)                     | Coordinated Claude agents on a shared task list. Example: `/team 3:executor "fix all TypeScript errors"`    |
 | **omc team (CLI)**                                       | Mode, terminal command         | tmux CLI workers — real `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` processes in split-panes | Codex/Gemini/Antigravity/Grok/Cursor CLI tasks; on-demand spawn, die when done                                |
 | **Tri-model advisor (`/ask codex` + `/ask antigravity`)** | Mode                           | Claude synthesizes both advisors' output                                                                    | Mixed backend+UI work needing both Codex and Antigravity                                                      |
-| **Autopilot**, `/autopilot` / `autopilot`                | Mode, slash skill, prompt trigger | Autonomous execution (single lead agent)                                                                 | End-to-end feature work with minimal ceremony. Example: `/autopilot "build a todo app"`                       |
+| **Autopilot (default)**, `/autopilot` / `autopilot`      | Mode, slash skill, prompt trigger | Autonomous execution (single lead agent)                                                                 | End-to-end feature work with minimal ceremony. Example: `/autopilot "build a todo app"`                       |
 | **Execute**, `/execute`                                  | Mode, slash skill              | Persistent execution with verify/fix loops, from plan to working code                                       | Tasks that must complete fully (no silent partials). Example: `/execute "refactor auth"`                      |
 | **Verify**                                               | Mode                           | Evidence-based completion checks until tests/build/lint/typecheck goals pass                                | Quality gates that need repeat diagnose/fix cycles                                                            |
 | **Claude Code `/goal`**                                  | Mode, native                   | Native Claude Code cross-turn goal loop                                                                     | One measurable session completion condition; not an OMC evidence ledger                                       |
@@ -392,7 +398,7 @@ omc ask gemini --prompt "propose UI polish ideas"
 omc ask antigravity --prompt "propose UI polish ideas"
 omc ask grok --prompt "cross-check this code review"
 omc ask cursor --prompt "apply this implementation plan"
-omc ask muse --agent-prompt critic --prompt "review this plan"
+omc ask codex --agent-prompt critic --prompt "review this plan"
 omc ask claude --agent-prompt executor --prompt "draft implementation steps"
 
 # Inside a Claude Code / OMC session
@@ -400,7 +406,7 @@ omc ask claude --agent-prompt executor --prompt "draft implementation steps"
 /ask codex "identify architecture risks"
 /ask antigravity "propose UI polish ideas"
 /ask cursor "apply this implementation plan"
-/ask muse --agent-prompt critic "review this plan"
+/ask codex --agent-prompt critic "review this plan"
 ```
 
 Canonical env vars:
@@ -554,6 +560,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 
 ## Documentation
 
+- **SWE-bench harness** (`benchmark/`) was removed from the package; the last version is at https://github.com/Yeachan-Heo/oh-my-claudecode/tree/8953fbddc26a09a730eb3c3d25f3906e85a40c41/benchmark
 - **[Full Reference](docs/REFERENCE.md)** - Complete feature documentation
 - **[CLI Reference](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#cli-reference)** - All `omc` commands, flags, and tools
 - **[Notifications Guide](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#notifications)** - Discord, Telegram, Slack, and webhook setup
@@ -625,22 +632,24 @@ MIT
 
 Top personal non-fork, non-archived repos from all-time OMC contributors (100+ GitHub stars).
 
-- [@Yeachan-Heo](https://github.com/Yeachan-Heo) — [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) (⭐ 40k)
-- [@junhoyeo](https://github.com/junhoyeo) — [tokscale](https://github.com/junhoyeo/tokscale) (⭐ 5.8k)
-- [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 3.8k)
-- [@devswha](https://github.com/devswha) — [ovis](https://github.com/devswha/ovis) (⭐ 1.6k)
-- [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 467)
-- [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 362)
-- [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 296)
-- [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 289)
-- [@alohays](https://github.com/alohays) — [awesome-visual-representation-learning-with-transformers](https://github.com/alohays/awesome-visual-representation-learning-with-transformers) (⭐ 271)
-- [@HaD0Yun](https://github.com/HaD0Yun) — [Doyunha-Gopeak](https://github.com/HaD0Yun/Doyunha-Gopeak) (⭐ 270)
-- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 265)
+- [@Yeachan-Heo](https://github.com/Yeachan-Heo) — [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) (⭐ 41k)
+- [@junhoyeo](https://github.com/junhoyeo) — [tokscale](https://github.com/junhoyeo/tokscale) (⭐ 6k)
+- [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 4k)
+- [@HaD0Yun](https://github.com/HaD0Yun) — [CozyClay](https://github.com/HaD0Yun/CozyClay) (⭐ 1.7k)
+- [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 482)
+- [@devswha](https://github.com/devswha) — [patina](https://github.com/devswha/patina) (⭐ 400)
+- [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 377)
+- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 311)
+- [@xqnode](https://github.com/xqnode) — [codex-zh-CN](https://github.com/xqnode/codex-zh-CN) (⭐ 304)
+- [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 297)
+- [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 286)
+- [@alohays](https://github.com/alohays) — [awesome-visual-representation-learning-with-transformers](https://github.com/alohays/awesome-visual-representation-learning-with-transformers) (⭐ 272)
 - [@jcwleo](https://github.com/jcwleo) — [random-network-distillation-pytorch](https://github.com/jcwleo/random-network-distillation-pytorch) (⭐ 264)
-- [@HwangTaehyun](https://github.com/HwangTaehyun) — [github-repository-contribution-stats](https://github.com/HwangTaehyun/github-repository-contribution-stats) (⭐ 241)
-- [@shaun0927](https://github.com/shaun0927) — [openchrome](https://github.com/shaun0927/openchrome) (⭐ 235)
-- [@emgeee](https://github.com/emgeee) — [mean-tutorial](https://github.com/emgeee/mean-tutorial) (⭐ 199)
+- [@HwangTaehyun](https://github.com/HwangTaehyun) — [github-repository-contribution-stats](https://github.com/HwangTaehyun/github-repository-contribution-stats) (⭐ 243)
+- [@shaun0927](https://github.com/shaun0927) — [openchrome](https://github.com/shaun0927/openchrome) (⭐ 238)
+- [@emgeee](https://github.com/emgeee) — [mean-tutorial](https://github.com/emgeee/mean-tutorial) (⭐ 198)
 - [@anduinnn](https://github.com/anduinnn) — [HiFiNi-Auto-CheckIn](https://github.com/anduinnn/HiFiNi-Auto-CheckIn) (⭐ 172)
+- [@Oscar-Williams](https://github.com/Oscar-Williams) — [dsh-deepcanary](https://github.com/Oscar-Williams/dsh-deepcanary) (⭐ 161)
 - [@Znuff](https://github.com/Znuff) — [consolas-powerline](https://github.com/Znuff/consolas-powerline) (⭐ 146)
 
 <!-- OMC:FEATURED-CONTRIBUTORS:END -->

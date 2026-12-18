@@ -90,6 +90,7 @@ function extractMessageIndex(text) {
 }
 /**
  * Parse an error to detect if it's a token limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function parseTokenLimitError(err) {
     // Handle string errors
@@ -234,6 +235,7 @@ export function parseTokenLimitError(err) {
 }
 /**
  * Check if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function containsTokenLimitError(text) {
     return isTokenLimitError(text);
@@ -310,6 +312,7 @@ function generateRecoveryMessage(parsed, state, config) {
 }
 /**
  * Handle context window limit recovery
+ * @deprecated no replacement; removal in the next major
  */
 export function handleContextWindowRecovery(sessionId, error, config) {
     const parsed = parseTokenLimitError(error);
@@ -335,8 +338,8 @@ export function handleContextWindowRecovery(sessionId, error, config) {
 }
 /**
  * Check if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectContextLimitError(text) {
     return containsTokenLimitError(text);
 }
-//# sourceMappingURL=context-window.js.map

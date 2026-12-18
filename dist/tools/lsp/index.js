@@ -5,4 +5,3 @@ export { LspClient, lspClientManager, disconnectAll, DEFAULT_LSP_REQUEST_TIMEOUT
 export { LSP_SERVERS, getServerForFile, getServerForLanguage, getAllServers, resolvePythonServer, commandExists } from './servers.js';
 export { resolveDevContainerContext, hostPathToContainerPath, containerPathToHostPath, hostUriToContainerUri, containerUriToHostUri } from './devcontainer.js';
 export { uriToPath, formatPosition, formatRange, formatLocation, formatHover, formatLocations, formatDocumentSymbols, formatWorkspaceSymbols, formatDiagnostics, formatCodeActions, formatWorkspaceEdit, countEdits } from './utils.js';
-//# sourceMappingURL=index.js.map

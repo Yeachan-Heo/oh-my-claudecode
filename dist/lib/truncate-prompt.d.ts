@@ -26,4 +26,3 @@ export declare const DEFAULT_PROMPT_ECHO_MAX_CHARS = 150;
  * @returns        The prompt, guaranteed to be ≤ maxChars + 1 chars long.
  */
 export declare function truncatePromptForEcho(prompt: string, maxChars?: number): string;
-//# sourceMappingURL=truncate-prompt.d.ts.map

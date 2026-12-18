@@ -36,17 +36,20 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
+// The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
+// (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 2,
   SessionStart: 2,
   Setup: 4,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 4,
+  PostToolUse: 3,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
-  PreCompact: 5,
+  PreCompact: 1,
+  InstructionsLoaded: 2,
   Stop: 7,
   SessionEnd: 1,
 };
@@ -57,11 +60,12 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   Setup: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 4,
+  PostToolUse: 3,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
-  PreCompact: 7,
+  PreCompact: 1,
+  InstructionsLoaded: 3,
   Stop: 9,
   SessionEnd: 1,
 };
@@ -100,5 +104,15 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
+  });
+
+  it('registers only the state-checkpoint script on PreCompact', () => {
+    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
+    // so the memory and wiki scripts (which print that JSON) must stay out of this event.
+    const targets = (HOOKS.hooks.PreCompact ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+
+    expect(targets).toEqual(['scripts/pre-compact.mjs']);
   });
 });

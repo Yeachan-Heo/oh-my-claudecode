@@ -84,4 +84,3 @@ export class BitbucketProvider {
         return null;
     }
 }
-//# sourceMappingURL=bitbucket.js.map

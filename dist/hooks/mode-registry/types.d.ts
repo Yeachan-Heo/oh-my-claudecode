@@ -28,4 +28,3 @@ export interface CanStartResult {
     blockedBy?: ExecutionMode;
     message?: string;
 }
-//# sourceMappingURL=types.d.ts.map

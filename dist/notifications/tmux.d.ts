@@ -44,4 +44,3 @@ export declare function getTeamHerdrWorkspaces(teamName: string): Promise<Array<
     teamName: string;
     label: string;
 }>>;
-//# sourceMappingURL=tmux.d.ts.map

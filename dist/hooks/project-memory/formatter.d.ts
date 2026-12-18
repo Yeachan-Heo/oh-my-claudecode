@@ -32,4 +32,3 @@ export declare function formatContextSummaryWithFrame(memory: ProjectMemory, con
  * Format project memory as full details (for debugging)
  */
 export declare function formatFullContext(memory: ProjectMemory): string;
-//# sourceMappingURL=formatter.d.ts.map

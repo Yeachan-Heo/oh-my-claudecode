@@ -170,4 +170,3 @@ export function formatAutopilotRuntimeInsight(directory, sessionId) {
     }
     return lines.length > 0 ? lines.join('\n').slice(0, RUNTIME_INSIGHT_MAX_LENGTH) : '';
 }
-//# sourceMappingURL=runtime-insight.js.map

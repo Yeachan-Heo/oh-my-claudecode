@@ -13,4 +13,3 @@
  *          an empty hostname (e.g. misconfigured containers).
  */
 export declare function renderHostname(): string | null;
-//# sourceMappingURL=hostname.d.ts.map

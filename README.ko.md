@@ -9,6 +9,12 @@
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤️-red?style=flat&logo=github)](https://github.com/sponsors/Yeachan-Heo)
 [![Discord](https://img.shields.io/discord/1452487457085063218?color=5865F2&logo=discord&logoColor=white&label=Discord)](https://discord.gg/wSyUQYfhAw)
 
+<p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/oh-my-claudecode">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/oh-my-claudecode&type=trending" /></picture>
+ </a>
+</p>
+
 > **Codex 사용자분들께:** [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex)를 확인해 보세요 — OpenAI Codex CLI에서 같은 오케스트레이션 경험을 제공합니다.
 
 > **OmC가 마음에 들지만 조금 과하다고 느꼈다면 [gajae-code](https://github.com/Yeachan-Heo/gajae-code)를 써 보세요.**
@@ -92,7 +98,7 @@ omc setup
 
 OMC를 `omc --plugin-dir <path>`나 `claude --plugin-dir <path>`로 실행한다면 `omc setup`에 `--plugin-dir-mode`를 붙이세요(또는 실행 전에 `OMC_PLUGIN_ROOT`를 export하세요). 그래야 플러그인이 런타임에 이미 제공하는 스킬/에이전트를 설치 프로그램이 중복으로 설치하지 않습니다. 상황별로 어떤 플래그를 쓸지 정리한 표와 전체 플래그 목록은 [REFERENCE.md의 Plugin directory flags 섹션](./docs/REFERENCE.md#plugin-directory-flags)을 참고하세요.
 
-**Step 3: 무언가 만들기**
+**Step 3: 무언가 만들기** (기본 워크플로: Autopilot)
 
 ```bash
 # Claude Code / OMC 세션 안에서
@@ -306,7 +312,7 @@ Claude Code 마켓플레이스/플러그인으로 설치했다면 다음과 같�
 | **Team (권장)**             | 표준 단계별 파이프라인 (`team-plan → team-prd → team-exec → team-verify → team-fix`)     | 공유 작업 목록에서 협업하는 Claude 에이전트                             |
 | **omc team (CLI)**          | tmux CLI 워커 — 분할 창에서 실제 `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` 프로세스 실행 | Codex/Gemini/Antigravity/Grok/Cursor CLI 작업. 필요할 때 생성되고 끝나면 종료 |
 | **트라이 모델 어드바이저 (`/ask codex` + `/ask antigravity`)** | 두 어드바이저의 결과를 Claude가 종합                                 | Codex와 Antigravity가 모두 필요한 백엔드+UI 혼합 작업                   |
-| **Autopilot**               | 자율 실행 (단일 리드 에이전트)                                                           | 번거로운 절차 없이 end-to-end 기능 개발                                 |
+| **Autopilot (기본)**               | 자율 실행 (단일 리드 에이전트)                                                           | 번거로운 절차 없이 end-to-end 기능 개발                                 |
 | **Execute**                 | 계획부터 동작하는 코드까지, 검증/수정 루프를 돌며 끝까지 실행                            | 반드시 끝까지 완료해야 하는 작업 (일부만 하고 조용히 끝내지 않음)       |
 | **Verify**                  | 테스트/빌드/린트/타입 체크 목표를 통과할 때까지 증거 기반으로 완료 여부 확인             | 진단/수정을 반복해야 하는 품질 게이트                                   |
 | **Claude Code `/goal`**     | Claude Code 네이티브의 턴 간 목표 루프                                                   | 측정 가능한 세션 완료 조건 하나. OMC의 증거 기록(evidence ledger)은 아님 |

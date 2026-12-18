@@ -23,4 +23,3 @@ import type { OpenClawHookEvent, OpenClawContext, OpenClawResult } from "./types
  * @returns OpenClawResult or null if not configured/mapped
  */
 export declare function wakeOpenClaw(event: OpenClawHookEvent, context: OpenClawContext): Promise<OpenClawResult | null>;
-//# sourceMappingURL=index.d.ts.map

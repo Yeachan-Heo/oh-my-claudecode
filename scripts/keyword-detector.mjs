@@ -31,8 +31,8 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { choiceOf, isYesProbability } from './lib/jev-answers.mjs';
+import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -193,6 +193,68 @@ function isExplicitRalplanSlashInvocation(prompt) {
 
 function isExplicitRalphSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ralph(?:\s|$|:)/i.test(prompt);
+}
+
+// RALPLAN gate for `ralph` (issue #997). Mirrors applyRalplanGate and
+// isUnderspecifiedForExecution in src/hooks/keyword-detector/index.ts, and the
+// message in src/hooks/bridge.ts; the TypeScript copies are the reference.
+const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
+const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
+  /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
+  /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
+  /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
+  /\b[a-z]+(?:_[a-z]+)+\b/,
+  /(?:^|\s)#\d+\b/,
+  /^[^\S\r\n\u2028\u2029]*(?:\d+[.)]\s|-\s+\S|\*\s+\S)/m,
+  /\b(?:acceptance\s+criteria|test\s+(?:spec|plan|case)|should\s+(?:return|throw|render|display|create|delete|update))\b/i,
+  /\b(?:error:|bug\s*#?\d+|issue\s*#\d+|stack\s*trace|exception|TypeError|ReferenceError|SyntaxError)\b/i,
+  /```[\s\S]{20,}?```/,
+  /\b(?:PR\s*#\d+|commit\s+[0-9a-f]{7}|pull\s+request)\b/i,
+  /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
+  /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
+];
+const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team']);
+const ralphGateNote = gated =>
+  `[RALPLAN GATE] Redirecting ${gated.join(', ')} \u2192 ralplan for scoping.\n` +
+  `Tip: add a concrete anchor to run directly next time:\n` +
+  `  \u2022 "ralph fix the bug in src/auth.ts"  (file path)\n` +
+  `  \u2022 "ralph implement #42"               (issue number)\n` +
+  `  \u2022 "ralph fix processKeyword"           (symbol name)\n` +
+  `Or prefix with \`force:\` / \`!\` to bypass.`;
+
+// Same text as TypeScript removeCodeBlocks: the gate reads file paths and
+// symbols, so the sanitizer that strips them must not run first.
+function removeCodeBlocksForRalphGate(text) {
+  return text
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`]+`/g, '');
+}
+
+function isUnderspecifiedForRalphGate(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (RALPH_GATE_BYPASS_PREFIXES.some(prefix => trimmed.startsWith(prefix))) return false;
+  if (RALPH_GATE_WELL_SPECIFIED_SIGNALS.some(p => p.test(trimmed))) return false;
+  const stripped = trimmed.replace(/\b(?:ralph|autopilot|team)\b/gi, '').trim();
+  const effectiveWords = stripped.split(/\s+/).filter(w => w.length > 0).length;
+  return effectiveWords <= 15;
+}
+
+// Only ralph triggers this gate, but no execution mode may survive the redirect.
+function applyRalphRalplanGate(matches, text, disabledKeywords) {
+  if (!matches.some(m => m.name === 'ralph')) return null;
+  if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
+  if (!isUnderspecifiedForRalphGate(text)) return null;
+  // Without planning, defer editing workflows too rather than executing them directly.
+  if (disabledKeywords.has('ralplan')) {
+    return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
+  }
+  const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
+  const kept = matches.filter(m => !EXECUTION_GATE_KEYWORDS.has(m.name));
+  return { matches: [{ name: 'ralplan', args: '' }, ...kept], note: ralphGateNote(gated) };
 }
 
 function isExplicitAskSlashInvocation(prompt) {
@@ -1962,13 +2024,6 @@ function isTaskSizeSlashAnywhereEnabled(env = process.env) {
   return ['1', 'true'].includes(String(env.OMC_JEV_TASK_SIZE_SLASH_ANYWHERE ?? '').trim().toLowerCase());
 }
 
-// OMC_JEV_INTENT_APPLY=1 lets the active `intent` answer decide whether the
-// intent skill is invoked. Off by default: the heuristic (slash pattern) decides
-// and the answer is only logged.
-function isIntentApplyEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_INTENT_APPLY ?? '').trim().toLowerCase());
-}
-
 // A slash command starts the prompt or follows whitespace, an opening parenthesis or
 // a quote, and ends at whitespace, the end, a closing parenthesis or square bracket, a quote, or
 // punctuation; a dot only when no word character or letter follows (/ralph.md and /ralph.é are files).
@@ -2089,11 +2144,7 @@ function createHookOutput(additionalContext) {
 
 const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
-const INTENT_QUESTIONS = JEV_POINTS.intent.variants.script.questionSets[0];
-
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
-
-const INTENT_SLASH_PATTERN = /^\s*\/(?:oh-my-claudecode:|omc:)?intent(?=\s|$|[?!.,;:])/i;
 
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
@@ -2266,10 +2317,7 @@ async function main() {
         hasActionableKeyword(cleanPrompt, /(오토파일럿)|(オートパイロット)/i) ||
         hasActionableAutopilotKeyword(cleanPrompt, /\b(build|create|make)\s+me\s+(an?\s+)?(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
         hasActionableAutopilotKeyword(cleanPrompt, /\bi\s+want\s+a\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
-        hasActionableAutopilotKeyword(cleanPrompt, /\bi\s+want\s+an\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
-        hasActionableKeyword(cleanPrompt, /\bhandle\s+it\s+all\b/i) ||
-        hasActionableKeyword(cleanPrompt, /\bend\s+to\s+end\b/i) ||
-        hasActionableKeyword(cleanPrompt, /\be2e\s+this\b/i)) {
+        hasActionableAutopilotKeyword(cleanPrompt, /\bi\s+want\s+an\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i)) {
       matches.push({ name: 'autopilot', args: '' });
     }
 
@@ -2386,28 +2434,7 @@ async function main() {
         }
       }
     }
-    if (isJevShadowOptedIn('intent', process.env, permissionMode)) {
-      // The answer is read only when it can add the intent skill; otherwise the hook does not wait for it.
-      const intentAnswerUsed =
-        isIntentApplyEnabled() &&
-        !disabledKeywords.has('intent') &&
-        !resolved.some((match) => match.name === 'intent');
-      const jevResult = recordJevShadow({
-        point: 'intent',
-        state: { prompt: cleanPrompt, mode_name: 'intent' },
-        questions: INTENT_QUESTIONS,
-        heuristic: INTENT_SLASH_PATTERN.test(cleanPrompt),
-        permissionMode,
-        waitForAnswer: intentAnswerUsed,
-      });
-      // In active mode with opt-in, intent Jev answer decides whether to invoke the skill
-      // The keywordDetector.disabled opt-out still wins, and intent is added at most once.
-      if (intentAnswerUsed) {
-        if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
-          resolved.push({ name: 'intent', args: '' });
-        }
-      }
-    }
+    // The intent point is retired (#5039): no Jev call and no intent skill from Jev.
 
     // Apply task-size filtering: suppress heavy keywords for small tasks (issue #4805)
     // Heavy keywords are: ralph, autopilot, team, ralplan
@@ -2415,6 +2442,15 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+
+    // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
+    // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
+    // suppression below is skipped because the task is planned, not executed.
+    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt), disabledKeywords);
+    if (ralphGated) {
+      resolved = ralphGated.matches;
+      taskSizeNotes.push(`${ralphGated.note}\n\n`);
+    }
 
     // Slash invocations the task-size filter never suppresses. Start-of-prompt slash
     // commands always count; a slash command anywhere is added below only when an
@@ -2506,6 +2542,7 @@ async function main() {
     // The classifier (the heuristic twin) decides when the active answer has no readable choice.
     const heuristicSaysSmall = Boolean(sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick'));
     if (
+      !ralphGated &&
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
       ((jevTaskSizeResult &&
@@ -2558,6 +2595,7 @@ async function main() {
         keptHeavy.push(...heavyInResolved().map((name) => `${name} (the heuristic rates the task ${heuristicSize} and the prompt has no size prefix)`));
       }
     } else if (
+      !ralphGated &&
       taskSizeNotice &&
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&

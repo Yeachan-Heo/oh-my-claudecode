@@ -19,7 +19,7 @@ Model version: the shadow log carried the serving model only under row telemetry
 
 ## How this table relates to the registry statuses
 
-- `intent` is `retired`: #5039 found no correct answer to act on (0 of 143 labelled yes) and the measured traffic argues against acting on the answer. The opt-in switch stays for compatibility.
+- `intent` is `retired`: #5039 found no correct answer to act on (0 of 143 labelled yes) and the measured traffic argues against acting on the answer. `OMC_JEV=intent` and `OMC_JEV_INTENT_APPLY` now have no effect and print one warning; they are removed two minor releases after that warning.
 - `slop-warning` stays `experimental`: #4928 found too few advisory-worthy cases (0.22% weighted yes) and #5037 measured the apply variant at 0.24% changed decisions with a synchronous wait, so the point stays opt-in without promotion.
 - `learner-extraction` is `opt-in-evidenced`: it is the only point with a positive labelled signal (#4928); the requirements before a default-on promotion are listed in its [evidence report](../evidence/learner-extraction.md).
 - The remaining rows are experiments around single points or around the compaction module; none of them changes a point's status.

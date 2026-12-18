@@ -115,4 +115,3 @@ export function decideWatchVerdict(rawFacts, options) {
     }
     return { kind: 'ready', reasons: ['all visible gates green'], proof: { headSha: facts.headSha } };
 }
-//# sourceMappingURL=policy.js.map

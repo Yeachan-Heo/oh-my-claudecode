@@ -30,4 +30,3 @@ Signal: ${QA_COMPLETION_SIGNAL}
 `;
     },
 };
-//# sourceMappingURL=qa-adapter.js.map

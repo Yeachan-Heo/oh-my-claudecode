@@ -9,6 +9,7 @@ import { DirectoryInfo } from './types.js';
 export declare function mapDirectoryStructure(projectRoot: string): Promise<Record<string, DirectoryInfo>>;
 /**
  * Update directory last accessed time
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export declare function updateDirectoryAccess(directoryMap: Record<string, DirectoryInfo>, dirPath: string): void;
-//# sourceMappingURL=directory-mapper.d.ts.map
