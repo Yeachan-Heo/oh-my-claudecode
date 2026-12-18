@@ -1,3 +1,4 @@
+/* global Buffer, Response */
 // Kiro device login with an injected fetch: the device grant, the 0600 token file, and a definitive refresh refusal.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
