@@ -430,6 +430,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_REMOTE_INGEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_REMOTE_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_REMOTE_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_RERANK_THRESHOLD",
       "class": "public"
     },

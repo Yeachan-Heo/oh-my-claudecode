@@ -13,6 +13,7 @@ import {
 import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
 import { externalSessionStartText } from './external.js';
+import { captureRemoteEvent, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -101,7 +102,7 @@ export function recallAsyncTake(target: HookTarget): string | null {
   }
 }
 
-export { recallFailedLogPath, recallHandlePath };
+export { captureRemoteEvent, recallFailedLogPath, recallHandlePath, remoteSpoolPath };
 
 /** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. */
 export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessEnv; budgetMs: number }): Promise<string | null> {
