@@ -9,10 +9,13 @@ import {
   buildMemoryBundle,
   bundleFromJson,
   bundleToJson,
+  importClaudeAutoMemory,
   importMemoryBundle,
+  importWatchRoots,
   isConceptPath,
   lintBundle,
   readBundleDir,
+  watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
 
@@ -85,6 +88,52 @@ export interface MemoryImportOptions {
   prune?: boolean;
 }
 
+export interface MemoryImportFromOptions {
+  project?: string;
+  env?: NodeJS.ProcessEnv;
+  dryRun?: boolean;
+  /** claude-auto: a source directory under the projects directory or the autoMemoryDirectory. */
+  source?: string;
+  /** claude-auto: every project's auto memory. */
+  all?: boolean;
+}
+
+/**
+ * `omc memory import --from claude-auto|watch`: imports host memory files as wiki pages. Sources are read only; a repeat import stores
+ * nothing new.
+ */
+export async function memoryImportFromCommand(from: string, options: MemoryImportFromOptions = {}): Promise<number> {
+  try {
+    const projectRoot = projectRootOf(options.project);
+    const dryRun = options.dryRun === true;
+    if (from === 'claude-auto') {
+      const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, dryRun });
+      const ignored = counts.ignoredIndex ? ', MEMORY.md ignored' : '';
+      if (dryRun) {
+        console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skipped} skipped (empty)${ignored}`);
+      } else {
+        console.log(`${counts.seen} files seen, ${counts.written} new, ${counts.unchanged} already imported, ${counts.skipped} skipped (empty)${ignored}`);
+      }
+      return 0;
+    }
+    if (from === 'watch') {
+      const roots = watchRootsFromEnv(options.env ?? process.env);
+      if (roots.length === 0) throw new Error('OMC_MEMORY_WATCH_ROOTS names no absolute directory');
+      const counts = importWatchRoots({ projectRoot, roots, dryRun });
+      if (dryRun) {
+        console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skippedRules} skipped (hidden, links, oversized)`);
+      } else {
+        console.log(`${counts.seen} files seen, ${counts.written} new, ${counts.unchanged} already imported, ${counts.skippedRules} skipped (hidden, links, oversized)`);
+      }
+      return 0;
+    }
+    throw new Error(`unknown source: ${from}`);
+  } catch (error) {
+    console.error(`memory import failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
 /** `omc memory import <dir|file>`: lints first, then writes the elements that differ; --dry-run only plans, --prune removes stale ones. */
 export async function memoryImportCommand(target: string, options: MemoryImportOptions = {}): Promise<number> {
   try {
@@ -135,12 +184,24 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     });
 
   memoryCmd
-    .command('import <target>')
-    .description('Import a bundle (a directory or a JSON file) into this project')
+    .command('import [target]')
+    .description('Import a bundle (a directory or a JSON file), or with --from the host memory (claude-auto, watch)')
+    .option('--from <source>', 'claude-auto or watch: import host memory files as wiki pages')
+    .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
+    .option('--all', 'claude-auto: import the auto memory of every project')
     .option('--dry-run', 'Only report what would be written')
     .option('--prune', 'Remove elements an earlier import of this bundle wrote and the bundle no longer has')
     .option('--project <dir>', 'Project directory (default: the current one)')
-    .action(async (target: string, options: MemoryImportOptions) => {
+    .action(async (target: string | undefined, options: MemoryImportOptions & MemoryImportFromOptions & { from?: string }) => {
+      if (options.from !== undefined) {
+        process.exitCode = await memoryImportFromCommand(options.from, options);
+        return;
+      }
+      if (target === undefined) {
+        console.error('memory import: give a bundle path or --from <source>');
+        process.exitCode = 1;
+        return;
+      }
       process.exitCode = await memoryImportCommand(target, options);
     });
 }

@@ -1,0 +1,242 @@
+/**
+ * Imports of Markdown memory files that the host keeps: the Claude Code auto memory of a project (`~/.claude/projects/<project>/memory`,
+ * or the `autoMemoryDirectory` of the settings) and the watch roots (OMC_MEMORY_WATCH_ROOTS). The sources are only read. Nothing here
+ * calls a model.
+ */
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter, isAbsolute, join, resolve, sep } from 'node:path';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { type ImportItem, importedKeys, normalizedDigest, storeImported } from './imported.js';
+
+/** A watched file larger than this is skipped. */
+export const WATCH_MAX_BYTES = 64 * 1024;
+
+export interface ImportCounts {
+  seen: number;
+  written: number;
+  unchanged: number;
+  skipped: number;
+  /** The files that would be stored by this run (dry run only). */
+  wouldWrite: number;
+}
+
+interface MemoryFile {
+  path: string;
+  name: string;
+  text: string;
+  body: string;
+}
+
+const emptyCounts = (): ImportCounts => ({ seen: 0, written: 0, unchanged: 0, skipped: 0, wouldWrite: 0 });
+
+/** The text of a memory file after its frontmatter, and its `name` field when it has one. */
+function splitMemoryFile(raw: string): { name: string | null; body: string } {
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  if (!text.startsWith('---\n')) return { name: null, body: text.trim() };
+  const end = text.indexOf('\n---\n', 3);
+  if (end === -1) return { name: null, body: text.trim() };
+  const header = text.slice(4, end);
+  const match = /^name:\s*(.+)$/m.exec(header);
+  const name = match ? match[1].trim().replace(/^["']|["']$/g, '') : null;
+  return { name: name || null, body: text.slice(end + 5).trim() };
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Expands a leading `~` in a settings path. */
+function expandHome(path: string): string {
+  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
+}
+
+function realOrNull(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** The projects directory of the Claude configuration. */
+export function claudeProjectsDir(): string {
+  return join(getClaudeConfigDir(), 'projects');
+}
+
+/** The `autoMemoryDirectory` setting of the Claude configuration, or null. */
+export function autoMemoryDirectorySetting(): string | null {
+  const file = join(getClaudeConfigDir(), 'settings.json');
+  if (!existsSync(file)) return null;
+  try {
+    const value = (JSON.parse(readFileSync(file, 'utf8')) as { autoMemoryDirectory?: unknown }).autoMemoryDirectory;
+    return typeof value === 'string' && value.trim() !== '' ? resolve(expandHome(value.trim())) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The auto memory directory of a project: under its encoded name in the projects directory. */
+export function autoMemoryDirOf(projectRoot: string): string {
+  return join(claudeProjectsDir(), encodeProjectPath(resolve(projectRoot)), 'memory');
+}
+
+/**
+ * Checks a source directory: its real path must lie in the projects directory or be the `autoMemoryDirectory`. A link that leads out
+ * is refused.
+ */
+export function checkAutoMemorySource(source: string): string {
+  const real = realOrNull(source);
+  if (real === null || !statSync(real).isDirectory()) throw new Error(`source is not a directory: ${source}`);
+  const roots = [realOrNull(claudeProjectsDir()), realOrNull(autoMemoryDirectorySetting() ?? '')].filter((root): root is string => root !== null);
+  const inside = roots.some((root) => real === root || real.startsWith(`${root}${sep}`));
+  if (!inside) throw new Error(`source is outside the projects directory and the autoMemoryDirectory: ${source}`);
+  return real;
+}
+
+/** The Markdown files of a memory directory, without MEMORY.md, hidden names and links. */
+function memoryFilesIn(dir: string): { files: MemoryFile[]; ignoredIndex: boolean } {
+  const files: MemoryFile[] = [];
+  let ignoredIndex = false;
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.endsWith('.md') || name.startsWith('.')) continue;
+    if (name === 'MEMORY.md') {
+      ignoredIndex = true;
+      continue;
+    }
+    const path = join(dir, name);
+    if (!isRegularFile(path)) continue;
+    const text = readFileSync(path, 'utf8');
+    const { name: title, body } = splitMemoryFile(text);
+    files.push({ path, name: title ?? basename(name, '.md'), text, body });
+  }
+  return { files, ignoredIndex };
+}
+
+/** The auto memory files to import: the source given, the settings directory, or the project directory. */
+function sourcesFor(projectRoot: string, source: string | undefined, all: boolean): string[] {
+  if (source !== undefined) return [checkAutoMemorySource(resolve(source))];
+  if (all) {
+    const projects = claudeProjectsDir();
+    if (!existsSync(projects)) return [];
+    return readdirSync(projects).map((entry) => join(projects, entry, 'memory')).filter((dir) => existsSync(dir));
+  }
+  const setting = autoMemoryDirectorySetting();
+  if (setting !== null && existsSync(setting)) return [checkAutoMemorySource(setting)];
+  const own = autoMemoryDirOf(projectRoot);
+  return existsSync(own) ? [checkAutoMemorySource(own)] : [];
+}
+
+export interface ClaudeAutoOptions {
+  projectRoot: string;
+  source?: string;
+  all?: boolean;
+  dryRun?: boolean;
+}
+
+/**
+ * Imports the Claude auto memory files as reference pages tagged `imported` and `claude-auto`. A file whose normalised text was
+ * imported before is skipped. A dry run reports what would be stored and writes nothing.
+ */
+export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts & { ignoredIndex: boolean } {
+  const counts = { ...emptyCounts(), ignoredIndex: false };
+  const items: ImportItem[] = [];
+  const known = importedKeys(options.projectRoot, 'claude-auto');
+  for (const dir of sourcesFor(options.projectRoot, options.source, options.all === true)) {
+    const { files, ignoredIndex } = memoryFilesIn(dir);
+    if (ignoredIndex) counts.ignoredIndex = true;
+    for (const file of files) {
+      counts.seen++;
+      if (file.body === '') {
+        counts.skipped++;
+        continue;
+      }
+      const key = normalizedDigest(file.text);
+      if (known.has(key)) {
+        counts.unchanged++;
+        continue;
+      }
+      items.push({
+        key,
+        title: file.name,
+        tags: ['imported', 'claude-auto'],
+        content: file.body,
+        source: `import:claude-auto:${normalizedDigest(file.path).slice(0, 12)}`,
+      });
+    }
+  }
+  if (options.dryRun === true) {
+    counts.wouldWrite = items.length;
+    return counts;
+  }
+  const stored = storeImported(options.projectRoot, 'claude-auto', items);
+  counts.written = stored.written;
+  return counts;
+}
+
+/** The watch roots of OMC_MEMORY_WATCH_ROOTS: directories separated by the platform path delimiter. */
+export function watchRootsFromEnv(env: NodeJS.ProcessEnv): string[] {
+  return String(env.OMC_MEMORY_WATCH_ROOTS ?? '')
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '' && isAbsolute(entry));
+}
+
+export interface WatchImportOptions {
+  projectRoot: string;
+  roots: string[];
+  dryRun?: boolean;
+}
+
+/**
+ * Imports the Markdown files of the watch roots, read only. Hidden names, links and files over 64 KiB are skipped. A changed file is
+ * stored again as a new version of its page; a removed file leaves its page in place.
+ */
+export function importWatchRoots(options: WatchImportOptions): ImportCounts & { skippedRules: number } {
+  const counts = { ...emptyCounts(), skippedRules: 0 };
+  const items: ImportItem[] = [];
+  const known = importedKeys(options.projectRoot, 'watch');
+  for (const root of options.roots) {
+    if (!existsSync(root) || !statSync(root).isDirectory()) continue;
+    for (const name of readdirSync(root).sort()) {
+      const path = join(root, name);
+      if (!name.endsWith('.md') || name.startsWith('.')) continue;
+      const info = lstatSync(path);
+      if (!info.isFile() || info.size > WATCH_MAX_BYTES) {
+        counts.skippedRules++;
+        continue;
+      }
+      counts.seen++;
+      const text = readFileSync(path, 'utf8');
+      const { body } = splitMemoryFile(text);
+      if (body === '') {
+        counts.skipped++;
+        continue;
+      }
+      const key = normalizedDigest(`${path}\n${text}`);
+      if (known.has(key)) {
+        counts.unchanged++;
+        continue;
+      }
+      items.push({
+        key,
+        title: `watch: ${basename(name, '.md')}`,
+        tags: ['imported', 'watch'],
+        content: body,
+        source: `import:watch:${normalizedDigest(path).slice(0, 12)}`,
+      });
+    }
+  }
+  if (options.dryRun === true) {
+    counts.wouldWrite = items.length;
+    return counts;
+  }
+  const stored = storeImported(options.projectRoot, 'watch', items);
+  counts.written = stored.written;
+  return counts;
+}
