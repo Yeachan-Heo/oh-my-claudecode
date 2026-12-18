@@ -867,6 +867,26 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Path Tools (opt-in)
+
+Registered only when `OMC_ENABLE_TOOLS` names the `path` group (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+#### `oc_path`
+
+Reads or edits one value in a JSON or JSONC file by its `oc://` address. Only `.json` and `.jsonc` files are supported, and only inside the project root when tool paths are restricted.
+
+- `resolve`: the value at the address.
+- `find`: every match of a pattern. Patterns accept `*`, `**`, `{a,b}`, `[key=value]` predicates and `$first`/`$last`. The output is capped at 4000 bytes; the rest is counted.
+- `set`: replaces the value. The new value is coerced to the type of the existing value. A value that carries the masking marker `***` is refused. With `dryRun: true` the tool returns the unified diff and leaves the file unchanged. Comments and trailing commas outside the edited value are kept.
+- `validate`: the file parses as JSON or JSONC.
+
+```
+oc_path(action="set", address="oc://config.jsonc/plugins/github/enabled", value="true", dryRun=true)
+oc_path(action="find", address="oc://config.jsonc/plugins/*/enabled")
+```
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +910,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `path` | `oc_path` |
 
 ## Disabling Tool Groups
 

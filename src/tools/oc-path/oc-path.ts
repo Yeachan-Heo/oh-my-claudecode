@@ -1,6 +1,6 @@
 /**
  * oc:// address: parsing, formatting and the segment grammar shared by the file kinds.
- * Ported from openclaw extensions/oc-path/src/oc-path/oc-path.ts (MIT License, Copyright openclaw contributors).
+ * Ported from openclaw extensions/oc-path/src/oc-path/oc-path.ts (MIT License).
  * The openclaw plugin-sdk helpers (expectDefined, containsAsciiControlCharacter) are replaced by local equivalents.
  */
 
@@ -17,7 +17,7 @@ const BOM = "\uFEFF";
 const RESERVED_CHARS_RE = /[?&%]/;
 const SPECIAL_SEGMENT_RE = /^(?:\$first|\$last|\*\*?|#\d+|\+.*)$/;
 
-function expectDefined<T>(value: T | undefined, invariant: string): T {
+export function expectDefined<T>(value: T | undefined, invariant: string): T {
   if (value === undefined) {
     throw new Error(`invariant violated: ${invariant}`);
   }

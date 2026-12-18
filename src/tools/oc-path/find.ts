@@ -1,0 +1,310 @@
+/**
+ * Wildcard, union, predicate and positional expansion of an oc:// pattern over a parsed JSON or JSONC file.
+ * Ported from openclaw extensions/oc-path/src/oc-path/find.ts (MIT License),
+ * JSONC walker only.
+ */
+
+import type { JsoncValue } from "./jsonc/ast.js";
+import { resolveJsoncPositionalSegment } from "./jsonc/resolve-value.js";
+import type { OcPath, PredicateSpec } from "./oc-path.js";
+import {
+  MAX_SUB_SEGMENTS_PER_SLOT,
+  MAX_TRAVERSAL_DEPTH,
+  OcPathError,
+  WILDCARD_RECURSIVE,
+  WILDCARD_SINGLE,
+  evaluatePredicate,
+  expectDefined,
+  isPositionalSeg,
+  isPredicateSeg,
+  isUnionSeg,
+  parseArrayIndexSegment,
+  parsePredicateSeg,
+  parseUnionSeg,
+  quoteSeg,
+  splitRespectingBrackets,
+  unquoteSeg,
+} from "./oc-path.js";
+import type { OcAst, OcMatch } from "./universal.js";
+import { resolveOcPath } from "./universal.js";
+
+export interface OcPathMatch {
+  readonly path: OcPath;
+  readonly match: OcMatch;
+}
+
+type Slot = "section" | "item" | "field";
+
+interface SlotSub {
+  readonly slot: Slot;
+  readonly value: string;
+}
+
+type OnMatch = (subs: readonly SlotSub[]) => void;
+
+interface WalkContext {
+  onMatch: OnMatch;
+  visited: WeakMap<object, Set<string>>;
+}
+
+export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[] {
+  const subs = patternSubs(pattern);
+  const needsExpansion = subs.some(
+    (s) =>
+      s.value === WILDCARD_SINGLE ||
+      s.value === WILDCARD_RECURSIVE ||
+      isPositionalSeg(s.value) ||
+      isUnionSeg(s.value) ||
+      isPredicateSeg(s.value),
+  );
+  if (!needsExpansion) {
+    const m = resolveOcPath(ast, pattern);
+    return m === null ? [] : [{ path: pattern, match: m }];
+  }
+
+  const concretePaths: OcPath[] = [];
+  const seen = new Set<string>();
+  const onMatch: OnMatch = (slotSubs) => {
+    const path = repackSlotSubs(pattern, slotSubs);
+    const key = JSON.stringify(slotSubs.map(({ value }) => unquoteSeg(value)));
+    if (!seen.has(key)) {
+      seen.add(key);
+      concretePaths.push(path);
+    }
+  };
+  const context: WalkContext = { onMatch, visited: new WeakMap() };
+  if (ast.root !== null) {
+    jsoncOps.walk(ast.root, subs, 0, [], context);
+  }
+
+  const out: OcPathMatch[] = [];
+  for (const concrete of concretePaths) {
+    const m = resolveOcPath(ast, concrete);
+    if (m !== null) {
+      out.push({ path: concrete, match: m });
+    }
+  }
+  return out;
+}
+
+function patternSubs(pattern: OcPath): readonly SlotSub[] {
+  const out: SlotSub[] = [];
+  for (const slot of ["section", "item", "field"] as const) {
+    const value = pattern[slot];
+    if (value !== undefined) {
+      for (const sub of splitRespectingBrackets(value, ".")) {
+        out.push({ slot, value: sub });
+      }
+    }
+  }
+  return out;
+}
+
+function repackSlotSubs(pattern: OcPath, slotSubs: readonly SlotSub[]): OcPath {
+  let runs: string[][] = [];
+  let runSlot: Slot | undefined;
+  for (const { slot, value } of slotSubs) {
+    if (slot !== runSlot) {
+      runs.push([]);
+      runSlot = slot;
+    }
+    runs[runs.length - 1]?.push(value);
+  }
+  if (runs.some((run) => run.length > MAX_SUB_SEGMENTS_PER_SLOT)) {
+    const values = runs.flat();
+    runs = [];
+    for (let start = 0; start < values.length; start += MAX_SUB_SEGMENTS_PER_SLOT) {
+      const lastSlot = runs.length === 2;
+      runs.push(values.slice(start, lastSlot ? undefined : start + MAX_SUB_SEGMENTS_PER_SLOT));
+      if (lastSlot) {
+        break;
+      }
+    }
+  }
+  const [section, item, field] = runs;
+  return {
+    file: pattern.file,
+    ...(section !== undefined ? { section: section.join(".") } : {}),
+    ...(item !== undefined ? { item: item.join(".") } : {}),
+    ...(field !== undefined ? { field: field.join(".") } : {}),
+    ...(pattern.session !== undefined ? { session: pattern.session } : {}),
+  };
+}
+
+interface WalkOps<T extends object, Child extends object = T> {
+  enumerate(
+    node: T,
+    matches?: (child: Child) => boolean,
+  ): Iterable<{ keySub: string; child: Child }>;
+  lookup(node: T, key: string): { keySub: string; child: Child } | null;
+  positional(node: T, seg: string): { keySub: string; child: Child } | null;
+  predicate(node: T, pred: PredicateSpec): Iterable<{ keySub: string; child: Child }>;
+  walk(
+    node: T | Child,
+    subs: readonly SlotSub[],
+    i: number,
+    walked: readonly SlotSub[],
+    context: WalkContext,
+  ): void;
+}
+
+function checkDepth(walked: readonly SlotSub[]): void {
+  if (walked.length > MAX_TRAVERSAL_DEPTH) {
+    throw new OcPathError(
+      `findOcPaths exceeded MAX_TRAVERSAL_DEPTH (${MAX_TRAVERSAL_DEPTH}) — likely a pathological pattern`,
+      "OC_PATH_DEPTH_EXCEEDED",
+    );
+  }
+}
+
+function dispatchSeg<T extends object, Child extends object>(
+  node: T,
+  ops: WalkOps<T, Child>,
+  subs: readonly SlotSub[],
+  i: number,
+  walked: readonly SlotSub[],
+  context: WalkContext,
+): void {
+  if (i >= subs.length) {
+    context.onMatch(walked);
+    return;
+  }
+  const remaining = subs.slice(i);
+  const key = JSON.stringify([
+    remaining.map(({ value }) => value),
+    walked.map(({ value }) => unquoteSeg(value)),
+  ]);
+  const cycleKey = JSON.stringify(["active", remaining.map(({ value }) => value)]);
+  const visited = context.visited.get(node) ?? new Set<string>();
+  if (visited.has(key) || visited.has(cycleKey)) {
+    return;
+  }
+  context.visited.set(node, visited.add(key));
+  const cur = expectDefined(subs[i], "dispatch index checked by walker");
+
+  if (isUnionSeg(cur.value)) {
+    const alts = parseUnionSeg(cur.value);
+    if (alts === null) {
+      return;
+    }
+    for (const alt of alts) {
+      const altSubs = subs.slice();
+      altSubs[i] = { slot: cur.slot, value: alt };
+      ops.walk(node, altSubs, i, walked, context);
+    }
+    return;
+  }
+
+  if (isPredicateSeg(cur.value)) {
+    const pred = parsePredicateSeg(cur.value);
+    if (pred === null) {
+      return;
+    }
+    for (const m of ops.predicate(node, pred)) {
+      ops.walk(m.child, subs, i + 1, [...walked, { slot: cur.slot, value: m.keySub }], context);
+    }
+    return;
+  }
+
+  if (cur.value === WILDCARD_RECURSIVE) {
+    ops.walk(node, subs, i + 1, walked, context);
+    visited.add(cycleKey);
+    for (const m of ops.enumerate(node)) {
+      const nextWalked: readonly SlotSub[] = [...walked, { slot: cur.slot, value: m.keySub }];
+      ops.walk(m.child, subs, i + 1, nextWalked, context);
+      ops.walk(m.child, subs, i, nextWalked, context);
+    }
+    visited.delete(cycleKey);
+    return;
+  }
+
+  if (cur.value === WILDCARD_SINGLE) {
+    for (const m of ops.enumerate(node)) {
+      ops.walk(m.child, subs, i + 1, [...walked, { slot: cur.slot, value: m.keySub }], context);
+    }
+    return;
+  }
+
+  const m = isPositionalSeg(cur.value)
+    ? ops.positional(node, cur.value)
+    : ops.lookup(node, cur.value);
+  if (m === null) {
+    return;
+  }
+  ops.walk(m.child, subs, i + 1, [...walked, { slot: cur.slot, value: m.keySub }], context);
+}
+
+const jsoncOps: WalkOps<JsoncValue> = {
+  *enumerate(node, matches) {
+    if (node.kind === "object") {
+      const entries = node.entries;
+      const lastIndex = new Map(entries.map((e, idx) => [e.key, idx]));
+      for (const [idx, e] of entries.entries()) {
+        if (lastIndex.get(e.key) === idx && (!matches || matches(e.value))) {
+          yield { keySub: quoteSeg(e.key), child: e.value };
+        }
+      }
+    } else if (node.kind === "array") {
+      for (const [idx, child] of node.items.entries()) {
+        if (!matches || matches(child)) {
+          yield { keySub: String(idx), child };
+        }
+      }
+    }
+  },
+  lookup(node, key) {
+    if (node.kind === "object") {
+      const lookupKey = unquoteSeg(key);
+      const e = node.entries.findLast((entry) => entry.key === lookupKey);
+      return e === undefined
+        ? null
+        : { keySub: key === lookupKey ? quoteSeg(e.key) : key, child: e.value };
+    }
+    if (node.kind === "array") {
+      const idx = parseArrayIndexSegment(unquoteSeg(key), node.items.length);
+      if (idx === null) {
+        return null;
+      }
+      return {
+        keySub: key,
+        child: expectDefined(node.items[idx], "parsed JSONC array index is in bounds"),
+      };
+    }
+    return null;
+  },
+  positional(node, seg) {
+    const concrete = resolveJsoncPositionalSegment(node, seg);
+    if (concrete === null) {
+      return null;
+    }
+    return jsoncOps.lookup(node, node.kind === "object" ? quoteSeg(concrete) : concrete);
+  },
+  *predicate(node, pred) {
+    yield* jsoncOps.enumerate(node, (child) =>
+      evaluatePredicate(jsoncChildFieldText(child, pred.key), pred),
+    );
+  },
+  walk(node, subs, i, walked, context) {
+    checkDepth(walked);
+    dispatchSeg(node, jsoncOps, subs, i, walked, context);
+  },
+};
+
+/** The text of a scalar field of an object, for a predicate; null when the field is absent or not a scalar. */
+function jsoncChildFieldText(node: JsoncValue, key: string): string | null {
+  if (node.kind !== "object") {
+    return null;
+  }
+  const e = node.entries.findLast((entry) => entry.key === key);
+  if (e === undefined) {
+    return null;
+  }
+  const v = e.value;
+  if (v.kind === "string") {
+    return v.value;
+  }
+  if (v.kind === "number" || v.kind === "boolean") {
+    return String(v.value);
+  }
+  return v.kind === "null" ? "null" : null;
+}
