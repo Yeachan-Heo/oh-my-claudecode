@@ -1,0 +1,314 @@
+/* global process */
+// Post-edit formatters: runs the configured formatters on one file the agent has just written or edited.
+// The built-in entries and their detection rules are in formatters.json, ported from opencode (MIT):
+// services/site/src/docs/content/br/formatters.mdx (behaviour and table) and
+// packages/core/src/formatter/builtins.ts (commands and detection). Opt-in: see scripts/post-tool-formatter.mjs.
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getClaudeConfigDir } from './config-dir.mjs';
+import { readRegularFile } from './regular-file.mjs';
+
+const BUILTINS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'formatters.json'), 'utf8')).formatters;
+const FORMAT_TIMEOUT_MS = 10_000;
+const PROBE_TIMEOUT_MS = 5_000;
+const ERROR_TEXT_CHARS = 200;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readJsonOrNull(path) {
+  try {
+    return JSON.parse(readRegularFile(path));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `formatter` key of the first config file that has one: the project file `.omc/config.json`, then the user file
+ * `.omc-config.json` in the Claude config directory. Undefined when neither file sets it.
+ */
+export function loadFormatterSetting(cwd) {
+  for (const path of [join(cwd, '.omc', 'config.json'), join(getClaudeConfigDir(), '.omc-config.json')]) {
+    const parsed = readJsonOrNull(path);
+    if (isPlainObject(parsed) && Object.hasOwn(parsed, 'formatter')) return parsed.formatter;
+  }
+  return undefined;
+}
+
+/**
+ * The effective formatter config: `false` (off), `true` (built-ins), or the object of named entries. The switch is
+ * `OMC_FORMATTER=1` when the config has no `formatter` key; a `formatter` key in the config decides on its own.
+ */
+export function formatterConfigFor(setting, env) {
+  if (setting === undefined) return env.OMC_FORMATTER === '1';
+  if (setting === true || isPlainObject(setting)) return setting;
+  return false;
+}
+
+function stringList(value) {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item.length > 0)
+    ? [...value]
+    : null;
+}
+
+function extensionList(value) {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item.length > 1 && item.startsWith('.'))
+    ? [...value]
+    : null;
+}
+
+function environmentOf(value) {
+  const environment = {};
+  if (isPlainObject(value)) {
+    for (const [key, text] of Object.entries(value)) {
+      if (typeof text === 'string') environment[key] = text;
+    }
+  }
+  return environment;
+}
+
+/**
+ * The formatters to try, in order: built-ins in table order (a named entry overrides a field or disables it), then custom
+ * entries in object order. A custom entry needs a command and extensions; a built-in with its own command skips its detection.
+ */
+export function formatterEntries(config) {
+  if (config === true) return BUILTINS;
+  if (!isPlainObject(config)) return [];
+  const builtinNames = new Set(BUILTINS.map((builtin) => builtin.name));
+  const entries = [];
+  for (const builtin of BUILTINS) {
+    const override = Object.hasOwn(config, builtin.name) ? config[builtin.name] : undefined;
+    if (!isPlainObject(override)) {
+      entries.push(builtin);
+      continue;
+    }
+    if (override.disabled === true) continue;
+    const entry = { ...builtin, environment: environmentOf(override.environment) };
+    const command = stringList(override.command);
+    if (command) {
+      entry.command = command;
+      entry.requires = [];
+    }
+    const extensions = extensionList(override.extensions);
+    if (extensions) entry.extensions = extensions;
+    entries.push(entry);
+  }
+  for (const name of Object.keys(config)) {
+    if (builtinNames.has(name)) continue;
+    const custom = config[name];
+    if (!isPlainObject(custom) || custom.disabled === true) continue;
+    const command = stringList(custom.command);
+    const extensions = extensionList(custom.extensions);
+    if (!command || !extensions) continue;
+    entries.push({ name, command, extensions, environment: environmentOf(custom.environment), requires: [] });
+  }
+  return entries;
+}
+
+function digest(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function isExecutableFile(path) {
+  try {
+    if (!statSync(path).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findExecutable(name) {
+  const suffixes = process.platform === 'win32'
+    ? ['', ...(process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)]
+    : [''];
+  for (const dir of (process.env.PATH || '').split(delimiter)) {
+    if (!dir) continue;
+    for (const suffix of suffixes) {
+      const candidate = join(dir, `${name}${suffix}`);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+// Directories from the file's own directory up to the project root, nearest first.
+function ancestorsWithin(file, root) {
+  const dirs = [];
+  let dir = dirname(file);
+  for (;;) {
+    dirs.push(dir);
+    const parent = dirname(dir);
+    if (dir === root || parent === dir) return dirs;
+    dir = parent;
+  }
+}
+
+function nearestFile(names, context) {
+  for (const dir of ancestorsWithin(context.file, context.root)) {
+    for (const name of names) {
+      const path = join(dir, name);
+      if (existsSync(path)) return path;
+    }
+  }
+  return null;
+}
+
+function declaresPackage(manifest, name) {
+  return isPlainObject(manifest)
+    && ['dependencies', 'devDependencies'].some((field) => isPlainObject(manifest[field]) && Object.hasOwn(manifest[field], name));
+}
+
+// The bin of a package the nearest package.json declares, from that package's node_modules/.bin.
+function packageBin(name, bin, context) {
+  for (const dir of ancestorsWithin(context.file, context.root)) {
+    if (!declaresPackage(readJsonOrNull(join(dir, 'package.json')), name)) continue;
+    const path = join(dir, 'node_modules', '.bin', bin);
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+// Runs `program probe...` in the project and checks exit status 0 and the first output line.
+function probeHolds(predicate, context) {
+  if (!context.program) return false;
+  const result = spawnSync(context.program, predicate.probe, {
+    cwd: context.root,
+    encoding: 'utf8',
+    timeout: PROBE_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  if (result.status !== 0) return false;
+  const firstLine = String(result.stdout ?? '').split('\n')[0];
+  return (predicate.firstLineIncludes ?? []).every((text) => firstLine.includes(text));
+}
+
+function readTextOrEmpty(path) {
+  try {
+    return readRegularFile(path);
+  } catch {
+    return '';
+  }
+}
+
+// A requirement sets `context.program` when it resolves the executable to run.
+function holds(predicate, context) {
+  if (typeof predicate.executable === 'string') {
+    const found = findExecutable(predicate.executable);
+    if (found === null) return false;
+    context.program = found;
+    return true;
+  }
+  if (typeof predicate.package === 'string') {
+    const found = packageBin(predicate.package, predicate.bin, context);
+    if (found === null) return false;
+    context.program = found;
+    return true;
+  }
+  if (Array.isArray(predicate.file)) return nearestFile(predicate.file, context) !== null;
+  if (isPlainObject(predicate.fileText)) {
+    const found = nearestFile(predicate.fileText.files, context);
+    return found !== null && readTextOrEmpty(found).includes(predicate.fileText.text);
+  }
+  if (Array.isArray(predicate.anyOf)) return predicate.anyOf.some((all) => all.every((item) => holds(item, context)));
+  if (Array.isArray(predicate.probe)) return probeHolds(predicate, context);
+  return false;
+}
+
+// The argv to run for an entry on this file, or null when a requirement is not met.
+function planFor(entry, file, root) {
+  const context = { file, root, program: null };
+  if (!(entry.requires ?? []).every((predicate) => holds(predicate, context))) return null;
+  const [command, ...args] = entry.command;
+  return {
+    argv: [context.program ?? command, ...args].map((arg) => arg.replaceAll('$FILE', file)),
+    environment: entry.environment ?? {},
+  };
+}
+
+function singleLine(text) {
+  return Array.from(String(text ?? ''), (char) => {
+    const code = char.charCodeAt(0);
+    return code < 0x20 || code === 0x7f ? ' ' : char;
+  }).join('').trim();
+}
+
+function clipText(text) {
+  return Array.from(singleLine(text)).slice(0, ERROR_TEXT_CHARS).join('');
+}
+
+function runFormatter(plan, root) {
+  const [program, ...args] = plan.argv;
+  const result = spawnSync(program, args, {
+    cwd: root,
+    env: { ...process.env, ...plan.environment },
+    encoding: 'utf8',
+    timeout: FORMAT_TIMEOUT_MS,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    windowsHide: true,
+  });
+  if (result.error) return { ok: false, error: result.error.code ?? 'spawn failed' };
+  if (result.status === 0) return { ok: true };
+  const reason = result.status === null ? (result.signal ?? 'killed') : `exit ${result.status}`;
+  const detail = clipText(result.stderr);
+  return { ok: false, error: detail ? `${reason}: ${detail}` : reason };
+}
+
+function realpathOrNull(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Formats one file with the first matching formatter that succeeds. Returns `{ changed, formatter, errors }`: `formatter` is
+ * the name that ran successfully (or null), `changed` tells whether its output differs from the file before, and `errors`
+ * lists one `name: reason` line per formatter that failed. A file outside the project, under node_modules, not a regular
+ * file, or with no matching formatter is left alone.
+ */
+export function formatAfterEdit({ filePath, cwd, config }) {
+  const outcome = { changed: false, formatter: null, errors: [] };
+  const entries = formatterEntries(config);
+  if (entries.length === 0) return outcome;
+  const root = realpathOrNull(cwd);
+  const file = realpathOrNull(resolve(cwd, filePath));
+  if (root === null || file === null) return outcome;
+  const rel = relative(root, file);
+  const parts = rel.split(sep);
+  if (rel === '' || isAbsolute(rel) || parts[0] === '..' || parts.includes('node_modules')) return outcome;
+  const candidates = entries.filter((entry) => entry.extensions.includes(extname(file)));
+  if (candidates.length === 0) return outcome;
+  let before;
+  try {
+    before = digest(readRegularFile(file));
+  } catch {
+    return outcome;
+  }
+  for (const entry of candidates) {
+    const plan = planFor(entry, file, root);
+    if (plan === null) continue;
+    const run = runFormatter(plan, root);
+    if (!run.ok) {
+      outcome.errors.push(`${entry.name}: ${run.error}`);
+      continue;
+    }
+    outcome.formatter = entry.name;
+    try {
+      outcome.changed = digest(readRegularFile(file)) !== before;
+    } catch (error) {
+      outcome.errors.push(`${entry.name}: cannot read the formatted file (${error?.code ?? 'error'})`);
+    }
+    return outcome;
+  }
+  return outcome;
+}
