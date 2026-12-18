@@ -48,7 +48,7 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
       ? mergePage(existing, input, links, now)
       : createPage(slug, input, links, now);
     recordRelations(root, page, input, result);
-    writePageUnsafe(root, page);
+    writePageUnsafe(root, page, { op: 'ingest' });
     if (existing) result.updated.push(slug);
     else result.created.push(slug);
 

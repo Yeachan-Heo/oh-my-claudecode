@@ -39,9 +39,28 @@ export interface WikiPageFrontmatter {
   relations?: WikiRelation[];
   /** Filenames of pages merged into this one (graph mode) */
   merged_from?: string[];
+  /** Write count of the page, starting at 1; set only with OMC_WIKI_HISTORY=1 */
+  revision?: number;
+  /** active until a lifecycle operation supersedes or withdraws the page */
+  lifecycle?: WikiLifecycle;
+  /** Filename of the page that replaced this one */
+  superseded_by?: string;
+  /** Filenames of pages this one replaced */
+  supersedes?: string[];
+  /** World time from which the content holds */
+  valid_from?: string;
+  /** World time until which the content holds */
+  valid_until?: string;
+  /** Time of the last lifecycle change */
+  lifecycle_at?: string;
+  /** Why the page was superseded or withdrawn */
+  lifecycle_reason?: string;
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }
+
+/** Lifecycle of a page: active, replaced by another page, or withdrawn. */
+export type WikiLifecycle = 'active' | 'superseded' | 'withdrawn';
 
 /** A typed relation from a page to another page, with the sentence that states it. */
 export interface WikiRelation {
