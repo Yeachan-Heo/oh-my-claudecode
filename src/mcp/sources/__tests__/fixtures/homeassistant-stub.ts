@@ -166,7 +166,7 @@ class Subscriber {
   receive(chunk: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     const parsed = takeClientFrames(this.buffer);
-    this.buffer = parsed.rest;
+    this.buffer = Buffer.from(parsed.rest);
     for (const text of parsed.texts) this.handle(JSON.parse(text) as Record<string, unknown>);
     if (parsed.closed) this.socket.end();
   }
