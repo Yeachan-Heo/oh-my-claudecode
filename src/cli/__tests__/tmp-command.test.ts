@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +23,8 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-tmp-command-'));
   project = join(root, 'project');
   mkdirSync(project, { recursive: true });
+  // A git project: the state root is <project>/.omc, the same as the command resolves.
+  execFileSync('git', ['init', '-q'], { cwd: project });
   stateDir = join(project, '.omc', 'state');
 });
 

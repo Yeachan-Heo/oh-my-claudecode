@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
@@ -11,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
   forgetTempPath,
@@ -36,11 +38,17 @@ function makeFile(name: string, dir = join(root, 'work')): string {
   return file;
 }
 
+// A git project, so the state root resolves to <project>/.omc the same way in the hooks and in the TypeScript code.
+function initProject(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+}
+
 function sessionFile(sessionId: string): string {
   return join(stateDir, 'sessions', sessionId, 'temp-tracked.json');
 }
 
-function entriesOf(sessionId: string): Array<Record<string, unknown>> {
+function entriesOf(sessionId: string): TempEntry[] {
   return existsSync(sessionFile(sessionId)) ? readTempTracked(sessionFile(sessionId)).entries : [];
 }
 
@@ -204,16 +212,28 @@ describe('readTempTracked', () => {
 });
 
 describe('session end', () => {
-  const saved = process.env.OMC_TEMP_CLEANUP;
+  const saved: Record<string, string | undefined> = {
+    OMC_TEMP_CLEANUP: process.env.OMC_TEMP_CLEANUP,
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+  };
+
+  beforeEach(() => {
+    // The state anchor of a non-git project lives under HOME: keep it inside the temp root.
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
+  });
 
   afterEach(() => {
-    if (saved === undefined) delete process.env.OMC_TEMP_CLEANUP;
-    else process.env.OMC_TEMP_CLEANUP = saved;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
 
   it('deletes the ending session test file with the clean switch', async () => {
     const project = join(root, 'project');
-    mkdirSync(project, { recursive: true });
+    initProject(project);
     const projectState = join(project, '.omc', 'state');
     const file = makeFile('test_end.py');
     trackTempFile({ stateDir: projectState, sessionId: 'sEnd', filePath: file });
@@ -227,7 +247,7 @@ describe('session end', () => {
 
   it('leaves tracked files alone with the switch off', async () => {
     const project = join(root, 'project-off');
-    mkdirSync(project, { recursive: true });
+    initProject(project);
     const file = makeFile('test_off.py');
     trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sOff', filePath: file });
 

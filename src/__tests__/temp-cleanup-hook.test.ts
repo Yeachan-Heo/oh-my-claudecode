@@ -20,7 +20,10 @@ beforeAll(() => {
   project = join(root, 'project');
   tmpRoot = join(root, 'tmp');
   work = join(tmpRoot, 'work');
-  for (const dir of [home, project, work]) mkdirSync(dir, { recursive: true });
+  for (const dir of [home, tmpRoot, work]) mkdirSync(dir, { recursive: true });
+  // A git project: the state root is <project>/.omc, the same as the TypeScript side resolves.
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: project });
 });
 
 afterAll(() => {
