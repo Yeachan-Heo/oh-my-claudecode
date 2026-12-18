@@ -22,6 +22,8 @@ const HOUR_MS = 60 * 60 * 1000;
 const FIXTURE = fileURLToPath(new URL('../fixtures/mcp-list-documented.txt', import.meta.url));
 const SESSION_START = fileURLToPath(new URL('../../../scripts/session-start.mjs', import.meta.url));
 const CLI_ENTRY = fileURLToPath(new URL('../../cli/index.ts', import.meta.url));
+// The CLI runs from the repository root, where `tsx` resolves; `doctor mcp` checks the working directory it is given.
+const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
 function fakeClaude(root: string, name: string, body: string): string {
   const bin = join(root, name);
@@ -370,14 +372,11 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
 
 describe('omc doctor mcp', () => {
   let root: string;
-  let project: string;
   let claudeDir: string;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-doctor-mcp-'));
-    project = join(root, 'project');
     claudeDir = join(root, '.claude');
-    mkdirSync(project, { recursive: true });
     mkdirSync(claudeDir, { recursive: true });
   });
 
@@ -388,7 +387,7 @@ describe('omc doctor mcp', () => {
   // The fake claude shadows any real one because it comes first. Without it, PATH is an empty directory.
   function runDoctor(path: string): { status: number | null; stdout: string } {
     const result = spawnSync(process.execPath, ['--import', 'tsx', CLI_ENTRY, 'doctor', 'mcp'], {
-      cwd: project,
+      cwd: REPO_ROOT,
       env: {
         HOME: root,
         XDG_STATE_HOME: join(root, 'state'),
