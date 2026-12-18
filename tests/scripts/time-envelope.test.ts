@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -100,7 +100,7 @@ describe('time envelope (OMC_TIME_ENVELOPE)', () => {
   });
 
   it('keeps the skill invocation text and puts the time line last', () => {
-    const lines = contextOf(run('ralph fix it', { env: ON })).split('\n');
+    const lines = contextOf(run('ralph fix the bug in src/auth.ts', { env: ON })).split('\n');
     expect(lines[lines.length - 1]).toBe(LINE);
     expect(lines.slice(0, -1).join('\n')).toContain('[MAGIC KEYWORD: RALPH]');
     expect(lines.filter((line: string) => line.startsWith('[time]'))).toHaveLength(1);
@@ -125,7 +125,7 @@ describe('time envelope (OMC_TIME_ENVELOPE)', () => {
 
     const out = JSON.parse(run('hi', {
       session: 'guard',
-      env: { ...ON, OMC_JEV_GUARD: '1', OMC_JEV: 'model-routing:active', OMC_JEV_LOG_DIR: logDir },
+      env: { ...ON, OMC_JEV_GUARD: '1', OMC_JEV: 'model-routing:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: logDir },
     }));
     expect(out.systemMessage).toContain('85');
     expect(out.hookSpecificOutput.additionalContext).toBe(LINE);
@@ -136,13 +136,14 @@ describe('time envelope (OMC_TIME_ENVELOPE)', () => {
     mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
     writeFileSync(join(cwd, '.omc', 'state', 'time-envelope'), '');
     expect(contextOf(run('hi', { env: ON }))).toBe(LINE);
-    expect(contextOf(run('hi', { at: laterBy(30), env: ON }))).toBe(LINE);
+    expect(contextOf(run('hi', { at: laterBy(30), env: ON }))).toBe(LINE.replace('23:45:10', '23:45:40'));
   });
 
   it('keeps no state for a session id that is not a plain name', () => {
     run('hi', { session: '../escape', env: ON });
+    expect(existsSync(join(cwd, '.omc', 'state', 'time-envelope'))).toBe(false);
     const context = contextOf(run('hi', { session: '../escape', at: laterBy(30), env: ON }));
-    expect(context.endsWith(' +30s')).toBe(false);
+    expect(context).toBe(LINE.replace('23:45:10', '23:45:40'));
   });
 });
 
