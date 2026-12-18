@@ -1,7 +1,8 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { callCoordinatorTool } from '../coordinator/tools.js';
 import { failResult, type CoordinatorResult } from '../coordinator/envelope.js';
+import { hubPage } from './page.js';
 
 /**
  * HTTP side of the browser hub. It maps a few routes onto the session coordinator's tools (through `call`, which is the
@@ -186,7 +187,15 @@ export function createHubServer(options: HubServerOptions): Server {
       return res.end();
     }
     if (!authorized(req)) return sendError(res, 401, 'unauthorized', 'open the hub with ?secret=<OMC_HUB_SECRET> once');
-    return sendError(res, 404, 'not_found', 'no such route');
+    const nonce = randomBytes(16).toString('base64');
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    });
+    res.end(hubPage(nonce));
   }
 
   /** Streams the session's event rows as server-sent events until the client goes away. */
