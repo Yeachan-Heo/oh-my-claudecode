@@ -1,0 +1,235 @@
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import { createWecomAdapter, handleWecomCallback, splitUtf8, WECOM_TEXT_LIMIT_BYTES, WecomCrypto } from "../../platforms/wecom.js";
+import type { InboundMessage } from "../../inbound-router.js";
+import type { NotificationPayload } from "../../types.js";
+
+const TOKEN = "callback-token";
+const CORP_ID = "ww-corp";
+/** A 43-character EncodingAESKey, as the WeCom console issues it. */
+const AES_KEY = Buffer.alloc(32, 9).toString("base64").replace(/=+$/, "");
+
+const payload: NotificationPayload = {
+  event: "session-idle",
+  sessionId: "s1",
+  message: "done",
+  timestamp: "2026-12-18T00:00:00.000Z",
+};
+
+function signature(timestamp: string, nonce: string, encrypt: string): string {
+  return createHash("sha1").update([TOKEN, timestamp, nonce, encrypt].sort().join("")).digest("hex");
+}
+
+/** Test-side encryption: the sender's half of the WeCom scheme (16 random bytes, length, message, receiveId). */
+function encryptForTest(message: string, receiveId = CORP_ID): string {
+  const key = Buffer.from(`${AES_KEY}=`, "base64");
+  const body = Buffer.from(message, "utf8");
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(body.length, 0);
+  const raw = Buffer.concat([randomBytes(16), length, body, Buffer.from(receiveId, "utf8")]);
+  const pad = 32 - (raw.length % 32);
+  const padded = Buffer.concat([raw, Buffer.alloc(pad, pad)]);
+  const cipher = createCipheriv("aes-256-cbc", key, key.subarray(0, 16));
+  cipher.setAutoPadding(false);
+  return Buffer.concat([cipher.update(padded), cipher.final()]).toString("base64");
+}
+
+function innerXml(fields: Record<string, string>): string {
+  const body = Object.entries(fields)
+    .map(([name, value]) => `<${name}><![CDATA[${value}]]></${name}>`)
+    .join("");
+  return `<xml>${body}</xml>`;
+}
+
+function callbackQuery(timestamp: string, nonce: string, encrypt: string, sig = signature(timestamp, nonce, encrypt)): URLSearchParams {
+  return new URLSearchParams({ msg_signature: sig, timestamp, nonce, echostr: encrypt });
+}
+
+const crypto = new WecomCrypto(TOKEN, AES_KEY, CORP_ID);
+
+describe("WeCom callback", () => {
+  it("answers the URL verification GET with the decrypted echostr", () => {
+    const echo = encryptForTest("echo-me");
+    const response = handleWecomCallback(
+      { method: "GET", query: callbackQuery("1700000000", "n1", echo), body: "" },
+      crypto,
+      () => {},
+      () => {},
+    );
+    expect(response).toEqual({ status: 200, body: "echo-me" });
+  });
+
+  it("rejects a verification request whose signature does not match", () => {
+    const echo = encryptForTest("echo-me");
+    const response = handleWecomCallback(
+      { method: "GET", query: callbackQuery("1700000000", "n1", echo, "forged"), body: "" },
+      crypto,
+      () => {},
+      () => {},
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it("delivers a text message from a signed POST as one inbound message", () => {
+    const encrypt = encryptForTest(
+      innerXml({
+        ToUserName: CORP_ID,
+        FromUserName: "zhangsan",
+        CreateTime: "1700000000",
+        MsgType: "text",
+        Content: "hi there",
+        MsgId: "555",
+        AgentID: "1000002",
+      }),
+    );
+    const received: InboundMessage[] = [];
+    const response = handleWecomCallback(
+      {
+        method: "POST",
+        query: callbackQuery("1700000001", "n2", encrypt),
+        body: `<xml><ToUserName><![CDATA[${CORP_ID}]]></ToUserName><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+      },
+      crypto,
+      (message) => received.push(message),
+      () => {},
+    );
+    expect(response.status).toBe(200);
+    expect(received).toEqual([
+      { platform: "wecom", chat: "zhangsan", senderId: "zhangsan", sender: "zhangsan", messageId: "555", text: "hi there" },
+    ]);
+  });
+
+  it("rejects a POST whose signature does not match the encrypted body", () => {
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "x", MsgId: "1" }));
+    const received: InboundMessage[] = [];
+    const response = handleWecomCallback(
+      {
+        method: "POST",
+        query: callbackQuery("1700000001", "n2", encrypt, "forged"),
+        body: `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+      },
+      crypto,
+      (message) => received.push(message),
+      () => {},
+    );
+    expect(response.status).toBe(403);
+    expect(received).toHaveLength(0);
+  });
+
+  it("rejects a message encrypted for another corp", () => {
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "x", MsgId: "1" }), "other-corp");
+    const received: InboundMessage[] = [];
+    const response = handleWecomCallback(
+      {
+        method: "POST",
+        query: callbackQuery("1700000001", "n2", encrypt),
+        body: `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+      },
+      crypto,
+      (message) => received.push(message),
+      () => {},
+    );
+    expect(response.status).toBe(400);
+    expect(received).toHaveLength(0);
+  });
+
+  it("ignores messages that are not text", () => {
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "image", MsgId: "2" }));
+    const received: InboundMessage[] = [];
+    const response = handleWecomCallback(
+      {
+        method: "POST",
+        query: callbackQuery("1700000001", "n2", encrypt),
+        body: `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+      },
+      crypto,
+      (message) => received.push(message),
+      () => {},
+    );
+    expect(response.status).toBe(200);
+    expect(received).toHaveLength(0);
+  });
+});
+
+describe("WeCom send", () => {
+  const env = {
+    OMC_WECOM_CORP_ID: CORP_ID,
+    OMC_WECOM_AGENT_ID: "1000002",
+    OMC_WECOM_SECRET: "app-secret",
+    OMC_WECOM_ALLOWED_USERS: "zhangsan, lisi",
+  };
+
+  function fakeFetch(sendBody: unknown = { errcode: 0, errmsg: "ok" }) {
+    return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("https://qyapi.weixin.qq.com/cgi-bin/gettoken?")) {
+        return new Response(JSON.stringify({ errcode: 0, errmsg: "ok", access_token: "at", expires_in: 7200 }));
+      }
+      if (url.startsWith("https://qyapi.weixin.qq.com/cgi-bin/message/send?")) {
+        return new Response(JSON.stringify(sendBody));
+      }
+      throw new Error(`unexpected request ${url} ${String(init?.method)}`);
+    });
+  }
+
+  it("sends one text to all allowed users joined with | and the agent id", async () => {
+    const fetchImpl = fakeFetch();
+    const adapter = createWecomAdapter({ env, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(await adapter.send(payload)).toEqual({ platform: "wecom", success: true });
+    const sendCall = fetchImpl.mock.calls.find(([url]) => String(url).includes("/message/send"));
+    expect(String(sendCall?.[0])).toBe("https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=at");
+    expect(JSON.parse(String((sendCall?.[1] as RequestInit).body))).toEqual({
+      touser: "zhangsan|lisi",
+      msgtype: "text",
+      agentid: 1000002,
+      text: { content: "done" },
+      safe: 0,
+    });
+  });
+
+  it("fetches the access token once and reuses it for the next send", async () => {
+    const fetchImpl = fakeFetch();
+    const adapter = createWecomAdapter({ env, fetchImpl: fetchImpl as unknown as typeof fetch });
+    await adapter.send(payload);
+    await adapter.send(payload);
+    const tokenCalls = fetchImpl.mock.calls.filter(([url]) => String(url).includes("/gettoken"));
+    expect(tokenCalls).toHaveLength(1);
+    expect(String(tokenCalls[0][0])).toBe(
+      "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=ww-corp&corpsecret=app-secret",
+    );
+  });
+
+  it("reports a WeCom error code as a failed send", async () => {
+    const adapter = createWecomAdapter({
+      env,
+      fetchImpl: fakeFetch({ errcode: 60020, errmsg: "not allow to access from your ip" }) as unknown as typeof fetch,
+    });
+    const result = await adapter.send(payload);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("60020");
+  });
+
+  it("splits text longer than 2048 bytes into several messages", async () => {
+    const fetchImpl = fakeFetch();
+    const adapter = createWecomAdapter({ env, fetchImpl: fetchImpl as unknown as typeof fetch });
+    await adapter.send({ ...payload, message: "x".repeat(5000) });
+    const sends = fetchImpl.mock.calls.filter(([url]) => String(url).includes("/message/send"));
+    expect(sends).toHaveLength(3);
+    expect(WECOM_TEXT_LIMIT_BYTES).toBe(2048);
+  });
+
+  it("fails without any allowed recipient", async () => {
+    const adapter = createWecomAdapter({
+      env: { ...env, OMC_WECOM_ALLOWED_USERS: "" },
+      fetchImpl: fakeFetch() as unknown as typeof fetch,
+    });
+    const result = await adapter.send(payload);
+    expect(result.success).toBe(false);
+  });
+
+  it("splits by UTF-8 bytes without cutting a character", () => {
+    const parts = splitUtf8("é".repeat(1500), 2048);
+    expect(parts.every((part) => Buffer.byteLength(part, "utf8") <= 2048)).toBe(true);
+    expect(parts.join("")).toBe("é".repeat(1500));
+  });
+});
