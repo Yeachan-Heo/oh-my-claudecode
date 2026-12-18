@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writePage } from '../hooks/wiki/storage.js';
+import { getSessionStateDir } from '../lib/worktree-paths.js';
 
 const PACKAGE_ROOT = process.cwd();
 const SCRIPT = join(PACKAGE_ROOT, 'scripts', 'memory-recall.mjs');
@@ -42,7 +43,7 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>, 
 
 describe('scripts/memory-recall.mjs', () => {
   beforeAll(() => {
-    // The hook loads dist/hooks/memory-recall-bridge.mjs, which is not in the repository: build it from the current source.
+    // The hook loads dist/hooks/memory-recall-bridge.cjs, which is not in the repository: build it from the current source.
     execFileSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], {
       cwd: PACKAGE_ROOT,
       stdio: 'ignore',
@@ -89,7 +90,7 @@ describe('scripts/memory-recall.mjs', () => {
     const result = runHook({ hook_event_name: 'PostCompact', session_id: 's-script-4', cwd }, { OMC_MEMORY_RECALL: 'on' }, home);
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('');
-    expect(existsSync(join(cwd, '.omc', 'state', 'sessions', 's-script-4', 'memory-recall.json'))).toBe(false);
+    expect(existsSync(join(getSessionStateDir('s-script-4', cwd), 'memory-recall.json'))).toBe(false);
   });
 
   it('prints the injected items for the summary at PreCompact', () => {
@@ -99,7 +100,7 @@ describe('scripts/memory-recall.mjs', () => {
     runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-5', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY_RECALL: 'on' }, home);
     const result = runHook({ hook_event_name: 'PreCompact', session_id: 's-script-5', cwd }, { OMC_MEMORY_RECALL: 'on' }, home);
     expect(result.status).toBe(0);
-    expect(readFileSync(join(cwd, '.omc', 'state', 'sessions', 's-script-5', 'memory-recall.json'), 'utf-8')).toBeDefined();
+    expect(readFileSync(join(getSessionStateDir('s-script-5', cwd), 'memory-recall.json'), 'utf-8')).toBeDefined();
     expect(result.stdout.length).toBeLessThanOrEqual(1500);
   });
 });

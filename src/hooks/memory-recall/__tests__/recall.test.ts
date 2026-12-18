@@ -13,7 +13,7 @@ import { saveProjectMemory } from '../../project-memory/storage.js';
 import { isPastQuestion, isUserPrompt, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
-import { readShadowTail } from '../log.js';
+import { readShadowTail, shadowPath } from '../log.js';
 
 const SESSION = 'session-recall-1';
 const ON = { OMC_MEMORY_RECALL: 'on' };
@@ -160,7 +160,7 @@ describe('injection through runRecall', () => {
     const rows = readShadowTail(root, 10);
     expect(rows).toHaveLength(1);
     expect(rows[0].candidates).toContain('wiki:deploy');
-    expect(existsSync(path.join(root, '.omc', 'state', 'memory-recall', 'shadow.jsonl'))).toBe(true);
+    expect(existsSync(shadowPath(root))).toBe(true);
   });
 
   it('lists the injected items for the pre-compaction summary and clears dedupe after compaction', async () => {

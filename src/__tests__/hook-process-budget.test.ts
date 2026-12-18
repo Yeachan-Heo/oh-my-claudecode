@@ -41,7 +41,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 4,
   SessionStart: 6,
-  PreToolUse: 2,
+  PreToolUse: 4,
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 2,
@@ -57,7 +57,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 5,
   SessionStart: 9,
-  PreToolUse: 2,
+  PreToolUse: 5,
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 3,
@@ -106,13 +106,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('registers only the state-checkpoint script on PreCompact', () => {
-    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
-    // so the memory and wiki scripts (which print that JSON) must stay out of this event.
+  it('registers only the state-checkpoint script and the recall list on PreCompact', () => {
+    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer, so the scripts that
+    // print that JSON must stay out of this event. The recall script prints plain text here (the list of items it
+    // injected), never JSON, and is the only addition.
     const targets = (HOOKS.hooks.PreCompact ?? [])
       .flatMap(entry => entry.hooks)
       .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
 
-    expect(targets).toEqual(['scripts/pre-compact.mjs']);
+    expect(targets).toEqual(['scripts/pre-compact.mjs', 'scripts/memory-recall.mjs']);
   });
 });

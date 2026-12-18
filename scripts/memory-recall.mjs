@@ -6,10 +6,11 @@
  *   PreCompact        prints the list of items injected in this session, as instructions for the summary.
  *   PostCompact       clears the dedupe state, so the next turn may inject the items again.
  *
- * Runs the bridge bundle dist/hooks/memory-recall-bridge.mjs. Without it, or on any error, a prompt turn answers
+ * Runs the bridge bundle dist/hooks/memory-recall-bridge.cjs. Without it, or on any error, a prompt turn answers
  * continue without injection and reports on stderr. The bridge is built by scripts/build-memory-recall-bridge.mjs.
  */
 
+import { createRequire } from 'module';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
@@ -22,9 +23,10 @@ const isDisabled = process.env.DISABLE_OMC === '1' ||
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 
-async function loadBridge() {
+function loadBridge() {
   try {
-    return await import(new URL('../dist/hooks/memory-recall-bridge.mjs', import.meta.url).href);
+    const require = createRequire(import.meta.url);
+    return require('../dist/hooks/memory-recall-bridge.cjs');
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
     console.error(`[omc memory-recall] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);
@@ -74,7 +76,7 @@ async function main() {
   const isCompactEvent = event === 'PreCompact' || event === 'PostCompact';
   if (isDisabled) return isCompactEvent ? undefined : console.log(SILENT);
 
-  const bridge = await loadBridge();
+  const bridge = loadBridge();
   if (!bridge) return isCompactEvent ? undefined : console.log(SILENT);
 
   const target = targetOf(data);
