@@ -1,4 +1,4 @@
-/* global process, setTimeout, clearTimeout */
+/* global process, setTimeout, clearTimeout, URL */
 // Tests of the offload worker (scripts/provider/provider-offload.cjs): a task of the profile's offload.tasks table runs on a
 // tier of the profile against a fake provider on 127.0.0.1. A refused request never reaches the provider.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
