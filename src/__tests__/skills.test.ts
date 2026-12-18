@@ -180,6 +180,7 @@ describe('Builtin Skills', () => {
         'personal-mode',
         'principles',
         'project-session-manager',
+        'prompt-craft',
         'psm',
         'ralph',
         'ralplan',
