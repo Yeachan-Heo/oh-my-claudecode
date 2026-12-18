@@ -211,6 +211,10 @@ export declare function ensureOmcDir(relativePath: string, worktreeRoot?: string
 export declare function getWorktreeNotepadPath(worktreeRoot?: string): string;
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export declare function getWorktreeProjectMemoryPath(worktreeRoot?: string): string;
 /**
