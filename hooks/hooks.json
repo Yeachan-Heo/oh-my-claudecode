@@ -175,26 +175,11 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3,
-            "async": true,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/project-memory-posttool.mjs"
-            ]
-          }
-        ]
-      },
-      {
-        "matcher": "Read",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
             "timeout": 30,
             "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/media-memory-posttool.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/project-memory-posttool.mjs"
             ]
           }
         ]

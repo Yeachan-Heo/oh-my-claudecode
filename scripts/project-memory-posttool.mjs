@@ -6,11 +6,19 @@
  */
 
 import { readStdin } from './lib/stdin.mjs';
+import { mediaReadContext } from './lib/media-memory-hook.mjs';
 
 // Debug logging helper - gated behind OMC_DEBUG env var
 const debugLog = (...args) => {
   if (process.env.OMC_DEBUG) console.error('[omc:debug:project-memory]', ...args);
 };
+
+// The answer of this hook. The media memory context, when there is one, goes out as PostToolUse additional context.
+function answer(additionalContext) {
+  console.log(JSON.stringify(additionalContext
+    ? { continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } }
+    : { continue: true }));
+}
 
 let learnFromToolOutput = null;
 let findProjectRoot = null;
@@ -51,14 +59,16 @@ async function main() {
     return;
   }
 
+  let mediaContext = null;
   try {
     const input = await readStdin();
-    await loadRuntimeModules();
     const data = JSON.parse(input);
+    mediaContext = await mediaReadContext(data);
+    await loadRuntimeModules();
 
     // Early exit if imports failed
     if (!learnFromToolOutput || !findProjectRoot) {
-      console.log(JSON.stringify({ continue: true }));
+      answer(mediaContext);
       return;
     }
 
@@ -77,10 +87,10 @@ async function main() {
     }
 
     // Return success
-    console.log(JSON.stringify({ continue: true }));
+    answer(mediaContext);
   } catch (error) {
     // Always continue on error
-    console.log(JSON.stringify({ continue: true }));
+    answer(mediaContext);
   }
 }
 

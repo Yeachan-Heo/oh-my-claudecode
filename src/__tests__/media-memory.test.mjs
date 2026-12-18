@@ -21,8 +21,7 @@ import { selectWithModel } from '../hooks/memory-recall/selector.ts';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const HOOK = join(REPO_ROOT, 'scripts', 'media-memory-posttool.mjs');
-const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
+const HOOK = join(REPO_ROOT, 'scripts', 'project-memory-posttool.mjs');
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
 const SESSION = 'sess-media-1';
 
@@ -75,6 +74,11 @@ function writeFile(name, bytes) {
   const path = join(work, name);
   writeFileSync(path, bytes);
   return path;
+}
+
+// The additional context the PostToolUse hook answered, or null when it answered none.
+function contextOf(stdout) {
+  return JSON.parse(stdout.trim()).hookSpecificOutput?.additionalContext ?? null;
 }
 
 function hookRun(payload, env = {}) {
@@ -202,7 +206,7 @@ describe('store', () => {
     const path = writeFile('invoice.png', PNG_1X1);
     const tools = binDir({ tesseract: 'echo "INVOICE 42"' });
     await withPath(tools, async () => {
-      const added = await addMediaFile({ dir, omcRoot: stateBase, filePath: path, deps: {} });
+      const added = await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, deps: {} });
       expect(added.recognized).toBe(true);
     });
     const ocr = readMediaEntries(dir).find((e) => e.kind === 'ocr');
@@ -213,7 +217,7 @@ describe('store', () => {
     const dir = mediaStoreDir(stateBase, SESSION);
     const path = writeFile('plain.png', PNG_1X1);
     await withPath(binDir(), async () => {
-      await addMediaFile({ dir, omcRoot: stateBase, filePath: path, deps: {} });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, deps: {} });
     });
     const entries = readMediaEntries(dir);
     expect(entries.find((e) => e.kind === 'ocr')).toMatchObject({ coverage: 'unavailable', text: '' });
@@ -295,7 +299,7 @@ describe('hook', () => {
     const path = writeFile('off.png', PNG_1X1);
     const result = hookRun(readPayload(path));
     expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe(SILENT);
+    expect(contextOf(result.stdout)).toBeNull();
     const root = await resolveOmcStateRoot(work);
     expect(existsSync(mediaStoreDir(root, SESSION))).toBe(false);
   });
@@ -338,9 +342,9 @@ describe('hook', () => {
   it('stays silent for a Read that is not media and for a tool that is not Read', async () => {
     const text = writeFile('plain.txt', 'hello');
     const notMedia = hookRun(readPayload(text), { OMC_MEDIA_MEMORY: '1' });
-    expect(notMedia.stdout.trim()).toBe(SILENT);
+    expect(contextOf(notMedia.stdout)).toBeNull();
     const bash = hookRun(readPayload(writeFile('b.png', PNG_1X1), { tool_name: 'Bash' }), { OMC_MEDIA_MEMORY: '1' });
-    expect(bash.stdout.trim()).toBe(SILENT);
+    expect(contextOf(bash.stdout)).toBeNull();
     const root = await resolveOmcStateRoot(work);
     expect(existsSync(mediaStoreDir(root, SESSION))).toBe(false);
   });
