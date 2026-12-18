@@ -12,6 +12,7 @@ let base: string;
 let mentions: unknown[];
 let posts: Array<{ text: string; reply: { in_reply_to_tweet_id: string } }>;
 let requests: number;
+let failReads: boolean;
 let dir: string;
 
 function readBody(request: IncomingMessage): Promise<string> {
@@ -35,10 +36,16 @@ beforeEach(async () => {
   mentions = [];
   posts = [];
   requests = 0;
+  failReads = false;
   server = createServer(async (request, response) => {
     requests++;
     const body = await readBody(request);
     if (request.method === "GET" && request.url?.startsWith("/2/users/777/mentions")) {
+      if (failReads) {
+        response.statusCode = 500;
+        response.end("{}");
+        return;
+      }
       response.end(JSON.stringify({ data: mentions }));
     } else if (request.method === "POST" && request.url === "/2/tweets") {
       posts.push(JSON.parse(body));
@@ -113,6 +120,15 @@ describe("X mention adapter", () => {
     expect(posts).toHaveLength(5);
     const state = JSON.parse(readFileSync(join(dir, "x-state.json"), "utf-8")) as { guestRuns: Record<string, number> };
     expect(state.guestRuns["222"]).toBe(5);
+  });
+
+  it("counts a failed mentions read against the daily limit, because X charges every read", async () => {
+    failReads = true;
+
+    await expect(pollXMentions(options())).rejects.toThrow("X API HTTP 500");
+
+    const state = JSON.parse(readFileSync(join(dir, "x-state.json"), "utf-8")) as { reads: number };
+    expect(state.reads).toBe(1);
   });
 
   it("does not call the API once the daily read limit is reached", async () => {
