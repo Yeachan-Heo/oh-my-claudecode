@@ -1242,6 +1242,18 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // On-request handoff (opt-in OMC_HANDOFF=1): a successful write of the handoff file records the marker that a later /clear injects.
+    if (process.env.OMC_HANDOFF === '1' && structuredWriteSuccess) {
+      try {
+        const { recordHandoffWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href);
+        recordHandoffWrite(await resolveOmcStateRoot(directory), {
+          sessionId: data.session_id || data.sessionId || '',
+          directory,
+          filePath: toolInput.file_path || toolInput.path || '',
+        });
+      } catch { /* best-effort: never breaks the hook */ }
+    }
+
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
 
