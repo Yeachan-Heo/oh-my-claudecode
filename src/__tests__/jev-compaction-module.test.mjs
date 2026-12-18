@@ -3009,6 +3009,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION', 'on', (c) => c.ownerTailCrossSession, 'on', 'fallback'],
     ['OMC_JEV_COMPACT_OWNER_TAIL_AGENTS', 'active', (c) => c.ownerTailAgents, true, false],
     ['OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW', 'keep', (c) => c.ownerTailOverflow, 'keep', 'revert'],
+    ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
   const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];

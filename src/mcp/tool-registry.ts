@@ -31,6 +31,7 @@ import { taskListTool } from '../tools/task-list-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
+import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 
@@ -51,31 +52,41 @@ export interface ToolDef {
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
-/** All tools exposed by the standalone server, in registration order. */
-export const allTools: ToolDef[] = [
-  ...tagCategory(lspTools as unknown as ToolDef[], TOOL_CATEGORIES.LSP),
-  ...tagCategory(astTools as unknown as ToolDef[], TOOL_CATEGORIES.AST),
-  { ...(pythonReplTool as unknown as ToolDef), category: TOOL_CATEGORIES.PYTHON },
-  ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
-  ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
-  ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
-  ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
-  // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
-  ...(isSharedMemoryEnabled()
-    ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
-    : []),
-  { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
-  ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
-  ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
-  // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
-  ...(process.env.OMC_TASK_LIST === '1'
-    ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
-    : []),
-];
+/**
+ * All tools exposed by the standalone server, in registration order. The environment is passed in so tests can build
+ * the list for any setting without changing process.env.
+ */
+export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
+  return [
+    ...tagCategory(lspTools as unknown as ToolDef[], TOOL_CATEGORIES.LSP),
+    ...tagCategory(astTools as unknown as ToolDef[], TOOL_CATEGORIES.AST),
+    { ...(pythonReplTool as unknown as ToolDef), category: TOOL_CATEGORIES.PYTHON },
+    ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
+    ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
+    ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
+    // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
+    ...(isSharedMemoryEnabled()
+      ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
+      : []),
+    { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
+    ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
+    ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
+    // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
+    ...(env.OMC_TASK_LIST === '1'
+      ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
+      : []),
+    // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
+    ...buildOptInTools(env),
+  ];
+}
+
+/** All tools of the standalone server, read from process.env when the module loads. */
+export const allTools: ToolDef[] = buildAllTools();
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
-export function getEnabledTools(envValue?: string): ToolDef[] {
-  return filterDisabledTools(allTools, envValue);
+export function getEnabledTools(envValue?: string, tools: ToolDef[] = allTools): ToolDef[] {
+  return filterDisabledTools(tools, envValue);
 }
 
 /** The exact payload returned by the ListTools MCP handler. */
@@ -90,9 +101,9 @@ export interface ListToolsEntry {
  * Build the ListTools response payload exactly as standalone-server.ts sends it.
  * Tests call this directly to exercise the same code path as the live server.
  */
-export function buildListToolsResponse(envValue?: string): { tools: ListToolsEntry[] } {
+export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = allTools): { tools: ListToolsEntry[] } {
   return {
-    tools: getEnabledTools(envValue).map((tool) => ({
+    tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: zodToJsonSchema(tool.schema),
