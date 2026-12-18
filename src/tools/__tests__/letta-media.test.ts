@@ -14,7 +14,8 @@ import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
 import { providerChain, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 
 let projectRoot = '';
-let emptyConfigDir = '';
+/** A config directory without .omc-config.json: the media settings are the defaults. Read at collection time, so made here. */
+const emptyConfigDir = mkdtempSync(join(tmpdir(), 'letta-media-config-'));
 
 vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
@@ -84,7 +85,6 @@ function chunk(index: number) {
 
 beforeAll(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
-  emptyConfigDir = mkdtempSync(join(tmpdir(), 'letta-media-config-'));
 });
 
 afterAll(() => {
