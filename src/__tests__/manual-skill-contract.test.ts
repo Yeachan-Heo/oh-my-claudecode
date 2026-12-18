@@ -9,6 +9,7 @@ const SKILLS_DIR = resolve(__dirname, '..', '..', 'skills');
 // Manual skills (disable-model-invocation: true), sorted by name.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'data-analysis', maxBytes: 4500 },
+  { name: 'eval-integrity', maxBytes: 5000 },
 ];
 
 describe('manual skill contract', () => {
