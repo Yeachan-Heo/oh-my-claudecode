@@ -98,6 +98,12 @@ describe('embedTexts', () => {
     await expect(embedTexts(config(), ['one', 'two'], FAST)).rejects.toThrow('malformed response');
   });
 
+  it('reports an answer that is not JSON as a malformed response', async () => {
+    server.rawBody = '<html>gateway</html>';
+
+    await expect(embedTexts(config(), ['not json'], FAST)).rejects.toThrow('malformed response');
+  });
+
   it('masks secrets before the text leaves the machine', async () => {
     const key = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAA';
     await embedTexts(config(), [`const key = "${key}";`], FAST);
