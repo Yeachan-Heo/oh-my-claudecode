@@ -12,6 +12,7 @@ import { makeTmp, writeProfile, fakeClaude, processAlive, waitProcessGone } from
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const SERVICE_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-local-service.cjs', import.meta.url));
+const WORKER = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 
 function freePort() {
   return new Promise((done) => {
@@ -88,6 +89,18 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     child.on('close', (status) => done({ status, stderr, called: existsSync(join(f.home, 'fake.argv')) }));
   });
 
+  // A provider worker of an omc team (OMC_TEAM_WORKER, executor role runs on the provider): the same start rule as the launcher.
+  const runWorker = (f) => new Promise((done) => {
+    const child = spawn(process.execPath, [WORKER, '--dangerously-skip-permissions', '--model', 'sonnet'], {
+      cwd: f.dir,
+      env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: f.claude, OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (status) => done({ status, stderr, called: existsSync(join(f.home, 'fake.argv')) }));
+  });
+
   const cli = (f, command) => spawnSync(process.execPath, [SERVICE_CLI, command], { env: f.env, encoding: 'utf8', timeout: 20000 });
   const starts = (f) => (existsSync(f.spawnLog) ? readFileSync(f.spawnLog, 'utf8').trim().split('\n').filter(Boolean) : []);
   const serverPid = (f) => Number(starts(f)[0].replace('start ', ''));
@@ -145,7 +158,17 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(starts(f)).toHaveLength(0);
   });
 
-  it('(6) a health URL that is not on the loopback: exit 2 before any start', async () => {
+  it('(6) a provider worker whose service does not become ready: exit 6, claude not called, the masked stderr tail is shown', async () => {
+    const f = await fixture({ mode: 'never', readyTimeoutMs: 1500 });
+    const r = await runWorker(f);
+    expect(r.status, r.stderr).toBe(6);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('stub: refusing to start');
+    expect(r.stderr).not.toContain('sk-test123456');
+    expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
+  });
+
+  it('(7) a health URL that is not on the loopback: exit 2 before any start', async () => {
     const f = await fixture({ localService: { healthUrl: 'https://llm.acme.example/models' } });
     const r = await launch(f);
     expect(r.status).toBe(2);
