@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render } from '../../hud/render.js';
 import { DEFAULT_HUD_CONFIG } from '../../hud/types.js';
+import { renderMetrics } from '../../hud/elements/metrics.js';
 import type { HudRenderContext, HudConfig } from '../../hud/types.js';
 
 vi.mock('../../lib/version.js', async (importOriginal) => ({
@@ -62,10 +63,20 @@ function createConfig(metrics: boolean): HudConfig {
       permissionStatus: false,
       thinking: false,
       sessionHealth: false,
+      hostname: false,
+      cwd: false,
+      gitRepo: false,
+      gitBranch: false,
+      gitStatus: false,
+      apiKeySource: false,
+      account: false,
+      profile: false,
       metrics,
     },
   };
 }
+
+const bars = (line: string) => (line.match(/█/g) ?? []).length;
 
 describe('HUD report_metric element', () => {
   it('shows the chart title when elements.metrics is true', async () => {
@@ -80,5 +91,51 @@ describe('HUD report_metric element', () => {
 
   it('is off in the default configuration', () => {
     expect(DEFAULT_HUD_CONFIG.elements.metrics).toBe(false);
+  });
+});
+
+const THREE_ROWS = { title: 'Work', rows: [{ label: 'a', value: 10 }, { label: 'b', value: 5 }, { label: 'c', value: 0 }] };
+const EIGHT_ROWS = { title: 'Long', rows: Array.from({ length: 8 }, (_, i) => ({ label: `r${i}`, value: i + 1 })) };
+
+describe('HUD report_metric bars and line limit', () => {
+  it('full form: bars of a row scale to the largest value (8, 4, 0 for 10, 5, 0)', () => {
+    const lines = renderMetrics([THREE_ROWS], undefined, 10, true);
+    expect(lines).toHaveLength(4);
+    expect(lines.slice(1).map(bars)).toEqual([8, 4, 0]);
+  });
+
+  it('compact form: one line per chart, bars of at most four characters', () => {
+    const lines = renderMetrics([THREE_ROWS], undefined, 10, false);
+    expect(lines).toHaveLength(1);
+    expect(bars(lines[0])).toBe(4 + 2);
+  });
+
+  it('full form under maxLines 4 with eight rows: title, two rows and +6 more', () => {
+    const lines = renderMetrics([EIGHT_ROWS], undefined, 4, true);
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toContain('Long');
+    expect(lines[3]).toContain('+6 more');
+  });
+
+  it('the line limit is shared: a chart that does not fit is left out', () => {
+    const lines = renderMetrics([THREE_ROWS, { title: 'Second', rows: [{ label: 'x', value: 1 }] }, { title: 'Third', rows: [{ label: 'y', value: 1 }] }], undefined, 2, false);
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('Second');
+  });
+
+  it('with maxOutputLines 4, two charts give exactly two lines', async () => {
+    const context = createContext({ metricCharts: [{ agent: 'main', updated_at: 1, charts: [THREE_ROWS, { title: 'Other', rows: [{ label: 'x', value: 1 }] }] }] });
+    const config = { ...createConfig(true), elements: { ...createConfig(true).elements, maxOutputLines: 4 } };
+    expect((await render(context, config)).split('\n')).toHaveLength(2);
+  });
+
+  it('the full form is used in watch mode and in the full preset, not in the others', async () => {
+    const context = createContext({ metricCharts: [{ agent: 'main', updated_at: 1, charts: [THREE_ROWS] }] });
+    const compact = await render(context, createConfig(true));
+    expect(compact.split('\n')).toHaveLength(1);
+    const watch = await render({ ...context, metricsDetailed: true }, createConfig(true));
+    expect(watch.split('\n')).toHaveLength(4);
+    const fullPreset = await render(context, { ...createConfig(true), preset: 'full' });
+    expect(fullPreset.split('\n')).toHaveLength(4);
   });
 });
