@@ -1,0 +1,121 @@
+/**
+ * `omc team-report`: periodic team activity reports from GitHub (and, with a
+ * channel id, Discord). Registered only when OMC_TEAM_REPORT=1.
+ *
+ *   omc team-report generate --period day|week|month [--org X] [--repo o/r] [--json]
+ *   omc team-report list
+ *   omc team-report show <id>
+ *   omc team-report status
+ */
+
+import { Command } from 'commander';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { IntakeRunner } from './intake.js';
+import { generateTeamReport } from '../../team-report/generate.js';
+import { REPORT_PERIODS, type ReportPeriod } from '../../team-report/collect-github.js';
+import { renderTeamReport } from '../../team-report/template.js';
+import { TeamReportStore } from '../../team-report/store.js';
+
+/** Host seams: tests point the store at a temp file and inject the gh runner and the clock. */
+export interface TeamReportDeps {
+  storePath: () => string;
+  runner?: IntakeRunner;
+  now: () => Date;
+}
+
+export function defaultStorePath(): string {
+  return join(homedir(), '.omc', 'team-reports', 'reports.sqlite');
+}
+
+const defaultDeps: TeamReportDeps = { storePath: defaultStorePath, now: () => new Date() };
+
+function collect(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
+function parsePeriod(value: string): ReportPeriod {
+  if ((REPORT_PERIODS as readonly string[]).includes(value)) return value as ReportPeriod;
+  throw new Error(`unknown period "${value}": use ${REPORT_PERIODS.join(', ')}`);
+}
+
+function parseId(value: string): number {
+  if (!/^\d+$/.test(value)) throw new Error(`report id must be a number: ${value}`);
+  return Number(value);
+}
+
+/** Runs one store action, reports a failure as exit code 1 and always closes the store. */
+async function withStore(deps: TeamReportDeps, action: (store: TeamReportStore) => void | Promise<void>): Promise<void> {
+  let store: TeamReportStore | undefined;
+  try {
+    store = TeamReportStore.open(deps.storePath());
+    await action(store);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  } finally {
+    store?.close();
+  }
+}
+
+export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Command {
+  const deps: TeamReportDeps = { ...defaultDeps, ...overrides };
+  const cmd = new Command('team-report');
+  cmd.description('Periodic team activity reports from GitHub, stored locally and rendered without a model');
+
+  cmd
+    .command('generate')
+    .description('Collect activity for the window ending now and store the report')
+    .requiredOption('--period <period>', 'day, week or month (rolling window ending now)')
+    .option('--org <org>', 'GitHub organisation whose repositories are counted (repeatable)', collect, [] as string[])
+    .option('--repo <owner/name>', 'one repository to count (repeatable)', collect, [] as string[])
+    .option('--json', 'print the stored data as JSON instead of Markdown')
+    .action(async (options: { period: string; org: string[]; repo: string[]; json?: boolean }) => {
+      await withStore(deps, async (store) => {
+        const { id, data } = generateTeamReport(
+          { period: parsePeriod(options.period), orgs: options.org, repos: options.repo, now: deps.now() },
+          store,
+          deps.runner,
+        );
+        if (options.json) console.log(JSON.stringify({ id, ...data }, null, 2));
+        else process.stdout.write(renderTeamReport(id, data));
+      });
+    });
+
+  cmd
+    .command('list')
+    .description('List stored reports, newest first')
+    .action(async () => {
+      await withStore(deps, (store) => {
+        const rows = store.list();
+        console.log(rows.length === 0
+          ? 'no team reports stored'
+          : rows.map((row) => `${row.id}\t${row.period}\t${row.start}\t${row.end}\t${row.generatedAt}\t${row.hasSummary ? 'summary' : '-'}`).join('\n'));
+      });
+    });
+
+  cmd
+    .command('show <id>')
+    .description('Print a stored report: its summary when one was saved, then the counts')
+    .action(async (idText: string) => {
+      await withStore(deps, (store) => {
+        const stored = store.get(parseId(idText));
+        if (!stored) throw new Error(`no team report with id ${idText}`);
+        process.stdout.write(renderTeamReport(stored.id, stored.data, stored.summary));
+      });
+    });
+
+  cmd
+    .command('status')
+    .description('Show where reports are stored and how many exist')
+    .action(async () => {
+      await withStore(deps, (store) => {
+        const rows = store.list();
+        console.log(`store: ${store.path}`);
+        console.log(`reports: ${rows.length}`);
+        console.log(`latest: ${rows[0]?.generatedAt ?? 'none'}`);
+      });
+    });
+
+  return cmd;
+}

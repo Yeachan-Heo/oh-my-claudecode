@@ -1,0 +1,134 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { IntakeExecResult, IntakeRunner } from '../intake.js';
+import { teamReportCommand } from '../team-report.js';
+
+const NOW = new Date('2026-12-19T00:00:00.000Z');
+
+function ok(stdout: string): IntakeExecResult {
+  return { status: 0, stdout, stderr: '' };
+}
+
+const COMMIT = (login: string, date: string) => ({ author: { login }, commit: { author: { name: login, date } } });
+
+/** Fake gh for one org with one repo: 3 commits by two people and 1 PR. */
+function healthyGh(): IntakeRunner {
+  const routes: Record<string, string> = {
+    'repo list acme': '[{"name":"api"}]',
+    'repos/acme/api/commits': JSON.stringify([
+      COMMIT('alice', '2026-12-18T10:00:00Z'),
+      COMMIT('alice', '2026-12-18T12:00:00Z'),
+      COMMIT('bob', '2026-12-18T11:00:00Z'),
+    ]),
+    'repos/acme/api/pulls': JSON.stringify([{ user: { login: 'alice' }, updated_at: '2026-12-18T09:00:00Z' }]),
+    'repos/acme/api/issues': '[]',
+  };
+  return (cmd, args) => {
+    if (cmd !== 'gh') throw new Error(`unexpected command ${cmd}`);
+    if (args[0] === 'repo') return ok(routes['repo list acme']);
+    const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
+    const path = endpoint.split('?')[0];
+    if (!(path in routes)) return { status: 1, stdout: '', stderr: `HTTP 404: ${endpoint}` };
+    return ok(routes[path]);
+  };
+}
+
+/** Same scope, but the gh calls fail: the run must leave the previous report in place. */
+function failingGh(): IntakeRunner {
+  return () => ({ status: 1, stdout: '', stderr: 'HTTP 502: bad gateway' });
+}
+
+describe('omc team-report', () => {
+  let dir: string;
+  let storePath: string;
+  let logged: string[];
+  let written: string[];
+  let runner: IntakeRunner;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-team-report-'));
+    storePath = join(dir, 'reports.sqlite');
+    logged = [];
+    written = [];
+    runner = healthyGh();
+    process.exitCode = 0;
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '));
+    });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '));
+    });
+    vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+    process.exitCode = 0;
+  });
+
+  async function run(args: string[]): Promise<number> {
+    process.exitCode = 0;
+    const command = teamReportCommand({ storePath: () => storePath, runner: (...a) => runner(...a), now: () => NOW });
+    await command.parseAsync(args, { from: 'user' });
+    const code = Number(process.exitCode ?? 0);
+    process.exitCode = 0;
+    return code;
+  }
+
+  it('generate --period day --json counts 2 people and 1 PR', async () => {
+    const code = await run(['generate', '--period', 'day', '--org', 'acme', '--json']);
+    expect(code).toBe(0);
+    const report = JSON.parse(logged.join('\n')) as {
+      id: number;
+      people: Array<{ person: string; commits: number }>;
+      totals: { prs: number };
+    };
+    expect(report.id).toBe(1);
+    expect(report.people.map((p) => [p.person, p.commits])).toEqual([['alice', 2], ['bob', 1]]);
+    expect(report.totals.prs).toBe(1);
+  });
+
+  it('list shows one stored report after one generate', async () => {
+    await run(['generate', '--period', 'day', '--org', 'acme']);
+    logged = [];
+    await run(['list']);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain('day');
+  });
+
+  it('a failing collection exits 1 and keeps the previous report readable', async () => {
+    expect(await run(['generate', '--period', 'day', '--org', 'acme'])).toBe(0);
+    runner = failingGh();
+    expect(await run(['generate', '--period', 'day', '--org', 'acme'])).toBe(1);
+    expect(logged.join('\n')).toContain('gh repo failed');
+
+    written = [];
+    expect(await run(['show', '1'])).toBe(0);
+    expect(written.join('')).toContain('# Team report 1 (day)');
+    logged = [];
+    await run(['list']);
+    expect(logged).toHaveLength(1);
+  });
+
+  it('refuses a scope without --org or --repo, and an unknown period', async () => {
+    expect(await run(['generate', '--period', 'day'])).toBe(1);
+    expect(logged.join('\n')).toContain('give at least one --org or --repo');
+    logged = [];
+    expect(await run(['generate', '--period', 'year', '--org', 'acme'])).toBe(1);
+    expect(logged.join('\n')).toContain('unknown period "year"');
+  });
+
+  it('status reports the store path and the count', async () => {
+    await run(['generate', '--period', 'day', '--org', 'acme']);
+    logged = [];
+    await run(['status']);
+    expect(logged).toContain(`store: ${storePath}`);
+    expect(logged).toContain('reports: 1');
+  });
+});
