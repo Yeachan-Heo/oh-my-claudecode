@@ -60,6 +60,14 @@ The consensus workflow:
    d. Return to Critic evaluation
    e. Repeat this loop until Critic returns `APPROVE`, every available blocking gate returns `PASS`, or 5 iterations are reached
    f. If 5 iterations are reached without `APPROVE`, present the best version to the user
+
+   From round 2 (every iteration after the first), include these four rules verbatim in the Architect and Critic prompts:
+   - review only the delta and the disposition of prior findings; do not re-litigate ground already approved.
+   - a new blocker on previously reviewed ground needs a sentence saying why this was not visible in the prior round; without that sentence it is a non-blocking caveat.
+   - once every blocker from the prior round is resolved, the verdict must not worsen (for example `ITERATE` to `REJECT`) unless a new blocker carries that sentence.
+   - carryover blockers (raised earlier and still unresolved) block in every round.
+
+   When Planner synthesizes the reviews, it applies the second and third rules itself: a new blocker without the sentence is recorded as a caveat and does not reopen the loop, and the verdict is checked against the third and fourth rules before the next round starts.
 6. On Critic approval and `PASS` from every available blocking gate, mark the plan `pending approval` unless explicit execution approval has already been captured. `gate_unavailable` is reported but does not block the stage. *(--interactive only)* If `--interactive` is set, use `AskUserQuestion` to present the plan with approval options (Approve execution via team (Recommended) / Approve execution via ralph / Compact then return for execution approval / Request changes / Reject). Final plan must include ADR (Decision, Drivers, Alternatives considered, Why chosen, Consequences, Follow-ups). Otherwise, output the final plan and stop before any mutation or delegation.
 7. *(--interactive only)* User chooses: Approve (team or ralph), Request changes, or Reject
 8. *(--interactive only)* On approval: invoke `Skill("oh-my-claudecode:team")` for parallel team execution (recommended) or `Skill("oh-my-claudecode:ralph")` for sequential execution -- never implement directly

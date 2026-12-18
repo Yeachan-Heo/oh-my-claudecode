@@ -1071,6 +1071,22 @@ export function renderList(record) {
   return textOf(shown);
 }
 
+// The agent whose transcript a SessionStart names (<session>/subagents/agent-<id>.jsonl), else undefined.
+export const transcriptAgent = (path) => { const m = /[\\/]subagents[\\/]agent-([^\\/]+)\.jsonl$/.exec(String(path ?? '')); return m ? m[1] : undefined; };
+
+// The open tasks of a list as one line for the model after SessionStart: at most OPEN_TASKS_SHOWN tasks of OPEN_TASK_CHARS characters each,
+// the rest counted as "+N more". Completed tasks are left out; '' when no task is open.
+const OPEN_TASKS_SHOWN = 10;
+const OPEN_TASK_CHARS = 120;
+const OPEN_STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
+export function openTasksLine(record) {
+  const open = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed');
+  if (!open.length) return '';
+  const parts = open.slice(0, OPEN_TASKS_SHOWN).map((x) => `[${OPEN_STATUS_LABEL[x.status] || x.status}] ${cut(String(x.content).replace(/\s+/g, ' '), OPEN_TASK_CHARS)}`);
+  if (open.length > OPEN_TASKS_SHOWN) parts.push(`+${open.length - OPEN_TASKS_SHOWN} more`);
+  return `Open tasks: ${parts.join('; ')}`;
+}
+
 // A log row is small by design: every string of it (also in a list of strings) is cut to 200 characters, so an identifier the host sends
 // cannot make a row of batches.jsonl large.
 const rowText = (value) => (typeof value === 'string' ? value.slice(0, 200) : Array.isArray(value) ? value.map(rowText) : value);
