@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
 import { delimiter, join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -159,7 +160,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       ]));
       const imageAt = descriptor.args.indexOf('img:1');
       expect(descriptor.args.slice(imageAt)).toEqual(['img:1', 'claude', ...buildLaunchArgs('claude', CONFIG)]);
-      expect(descriptor.args.some((arg) => arg.includes('/root'))).toBe(false);
+      expect(descriptor.args.some((arg) => arg.includes(homedir()))).toBe(false);
       expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1'))).toBe('docker');
     });
 
