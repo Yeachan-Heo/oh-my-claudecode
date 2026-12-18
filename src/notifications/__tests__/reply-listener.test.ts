@@ -592,7 +592,7 @@ describe("reply-listener", () => {
       // Telegram sendMessage body should not reference discordMention
       // Find the Telegram reply body - it uses a simple text string
       const telegramReplyMatch = source.match(
-        /text:\s*['"]Injected into Claude Code session\.['"]/g,
+        /text:\s*replyConfirmationText\(text\)/g,
       );
       expect(telegramReplyMatch).not.toBeNull();
       // Should have exactly 1 match (Telegram only; Discord now uses template)
