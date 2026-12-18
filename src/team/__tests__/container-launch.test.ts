@@ -188,7 +188,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
     });
 
     it('fails closed without an image variable and without calling the runtime', () => {
-      const env = { ...process.env, OMC_TEAM_EXECUTION_BACKEND: 'docker' };
+      const env: NodeJS.ProcessEnv = { ...process.env, OMC_TEAM_EXECUTION_BACKEND: 'docker' };
       delete env.OMC_TEAM_CONTAINER_IMAGE;
       expect(() => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env))
         .toThrow('team_container_unavailable');
