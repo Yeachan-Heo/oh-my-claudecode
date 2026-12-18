@@ -3,13 +3,17 @@
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, kind, tool, toolUseId, target, input, text, chars, usage, messageId, isSidechain, agent,
+//   { ts, role, model, kind, tool, toolUseId, target, input, text, chars, usage, messageId, isSidechain, agent, line,
 //     origin, entrypoint, isMeta, sessionId, cwd }
 // kind: 'user' (user text), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `input` is the serialized input of a tool call. `origin` is the object the host writes for a message (or null), `entrypoint` the host
 // entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
+// `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries of one record share it.
 // `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
+//
+// Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated message ids,
+// sidechain rows and compaction rows as JSON; `--owner-stats <file>` prints the origin and entrypoint counts of the user rows.
 import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -53,10 +57,11 @@ export function entriesOf(record, agent = null) {
     cwd: typeof record.cwd === 'string' ? record.cwd : null,
   };
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
-    return [{ ts, role: 'system', kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
+    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
   }
   const message = isObject(record.message) ? record.message : {};
   const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);
+  const model = typeof message.model === 'string' ? message.model : null;
   const messageId = typeof message.id === 'string' ? message.id : null;
   const usage = isObject(message.usage) ? message.usage : null;
   const blocks = typeof message.content === 'string'
@@ -65,7 +70,7 @@ export function entriesOf(record, agent = null) {
   const entries = [];
   for (const block of blocks) {
     if (!isObject(block)) continue;
-    const base = { ts, role, tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
     if (block.type === 'text' && typeof block.text === 'string') {
       entries.push({ ...base, kind: role === 'user' ? 'user' : 'text', text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
@@ -93,22 +98,58 @@ export async function readTranscript(file, { agent = null, dedupeUserPrompts = f
   const seen = new Set();
   let skipped = 0;
   let duplicates = 0;
+  let records = 0;
   const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const raw of lines) {
     if (!raw.trim()) continue;
     let record;
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
+    records += 1;
     for (const entry of entriesOf(record, agent)) {
       if (dedupeUserPrompts && entry.kind === 'user') {
         const key = `${entry.ts}\n${entry.text}`;
         if (seen.has(key)) { duplicates += 1; continue; }
         seen.add(key);
       }
-      entries.push(entry);
+      entries.push({ ...entry, line: records });
     }
   }
-  return { entries, skipped, duplicates };
+  return { entries, skipped, duplicates, records };
+}
+
+// Counts for the format probe. Each count is per record, not per entry.
+export async function transcriptStats(file) {
+  const { entries, skipped, records } = await readTranscript(file);
+  const usageLines = new Set();
+  const sidechainLines = new Set();
+  const usageKeys = new Set();
+  const linesByMessage = new Map();
+  let compactBoundaries = 0;
+  for (const entry of entries) {
+    if (entry.usage) {
+      usageLines.add(entry.line);
+      for (const [key, value] of Object.entries(entry.usage)) if (typeof value === 'number') usageKeys.add(key);
+    }
+    if (entry.isSidechain) sidechainLines.add(entry.line);
+    if (entry.kind === 'compaction') compactBoundaries += 1;
+    if (entry.messageId) {
+      const lines = linesByMessage.get(entry.messageId) ?? new Set();
+      lines.add(entry.line);
+      linesByMessage.set(entry.messageId, lines);
+    }
+  }
+  let repeatedMessageIds = 0;
+  for (const lines of linesByMessage.values()) if (lines.size > 1) repeatedMessageIds += 1;
+  return {
+    lines: records,
+    skipped,
+    usageRows: usageLines.size,
+    repeatedMessageIds,
+    sidechainRows: sidechainLines.size,
+    compactBoundaries,
+    usageKeys: [...usageKeys].sort(),
+  };
 }
 
 function toEpochMs(value) {
@@ -209,15 +250,17 @@ export async function ownerStats(file) {
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) {
   const args = process.argv.slice(2);
-  if (args.length === 2 && args[0] === '--owner-stats') {
+  const [flag, file] = args;
+  const commands = { '--stats': transcriptStats, '--owner-stats': ownerStats };
+  if (args.length !== 2 || !commands[flag]) {
+    process.stderr.write('usage: transcript-reader.mjs (--stats | --owner-stats) <transcript.jsonl>\n');
+    process.exitCode = 2;
+  } else {
     try {
-      process.stdout.write(`${JSON.stringify(await ownerStats(args[1]))}\n`);
+      process.stdout.write(`${JSON.stringify(await commands[flag](file))}\n`);
     } catch (error) {
-      process.stderr.write(`${error.message}\n`);
+      process.stderr.write(`transcript-reader: ${error.message}\n`);
       process.exitCode = 1;
     }
-  } else {
-    process.stderr.write('usage: transcript-reader.mjs --owner-stats <transcript.jsonl>\n');
-    process.exitCode = 2;
   }
 }
