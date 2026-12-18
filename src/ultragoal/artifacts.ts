@@ -147,6 +147,8 @@ export interface UltragoalLedgerEntry {
   qualityGate?: UltragoalQualityGate;
   /** Tree the final gate or the review blockers were judged on. */
   boundTo?: TreeBinding;
+  /** Set on a final_review_failed row the review blocker ceiling refused: the round was not applied and the goal stays in progress. */
+  capped?: boolean;
 }
 
 export interface CreateUltragoalOptions {
@@ -495,14 +497,17 @@ function maxDerivedGoalCandidates(): number {
 }
 
 /**
- * Reads a ceiling from the environment: unset, empty or non-integer gives the fallback; 0 or a negative
- * integer gives 0, which means no ceiling.
+ * Reads a ceiling from the environment. Unset or empty gives the fallback. The value must be digits only: 0 means
+ * no ceiling. Anything else (negative, fractional, hexadecimal, exponent, text) gives the fallback and one warning line.
  */
 function ceilingFromEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim() ?? '';
-  const parsed = raw === '' ? Number.NaN : Number(raw);
-  if (!Number.isInteger(parsed)) return fallback;
-  return parsed > 0 ? parsed : 0;
+  if (raw === '') return fallback;
+  if (!/^\d+$/.test(raw)) {
+    console.warn(`[ultragoal] ${name}=${raw} is not a non-negative integer; using ${fallback}.`);
+    return fallback;
+  }
+  return Number(raw);
 }
 
 // Ceiling on goals left review_blocked by record-review-blockers, so that a review that never
@@ -1256,7 +1261,18 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
   const ceiling = maxReviewBlockers();
   const reviewBlocked = plan.goals.filter((candidate) => candidate.status === 'review_blocked').length;
   if (ceiling > 0 && reviewBlocked >= ceiling) {
-    throw new UltragoalError(`Cannot record another final review blocker round: ${reviewBlocked} goals are already review_blocked (${ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV}=${ceiling}). Hand the remaining blockers to the user instead of recording another round.`);
+    // The refused findings are kept in the ledger. The goal stays in progress, so this row is the marker the Stop hook reads.
+    await appendLedger(cwd, {
+      ts: iso(options.now),
+      event: 'final_review_failed',
+      goalId: goal.id,
+      status: goal.status,
+      evidence: options.evidence,
+      capped: true,
+      boundTo: currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS),
+      message: 'Final review blocker ceiling reached; the round was refused and no blocker story was added.',
+    }, plan.planId);
+    throw new UltragoalError(`Cannot record another final review blocker round: ${reviewBlocked} goals are already review_blocked (${ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV}=${ceiling}). The refused findings are kept in the ledger as a capped final_review_failed row. Hand the remaining blockers to the user, then end this goal with \`omc ultragoal checkpoint --goal-id ${goal.id} --status failed --evidence <remaining blockers>\`.`);
   }
 
   const now = iso(options.now);

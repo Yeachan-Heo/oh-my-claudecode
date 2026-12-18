@@ -75,10 +75,13 @@ Claude /goal integration:
 Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
-  OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals are review_blocked
-    (unset, empty or invalid: 3; 0: no limit). Past the limit, hand the remaining blockers to the user.
+  OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals of the plan are review_blocked
+    (unset or empty: 3; 0: no limit; a value that is not digits only, negatives included, is invalid: 3 with a warning).
+    Past the limit the refused findings stay in the ledger; hand the remaining blockers to the user, who ends the goal
+    with checkpoint --status failed.
   OMC_ULTRAGOAL_MAX_STEER_GOALS=<n>  steer refuses a proposal that would take the goals created by steering past <n>
-    (unset, empty or invalid: 10; 0: no limit). Past the limit, hand the decision to the user.
+    (unset or empty: 10; 0: no limit; a value that is not digits only, negatives included, is invalid: 10 with a warning).
+    Past the limit, hand the decision to the user.
   OMC_ULTRAGOAL_STRICT_GATE=1       the final checkpoint (and complete-goals handoff) requires code-reviewer
     APPROVE and architect CLEAR records bound to the committed tree; same as checkpoint --strict.
   OMC_ULTRAGOAL_STRICT_REVIEWERS=<list>  roles the strict gate requires, comma-separated from code-reviewer,
