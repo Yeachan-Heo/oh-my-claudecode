@@ -12,6 +12,8 @@ import { readReplayFile } from '../../features/chat-observer/sources/replay.js';
 import { ImessageSource, loadPhotonSdk, type PhotonLineConfig } from '../../features/chat-observer/sources/imessage.js';
 import { dedicatedLines } from '../../features/chat-observer/sources/imessage-cloud.js';
 import { imessageConfigPath, readImessageConfig, runImessageSetup } from '../../features/chat-observer/sources/imessage-setup.js';
+import { checkSlackSource, SlackSource, SLACK_POLL_MS, windowStartOf } from '../../features/chat-observer/sources/slack.js';
+import { readSlackSources, runSlackAdd } from '../../features/chat-observer/sources/slack-add.js';
 import type { ChatWindow } from '../../features/chat-observer/windows.js';
 
 /** The chat observer is off unless OMC_OBSERVER is exactly 1. */
@@ -26,6 +28,7 @@ function collect(value: string, previous: string[]): string[] {
 interface ObserveOptions {
   replay?: string;
   source?: string;
+  slackSource?: string;
   dryRun?: boolean;
   root: string;
   includeDirect?: boolean;
@@ -105,6 +108,36 @@ async function runImessage(options: ObserveOptions): Promise<void> {
   await runSource(source, observer);
 }
 
+function slackSourcesFile(root: string): string {
+  return join(getOmcRoot(root), 'observer', 'slack.json');
+}
+
+/** Listens to the public channels of one saved Slack source, after the token and the channels are checked again. */
+async function runSlack(options: ObserveOptions & { slackSource: string }): Promise<void> {
+  const token = process.env.OMC_OBSERVER_SLACK_TOKEN;
+  if (!token) throw new Error('Set OMC_OBSERVER_SLACK_TOKEN to the bot token (xoxb-...).');
+  const record = readSlackSources(slackSourcesFile(options.root)).find(source => source.name === options.slackSource);
+  if (!record) throw new Error(`No Slack source named "${options.slackSource}". Add one with: omc observe slack add --name ...`);
+  await checkSlackSource({ token, channelIds: record.channels.map(channel => channel.id) });
+  const { contacts, registry } = pathsFor(options.root);
+  const source = new SlackSource({
+    token,
+    channels: record.channels,
+    windowStart: windowStartOf(Date.parse(record.addedAt), record.backfillDays),
+    pollMs: SLACK_POLL_MS,
+    log: logLine,
+  });
+  const observer = new ChatObserver({
+    sourceId: 'slack',
+    windows: windowOptionsFromEnv(),
+    includeDirect: false,
+    onlyChats: options.chat,
+    handle: wikiHandler({ root: options.root, sourceId: 'slack', registry, contacts, extract: window => extractNotes(window, contacts) }),
+    log: logLine,
+  });
+  await runSource(source, observer);
+}
+
 function requireSwitch(): boolean {
   if (observerEnabled(process.env)) return true;
   fail('omc observe needs OMC_OBSERVER=1 (the chat observer is off by default).', 2);
@@ -126,7 +159,8 @@ export function observeCommand(): Command {
   command.description('Turn chat groups into wiki notes (off unless OMC_OBSERVER=1)');
   command
     .option('--replay <file>', 'replay a JSONL file of chat events instead of a live source')
-    .option('--source <name>', 'live source: imessage')
+    .option('--source <name>', 'live source: imessage or slack')
+    .option('--slack-source <name>', 'with --source slack: the saved Slack source to read')
     .option('--dry-run', 'with --replay: print the windows without calling the model or writing the wiki')
     .option('--root <dir>', 'project whose wiki receives the notes', process.cwd())
     .option('--include-direct', 'keep one-to-one chats too')
@@ -138,8 +172,10 @@ export function observeCommand(): Command {
           await runReplay({ ...options, replay: options.replay });
         } else if (options.source === 'imessage') {
           await runImessage(options);
+        } else if (options.source === 'slack' && options.slackSource) {
+          await runSlack({ ...options, slackSource: options.slackSource });
         } else {
-          fail('pass --replay <file.jsonl> or --source imessage.', 2);
+          fail('pass --replay <file.jsonl>, --source imessage, or --source slack --slack-source <name>.', 2);
         }
       } catch (error) {
         fail(error instanceof Error ? error.message : String(error), 1);
@@ -166,5 +202,32 @@ export function observeCommand(): Command {
       process.exitCode = result.code;
     });
   command.addCommand(setup);
+
+  const slack = new Command('slack').description('Slack channel sources (off unless OMC_OBSERVER=1)');
+  slack
+    .command('add')
+    .description('Check the token and channels, print the notice; save the source with --members-notified')
+    .requiredOption('--name <name>', 'name of the source')
+    .option('--channel <id>', 'Slack channel id (repeatable, 1 to 50)', collect, [])
+    .option('--backfill-days <days>', 'days of threads read back from before the add (0 to 365)', '30')
+    .option('--dry-run', 'print the notice and check the channels; save nothing')
+    .option('--members-notified', 'confirm that the notice was posted in each channel')
+    .option('--root <dir>', 'project whose state holds the source', process.cwd())
+    .action(async (options: { name: string; channel: string[]; backfillDays: string; dryRun?: boolean; membersNotified?: boolean; root: string }) => {
+      if (!requireSwitch()) return;
+      process.exitCode = await runSlackAdd({
+        name: options.name,
+        channelIds: options.channel,
+        backfillDays: Number(options.backfillDays),
+        dryRun: options.dryRun ?? false,
+        membersNotified: options.membersNotified ?? false,
+        token: process.env.OMC_OBSERVER_SLACK_TOKEN,
+        sourcesFile: slackSourcesFile(options.root),
+        now: Date.now,
+        log: logLine,
+        error: logLine,
+      });
+    });
+  command.addCommand(slack);
   return command;
 }
