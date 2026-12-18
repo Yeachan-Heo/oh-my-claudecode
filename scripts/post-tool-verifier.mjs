@@ -31,6 +31,7 @@ import { compressToolOutput, compressedMarker, storeOriginal } from './lib/tool-
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { isOffRecord, offRecordSwitchOn } from './lib/off-record-gate.mjs';
+import { takePendingRecall } from './lib/recall-bridge.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1454,7 +1455,10 @@ async function main() {
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
     const hookOutput = {};
-    if (composed.message) hookOutput.additionalContext = composed.message;
+    // The answer of the background recall worker (async delivery), once: it follows the message of this tool call.
+    const pendingRecall = takePendingRecall(directory, sessionId);
+    const additionalContext = combineMessages(composed.message, pendingRecall);
+    if (additionalContext) hookOutput.additionalContext = additionalContext;
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
     if (Object.keys(hookOutput).length > 0) {
       response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };

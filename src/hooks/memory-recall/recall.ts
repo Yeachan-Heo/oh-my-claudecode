@@ -26,6 +26,11 @@ export interface RecallInput {
   prompt: string;
   env?: NodeJS.ProcessEnv;
   now?: number;
+  /**
+   * The fast answer of the async hook: approved items and the external source only. No wiki search, judge, reranker or
+   * hint, so it finishes at once; the worker of the async mode gives the full answer later.
+   */
+  deterministic?: boolean;
 }
 
 export interface RecallResult {
@@ -35,10 +40,10 @@ export interface RecallResult {
 }
 
 /** Approved items with at least this many shared words are injected. */
-const MIN_HIT = 1;
+export const MIN_HIT = 1;
 /** An approved hit with this many shared words is strong: the wiki search does not run. */
 const STRONG_HIT = 2;
-const MAX_ITEMS = 3;
+export const MAX_ITEMS = 3;
 const SEARCH_LIMIT = 5;
 const PREVIEW_CHARS = 220;
 const HINT_WINDOW_MS = 10 * 60 * 1000;
@@ -53,7 +58,7 @@ interface FreeHit {
   text: string;
 }
 
-function dedupedRecently(state: RecallState, id: string): boolean {
+export function dedupedRecently(state: RecallState, id: string): boolean {
   const record = state.injected[id];
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
 }
@@ -152,6 +157,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const mode = recallMode(env);
   if (mode === 'off') return { mode, context: null };
   if (!isUserPrompt(input.prompt) || isNoRecallTurn(input.prompt, env)) return { mode, context: null };
+  const deterministic = input.deterministic === true;
 
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
@@ -172,14 +178,14 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const hits = scored.slice(0, MAX_ITEMS).filter(hit => !dedupedRecently(state, hit.candidate.id));
   const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.candidate.id, text: hit.candidate.text }));
 
-  const judge = judgeConfigFrom(env);
-  const rerank = rerankConfigFrom(env);
+  const judge = deterministic ? null : judgeConfigFrom(env);
+  const rerank = deterministic ? null : rerankConfigFrom(env);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = scored.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
   let verdicts: Array<{ id: string; verdict: string }> = [];
   let pointers: PointerItem[] = [];
-  if (pastOK && !strong) {
+  if (pastOK && !strong && !deterministic) {
     const freeFound = await freeHits(input.root, query);
     if (judge || !rerank) {
       const judged = await judgeFreeHits(state, judge, judgeOpen, query, freeFound, now);
