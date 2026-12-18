@@ -50,7 +50,7 @@ let out = '';
 let code = 0;
 ${body}
 process.stdout.write(out);
-process.exit(code);
+process.exitCode = code;
 `, 'utf8');
   chmodSync(bin, 0o755);
   return bin;
@@ -111,11 +111,13 @@ function deps(): RalphLoopDeps {
   };
 }
 
+/** Runs the loop command; the fake claude binary is injected unless the test names its own with --claude. */
 async function runLoop(args: string[], loopDeps: RalphLoopDeps = deps()): Promise<void> {
   const program = new Command();
   program.exitOverride();
   ralphLoopCommand(program.command('ralph'), loopDeps);
-  await program.parseAsync(['ralph', 'loop', ...args], { from: 'user' });
+  const claude = args.includes('--claude') ? [] : ['--claude', join(bin, 'fake-claude')];
+  await program.parseAsync(['ralph', 'loop', ...args, ...claude], { from: 'user' });
 }
 
 let previousCwd: string;
