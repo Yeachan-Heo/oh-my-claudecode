@@ -17,10 +17,11 @@ export type Phase = "reading" | "searching" | "running" | "editing" | "done" | "
 /** The chat platforms that take a reaction. */
 export type ReactionPlatform = "telegram" | "discord-bot" | "slack-bot";
 
-/** The fields of a progress row this module reads. */
+/** The fields of a progress row this module reads. `ts` is the ISO time the hook wrote the row. */
 export interface PhaseRow {
   kind: string;
   tool?: string;
+  ts?: string;
 }
 
 const TOOL_PHASES: ReadonlyMap<string, Phase> = new Map<string, Phase>([
@@ -113,6 +114,8 @@ export class PhaseReactor {
 /** Options of followTurnPhases. */
 export interface FollowOptions {
   progressPath: string;
+  /** Rows written before this time (ms since the epoch) belong to earlier turns and are skipped. */
+  since: number;
   /** Receives the phase of each row that has one, in the order the rows were written. */
   setPhase: (phase: Phase) => void;
   /** How often the file is read. Default 300 ms. */
@@ -125,12 +128,11 @@ const FOLLOW_INTERVAL_MS = 300;
 const FOLLOW_TIMEOUT_MS = 10 * 60_000;
 
 /**
- * Reads the rows that a turn appends to its progress file from the moment of the call, and reports each row's phase.
- * The rows before the call are not read. The follow ends at the end, error or interrupt row, or after the timeout.
- * Returns the function that ends the follow early.
+ * Reads the progress file of a turn and reports the phase of each row written at or after `since`, in file order.
+ * The follow ends at the end, error or interrupt row, or after the timeout. Returns the function that ends it early.
  */
 export function followTurnPhases(options: FollowOptions): () => void {
-  let offset = fileSize(options.progressPath);
+  let offset = 0;
   let partial = "";
   let stopped = false;
   const stop = (): void => {
@@ -148,7 +150,7 @@ export function followTurnPhases(options: FollowOptions): () => void {
     partial = lines.pop() ?? "";
     for (const line of lines) {
       const row = parseRow(line);
-      if (row === null) continue;
+      if (row === null || !isSinceTurn(row, options.since)) continue;
       const phase = phaseOfRow(row);
       if (phase !== null) options.setPhase(phase);
       if (TURN_END_KINDS.has(row.kind)) {
@@ -162,13 +164,10 @@ export function followTurnPhases(options: FollowOptions): () => void {
   return stop;
 }
 
-/** Size of the file, or 0 when it does not exist yet. */
-function fileSize(path: string): number {
-  try {
-    return statSync(path).size;
-  } catch {
-    return 0;
-  }
+/** A row belongs to the turn when its time is not before `since`. A row without a readable time is not taken. */
+function isSinceTurn(row: PhaseRow, since: number): boolean {
+  const at = row.ts === undefined ? Number.NaN : Date.parse(row.ts);
+  return at >= since;
 }
 
 /** The bytes appended after `from`, as text, with the new size. A file that became shorter was rotated: it is read whole. */

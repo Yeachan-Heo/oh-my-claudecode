@@ -117,25 +117,32 @@ describe("followTurnPhases", () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "omc-phase-reactions-"));
     progress = join(dir, "progress.jsonl");
-    writeFileSync(progress, `${JSON.stringify({ kind: "tool", tool: "Bash", arg: "earlier turn" })}\n`);
+    // An earlier turn that has already ended: its end row must not end the follow of the new turn.
+    writeFileSync(
+      progress,
+      `${JSON.stringify({ ts: "2000-01-01T00:00:00.000Z", kind: "tool", tool: "Bash" })}\n${JSON.stringify({ ts: "2000-01-01T00:00:01.000Z", kind: "end" })}\n`,
+    );
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("reads only the rows written after it started, and stops at the end of the turn", async () => {
+  it("reports the rows written at or after `since` and stops at the end row of that turn", async () => {
     const phases: Phase[] = [];
+    const since = Date.now();
     const stop = followTurnPhases({
       progressPath: progress,
+      since,
       setPhase: (phase) => phases.push(phase),
       intervalMs: 5,
       timeoutMs: 10_000,
     });
 
+    const at = () => new Date().toISOString();
     appendFileSync(
       progress,
-      `${JSON.stringify({ kind: "start" })}\n${JSON.stringify({ kind: "tool", tool: "Read", arg: "secret.txt" })}\n${JSON.stringify({ kind: "end" })}\n`,
+      `${JSON.stringify({ ts: at(), kind: "start" })}\n${JSON.stringify({ ts: at(), kind: "tool", tool: "Read", arg: "secret.txt" })}\n${JSON.stringify({ ts: at(), kind: "end" })}\n`,
     );
 
     const deadline = Date.now() + 5_000;
@@ -145,5 +152,21 @@ describe("followTurnPhases", () => {
     stop();
 
     expect(phases).toEqual(["reading", "done"]);
+  });
+
+  it("does not report rows of an earlier turn, even one that wrote an end row", async () => {
+    const phases: Phase[] = [];
+    const stop = followTurnPhases({
+      progressPath: progress,
+      since: Date.now(),
+      setPhase: (phase) => phases.push(phase),
+      intervalMs: 5,
+      timeoutMs: 100,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    stop();
+
+    expect(phases).toEqual([]);
   });
 });

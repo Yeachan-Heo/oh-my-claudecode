@@ -1568,6 +1568,7 @@ async function pollDiscord(
       }
 
       // Inject reply
+      const injectedAt = Date.now();
       const success = await injectReply(
         mapping.tmuxPaneId,
         text,
@@ -1578,7 +1579,7 @@ async function pollDiscord(
       if (success) {
         state.messagesInjected++;
         await acknowledgeDiscordInjection(config, msg.id);
-        followPhaseReactions(config, "discord-bot", msg.id, mapping);
+        followPhaseReactions(config, "discord-bot", msg.id, mapping, injectedAt);
       } else {
         state.errors++;
       }
@@ -1829,6 +1830,7 @@ export async function pollTelegram(
       }
 
       // Inject reply
+      const injectedAt = Date.now();
       const success = await injectReply(
         mapping.tmuxPaneId,
         text,
@@ -1839,7 +1841,7 @@ export async function pollTelegram(
       if (success) {
         state.messagesInjected++;
         await acknowledgeTelegramInjection(config, msg.message_id);
-        followPhaseReactions(config, "telegram", String(msg.message_id), mapping);
+        followPhaseReactions(config, "telegram", String(msg.message_id), mapping, injectedAt);
       } else {
         state.errors++;
       }
@@ -1868,14 +1870,16 @@ interface TelegramFileRef {
 
 /**
  * Shows the phase of the turn that an injected message started, as a reaction on that message (OMC_CHANNEL_MEDIA=1).
- * The follow ends with the turn. The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM). A failed
- * reaction is logged; the reply is not affected.
+ * `injectedAt` (ms, taken before the injection) keeps only the progress rows of this turn. The follow ends with the turn.
+ * The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM=progress). A failed reaction is logged;
+ * the reply is not affected.
  */
 function followPhaseReactions(
   config: ReplyListenerDaemonConfig,
   platform: ReactionPlatform,
   messageRef: string,
   mapping: SessionMapping,
+  injectedAt: number,
 ): void {
   if (!channelMediaEnabled()) return;
   const progressPath = pointerProgressPath(mapping.sessionId);
@@ -1890,7 +1894,7 @@ function followPhaseReactions(
     },
     (error) => log(`WARN: ${platform} phase reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
   );
-  followTurnPhases({ progressPath, setPhase: (phase) => reactor.setPhase(phase) });
+  followTurnPhases({ progressPath, since: injectedAt, setPhase: (phase) => reactor.setPhase(phase) });
 }
 
 /** The chat of a platform with the token the reaction needs, or null when the platform has no configured chat. */
@@ -2057,12 +2061,13 @@ async function handleTelegramMedia(
     enqueueInjection({ paneId: mapping.tmuxPaneId, text, platform: "telegram", mapping, messageRef: String(messageId) });
     return;
   }
+  const injectedAt = Date.now();
   const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
   if (success) {
     state.messagesInjected++;
     writeDaemonState(state);
     await acknowledgeTelegramInjection(config, messageId);
-    followPhaseReactions(config, "telegram", String(messageId), mapping);
+    followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt);
   } else {
     state.errors++;
     writeDaemonState(state);
@@ -2322,6 +2327,7 @@ async function pollLoop(): Promise<void> {
             }
 
             // Inject reply
+            const injectedAt = Date.now();
             const success = await injectReply(
               targetPaneId,
               text,
@@ -2333,7 +2339,7 @@ async function pollLoop(): Promise<void> {
               state.messagesInjected++;
               writeDaemonState(state);
               await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
-              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping);
+              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt);
             } else {
               state.errors++;
               writeDaemonState(state);
