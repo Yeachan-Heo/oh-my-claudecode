@@ -18,6 +18,11 @@ const IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/;
 const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
+/** Whether a string is a container image reference this backend accepts. */
+export function isContainerImageReference(image: string): boolean {
+  return IMAGE_NAME.test(image);
+}
+
 /** The backend an operator selects in the environment of the launch. Unset means host. */
 export function resolveExecutionBackend(env: NodeJS.ProcessEnv = process.env): ExecutionBackend {
   const raw = env.OMC_TEAM_EXECUTION_BACKEND?.trim();
@@ -49,7 +54,7 @@ export function readContainerTeamConfig(env: NodeJS.ProcessEnv = process.env): C
   if (!image) {
     throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not set');
   }
-  if (!IMAGE_NAME.test(image)) {
+  if (!isContainerImageReference(image)) {
     throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not a valid image reference');
   }
   const envNames = [...new Set(splitList(env.OMC_TEAM_CONTAINER_ENV, ','))];
