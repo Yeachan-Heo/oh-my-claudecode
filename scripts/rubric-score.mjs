@@ -22,6 +22,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import process from 'node:process';
 import { parseArgs } from 'node:util';
 
 const RUBRICS_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'refine', 'references', 'rubrics.json');
@@ -41,12 +42,15 @@ export function loadRubrics() {
 
 export function profileRubric(profile, rubrics = loadRubrics()) {
   if (!Object.hasOwn(rubrics.profiles, profile)) throw new Error(`unknown profile: ${profile}`);
-  return structuredClone({
-    profile,
-    criterionMinimum: rubrics.criterionMinimum,
-    aggregateTarget: rubrics.aggregateTarget,
-    criteria: rubrics.profiles[profile].criteria,
-  });
+  // A JSON round trip gives the caller its own copy; the rubric data is plain JSON.
+  return JSON.parse(
+    JSON.stringify({
+      profile,
+      criterionMinimum: rubrics.criterionMinimum,
+      aggregateTarget: rubrics.aggregateTarget,
+      criteria: rubrics.profiles[profile].criteria,
+    }),
+  );
 }
 
 export function scoreRubric(rubric, scores) {
