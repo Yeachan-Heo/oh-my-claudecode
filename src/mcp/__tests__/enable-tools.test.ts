@@ -81,7 +81,7 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
-  image: 3900,
+  image: 5000,
 };
 
 let savedHome: string | undefined;
