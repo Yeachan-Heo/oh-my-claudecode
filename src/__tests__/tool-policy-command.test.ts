@@ -1,0 +1,122 @@
+/**
+ * `omc tool-policy test` (one call against the switch, or against one policy file) and `omc tool-policy backtest` (one
+ * catalog policy replayed on the Bash calls of local transcripts), plus the tool-policy-draft skill registration.
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { toolPolicyBacktest, toolPolicyTest } from '../cli/commands/tool-policy.js';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+const FOO_POLICY = `export default {
+  name: 'no-foo',
+  description: 'Refuses a Bash command that contains foo.',
+  events: ['PreToolUse'],
+  tools: ['Bash'],
+  fn: ({ toolInput }) => (String(toolInput.command).includes('foo') ? { decision: 'deny', reason: 'foo is refused' } : undefined),
+};
+`;
+
+let tmp = '';
+let project = '';
+let home = '';
+let previousConfigDir: string | undefined;
+
+beforeAll(() => {
+  tmp = realpathSync(mkdtempSync(join(tmpdir(), 'tool-policy-command-')));
+  project = join(tmp, 'project');
+  home = join(tmp, 'home');
+  mkdirSync(join(project, '.omc'), { recursive: true });
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(project, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['block-sudo'] }));
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(tmp, 'claude');
+});
+
+afterAll(() => {
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('omc tool-policy test', () => {
+  it('exits 0 when the decision is the expected one and 1 when it is not', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'sudo ls', expect: 'deny', out })).toBe(0);
+    expect(lines.join('\n')).toContain('deny');
+    expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'sudo ls', expect: 'allow', out })).toBe(1);
+    expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'ls', expect: 'allow', out })).toBe(0);
+  });
+
+  it('refuses an event other than PreToolUse', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyTest({ cwd: project, home, event: 'PostToolUse', tool: 'Bash', command: 'ls', expect: 'allow', out })).toBe(1);
+  });
+
+  it('runs one policy file without trusting it and writes no trust file', async () => {
+    const file = join(tmp, 'no-foo.mjs');
+    writeFileSync(file, FOO_POLICY);
+    const out = () => undefined;
+    expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'foo', expect: 'deny', file, out })).toBe(0);
+    expect(existsSync(join(home, '.omc', 'tool-policy-trust.json'))).toBe(false);
+  });
+});
+
+describe('omc tool-policy backtest', () => {
+  const now = new Date().toISOString();
+  const bashEntry = (command: string) =>
+    JSON.stringify({
+      type: 'assistant',
+      sessionId: 'ses-bt',
+      cwd: project,
+      timestamp: now,
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu', name: 'Bash', input: { command } }] },
+    });
+
+  beforeAll(() => {
+    const dir = join(tmp, 'claude', 'projects', encodeProjectPath(project));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'ses-bt.jsonl'), [bashEntry('ls -la'), bashEntry('sudo rm /tmp/x'), bashEntry('echo hi')].join('\n') + '\n');
+  });
+
+  it('replays the policy on the Bash calls of the transcripts and prints each hit', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyBacktest('block-sudo', { cwd: project, days: 7, out })).toBe(0);
+    const text = lines.join('\n');
+    expect(text).toContain('sudo rm /tmp/x');
+    expect(text).not.toContain('echo hi');
+    expect(text).toContain('1 hit(s) in 3 Bash call(s)');
+  });
+
+  it('confines the replay to one session when --session is given', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyBacktest('block-sudo', { cwd: project, days: 7, session: 'other', out })).toBe(0);
+    expect(lines.join('\n')).toContain('0 hit(s) in 0 Bash call(s)');
+  });
+
+  it('refuses a policy name that is not in the catalog', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyBacktest('no-such-policy', { cwd: project, days: 7, out })).toBe(1);
+    expect(lines.join('\n')).toContain('unknown policy');
+  });
+});
+
+describe('tool-policy-draft skill', () => {
+  it('is registered in plugin.json and is manual-only', () => {
+    const plugin = JSON.parse(readFileSync(join(REPO_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')) as { skills: string[] };
+    expect(plugin.skills).toContain('./skills/tool-policy-draft/');
+    const skill = readFileSync(join(REPO_ROOT, 'skills', 'tool-policy-draft', 'SKILL.md'), 'utf8');
+    expect(skill).toMatch(/^name: tool-policy-draft$/m);
+    expect(skill).toMatch(/^disable-model-invocation: true$/m);
+  });
+});
