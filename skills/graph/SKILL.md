@@ -17,12 +17,15 @@ so crash recovery (kill mid-run, rerun, resume from journal) works for real.
 
 ```
 /oh-my-claudecode:graph <descriptor.json>
-/oh-my-claudecode:graph "build then test then ask me before deploy"   (author the descriptor first)
+/oh-my-claudecode:graph "build then test then ask me before deploy"   (author the descriptor first with graph-design)
 ```
 
 The execution surface is always the CLI subcommand:
 
     omc graph run <descriptor.json> [--runs-root <dir>]
+
+Check a draft without running it: `omc graph validate <descriptor.json>` exits 0
+and prints the seal digest, or exits 2 and lists the issues.
 
 Run it via the Bash tool for non-interactive graphs. Progress lines stream as
 `[run]`, `[node]`, `[ok]`, `[fail]`, `[join]`, `[done]`.
@@ -39,10 +42,10 @@ anything needing adaptive re-planning mid-run (graphs are deterministic).
 ## Workflow
 
 1. **Descriptor given** -> go to step 3.
-2. **Pipeline described** -> author the descriptor JSON (schema below), write
-   it next to the project (suggest `.omc/graphs/<name>.json`) and show it to
-   the user before running. `run_id` must be unique per logical pipeline;
-   rerunning with the same `run_id` RESUMES, not restarts.
+2. **Pipeline described** -> no descriptor exists yet: run the `graph-design`
+   skill. It interviews the user, shows the diagram and node texts, and writes
+   `.omc/graphs/<name>.json` after acceptance. `run_id` must be unique per
+   logical pipeline; rerunning with the same `run_id` RESUMES, not restarts.
 3. **Approval nodes**: if the descriptor contains any `"kind": "human-approval"`
    node, do NOT run it through the Bash tool (stdin is not interactive there;
    EOF fails closed to denied). Tell the user to run interactively instead:
