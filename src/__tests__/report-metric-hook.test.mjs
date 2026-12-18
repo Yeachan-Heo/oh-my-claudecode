@@ -107,6 +107,27 @@ describe('report_metric hook: the PostToolUse verifier saves the chart', () => {
     expect(metricFile(p.sid)).toBeNull();
   });
 
+  it('five different titles from one agent keep the four newest charts, in call order', async () => {
+    const p = newProject();
+    for (const title of ['one', 'two', 'three', 'four', 'five']) {
+      await run(postToolUse(p, TOOL, { title, rows: [{ label: 'a', value: 1 }] }), envFor());
+    }
+    const record = JSON.parse(readFileSync(metricFile(p.sid), 'utf8'));
+    expect(record.charts.map((c) => c.title)).toEqual(['two', 'three', 'four', 'five']);
+  });
+
+  it('the same title twice keeps one chart, with the new values, as the newest', async () => {
+    const p = newProject();
+    await run(postToolUse(p, TOOL, { title: 'same', rows: [{ label: 'a', value: 1 }] }), envFor());
+    await run(postToolUse(p, TOOL, { title: 'other', rows: [{ label: 'b', value: 2 }] }), envFor());
+    await run(postToolUse(p, TOOL, { title: 'same', rows: [{ label: 'a', value: 9 }] }), envFor());
+    const record = JSON.parse(readFileSync(metricFile(p.sid), 'utf8'));
+    expect(record.charts).toEqual([
+      { title: 'other', rows: [{ label: 'b', value: 2 }] },
+      { title: 'same', rows: [{ label: 'a', value: 9 }] },
+    ]);
+  });
+
   it('removes escape sequences and control characters from the title and labels', async () => {
     const p = newProject();
     const dirty = {
