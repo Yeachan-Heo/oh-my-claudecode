@@ -90,15 +90,19 @@ describe('ci policy', () => {
 });
 
 // A fake gh on PATH answers `gh api <endpoint>` from a JSON map; an endpoint missing from the map fails like gh does.
-const FAKE_GH = `#!${process.execPath}
-const { readFileSync } = require('node:fs');
-const fixtures = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURES, 'utf8'));
-const endpoint = process.argv[3];
-if (process.argv[2] !== 'api' || !Object.prototype.hasOwnProperty.call(fixtures, endpoint)) {
-  process.stderr.write('gh: not found\n');
+const FAKE_GH = `const { readFileSync } = require('node:fs');
+try {
+  const fixtures = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURES, 'utf8'));
+  const endpoint = process.argv[3];
+  if (process.argv[2] !== 'api' || !Object.prototype.hasOwnProperty.call(fixtures, endpoint)) {
+    process.stderr.write('gh: not found: ' + process.argv.slice(2).join(' ') + '\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(fixtures[endpoint]));
+} catch (error) {
+  process.stderr.write('fake gh: ' + String(error && error.stack) + '\n');
   process.exit(1);
 }
-process.stdout.write(JSON.stringify(fixtures[endpoint]));
 `;
 
 /** A log sink for steps that must succeed: the refusal message becomes the test failure. */
