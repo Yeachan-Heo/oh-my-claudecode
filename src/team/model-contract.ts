@@ -5,7 +5,7 @@ import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import type { WorkerLaunchDescriptor } from './types.js';
-import type { ExternalModelsDefaults } from '../shared/types.js';
+import type { CliHome, ExternalModelsDefaults } from '../shared/types.js';
 
 export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
 
@@ -576,6 +576,12 @@ export function getWorkerEnv(
   }
 
   return workerEnv;
+}
+
+// The CLI home of the worker of a role that names a CLI account: only that worker gets the variable. It is not in the allow-lists above,
+// so a role without an account never inherits one.
+export function cliHomeEnv(home: CliHome | undefined): Record<string, string> {
+  return home ? { [home.variable]: home.dir } : {};
 }
 
 export function parseCliOutput(agentType: CliAgentType, rawOutput: string): string {
