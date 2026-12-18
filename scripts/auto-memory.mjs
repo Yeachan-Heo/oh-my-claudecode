@@ -20,11 +20,14 @@ import {
   MAX_SESSIONS_PER_RUN,
   MIN_IDLE_MS,
   SESSION_ID_PATTERN,
+  acquireLease,
   autoMemoryDir,
   cutAtLine,
+  newLeaseOwner,
   projectMemoryRootOf,
   readJobs,
   realPathOf,
+  releaseLease,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
 
@@ -140,13 +143,23 @@ async function summarize(env, dir, report) {
   report.summary = true;
 }
 
-// One rebuild of the project store. Phase 1 reads at most `limit` sessions that are not in the registry yet; phase 2 runs when
-// phase 1 wrote an extract. Result: { status: 'off' } without OMC_AUTO_MEMORY=1, otherwise a report of the run.
+// One rebuild of the project store, under the lease of the store (one rebuild at a time, the lease lasts LEASE_TTL_MS).
+// Result: { status: 'off' } without OMC_AUTO_MEMORY=1, { status: 'busy' } while another rebuild holds the lease, otherwise a report.
 export async function runRebuild({ project, env = process.env, now = Date.now(), limit = MAX_SESSIONS_PER_RUN, excludeSession = '' }) {
   if (env.OMC_AUTO_MEMORY !== '1') return { status: 'off' };
   const memoryRoot = projectMemoryRootOf(project);
   const dir = autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
-  mkdirSync(dir, { recursive: true });
+  const owner = newLeaseOwner();
+  if (!acquireLease(dir, owner, now)) return { status: 'busy' };
+  try {
+    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession });
+  } finally {
+    releaseLease(dir, owner);
+  }
+}
+
+// Phase 1 reads at most `limit` sessions that are not in the registry yet; phase 2 runs when phase 1 wrote an extract.
+async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession }) {
   const jobs = readJobs(dir);
   const transcripts = projectTranscriptDir(memoryRoot);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
