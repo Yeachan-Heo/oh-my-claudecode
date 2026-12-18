@@ -11,13 +11,13 @@ import { planPatch, type PatchTargetResolver, type PlannedChange } from './plan.
 import { removeProjectFile, writeProjectFile } from './project-files.js';
 import { removeUndoRecord, saveUndoRecord } from './undo.js';
 
-/** Writes one planned change: the new content, or null to remove the file. */
-export type PatchWriter = (path: string, content: string | null) => void;
+/** Writes one planned change: the new content, or null to remove the file. `mode` applies to a file that is created. */
+export type PatchWriter = (path: string, content: string | null, mode: number | undefined) => void;
 
 /** The writer the tools use: it writes project files and removes files. */
-export const writeChange: PatchWriter = (path, content) => {
+export const writeChange: PatchWriter = (path, content, mode) => {
   if (content === null) removeProjectFile(path);
-  else writeProjectFile(path, content);
+  else writeProjectFile(path, content, mode);
 };
 
 export interface ApplyPatchOptions {
@@ -55,7 +55,7 @@ export function applyPatch(input: string, options: ApplyPatchOptions): AppliedPa
   try {
     for (const change of changes) {
       attempted++;
-      write(change.path, change.after);
+      write(change.path, change.after, change.mode);
     }
   } catch (error) {
     const failed = relative(options.root, changes[attempted - 1].path);
@@ -78,7 +78,7 @@ function restoreChanges(changes: PlannedChange[], root: string): string[] {
   for (const change of [...changes].reverse()) {
     try {
       if (change.before === null) removeProjectFile(change.path);
-      else writeProjectFile(change.path, change.before);
+      else writeProjectFile(change.path, change.before, change.mode);
     } catch {
       stuck.push(relative(root, change.path));
     }

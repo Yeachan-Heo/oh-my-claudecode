@@ -14,10 +14,13 @@ const MANIFEST = 'manifest.json';
 const RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const COPY_NAME = /^\d+\.bin$/;
 
-/** `copy` names the original bytes in the record directory; null when the file did not exist before the patch. */
+/**
+ * `copy` names the original bytes in the record directory, null when the file did not exist before the patch. `mode`
+ * is the permission bits to give the file back, when it had any.
+ */
 export interface UndoManifest {
   version: 1;
-  files: Array<{ path: string; copy: string | null }>;
+  files: Array<{ path: string; copy: string | null; mode?: number }>;
 }
 
 /** Writes the record of `changes` under `<undoDir>/<id>/`. A failure leaves no record behind. */
@@ -31,7 +34,7 @@ export function saveUndoRecord(undoDir: string, id: string, root: string, change
         copy = `${index}.bin`;
         writeFileSync(join(dir, copy), change.before, { mode: 0o600, flag: 'wx' });
       }
-      return { path: relative(root, change.path), copy };
+      return { path: relative(root, change.path), copy, mode: change.mode };
     });
     const manifest: UndoManifest = { version: 1, files };
     writeFileSync(join(dir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
@@ -59,7 +62,7 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
   for (const entry of [...manifest.files].reverse()) {
     const target = resolve(entry.path, false);
     if (entry.copy === null) removeProjectFile(target.path);
-    else writeProjectFile(target.path, readFileSync(join(dir, entry.copy)));
+    else writeProjectFile(target.path, readFileSync(join(dir, entry.copy)), entry.mode);
     restored.push(entry.path);
   }
   removeUndoRecord(undoDir, id);
@@ -78,7 +81,8 @@ function readManifest(text: string, id: string): UndoManifest {
   if (manifest?.version !== 1 || !Array.isArray(manifest.files)) throw damaged();
   for (const entry of manifest.files) {
     const copyOk = entry.copy === null || (typeof entry.copy === 'string' && COPY_NAME.test(entry.copy));
-    if (typeof entry.path !== 'string' || !copyOk) throw damaged();
+    const modeOk = entry.mode === undefined || (Number.isInteger(entry.mode) && entry.mode >= 0 && entry.mode <= 0o7777);
+    if (typeof entry.path !== 'string' || !copyOk || !modeOk) throw damaged();
   }
   return manifest as UndoManifest;
 }

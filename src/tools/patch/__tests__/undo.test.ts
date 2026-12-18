@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { applyPatch } from '../apply.js';
@@ -9,6 +9,10 @@ import { undoPatch } from '../undo.js';
 
 const BEGIN = '*** Begin Patch';
 const END = '*** End Patch';
+
+function patch(lines: string[]): string {
+  return [BEGIN, ...lines, END].join('\n');
+}
 
 let root: string;
 let undoDir: string;
@@ -63,6 +67,14 @@ describe('undoPatch', () => {
     expect(existsSync(join(root, 'a.txt'))).toBe(false);
     expect(restored).toEqual(['old.txt', join('src', 'app.py'), 'a.txt']);
     expect(existsSync(join(undoDir, id ?? ''))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('gives a deleted file its mode back', () => {
+    chmodSync(join(root, 'old.txt'), 0o750);
+    const { id } = applyPatch(patch(['*** Delete File: old.txt']), { root, undoDir, resolve: resolver });
+    expect(existsSync(join(root, 'old.txt'))).toBe(false);
+    undoPatch(undoDir, id ?? '', resolver);
+    expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o750);
   });
 
   it('refuses an id that names no record', () => {

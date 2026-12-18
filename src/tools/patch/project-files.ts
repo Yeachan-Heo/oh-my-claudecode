@@ -1,15 +1,17 @@
 /**
  * Writes and removes the project files a patch changes. An existing file is replaced with its mode and owner kept
- * (atomicReplaceUserFileSync); a new file is created atomically (atomicWriteFileSync).
+ * (atomicReplaceUserFileSync). A new file is created atomically (atomicWriteFileSync), with `mode` when it is given
+ * and with the default mode for new files (0666 less the umask) otherwise.
  */
 
-import { existsSync, statSync, unlinkSync } from 'fs';
+import { chmodSync, existsSync, statSync, unlinkSync } from 'fs';
 import { atomicReplaceUserFileSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
 
 /** Writes `content` to the file at `path`, which is a resolved path inside the project. */
-export function writeProjectFile(path: string, content: string | Uint8Array): void {
+export function writeProjectFile(path: string, content: string | Uint8Array, mode?: number): void {
   if (!existsSync(path)) {
     atomicWriteFileSync(path, content);
+    chmodSync(path, mode ?? (0o666 & ~process.umask()));
     return;
   }
   const stats = statSync(path, { bigint: true });

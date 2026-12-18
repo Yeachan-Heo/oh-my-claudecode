@@ -90,9 +90,9 @@ describe('applyPatch', () => {
   it('restores the first two files and removes the added one when the write of the third fails', () => {
     const appBefore = readFileSync(join(root, 'src', 'app.py'));
     const oldBefore = readFileSync(join(root, 'old.txt'));
-    const failOnNew: PatchWriter = (path, content) => {
+    const failOnNew: PatchWriter = (path, content, mode) => {
       if (basename(path) === 'new.txt') throw new Error('disk full');
-      writeChange(path, content);
+      writeChange(path, content, mode);
     };
     let caught: unknown;
     try {
@@ -120,9 +120,9 @@ describe('applyPatch', () => {
   });
 
   it('removes the undo record of a patch that was rolled back', () => {
-    const failOnNew: PatchWriter = (path, content) => {
+    const failOnNew: PatchWriter = (path, content, mode) => {
       if (basename(path) === 'new.txt') throw new Error('disk full');
-      writeChange(path, content);
+      writeChange(path, content, mode);
     };
     expect(() =>
       applyPatch(patch(['*** Delete File: old.txt', '*** Add File: new.txt', '+x']), options(failOnNew)),
@@ -151,5 +151,16 @@ describe('applyPatch', () => {
     chmodSync(join(root, 'old.txt'), 0o755);
     applyPatch(patch(['*** Update File: old.txt', '@@', '-gone', '+here']), options());
     expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o755);
+  });
+
+  it.skipIf(process.platform === 'win32')('gives an added file the default mode for new files, not 0600', () => {
+    applyPatch(patch(['*** Add File: a.txt', '+hello']), options());
+    expect(statSync(join(root, 'a.txt')).mode & 0o777).toBe(0o666 & ~process.umask());
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the mode of a file that a move renames', () => {
+    chmodSync(join(root, 'src', 'app.py'), 0o755);
+    applyPatch(patch(['*** Update File: src/app.py', '*** Move to: src/main.py', '@@', '-import os', '+import sys']), options());
+    expect(statSync(join(root, 'src', 'main.py')).mode & 0o777).toBe(0o755);
   });
 });

@@ -3,7 +3,7 @@
  * fails on any hunk or operation has written nothing. The plan is the list of files whose bytes change.
  */
 
-import { readFileSync } from 'fs';
+import { readFileSync, statSync } from 'fs';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
 
@@ -16,16 +16,22 @@ export interface PatchTarget {
 /** Resolves a path of the patch. `mustExist` is set for Delete File and Update File. */
 export type PatchTargetResolver = (file: string, mustExist: boolean) => PatchTarget;
 
-/** One file change: `before` is its bytes now (null: absent), `after` its text once the patch has run (null: removed). */
+/**
+ * One file change: `before` is its bytes now (null: absent), `after` its text once the patch has run (null: removed).
+ * `mode` is the permission bits of the file the bytes came from: the file's own mode, or for a moved file the mode of
+ * its source. It is undefined when there is no such file.
+ */
 export interface PlannedChange {
   path: string;
   before: Buffer | null;
   after: string | null;
+  mode: number | undefined;
 }
 
 interface FileState {
   before: Buffer | null;
   current: string | null;
+  mode: number | undefined;
 }
 
 /** Plans the operations in order. Throws PatchError when an operation cannot apply. */
@@ -35,7 +41,8 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
     let state = files.get(target.path);
     if (state === undefined) {
       const before = target.exists ? readFileSync(target.path) : null;
-      state = { before, current: before === null ? null : decodeText(before, file) };
+      const mode = target.exists ? statSync(target.path).mode & 0o7777 : undefined;
+      state = { before, current: before === null ? null : decodeText(before, file), mode };
       files.set(target.path, state);
     }
     return state;
@@ -64,6 +71,7 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
         const moved = stateOf(target, op.moveTo);
         if (moved.current !== null) throw new PatchError(`Move to: ${op.moveTo} already exists`);
         moved.current = updated;
+        moved.mode = state.mode;
         state.current = null;
       }
     }
@@ -75,7 +83,7 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
     if (state.before !== null && state.current !== null && state.before.equals(Buffer.from(state.current, 'utf8'))) {
       continue;
     }
-    changes.push({ path, before: state.before, after: state.current });
+    changes.push({ path, before: state.before, after: state.current, mode: state.mode });
   }
   return changes;
 }
