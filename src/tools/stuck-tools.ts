@@ -22,6 +22,8 @@ const STUCK_CATEGORIES = [
 
 const STUCK_DETAIL_MAX = 300;
 
+type StuckToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
 const stuckReportInput = z.object({
   category: z.enum(STUCK_CATEGORIES).describe(
     'looping: you keep repeating the same or circular steps without making progress. ' +
@@ -51,8 +53,8 @@ export const stuckReportTool = {
   name: 'report_stuck',
   description: 'Report that you are stuck and cannot make progress on your own: one category and one factual sentence. The report is recorded for the owner; it does not change the work or any decision.',
   schema: stuckReportInput.shape,
-  handler: async (args: unknown) => {
-    const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+  handler: async (args: unknown): Promise<StuckToolResult> => {
+    const fail = (text: string): StuckToolResult => ({ content: [{ type: 'text', text }], isError: true });
     const parsed = stuckReportInput.safeParse(args ?? {});
     if (!parsed.success) return fail(`category: one of ${STUCK_CATEGORIES.join(', ')}.`);
     const sessionId = resolveSessionId({ context: 'cli' });
@@ -78,6 +80,6 @@ export const stuckReportTool = {
     } catch {
       // fail-open: see above
     }
-    return { content: [{ type: 'text' as const, text: 'Recorded.' }] };
+    return { content: [{ type: 'text', text: 'Recorded.' }] };
   },
 };
