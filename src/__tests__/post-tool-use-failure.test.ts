@@ -676,4 +676,55 @@ fi
       expect(result.hookSpecificOutput?.hookEventName).toBe('PostToolUseFailure');
     });
   });
+
+  describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
+    it('adds the recovery hint for a blocked WebFetch error with the switch on', () => {
+      const cwd = makeRepoLocalTempDir();
+
+      const result = runHook(
+        {
+          tool_name: 'WebFetch',
+          tool_input: { url: 'https://example.com/a' },
+          error: 'Request failed with status code 429',
+          cwd,
+        },
+        { OMC_PAGE_RECOVERY: '1' },
+      );
+
+      const context = result.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('blocked-page-recovery/SKILL.md');
+      expect(context).toContain('example.com');
+    });
+
+    it('keeps only the generic guidance for a DNS failure', () => {
+      const cwd = makeRepoLocalTempDir();
+
+      const result = runHook(
+        {
+          tool_name: 'WebFetch',
+          tool_input: { url: 'https://example.com/a' },
+          error: 'getaddrinfo ENOTFOUND example.com',
+          cwd,
+        },
+        { OMC_PAGE_RECOVERY: '1' },
+      );
+
+      const context = result.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('Tool "WebFetch" failed.');
+      expect(context).not.toContain('blocked-page-recovery');
+    });
+
+    it('adds no hint without the switch', () => {
+      const cwd = makeRepoLocalTempDir();
+
+      const result = runHook({
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        error: 'Request failed with status code 429',
+        cwd,
+      });
+
+      expect(result.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
+    });
+  });
 });
