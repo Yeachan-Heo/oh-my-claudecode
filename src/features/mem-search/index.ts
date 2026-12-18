@@ -150,7 +150,8 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
   return added;
 }
 
-function titleOf(text: string): string {
+/** The first 80 characters of a row, with whitespace compacted. */
+export function titleOf(text: string): string {
   return Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, TITLE_CHARS).join('');
 }
 
