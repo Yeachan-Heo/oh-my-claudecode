@@ -407,6 +407,19 @@ function maxDerivedGoalCandidates(): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
+// Ceiling on goals left review_blocked by record-review-blockers, so that a review that never
+// comes back clean cannot keep appending blocker goals. Unset, empty or non-integer means the
+// default of 3; 0 or a negative integer means no ceiling.
+const ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV = 'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS';
+const DEFAULT_MAX_REVIEW_BLOCKERS = 3;
+
+function maxReviewBlockers(): number {
+  const raw = process.env[ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV]?.trim() ?? '';
+  const parsed = raw === '' ? Number.NaN : Number(raw);
+  if (!Number.isInteger(parsed)) return DEFAULT_MAX_REVIEW_BLOCKERS;
+  return parsed > 0 ? parsed : 0;
+}
+
 export function deriveGoalCandidates(brief: string): Array<{ title: string; objective: string }> {
   const lines = brief.split(/\r?\n/);
   const bulletGoals = lines
@@ -878,6 +891,11 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
   }
   if (!isFinalRunCompletionCandidate(plan, goal)) {
     throw new UltragoalError(`Cannot record final review blockers for ${goal.id}; it is not the only unresolved ultragoal story.`);
+  }
+  const ceiling = maxReviewBlockers();
+  const reviewBlocked = plan.goals.filter((candidate) => candidate.status === 'review_blocked').length;
+  if (ceiling > 0 && reviewBlocked >= ceiling) {
+    throw new UltragoalError(`Cannot record another final review blocker round: ${reviewBlocked} goals are already review_blocked (${ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV}=${ceiling}). Hand the remaining blockers to the user instead of recording another round.`);
   }
 
   const now = iso(options.now);
