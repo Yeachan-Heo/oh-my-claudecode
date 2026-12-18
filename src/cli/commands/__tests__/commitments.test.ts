@@ -1,0 +1,116 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { commitmentsCommand, type CommitmentsDeps } from "../commitments.js";
+import type { FollowThroughPolicy } from "../../../features/commitments/store.js";
+
+const NOW = new Date("2026-12-19T10:00:00Z");
+
+describe("omc commitments", () => {
+  let dir: string;
+  let path: string;
+  let stdout: string[];
+  let stderr: string[];
+  let exits: number[];
+  let policy: FollowThroughPolicy;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-commitments-cli-"));
+    path = join(dir, "commitments.json");
+    stdout = [];
+    stderr = [];
+    exits = [];
+    policy = { ownerId: "42", sources: ["tg:1"] };
+    saved = process.env.OMC_FOLLOW_THROUGH;
+    process.env.OMC_FOLLOW_THROUGH = "1";
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.OMC_FOLLOW_THROUGH;
+    else process.env.OMC_FOLLOW_THROUGH = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function deps(): CommitmentsDeps {
+    return {
+      storePath: () => path,
+      config: () => policy,
+      now: () => NOW,
+      out: (line) => stdout.push(line),
+      err: (line) => stderr.push(line),
+      exit: (code) => exits.push(code),
+    };
+  }
+
+  async function run(args: string[]): Promise<number> {
+    exits.length = 0;
+    const command = commitmentsCommand(deps());
+    command.exitOverride();
+    await command.parseAsync(args, { from: "user" });
+    return exits.length > 0 ? exits[exits.length - 1] : 0;
+  }
+
+  it("exits 1 without the switch and writes nothing", async () => {
+    delete process.env.OMC_FOLLOW_THROUGH;
+    const code = await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"]);
+    expect(code).toBe(1);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("keeps one entry when the same source is proposed twice", async () => {
+    const args = ["propose", "--source", "tg:1:42", "--text", "wyślę raport", "--due", "2026-12-18"];
+    expect(await run(args)).toBe(0);
+    expect(await run(args)).toBe(0);
+    const entries = JSON.parse(readFileSync(path, "utf8")).commitments;
+    expect(entries).toHaveLength(1);
+  });
+
+  it("refuses an owner other than the configured one with exit 2", async () => {
+    const code = await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport", "--owner", "7"]);
+    expect(code).toBe(2);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("does not bring back a rejected source and exits 0 without a new entry", async () => {
+    await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"]);
+    const id = JSON.parse(readFileSync(path, "utf8")).commitments[0].id as string;
+    expect(await run(["reject", id])).toBe(0);
+    expect(await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"])).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments).toHaveLength(1);
+  });
+
+  it("corrects a due date under the same id", async () => {
+    await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport", "--due", "2026-12-18"]);
+    const id = JSON.parse(readFileSync(path, "utf8")).commitments[0].id as string;
+    expect(await run(["correct", id, "--due", "2026-12-19"])).toBe(0);
+    const entry = JSON.parse(readFileSync(path, "utf8")).commitments[0];
+    expect(entry.id).toBe(id);
+    expect(entry.due).toBe("2026-12-19");
+    expect(entry.revisions).toHaveLength(2);
+  });
+
+  it("refuses proposals with exit 3 and no write while intake is paused, then resumes", async () => {
+    expect(await run(["pause", "--all"])).toBe(0);
+    const before = readFileSync(path, "utf8");
+    expect(await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"])).toBe(3);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(await run(["resume", "--all"])).toBe(0);
+    expect(await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"])).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments).toHaveLength(1);
+  });
+
+  it("lists entries as JSON and exports the whole store", async () => {
+    await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"]);
+    expect(await run(["list", "--json"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
+    expect(await run(["export"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1]).commitments).toHaveLength(1);
+  });
+
+  it("exits 2 for an unknown id", async () => {
+    expect(await run(["correct", "missing", "--due", "2026-12-19"])).toBe(2);
+    expect(stderr.join("\n")).toContain("missing");
+  });
+});
