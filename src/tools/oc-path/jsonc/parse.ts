@@ -62,7 +62,9 @@ export function parseJsonc(raw: string): JsoncAst & { oversizedInputBytes?: numb
   ) {
     try {
       root = nodeToJsoncValue(tree, lineForOffset, 0);
-    } catch {}
+    } catch {
+      // A structure deeper than MAX_PARSE_DEPTH leaves root null: the file is then reported as not parseable.
+    }
   }
 
   return { kind: "jsonc", raw, root };
