@@ -19,6 +19,7 @@ import {
   type ProjectMemory,
   type UserDirective,
 } from '../hooks/project-memory/index.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
 import { ToolDefinition } from './types.js';
 
@@ -41,7 +42,7 @@ export const projectMemoryReadTool: ToolDefinition<{
     const { section = 'all', workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
       const memory = await loadProjectMemory(root);
 
       if (!memory) {
@@ -114,7 +115,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
     const { memory, merge = false, workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
 
       // Ensure .omc directory exists
       ensureOmcDir('', root);
@@ -178,7 +179,7 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
     const { category, content, workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
 
       // Ensure memory exists
       const memory = await loadProjectMemory(root);
@@ -232,7 +233,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     const { directive, context = '', priority = 'normal', workingDirectory } = args;
 
     try {
-      const root = validateWorkingDirectory(workingDirectory);
+      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
 
       return await withProjectMemoryLock(root, async () => {
         // Ensure memory exists

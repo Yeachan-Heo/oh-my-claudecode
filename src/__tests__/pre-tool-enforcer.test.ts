@@ -595,7 +595,10 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
   });
 
   it('keeps team skill guidance on the Claude Code 2.1.x implicit team contract', () => {
-    const skillSource = readFileSync(join(process.cwd(), 'skills', 'team', 'SKILL.md'), 'utf-8');
+    const skillSource = [
+      readFileSync(join(process.cwd(), 'skills', 'team', 'SKILL.md'), 'utf-8'),
+      readFileSync(join(process.cwd(), 'skills', 'team', 'reference.md'), 'utf-8'),
+    ].join('\n');
 
     expect(skillSource).toContain('implicit Claude Code team');
     expect(skillSource).toContain('Agent/Task');
