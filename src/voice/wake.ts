@@ -14,7 +14,7 @@ export const DEFAULT_WAKE_TRIGGERS = ["hey omc"];
 export const MAX_WAKE_TRIGGERS = 32;
 export const MAX_WAKE_TRIGGER_LENGTH = 64;
 
-/** Lower case, single spaces, outer spaces removed. Same rule as the OpenClaw voice wake triggers (MIT). */
+/** Lower case, single spaces, outer spaces removed. The rule follows openclaw docs/nodes/voicewake.md (MIT). */
 export function normalizeTrigger(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, " ");
 }

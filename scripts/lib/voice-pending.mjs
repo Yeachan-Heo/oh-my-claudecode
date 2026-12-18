@@ -1,4 +1,5 @@
 /* global process */
+// The note text follows oh-my-pi src/live/prompts/voice-request.md (MIT).
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';

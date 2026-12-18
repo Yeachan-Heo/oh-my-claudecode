@@ -3,7 +3,8 @@
  *
  * OMC_VOICE_LIST_CMD prints one voice per line: `<id><TAB><name>`, or a single
  * word for both. Without it the platform engine is asked: `say -v ?` on macOS,
- * `espeak-ng --voices` on Linux.
+ * `espeak-ng --voices` on Linux. The matching order follows
+ * openclaw docs/plugins/reference/talk-voice.md (MIT).
  */
 
 import { execFile } from "child_process";
