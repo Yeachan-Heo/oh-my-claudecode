@@ -25,7 +25,7 @@ function valueFromFile(file: string): string {
 /** Runs the command with the given environment and resolves with its exit code. */
 function runCommand(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { env, stdio: 'inherit' });
+    const child = spawn(argv[0], argv.slice(1), { env, stdio: 'inherit', windowsHide: true });
     child.on('error', reject);
     child.on('exit', (code, signal) => resolve(code ?? (signal ? 128 : 1)));
   });
