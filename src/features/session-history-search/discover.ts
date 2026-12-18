@@ -1,13 +1,19 @@
 // Command families of the omc session discover command. A family is the first word of a simple shell command after its environment
 // assignments and the wrappers of DEV_WRAPPERS (scripts/lib/shell-wrappers.mjs); for git, npm, pnpm, cargo, go and docker it is the
 // first word with the subcommand after it. Commands joined by ;, &&, || or a pipe give one family per segment. Only the family is
-// kept: the arguments of a command never leave this module.
+// kept: the arguments of a command never leave this module. The same module decides which commands rtk would rewrite.
 
+import { classifyWithRtk } from '../../../scripts/lib/rtk-rewrite.mjs';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from '../../../scripts/lib/shell-wrappers.mjs';
 
 export const UNPARSED_FAMILY = 'unparsed';
 export const ASSIGNMENT_FAMILY = '(assignment)';
+// Distinct commands per discover run that are asked of rtk: the heaviest ones by result bytes.
+export const CLASSIFY_LIMIT = 500;
+// Exit codes of `rtk rewrite` that mean the command is rewritable (see scripts/lib/rtk-rewrite.mjs).
+const REWRITABLE_CODES: ReadonlySet<number | null> = new Set([0, 3]);
+const RTK_COMMAND = /^\s*rtk(\s|$)/;
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SEPARATORS: ReadonlySet<string> = new Set([';', ';;', ';&', ';;&', '&&', '||', '|', '|&', '&', '(', ')', '\n']);
@@ -53,6 +59,24 @@ function familyOf(words: string[]): string {
     return `${name} ${words[i]}`;
   }
   return name;
+}
+
+// Whether rtk rewrites each of the CLASSIFY_LIMIT heaviest distinct commands, keyed by command text. Commands that already start with
+// rtk are not asked. Null when rtk gives no answer for the first command asked (rtk is not on PATH).
+export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resultBytes: number }>): Map<string, boolean> | null {
+  const weight = new Map<string, number>();
+  for (const call of calls) weight.set(call.command, (weight.get(call.command) ?? 0) + call.resultBytes);
+  const heaviest = [...weight.entries()]
+    .filter(([command]) => !RTK_COMMAND.test(command))
+    .sort(([a, weightA], [b, weightB]) => weightB - weightA || (a < b ? -1 : 1))
+    .slice(0, CLASSIFY_LIMIT);
+  const verdicts = new Map<string, boolean>();
+  for (const [command] of heaviest) {
+    const { code } = classifyWithRtk(command);
+    if (code === null && verdicts.size === 0) return null;
+    verdicts.set(command, REWRITABLE_CODES.has(code));
+  }
+  return verdicts;
 }
 
 // One family per simple command of a Bash text, in order. A text the tokenizer cannot read gives the unparsed family.
