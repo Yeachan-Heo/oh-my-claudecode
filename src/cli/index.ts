@@ -56,6 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
+import { sessionUsageCommand } from './commands/session-usage.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1260,6 +1261,26 @@ sessionCmd
   .option('--json', 'Output turns as JSON')
   .action(async (id: string, options) => {
     const code = await sessionTurnsCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('usage')
+  .description('Sum token usage per session and model from local transcripts')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output usage as JSON')
+  .action(async (options) => {
+    const code = await sessionUsageCommand({
+      session: options.session,
+      since: options.since,
       project: options.project,
       subagents: options.subagents,
       json: options.json,
