@@ -3,6 +3,7 @@
  * keeps the state; the rules are pure and live in floor.ts, approach.ts and docs-nav.ts.
  */
 import { readStoredReview, type ReviewVerdict, type StoredFinding } from '../../tools/review-findings-tools.js';
+import { approachNote, approachRoundsSetting } from './approach.js';
 import { decideFloor, partitionFindings, type DeferredFinding, type FloorKind, type FloorOption, type ReviewFloor } from './floor.js';
 import { readRoundsState, withRoundsLock, writeRoundsState, type RoundsState } from './state.js';
 
@@ -31,6 +32,8 @@ export interface RecordResult {
   fresh: number;
   publish: StoredFinding[];
   deferred: DeferredFinding[];
+  /** The advisory paragraph of the approach signal. It is not a finding and does not change the verdict. */
+  approachNote?: string;
   /** The verdict of the saved review. It is copied, never changed here. */
   verdict: ReviewVerdict;
 }
@@ -59,6 +62,14 @@ export function recordRound(options: RecordOptions): RecordResult {
       previous: previous.rounds.at(-1),
     });
     const { publish, deferred } = partitionFindings(review.findings, decision.floor);
+    const src0 = round === 1 ? options.srcLines : previous.src0;
+    const note = approachNote({
+      verdict: review.verdict,
+      round,
+      approachRounds: approachRoundsSetting(),
+      src0,
+      srcLines: options.srcLines,
+    });
     const next: RoundsState = {
       schemaVersion: 1,
       pr: options.pr,
@@ -67,7 +78,7 @@ export function recordRound(options: RecordOptions): RecordResult {
       rounds: [...previous.rounds, { round, fresh, floor: decision.floor }],
       flatRounds: decision.flatRounds,
       latched: decision.latched,
-      ...(round === 1 ? { src0: options.srcLines } : previous.src0 === undefined ? {} : { src0: previous.src0 }),
+      ...(src0 === undefined ? {} : { src0 }),
     };
     writeRoundsState(next, options.cwd);
     return {
@@ -78,6 +89,7 @@ export function recordRound(options: RecordOptions): RecordResult {
       fresh,
       publish,
       deferred,
+      ...(note === undefined ? {} : { approachNote: note }),
       verdict: review.verdict,
     };
   });
