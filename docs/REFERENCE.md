@@ -1488,6 +1488,14 @@ Permission requests (`session/request_permission`) follow `acp.permissions` in `
 
 The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
 
+Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs.
+
+- `omc acp steer [target] --message <text>` queues an instruction; it is sent as the next prompt of the same session when the running turn ends. Without a running turn it fails with `ACP_SESSION_IDLE`.
+- `omc acp cancel [target]` cancels the running turn: `session/cancel`, held permission requests answer `cancelled`, and the turn ends within one second with exit code 130.
+- `omc acp close [target]` marks the session closed; a closed session cannot be resumed.
+- `omc acp status|sessions [target]` read the records in `.omc/state/acp/sessions/<id>.json`. A target is a session id, a label, or, when omitted, the project's most recent record; an unknown target fails with `Unable to resolve session target`.
+- `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
+
 ## Troubleshooting
 
 ### Diagnose Installation Issues

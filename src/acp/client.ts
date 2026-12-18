@@ -6,10 +6,6 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, mkdirSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import type { AcpAgentSpec } from './config.js';
 import { PermissionGate, type PermissionContext, type PermissionParams } from './permissions.js';
 import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
@@ -123,12 +119,33 @@ export class AcpConnection {
     }
   }
 
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
+
   async newSession(cwd: string): Promise<string> {
     const result = (await this.peer.request('session/new', { cwd, mcpServers: [] })) as { sessionId?: string };
     if (typeof result?.sessionId !== 'string') {
       throw new AcpError('ACP_PROTOCOL', 'session/new returned no sessionId');
     }
     return result.sessionId;
+  }
+
+  /**
+   * Continues an agent session from an earlier turn: session/resume on protocol v2, session/load on v1 when the
+   * agent advertises loadSession. Any other agent cannot continue it, and the error says so.
+   */
+  async resumeSession(sessionId: string, cwd: string): Promise<string> {
+    const params = { sessionId, cwd, mcpServers: [] };
+    if (this.protocolVersion >= 2) await this.peer.request('session/resume', params);
+    else if (this.loadSession) await this.peer.request('session/load', params);
+    else {
+      throw new AcpError(
+        'ACP_RESUME_UNSUPPORTED',
+        `ACP_RESUME_UNSUPPORTED: the agent (protocol ${this.protocolVersion}) cannot resume session ${sessionId}: it does not advertise loadSession`,
+      );
+    }
+    return sessionId;
   }
 
   /** Reply text of one prompt turn; resolves with the stop reason when the turn ends. */
@@ -167,83 +184,5 @@ export class AcpConnection {
 
   get stderr(): string {
     return this.stderrOf();
-  }
-}
-
-export interface TurnOptions {
-  spec: AcpAgentSpec;
-  cwd: string;
-  task: string;
-  model?: string;
-  timeoutMs?: number;
-  env?: NodeJS.ProcessEnv;
-  permission: PermissionContext;
-}
-
-export interface TurnResult {
-  text: string;
-  stopReason: string;
-  sessionId: string;
-  runId: string;
-  eventsPath: string;
-}
-
-export function newRunId(): string {
-  return `acp-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
-}
-
-/** Path of the JSON-lines stream for one run or session: .omc/state/acp/<id>.jsonl. */
-export function eventsPathFor(cwd: string, id: string): string {
-  const dir = join(getOmcRoot(cwd), 'state', 'acp');
-  mkdirSync(dir, { recursive: true });
-  return join(dir, `${id}.jsonl`);
-}
-
-/** Runs one prompt on a fresh session and stops the adapter when the turn ends. */
-export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
-  const runId = newRunId();
-  const eventsPath = eventsPathFor(options.cwd, runId);
-  let text = '';
-  const connection = await AcpConnection.open({
-    spec: options.spec,
-    cwd: options.cwd,
-    ...(options.env ? { env: options.env } : {}),
-    onUpdate: (params) => {
-      appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
-      const update = (params as { update?: { sessionUpdate?: string; content?: { type?: string; text?: string } } })
-        .update;
-      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-        text += update.content.text ?? '';
-      }
-    },
-    permission: options.permission,
-  });
-  try {
-    const sessionId = await connection.newSession(options.cwd);
-    if (options.model) await connection.setModel(sessionId, options.model);
-    const stopReason = await withTurnTimeout(
-      connection.prompt(sessionId, options.task),
-      () => connection.cancel(sessionId),
-      options.timeoutMs,
-    );
-    return { text, stopReason, sessionId, runId, eventsPath };
-  } finally {
-    await connection.close();
-  }
-}
-
-async function withTurnTimeout<T>(turn: Promise<T>, onTimeout: () => void, timeoutMs: number | undefined): Promise<T> {
-  if (!timeoutMs) return turn;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      onTimeout();
-      reject(new AcpError('ACP_TURN_TIMEOUT', `ACP turn exceeded ${timeoutMs} ms`));
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([turn, timeout]);
-  } finally {
-    clearTimeout(timer);
   }
 }

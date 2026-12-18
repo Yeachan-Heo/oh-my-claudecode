@@ -3,10 +3,59 @@
  *
  * Thin CLI adapter: the protocol lives in src/acp/.
  */
+import { resolve } from 'node:path';
 import { Command } from 'commander';
 import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
-import { runAcpTurn } from '../../acp/client.js';
 import { permissionContext } from '../../acp/permissions.js';
+import { sendControl } from '../../acp/control.js';
+import { runAcpTurn } from '../../acp/turn.js';
+import { probeAdapter } from '../../acp/doctor.js';
+import { listSessions, resolveSessionTarget, saveSession, socketPathFor, touch } from '../../acp/registry.js';
+import { AcpError } from '../../acp/jsonrpc.js';
+
+/** Exit code of a turn that was cancelled (SIGINT convention). */
+const EXIT_CANCELLED = 130;
+
+interface SpawnOptions {
+  cwd: string;
+  task: string;
+  mode: string;
+  label?: string;
+  resume?: string;
+  model?: string;
+  timeout?: string;
+}
+
+function turnTimeoutMs(timeout: string | undefined): number | undefined {
+  return timeout ? Number(timeout) * 1000 : undefined;
+}
+
+async function spawnTurn(alias: string | undefined, options: SpawnOptions): Promise<void> {
+  assertAcpEnabled();
+  if (options.mode !== 'run' && options.mode !== 'session') {
+    throw new AcpError('ACP_CONFIG_INVALID', `--mode must be run or session, got "${options.mode}"`);
+  }
+  const cwd = resolve(options.cwd);
+  const config = loadAcpConfig(cwd);
+  const resumed = options.resume === undefined ? undefined : resolveSessionTarget(cwd, options.resume);
+  const agentAlias = alias ?? resumed?.alias;
+  if (agentAlias === undefined) throw new AcpError('ACP_UNKNOWN_AGENT', 'name an agent alias, or resume a session that has one');
+  const timeoutMs = turnTimeoutMs(options.timeout);
+  const result = await runAcpTurn({
+    alias: agentAlias,
+    spec: resolveAgentSpec(config, agentAlias),
+    cwd,
+    task: options.task,
+    permission: permissionContext(config, resumed !== undefined || options.mode === 'session'),
+    mode: resumed ? 'session' : (options.mode as 'run' | 'session'),
+    ...(options.label ? { label: options.label } : {}),
+    ...(resumed ? { resume: resumed } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  });
+  console.log(result.text);
+  if (result.stopReason === 'cancelled') process.exitCode = EXIT_CANCELLED;
+}
 
 export function acpCommand(): Command {
   const command = new Command('acp');
@@ -19,18 +68,97 @@ export function acpCommand(): Command {
     .requiredOption('--task <text>', 'Prompt text')
     .option('--model <id>', 'Model to select on the agent (session/set_model)')
     .option('--timeout <seconds>', 'Cancel the turn after this many seconds')
-    .action(async (alias: string, options: { cwd: string; task: string; model?: string; timeout?: string }) => {
+    .action((alias: string, options: SpawnOptions) => spawnTurn(alias, { ...options, mode: 'run' }));
+
+  command
+    .command('spawn [alias]')
+    .description('Start a turn: --mode run is one-shot, --mode session keeps a session that --resume continues')
+    .option('--cwd <dir>', 'Working directory for the agent session', process.cwd())
+    .requiredOption('--task <text>', 'Prompt text')
+    .option('--mode <mode>', 'run (one-shot) or session (persistent)', 'run')
+    .option('--label <label>', 'Name of a new session, usable as a target')
+    .option('--resume <target>', 'Continue this session: its id, its label, or the last session of the project')
+    .option('--model <id>', 'Model to select on the agent (session/set_model)')
+    .option('--timeout <seconds>', 'Cancel the turn after this many seconds')
+    .action((alias: string | undefined, options: SpawnOptions) => spawnTurn(alias, options));
+
+  command
+    .command('status [target]')
+    .description('Print the record of a run or session')
+    .option('--cwd <dir>', 'Project directory', process.cwd())
+    .action((target: string | undefined, options: { cwd: string }) => {
+      assertAcpEnabled();
+      console.log(JSON.stringify(resolveSessionTarget(options.cwd, target), null, 2));
+    });
+
+  command
+    .command('sessions')
+    .description('List the runs and sessions of the project, most recent first')
+    .option('--cwd <dir>', 'Project directory', process.cwd())
+    .action((options: { cwd: string }) => {
+      assertAcpEnabled();
+      for (const record of listSessions(options.cwd)) {
+        console.log([record.id, record.status, record.label ?? '-', record.alias, record.updatedAt].join('\t'));
+      }
+    });
+
+  command
+    .command('steer [target]')
+    .description('Queue an instruction for the next prompt of a running session turn')
+    .requiredOption('--message <text>', 'Instruction text')
+    .option('--cwd <dir>', 'Project directory', process.cwd())
+    .action(async (target: string | undefined, options: { cwd: string; message: string }) => {
+      assertAcpEnabled();
+      const record = resolveSessionTarget(options.cwd, target);
+      await sendControl(socketPathFor(options.cwd, record.id), { op: 'steer', text: options.message }, record.id);
+      console.log(`queued for ${record.id}`);
+    });
+
+  command
+    .command('cancel [target]')
+    .description('Cancel the running turn of a session')
+    .option('--cwd <dir>', 'Project directory', process.cwd())
+    .action(async (target: string | undefined, options: { cwd: string }) => {
+      assertAcpEnabled();
+      const record = resolveSessionTarget(options.cwd, target);
+      await sendControl(socketPathFor(options.cwd, record.id), { op: 'cancel' }, record.id);
+      console.log(`cancel sent to ${record.id}`);
+    });
+
+  command
+    .command('close [target]')
+    .description('Close a session: a running turn is cancelled and the session cannot be resumed')
+    .option('--cwd <dir>', 'Project directory', process.cwd())
+    .action(async (target: string | undefined, options: { cwd: string }) => {
+      assertAcpEnabled();
+      const record = resolveSessionTarget(options.cwd, target);
+      // Closed first: the turn that ends after the cancel keeps the record closed.
+      saveSession(touch({ ...record, status: 'closed' }));
+      if (record.status === 'running' && record.mode === 'session') {
+        await sendControl(socketPathFor(options.cwd, record.id), { op: 'cancel' }, record.id).catch(() => undefined);
+      }
+      console.log(`closed ${record.id}`);
+    });
+
+  command
+    .command('doctor [alias]')
+    .description('Show the adapter command of each agent alias, its --version, and which session a target resolves to')
+    .option('--cwd <dir>', 'Project directory', process.cwd())
+    .action(async (alias: string | undefined, options: { cwd: string }) => {
       assertAcpEnabled();
       const config = loadAcpConfig(options.cwd);
-      const result = await runAcpTurn({
-        spec: resolveAgentSpec(config, alias),
-        cwd: options.cwd,
-        task: options.task,
-        permission: permissionContext(config, false),
-        ...(options.model ? { model: options.model } : {}),
-        ...(options.timeout ? { timeoutMs: Number(options.timeout) * 1000 } : {}),
-      });
-      console.log(result.text);
+      const aliases = alias === undefined ? Object.keys(config.agents) : [alias];
+      for (const name of aliases) {
+        const spec = resolveAgentSpec(config, name);
+        console.log(`${name}: ${[spec.command, ...spec.args].join(' ')}`);
+        console.log(`  --version: ${await probeAdapter(spec)}`);
+      }
+      try {
+        const record = resolveSessionTarget(options.cwd);
+        console.log(`target: ${record.id} (${record.status})`);
+      } catch (error) {
+        console.log(`target: ${error instanceof Error ? error.message : String(error)}`);
+      }
     });
 
   return command;
