@@ -117,8 +117,13 @@ Fires when the user submits a prompt.
 |--------|------|---------|
 | `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |
 | `skill-injector.mjs` | Injects skill prompts | 30s outer host fuse; 12s trusted Worker limit |
+| `top-of-mind.mjs` | Repeats a fixed text in every turn (opt-in, see below) | 5s |
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
+
+`top-of-mind.mjs` adds nothing unless one of its sources is set. `OMC_TOP_OF_MIND_TEXT` and `OMC_TOP_OF_MIND_FILE` (a leading `~/` is expanded) give the text; the text comes first, then the file. `OMC_TOP_OF_MIND_DIRECTIVES=1` adds the `priority: "high"` user directives of the project memory. `OMC_TOP_OF_MIND_MAX_CHARS` (default 4000, at most 9500, smaller values than 54 fall back to the default) limits the whole block, frame included. The host caps each `additionalContext` field at 10 000 characters, so a longer block is cut at a character boundary and ends with `[top-of-mind truncated]`.
+
+Cost: the host keeps each injected block in the conversation, so every turn adds one copy. The size of the cost is the block size times the number of turns until the next compaction; with the default 4000 characters, 100 turns add about 400 000 characters of context. The hook also runs on turns that come from `/loop`, background subagents and messages of another session. It is one more `node` process per prompt (`hook-process-budget.test.ts`). `DISABLE_OMC=1` and `OMC_SKIP_HOOKS=top-of-mind` turn it off.
 
 The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 

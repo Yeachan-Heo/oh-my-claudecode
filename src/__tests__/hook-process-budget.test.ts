@@ -39,7 +39,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 2,
+  UserPromptSubmit: 4,
   SessionStart: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
@@ -53,7 +53,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 2,
+  UserPromptSubmit: 5,
   SessionStart: 9,
   PreToolUse: 2,
   PermissionRequest: 1,
