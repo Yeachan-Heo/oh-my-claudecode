@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import * as jevMask from '../../scripts/lib/jev-mask.mjs';
 import { maskSecrets as shellChecksMaskSecrets } from '../../scripts/lib/shell-checks.mjs';
