@@ -2,6 +2,7 @@
  * The drain as the worker runs it: sinks built from the environment, the source id kept under the home directory, and a stored wiki page
  * ending up as an Obsidian note.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,7 @@ beforeEach(() => {
   mkdirSync(home);
   mkdirSync(join(vault, '.obsidian'), { recursive: true });
   mkdirSync(project);
+  execFileSync('git', ['init', '-q', project]);
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', vault);
   vi.stubEnv('HOME', home);

@@ -2,6 +2,7 @@
  * Obsidian publication: one note per wiki page under `<vault>/OMC/<source>/`, existing notes never replaced, and the refusals of the
  * vault and export folder checks.
  */
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +25,7 @@ beforeEach(() => {
   mkdirSync(join(vault, '.obsidian'), { recursive: true });
   project = join(root, 'project');
   mkdirSync(project);
+  execFileSync('git', ['init', '-q', project]);
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });

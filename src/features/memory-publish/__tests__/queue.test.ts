@@ -1,6 +1,7 @@
 /**
  * The publish queue: entries on disk, the drain with its retries, and the hooks that queue a stored page or note.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -50,6 +51,8 @@ const noSleep = async (_ms: number): Promise<void> => {};
 
 beforeEach(() => {
   project = mkdtempSync(join(tmpdir(), 'omc-publish-queue-'));
+  // A git repository gives each fixture its own state root; a plain directory shares one with every other plain directory.
+  execFileSync('git', ['init', '-q', project]);
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '/unused/vault');
   vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
