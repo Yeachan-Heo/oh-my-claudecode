@@ -225,13 +225,17 @@ describe("off-record egress: the compaction module", () => {
   // The host of the module through register(on): real files under dir, every request of Jev counted.
   function hostOf(env: Record<string, string>) {
     const fetches: string[] = [];
-    const rows = Array.from({ length: 24 }, (_, i) => ({
-      role: i % 2 === 0 ? "user" : "assistant",
-      text: `row ${i} ${"words ".repeat(400)}`,
-      toolUses: [],
-      toolResults: [],
+    // Twelve tool calls, each with a long result: the results are the candidates of the compaction.
+    const rows = Array.from({ length: 12 }, (_, i) => [
+      { role: "assistant", text: `reading file ${i}`, toolUses: [{ tool_use_id: `t${i}`, tool: "Bash", input: { command: `cat file${i}.txt` } }], toolResults: [] },
+      { role: "user", text: `next ${i}`, toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: `output ${i} ${"words ".repeat(800)}` }] },
+    ]).flat();
+    const api = rows.map((m) => ({
+      role: m.role,
+      content: m.role === "assistant"
+        ? [{ type: "text", text: m.text }, ...m.toolUses.map((u) => ({ type: "tool_use", id: u.tool_use_id, name: u.tool, input: u.input }))]
+        : [...m.toolResults.map((r) => ({ type: "tool_result", tool_use_id: r.tool_use_id, content: r.text })), { type: "text", text: m.text }],
     }));
-    const api = rows.map((m) => ({ role: m.role, content: [{ type: "text", text: m.text }] }));
     const $ = {
       env: { get: async (name: string) => env[name] },
       settings: { read: async () => undefined },
@@ -279,7 +283,7 @@ describe("off-record egress: the compaction module", () => {
     const jevLogs = join(dir, "jev-logs");
     mkdirSync(join(jevLogs, "off-record"), { recursive: true });
     writeFileSync(join(jevLogs, "off-record", SESSION), "");
-    const env = { OMC_JEV: "compaction:active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
+    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
     const { out, fetches, next } = await compactWith(env);
     expect(fetches).toHaveLength(0);
     expect(out).toEqual(await next());
@@ -287,7 +291,7 @@ describe("off-record egress: the compaction module", () => {
 
   it("control: the same session without the marker is compacted through Jev", async () => {
     const jevLogs = join(dir, "jev-logs");
-    const env = { OMC_JEV: "compaction:active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
+    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
     const { fetches } = await compactWith(env);
     expect(fetches.length).toBeGreaterThan(0);
   });
