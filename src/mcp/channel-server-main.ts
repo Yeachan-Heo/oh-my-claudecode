@@ -4,6 +4,7 @@ import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { createChannelServer, deliverChannelInbox } from './channel-server.js';
 import { planChannelSources, startChannelSources, type ChannelRuntime } from './channel-runtime.js';
+import { parseAllowedSenders } from './channel-gate.js';
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
 
 const POLL_INTERVAL_MS = 1000;
@@ -44,7 +45,9 @@ async function main(): Promise<void> {
     process.exit(0);
   };
   await server.connect(transport);
-  runtime = startChannelSources(server, plan);
+  runtime = startChannelSources(server, plan, {
+    allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
+  });
 }
 
 main().catch((error: unknown) => {
