@@ -895,6 +895,22 @@ Verdict rules: a claim without evidence is `uncertain`. A claim that only counte
 
 Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 items per list. The `evaluate` output is shown in full up to 2 KB; a longer one is replaced by a count summary and the path of the ledger file.
 
+## Research Notebook
+
+Notebook of a research run. A run is the folder `.omc/research/runs/<researchSessionID>/` with `run.json`, `notebook.ipynb` (nbformat 4) and `ledger.json` (see [Research Ledger](#research-ledger)). Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.
+
+#### `research_start`
+
+Starts a run with `researchSessionID`, `title` and `goal`. The optional `dataPath` is a file in the project, relative to the project root or absolute; a path outside the project is refused. A second start with the same `researchSessionID` is refused.
+
+#### `research_exec`
+
+Runs Python code (`code`) in the run, with an optional `timeout` in seconds (1 to 600, default 60). The code runs outside the `python_repl` sandbox: it can read files in the project and import modules. The project root is the working directory. Each run has one interpreter, so variables persist between calls of the same run. Each call adds one notebook cell: stdout is a stream output, and an exception is an error output. stderr of a successful call stays in the cell metadata. The result is capped at 16 KB.
+
+A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. Without an interpreter (no `.venv` in the project and no `python3` on PATH) the call is refused with advice.
+
+`research_exec` is refused while the Python sandbox is on (the `pythonSandbox` setting, or `OMC_SECURITY=strict`), and the refusal names the setting. A run then uses `python_repl` only.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.

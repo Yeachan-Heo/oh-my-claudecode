@@ -1,5 +1,5 @@
-import { execFile } from 'child_process';
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { execFile, execFileSync } from 'child_process';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -63,7 +63,11 @@ const alive = (pid: number): boolean => {
     return false;
   }
 };
-const pidOf = (result: ToolResult): number => Number(textOf(result).trim());
+const pidOf = (result: ToolResult): number => {
+  const match = /^(\d+)$/m.exec(textOf(result));
+  if (match === null) throw new Error(`no pid in result: ${textOf(result)}`);
+  return Number(match[1]);
+};
 
 describe('research_start', () => {
   it('creates the run folder with an empty notebook and run.json in status active', async () => {
@@ -167,14 +171,18 @@ describe('research_exec', () => {
 
   it('refuses with advice when no Python interpreter can be started', async () => {
     await start('run-1');
+    // A PATH with git but without python3: the state folder still resolves, and no interpreter starts.
+    const onlyGit = mkdtempSync(join(tmpdir(), 'omc-research-git-only-'));
+    symlinkSync(execFileSync('which', ['git'], { encoding: 'utf-8' }).trim(), join(onlyGit, 'git'));
     const savedPath = process.env.PATH;
-    process.env.PATH = '';
+    process.env.PATH = onlyGit;
     try {
       const result = await exec('print(1)');
       expect(result.isError).toBe(true);
       expect(textOf(result)).toContain('Python interpreter');
     } finally {
       process.env.PATH = savedPath;
+      rmSync(onlyGit, { recursive: true, force: true });
     }
   });
 

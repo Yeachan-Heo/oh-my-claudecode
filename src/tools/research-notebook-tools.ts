@@ -1,0 +1,222 @@
+/**
+ * research_start and research_exec: a research run with a notebook. research_exec runs Python code in a persistent
+ * interpreter outside the python_repl sandbox (see lib/research-runner.ts). Each run is one folder under
+ * .omc/research/runs/<researchSessionID>/ (lib/research-notebook.ts). Registered with the research group
+ * (OMC_ENABLE_TOOLS=research), in buildOptInTools.
+ */
+
+import { mkdir } from 'fs/promises';
+import { isAbsolute, join } from 'path';
+import { z } from 'zod';
+import { isPythonSandboxEnabled } from '../lib/security-config.js';
+import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import {
+  appendCell,
+  createRunFiles,
+  executionCell,
+  readRun,
+  researchRunDir,
+  timeoutCell,
+  writeRun,
+  type ResearchRun,
+} from '../lib/research-notebook.js';
+import {
+  ResearchRunnerStartError,
+  ResearchRunnerTimeoutError,
+  executeInResearchRunner,
+  type RunnerReply,
+} from '../lib/research-runner.js';
+import { LockTimeoutError, withLock } from './python-repl/session-lock.js';
+
+const QUEUE_TIMEOUT_MS = 30_000;
+const DEFAULT_TIMEOUT_SECONDS = 60;
+// The result of research_exec is capped at this many bytes, the frame of the untrusted text included.
+const EXEC_RESULT_MAX_BYTES = 16 * 1024;
+const FRAME_META = { tool: 'research_exec', source: 'python' };
+
+const researchStartSchema = {
+  researchSessionID: z.string().min(1).describe('Run id: a safe folder name, e.g. my-run'),
+  title: z.string().min(1).max(200).describe('Report title'),
+  goal: z.string().min(1).max(2000).describe('What the run must establish'),
+  dataPath: z.string().min(1).max(1000).optional().describe('File in the project for the code to read, relative or absolute'),
+};
+
+const researchExecSchema = {
+  researchSessionID: z.string().min(1).describe('Run id from research_start'),
+  code: z.string().min(1).max(100_000).describe('Python code, run without the sandbox from the project root'),
+  timeout: z.number().int().min(1).max(600).default(DEFAULT_TIMEOUT_SECONDS).describe('Time limit in seconds (1-600)'),
+};
+
+const startInput = z.object(researchStartSchema);
+const execInput = z.object(researchExecSchema);
+type StartInput = z.infer<typeof startInput>;
+type ExecInput = z.infer<typeof execInput>;
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const text = (message: string): ToolResult => ({ content: [{ type: 'text', text: message }] });
+const fail = (message: string): ToolResult => ({ content: [{ type: 'text', text: message }], isError: true });
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Resolves dataPath against the project root, then applies the project check of resolveToolFile. */
+function resolveDataPath(dataPath: string): string {
+  const root = validateWorkingDirectory();
+  return resolveToolFile(isAbsolute(dataPath) ? dataPath : join(root, dataPath), { insideProject: true });
+}
+
+async function runStart(input: StartInput): Promise<ToolResult> {
+  const runDir = researchRunDir(input.researchSessionID);
+  let dataPath: string | null = null;
+  if (input.dataPath !== undefined) {
+    try {
+      dataPath = resolveDataPath(input.dataPath);
+    } catch (error) {
+      return fail(`research_start: dataPath ${errorMessage(error)}`);
+    }
+  }
+  return withLock(
+    input.researchSessionID,
+    async () => {
+      if ((await readRun(runDir)) !== null) return fail(`research_start: run ${input.researchSessionID} already exists`);
+      await mkdir(runDir, { recursive: true });
+      const now = new Date().toISOString();
+      const run: ResearchRun = {
+        researchSessionID: input.researchSessionID,
+        title: input.title,
+        goal: input.goal,
+        dataPath,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await createRunFiles(runDir, run);
+      return text(
+        `research run ${input.researchSessionID} started. research_exec runs Python code outside the sandbox, ` +
+          'with the project root as working directory. python_repl does not import modules or read files.',
+      );
+    },
+    QUEUE_TIMEOUT_MS,
+  );
+}
+
+function execResult(reply: RunnerReply): ToolResult {
+  const frameOverhead = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf-8');
+  const parts: string[] = [];
+  if (reply.stdout.length > 0) parts.push(reply.stdout);
+  if (reply.error !== null) {
+    parts.push(`${reply.error.name}: ${reply.error.message}`);
+    if (reply.error.traceback.length > 0) parts.push(reply.error.traceback);
+  }
+  const body = parts.length > 0 ? parts.join('\n') : '(no output)';
+  const framed = frameUntrusted(capToolText(body, EXEC_RESULT_MAX_BYTES - frameOverhead), FRAME_META);
+  return reply.success ? text(framed) : { content: [{ type: 'text', text: framed }], isError: true };
+}
+
+async function runExec(input: ExecInput): Promise<ToolResult> {
+  if (isPythonSandboxEnabled()) {
+    return fail(
+      'research_exec is off while the Python sandbox is on (the pythonSandbox setting, OMC_SECURITY=strict). ' +
+        'Use python_repl for this run.',
+    );
+  }
+  const runDir = researchRunDir(input.researchSessionID);
+  const runId = input.researchSessionID;
+  return withLock(
+    runId,
+    async () => {
+      const run = await readRun(runDir);
+      if (run === null) return fail(`research_exec: no research run ${runId}; call research_start first`);
+      if (run.status === 'closed') return fail(`research_exec: run ${runId} is closed`);
+      const timeoutMs = input.timeout * 1000;
+      let reply: RunnerReply;
+      try {
+        reply = await executeInResearchRunner(runId, validateWorkingDirectory(), input.code, timeoutMs);
+      } catch (error) {
+        if (error instanceof ResearchRunnerStartError) return fail(`research_exec: ${error.message}`);
+        if (error instanceof ResearchRunnerTimeoutError) {
+          await appendCell(runDir, timeoutCell('research_exec', input.code, input.timeout));
+          return fail(
+            `research_exec: the code ran longer than ${input.timeout} seconds and was stopped. ` +
+              `The interpreter state of run ${runId} is lost; the next research_exec starts a new interpreter.`,
+          );
+        }
+        await appendCell(
+          runDir,
+          executionCell({
+            source: 'research_exec',
+            code: input.code,
+            success: false,
+            stdout: '',
+            stderr: '',
+            error: { name: error instanceof Error ? error.name : 'Error', message: errorMessage(error), traceback: '' },
+          }),
+        );
+        return fail(`research_exec: ${errorMessage(error)}`);
+      }
+      await appendCell(
+        runDir,
+        executionCell({
+          source: 'research_exec',
+          code: input.code,
+          success: reply.success,
+          stdout: reply.stdout,
+          stderr: reply.stderr,
+          error: reply.error,
+        }),
+      );
+      if (run.status === 'incomplete') {
+        run.status = 'active';
+        run.updatedAt = new Date().toISOString();
+        await writeRun(runDir, run);
+      }
+      return execResult(reply);
+    },
+    QUEUE_TIMEOUT_MS,
+  );
+}
+
+/** Runs an operation and turns a thrown error (or a lock that stayed busy) into an isError result. */
+async function guarded(name: string, operation: () => Promise<ToolResult>): Promise<ToolResult> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof LockTimeoutError) return fail(`${name}: the research run is busy, try again later`);
+    return fail(`${name}: ${errorMessage(error)}`);
+  }
+}
+
+export const researchStartTool = {
+  name: 'research_start',
+  description:
+    'Start a research run: a folder with a notebook and a goal. research_exec runs code in it; ' +
+    'research_complete writes the report.',
+  annotations: { readOnlyHint: false, destructiveHint: false },
+  schema: researchStartSchema,
+  handler: async (args: unknown): Promise<ToolResult> => {
+    const parsed = startInput.safeParse(args ?? {});
+    if (!parsed.success) return fail(`research_start: ${issues(parsed.error)}`);
+    return guarded('research_start', () => runStart(parsed.data));
+  },
+};
+
+export const researchExecTool = {
+  name: 'research_exec',
+  description:
+    'Run Python code in the run, outside the sandbox: files in the project can be read and modules imported. ' +
+    'The namespace persists between calls. Each call adds a notebook cell.',
+  annotations: { readOnlyHint: false, destructiveHint: true },
+  schema: researchExecSchema,
+  handler: async (args: unknown): Promise<ToolResult> => {
+    const parsed = execInput.safeParse(args ?? {});
+    if (!parsed.success) return fail(`research_exec: ${issues(parsed.error)}`);
+    return guarded('research_exec', () => runExec(parsed.data));
+  },
+};
+
+function issues(error: z.ZodError): string {
+  return error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
+}
