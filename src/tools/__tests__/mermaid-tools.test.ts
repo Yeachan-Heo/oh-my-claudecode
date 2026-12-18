@@ -1,0 +1,149 @@
+import { execFileSync } from 'child_process';
+import { existsSync, readFileSync, rmSync, statSync } from 'fs';
+import { join } from 'path';
+import * as esbuild from 'esbuild';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { buildOptInTools } from '../opt-in-tools.js';
+import type { ToolDef } from '../../mcp/tool-registry.js';
+
+const PROJECT_ROOT = join(import.meta.dirname, '../../..');
+const WORKER_SCRIPT = join(PROJECT_ROOT, 'bridge', 'tool-worker.cjs');
+const FLOW = 'graph LR; A --> B';
+
+const artifacts: string[] = [];
+
+function renderTool(): ToolDef {
+  const tool = buildOptInTools({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+  if (!tool) throw new Error('render_mermaid is not registered with OMC_ENABLE_TOOLS=mermaid');
+  return tool;
+}
+
+/** The path named on the last line of a render result: `Saved artifact: <path>`. */
+function artifactOf(text: string): string {
+  const match = /^Saved artifact: (.+)$/.exec(text.split('\n').at(-1) ?? '');
+  if (!match) throw new Error(`no artifact line in result: ${text}`);
+  artifacts.push(match[1]);
+  return match[1];
+}
+
+beforeAll(() => {
+  // Rebuild the worker bundle from the sources under test: a stale bridge/tool-worker.cjs would hide the change.
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 60_000 });
+}, 60_000);
+
+afterAll(() => {
+  for (const path of artifacts) rmSync(path, { force: true });
+});
+
+describe('render_mermaid registration', () => {
+  it('is off by default and registered by the mermaid group', () => {
+    expect(buildOptInTools({})).toEqual([]);
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'mermaid' }).map((t) => t.name)).toEqual(['render_mermaid']);
+  });
+
+  it('is read-only and tagged with the mermaid category', () => {
+    expect(renderTool().annotations?.readOnlyHint).toBe(true);
+    expect(renderTool().category).toBe('mermaid');
+  });
+
+  it('limits the diagram to 20000 characters and the spacing options to 0 to 20', () => {
+    const schema = z.object(renderTool().schema);
+    expect(schema.safeParse({ mermaid: 'x'.repeat(20_001) }).success).toBe(false);
+    expect(schema.safeParse({ mermaid: FLOW, config: { paddingX: 21 } }).success).toBe(false);
+    expect(schema.safeParse({ mermaid: FLOW, config: { useAscii: true, paddingX: 0 } }).success).toBe(true);
+  });
+});
+
+describe('render_mermaid output', () => {
+  it('renders a flowchart to text and saves the full text as an artifact', async () => {
+    const result = await renderTool().handler({ mermaid: FLOW });
+    const text = result.content[0].text;
+    expect(result.isError).toBeFalsy();
+    expect(text).toContain('A');
+    expect(text).toContain('B');
+    expect(text.includes('─') || text.includes('│')).toBe(true);
+    const path = artifactOf(text);
+    expect(path).toMatch(/[\\/]\.omc[\\/]artifacts[\\/]mermaid[\\/][0-9a-f]{12}\.txt$/);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('renders ASCII only with useAscii and saves a second artifact under another name', async () => {
+    const plain = await renderTool().handler({ mermaid: FLOW });
+    const ascii = await renderTool().handler({ mermaid: FLOW, config: { useAscii: true } });
+    const diagram = ascii.content[0].text.split('\n').slice(0, -1).join('\n');
+    expect(ascii.isError).toBeFalsy();
+    expect(/^[\x00-\x7f]*$/.test(diagram)).toBe(true);
+    expect(artifactOf(ascii.content[0].text)).not.toBe(artifactOf(plain.content[0].text));
+  });
+
+  it('reports a Mermaid syntax error as an error without a stack', async () => {
+    const result = await renderTool().handler({ mermaid: 'to nie jest mermaid {{' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toMatch(/\n\s+at /);
+  });
+
+  it('reports a render that passes the time limit, and the next render still works', async () => {
+    const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+    const late = await createRenderMermaidTool(1).handler({ mermaid: FLOW });
+    expect(late.isError).toBe(true);
+    expect(late.content[0].text).toMatch(/timed out/);
+    const next = await renderTool().handler({ mermaid: FLOW });
+    expect(next.isError).toBeFalsy();
+    artifactOf(next.content[0].text);
+  }, 20_000);
+});
+
+describe('render_mermaid without a built worker bundle', () => {
+  it('loads the package in this process', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    try {
+      const { buildOptInTools: buildWithoutWorker } = await import('../opt-in-tools.js');
+      const tool = buildWithoutWorker({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      expect(result?.isError).toBeFalsy();
+      expect(result?.content[0].text).toContain('A');
+      artifactOf(result?.content[0].text ?? '');
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+});
+
+describe('Mermaid renderer bundles', () => {
+  it('keeps the renderer dependency out of the MCP server bundle', async () => {
+    // Bundles the server entry in memory with the external list of scripts/build-mcp-server.mjs. bridge/mcp-server.cjs
+    // is tracked, so the test does not write it.
+    const result = await esbuild.build({
+      entryPoints: [join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')],
+      bundle: true,
+      platform: 'node',
+      target: 'node18',
+      format: 'cjs',
+      write: false,
+      logLevel: 'silent',
+      metafile: true,
+      mainFields: ['module', 'main'],
+      external: [
+        'fs', 'path', 'os', 'util', 'stream', 'events', 'buffer', 'crypto', 'http', 'https', 'url',
+        'child_process', 'assert', 'module', 'net', 'tls', 'dns', 'readline', 'tty', 'worker_threads',
+        '@ast-grep/napi', 'better-sqlite3',
+      ],
+    });
+    const inputs = Object.keys(result.metafile.inputs);
+    expect(inputs.filter((path) => /node_modules\/(elkjs|beautiful-mermaid)\//.test(path))).toEqual([]);
+  }, 60_000);
+
+  it('puts the renderer into the tool worker bundle', () => {
+    const source = readFileSync(WORKER_SCRIPT, 'utf8');
+    const bytes = statSync(WORKER_SCRIPT).size;
+    expect(source, `bridge/tool-worker.cjs is ${bytes} bytes`).toContain('renderMermaidASCII');
+  });
+});
