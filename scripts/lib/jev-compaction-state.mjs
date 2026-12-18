@@ -598,7 +598,7 @@ export function afterSessionStart(data, { logDir, writers, journal = false } = {
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
       const due = !claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record);
-      out.registryDue = due;
+      if (journal) out.registryDue = due;
       if (due) {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
         const text = journal ? '' : renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
