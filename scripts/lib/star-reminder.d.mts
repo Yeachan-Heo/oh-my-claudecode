@@ -17,6 +17,7 @@ export function writeStarReminderState(state: StarReminderState): void;
 export function starReminderNeedsCheck(state: StarReminderState, nowMs: number): boolean;
 export function starredFromGhResult(result: {
   status?: number | null;
+  stdout?: string | Buffer | null;
   stderr?: string | Buffer | null;
   error?: Error;
 } | null | undefined): boolean | null;
