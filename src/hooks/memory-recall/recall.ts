@@ -17,6 +17,7 @@ import {
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
 import { clearDedupe, DEDUPE_TURNS, readState, writeState, type RecallState } from './state.js';
+import { externalRecallText } from './external.js';
 
 export interface RecallInput {
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
@@ -195,6 +196,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
 
   const items = [...approvedItems, ...freeItems].slice(0, MAX_ITEMS);
   const approvedIds = new Set(approvedItems.map(item => item.id));
+  // The external service is searched once per eligible prompt, and only where it injects (the on mode).
+  const external = mode === 'on' && pastOK ? await externalRecallText(input.root, query, env) : null;
 
   let hint: string | null = null;
   if (mode === 'on' && judge && judge.mode === 'select' && judgeOpen && state.seenReady) {
@@ -211,7 +214,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   }
 
   const itemsBlock = items.length > 0 ? recalledBlock(items) : pointerBlock(pointers);
-  const parts = [changesBlock(changes), itemsBlock, hint ?? ''].filter(part => part !== '');
+  const parts = [changesBlock(changes), itemsBlock, external ?? '', hint ?? ''].filter(part => part !== '');
   const context = parts.length === 0 ? null : parts.join('\n\n');
 
   if (mode === 'shadow') {
