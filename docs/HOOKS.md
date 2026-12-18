@@ -188,6 +188,10 @@ Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOF
 - **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
 - **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
 
+### Project registers start line (`scripts/lib/project-registers.mjs`)
+
+Opt-in with `OMC_PROJECT_REGISTERS=1` (off by default). The SessionStart context gets a `<project-registers>` block with up to two lines: `Designs on branch <branch>: N revisions, latest <file>` (the revisions under `<state root>/designs/` whose frontmatter names the current branch) and `Open issues: N (k critical, m high)` (from `<state root>/ISSUES.md`). A line is left out when its register has no entry. The two lines stay within 440 bytes; when they do not, the designs line is dropped. The block is fitted last through the shared start budget (`OMC_SESSION_START_CONTEXT_BUDGET`), so it never pushes out the restore or an advisory that fits. The `design-lineage` and `issues` skills write the registers.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.

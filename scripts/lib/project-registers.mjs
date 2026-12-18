@@ -216,3 +216,30 @@ export function categoryPatterns(open) {
     .filter(([, count]) => count >= PATTERN_THRESHOLD)
     .map(([category, count]) => `Pattern detected: ${count} open issues in category "${category}"`);
 }
+
+export const START_LINES_BYTES = 440;
+
+// The SessionStart block for the registers: the design revisions of `branch` and the open-issue counts. The two lines
+// stay within START_LINES_BYTES; when they do not, the designs line is dropped and the counts remain. Null when there is
+// nothing to show. `short` keeps only the counts, for the budget's short form.
+export function projectRegistersStartBlock(omcRoot, branch) {
+  const revisions = listDesignRevisions(omcRoot).filter((revision) => revision.branch === branch);
+  const designsLine = revisions.length > 0
+    ? `Designs on branch ${branch}: ${revisions.length} revision${revisions.length === 1 ? '' : 's'}, latest ${revisions[revisions.length - 1].name}`
+    : null;
+  const open = readIssues(omcRoot).open;
+  const count = (severity) => open.filter((issue) => issue.severity === severity).length;
+  const issuesLine = open.length > 0
+    ? `Open issues: ${open.length} (${count('critical')} critical, ${count('high')} high)`
+    : null;
+  const fits = (lines) => Buffer.byteLength(lines.join('\n')) <= START_LINES_BYTES;
+  let lines = [designsLine, issuesLine].filter(Boolean);
+  if (!fits(lines) && designsLine) lines = [issuesLine].filter(Boolean);
+  if (lines.length === 0 || !fits(lines)) return null;
+  const wrap = (texts) => `<project-registers>\n${texts.join('\n')}\n</project-registers>\n\n---\n`;
+  return {
+    id: 'project-registers',
+    full: wrap(lines),
+    short: issuesLine && lines.length > 1 ? wrap([issuesLine]) : undefined,
+  };
+}
