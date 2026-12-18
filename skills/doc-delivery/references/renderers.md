@@ -1,0 +1,58 @@
+# Renderer selection
+
+Read this when `document-renderer.mjs` has to choose a renderer. The script only selects. It never runs a renderer,
+installs a skill or writes a configuration file.
+
+## Order
+
+1. `--renderer NAME` is given: that skill is used. The saved configuration is ignored, even when it is malformed.
+2. A saved choice exists in `.omc/document-renderers.json` at the git root, or in the file named by `--config`:
+   `{"pptx":{"skill":"house:slides","template":"/abs/board.pptx"}}`. Keys are `pptx`, `docx`, `xlsx` and `pdf`.
+   The user writes this file; the skill never does.
+3. `document-skills:<format>` is advertised: that skill is used.
+4. Exactly one advertised `<format>` or `<namespace>:<format>` skill: that skill is used.
+5. Several candidates: exit 2 with the list. Ask the user which one. Do not save the answer unless the user asks.
+6. No advertised candidate: `pptx`, `docx` and `pdf` fall back to `omc docs export` (pandoc). `xlsx` has no renderer
+   and the script exits 1.
+
+An explicit or saved renderer that is not advertised is an error. Nothing is replaced silently, and the fallback is not
+used in its place.
+
+## Formats
+
+- `pptx`: a skill renderer when one is advertised, because its template and layouts come from that skill. Otherwise
+  `omc docs export`; each `#` heading starts a slide.
+- `docx`: `omc docs export` with `--reference-doc` keeps the styles of a reference document.
+- `pdf`: `omc docs export`. It needs typst or xelatex on PATH.
+- `xlsx`: a skill renderer only.
+
+## Template
+
+`--template FILE` names a file that must exist. A saved template is used only with its saved renderer. The script
+resolves the path before it returns it.
+
+## Handoff to a skill renderer
+
+Pass the confirmed Markdown and the `template` from the script output. Keep the text as confirmed. Do not add outline
+approval that the user has not given.
+
+For a native renderer, return the deck or document URL the renderer reports. For a file renderer, return the file path.
+A renderer failure is reported as a failure. Do not claim completion and do not switch renderers.
+
+## Report
+
+Name the renderer that produced the output (the skill name, or `omc docs export`) and the output path. Selecting a
+renderer is not a render: report only what the renderer returned.
+
+## Publication
+
+Choosing a renderer is not permission to publish or share the document. Publish or share only when the user asks for it.
+
+## Verifying a rendered deck (pptx)
+
+- Inspect every rendered slide with the tools available. Check for visual defects, that each title matches the confirmed
+  outline, and that each data slide's highlighted claim matches its source.
+- Keep a verification table: one row per final slide, with each check and its result.
+- A failed check, or a missing way to inspect the slides, keeps the file a draft. Say so in the report.
+- Repair and re-render at most two rounds. After a re-render, repeat every check for every final slide and rebuild the table.
+- Verification does not grant permission to publish.
