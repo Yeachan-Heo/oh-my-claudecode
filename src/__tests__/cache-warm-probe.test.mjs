@@ -64,9 +64,10 @@ describe('register', () => {
     expect(logs).toEqual([{ probe: 'cache-warm', step: 'fork', contextTokens: 95000, forkRead: 90000, forkWrite: 0, viable: true, ratio: 0.947 }]);
 
     const usage = { input_tokens: 10, cache_read_input_tokens: 90000, cache_creation_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 } };
-    const drain = async () => { const gen = handlers['turn.step'](host.$, {}, async function* () { return { usage }; }); let r; do { r = await gen.next(); } while (!r.done); };
-    await drain();
-    await drain();
+    // The request the step handler wraps: an iterable with no step events that ends with the usage of the request.
+    const request = () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: { usage } }) }) });
+    for await (const event of handlers['turn.step'](host.$, {}, request)) throw new Error(`unexpected step event ${event}`);
+    for await (const event of handlers['turn.step'](host.$, {}, request)) throw new Error(`unexpected step event ${event}`);
     expect(logs).toHaveLength(2);
     expect(logs[1]).toEqual({ probe: 'cache-warm', step: 'turn', usage });
   });

@@ -32,18 +32,18 @@ function hostWith(env, reply = () => WARM_HIT) {
   return { ...fake, forkAt };
 }
 
-// The first request of the main loop (turn.step) carries `usage`; then the turn ends (turn.complete).
-async function turn(handlers, host, usage, agentId) {
-  const gen = handlers['turn.step'](host.$, { agentId }, async function* () { return { usage }; });
-  let r;
-  do { r = await gen.next(); } while (!r.done);
-  await handlers['turn.complete'](host.$, { isAborted: false, agentId }, async () => 'ok');
+// The request the step handler wraps: an iterable with no step events that ends with its result (the usage the request reports).
+const requestOf = (usage) => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: { usage } }) }) });
+
+// A request of the main loop (turn.step) that carries `usage`; it must yield no step events.
+async function step(handlers, host, usage, agentId) {
+  for await (const event of handlers['turn.step'](host.$, { agentId }, () => requestOf(usage))) throw new Error(`unexpected step event ${event}`);
 }
 
-async function requestOnly(handlers, host, usage) {
-  const gen = handlers['turn.step'](host.$, {}, async function* () { return { usage }; });
-  let r;
-  do { r = await gen.next(); } while (!r.done);
+// A turn of the main loop: its request, then the turn ends (turn.complete).
+async function turn(handlers, host, usage, agentId) {
+  await step(handlers, host, usage, agentId);
+  await handlers['turn.complete'](host.$, { isAborted: false, agentId }, async () => 'ok');
 }
 
 const sec = (...s) => s.map((x) => x * 1000);
@@ -108,7 +108,7 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
     const handlers = hooksWith();
     await turn(handlers, host, WROTE_5M);
     await vi.advanceTimersByTimeAsync(100 * 1000);
-    await requestOnly(handlers, host, WROTE_5M);
+    await step(handlers, host, WROTE_5M);
     await vi.advanceTimersByTimeAsync(30 * MIN);
     expect(host.forkAt).toEqual([]);
   });
