@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -13,13 +13,15 @@ import { sessionExportCommand } from '../cli/commands/session-export.js';
 const SESSION = 'session-a';
 const repoRoot = process.cwd();
 
+type LogFn = (message?: unknown) => void;
+
 interface Logger {
-  log: ReturnType<typeof vi.fn>;
-  error: ReturnType<typeof vi.fn>;
+  log: Mock<LogFn>;
+  error: Mock<LogFn>;
 }
 
 function newLogger(): Logger {
-  return { log: vi.fn(), error: vi.fn() };
+  return { log: vi.fn<LogFn>(), error: vi.fn<LogFn>() };
 }
 
 let root: string;
