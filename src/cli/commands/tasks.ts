@@ -6,7 +6,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
+import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import type { TaskListItem, TaskListRecord } from '../../../scripts/lib/jev-task-list.mjs';
 import {
   listSessionKeys,
@@ -21,11 +21,24 @@ export interface TasksOptions {
   cwd?: string;
   processEnv?: NodeJS.ProcessEnv;
   settings?: unknown;
+  /** events tail: the checkpoint to read after (default 0). */
+  since?: string;
+  /** events tail: at most this many records per read (1 to 10000, default 1000). */
+  limit?: string;
+  /** events tail: keep reading new records every second. */
+  follow?: boolean;
+  /** events tail with follow: stop once this stream ends. */
+  exitOnStdinEof?: boolean;
+  /** The stream exitOnStdinEof watches (default: process.stdin). */
+  stdin?: NodeJS.ReadableStream;
+  /** Where events tail writes its records (default: process.stdout). */
+  write?: (text: string) => void;
 }
 
 export interface TasksResult {
   code: number;
   stdout: string;
+  stderr?: string;
 }
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
@@ -233,10 +246,79 @@ export async function tasksCommand(argv: string[], options: TasksOptions = {}): 
 
   const [action, ...words] = argv;
   const value = words.join(' ').trim();
+  if (action === 'events') return eventsCommand(words, cwd, env, options);
   if (action === 'export') return exportMainList(value, cwd, env, options);
   if (action === 'import') return importMainList(value, cwd, env, options);
   if (EDITS.includes(action) && value !== '') return editMainList(action, value, cwd, env, options);
   return { code: 1, stdout: USAGE };
+}
+
+const EVENTS_USAGE = 'Usage: omc tasks events [tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof] | export [file] | prune]';
+const FOLLOW_MS = 1000;
+const LIMIT_DEFAULT = 1000;
+const LIMIT_MAX = 10000;
+
+/** A number option in its range, or the fallback when the option is absent; null when it is not a number in range. */
+function numberOption(value: string | undefined, fallback: number, min: number, max: number): number | null {
+  if (value === undefined) return fallback;
+  if (!/^\d{1,15}$/.test(value)) return null;
+  const n = Number(value);
+  return n >= min && n <= max ? n : null;
+}
+
+/** The refusal of a checkpoint below the retained window: code 2 and the window as one JSON line on stderr. */
+const windowRefused = (window: { since: number; floor: number; head: number }): TasksResult => ({
+  code: 2,
+  stdout: '',
+  stderr: JSON.stringify({ code: 'events_journal_truncated', since: window.since, floor: window.floor, head: window.head }),
+});
+
+/** `omc tasks events tail|export|prune`: the event journal of the task lists (opt-in: OMC_TASK_JOURNAL=1). */
+async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
+  const [sub, ...rest] = words;
+  if (sub !== 'tail' && sub !== 'export' && sub !== 'prune') return { code: 1, stdout: EVENTS_USAGE };
+  if (env.OMC_TASK_JOURNAL !== '1') return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
+  if (sub === 'prune') return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
+  if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env);
+  return tailJournal(options, env);
+}
+
+/** The records after the checkpoint, oldest first. --follow keeps reading once a second, until stdin ends when --exit-on-stdin-eof is set. */
+async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promise<TasksResult> {
+  const since = numberOption(options.since, 0, 0, Number.MAX_SAFE_INTEGER);
+  const limit = numberOption(options.limit, LIMIT_DEFAULT, 1, LIMIT_MAX);
+  if (since === null || limit === null) return { code: 1, stdout: EVENTS_USAGE };
+  const write = options.write ?? ((text: string) => { process.stdout.write(text); });
+  let stdinEnded = false;
+  if (options.exitOnStdinEof) {
+    const stdin = options.stdin ?? process.stdin;
+    stdin.on('end', () => { stdinEnded = true; });
+    stdin.resume();
+  }
+  let cursor = since;
+  for (;;) {
+    const batch = readJournal(cursor, limit, env);
+    if (batch.truncated) return windowRefused(batch);
+    for (const record of batch.records) write(`${JSON.stringify(record)}\n`);
+    if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
+    if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
+    await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
+  }
+}
+
+/** The whole journal as JSON lines: to stdout, or to the file named. A journal whose start is pruned is refused, as tail refuses it. */
+async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv): Promise<TasksResult> {
+  const batch = readJournal(0, Number.MAX_SAFE_INTEGER, env);
+  if (batch.truncated) return windowRefused(batch);
+  const text = batch.records.map((record) => `${JSON.stringify(record)}\n`).join('');
+  if (value === '') return { code: 0, stdout: text.trimEnd() };
+  const path = resolve(cwd, value);
+  try {
+    writeFileSync(path, text);
+  } catch {
+    return { code: 1, stdout: `Not exported: cannot write ${path}` };
+  }
+  return { code: 0, stdout: `Exported ${batch.records.length} records to ${path}` };
 }
 
 async function listLists(options: TasksOptions, cwd: string, env: NodeJS.ProcessEnv): Promise<TasksResult> {

@@ -1145,6 +1145,32 @@ export function pruneJournal(env = process.env, now = Date.now()) {
   }
 }
 
+// The highest number ever assigned (journal/seq), 0 when there is none. Records pruned away keep it.
+const readJournalSeq = (path) => {
+  try { const n = Number(readFileSync(path, 'utf8').trim()); return Number.isInteger(n) ? n : 0; } catch { return 0; }
+};
+
+// The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
+// retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. `floor` is the
+// oldest number still on disk (0 when none), `head` the highest number ever assigned.
+export function readJournal(since, limit, env = process.env) {
+  const dir = journalDir(env);
+  let names = [];
+  try { names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort(); } catch { /* no journal yet */ }
+  const numberOf = (name) => Number(name.slice(0, 12));
+  const floor = names.length ? numberOf(names[0]) : 0;
+  const head = Math.max(readJournalSeq(join(dir, 'seq')), names.length ? numberOf(names.at(-1)) : 0);
+  if (floor && since + 1 < floor) return { truncated: true, since, floor, head, records: [] };
+  const records = [];
+  for (const name of names) {
+    if (numberOf(name) <= since) continue;
+    if (records.length >= limit) break;
+    const { record } = readRecord(join(dir, name));
+    if (record) records.push(record);
+  }
+  return { truncated: false, since, floor, head, records };
+}
+
 // Under the lock: fold, write the list, then remove the events that went into `base` (retention: the folder holds the events of the window, and
 // whatever no fold under the lock has taken yet). An event file whose name is already in `folded` is a leftover of a fold that was interrupted
 // between the write of the list and the removal: it is removed too, always, before 500 newer names push its name out of `folded` and the file
