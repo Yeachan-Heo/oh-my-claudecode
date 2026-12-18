@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { researchRunDir } from '../../lib/research-notebook.js';
 import { stopAllResearchRunners } from '../../lib/research-runner.js';
 import { clearSecurityConfigCache } from '../../lib/security-config.js';
-import { researchExecTool, researchStartTool } from '../research-notebook-tools.js';
+import { researchCompleteTool, researchExecTool, researchStartTool } from '../research-notebook-tools.js';
 
 const execFileAsync = promisify(execFile);
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
@@ -234,3 +234,32 @@ describe('research runner shutdown', () => {
   });
 });
 
+
+describe('research_complete draft report', () => {
+  const complete = async (args: Record<string, unknown>, run = 'run-1'): Promise<ToolResult> =>
+    (await researchCompleteTool.handler({ researchSessionID: run, summary: 'Doubling holds.', ...args })) as ToolResult;
+
+  it('writes report.md from the cells, sets status incomplete and stops the interpreter', async () => {
+    await start('run-1', { title: 'Latency study' });
+    await exec('value = 3');
+    await exec('print(value * 2)');
+    const pid = pidOf(await exec('import os\nprint(os.getpid())'));
+    const result = await complete({ final: false });
+    expect(result.isError).toBeUndefined();
+    const report = readFileSync(join(researchRunDir('run-1'), 'report.md'), 'utf-8');
+    expect(report).toContain('# Latency study');
+    expect(report).toContain('Doubling holds.');
+    expect(report.match(/^### Cell \d+$/gm)).toHaveLength(3);
+    expect(report).toContain('value * 2');
+    expect(readRun().status).toBe('incomplete');
+    expect(alive(pid)).toBe(false);
+  });
+
+  it('sets status back to active on the next research_exec', async () => {
+    await start('run-1');
+    await complete({ final: false });
+    expect(readRun().status).toBe('incomplete');
+    await exec('print(1)');
+    expect(readRun().status).toBe('active');
+  });
+});
