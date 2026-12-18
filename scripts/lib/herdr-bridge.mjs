@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { maskSecrets } from './jev-mask.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
@@ -20,6 +21,8 @@ export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
 export const HERDR_BRIDGE_AGENT = 'claude';
 
 const CLI_TIMEOUT_MS = 5000;
+export const MAX_MESSAGE_LEN = 120;
+const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
@@ -103,14 +106,29 @@ export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE) {
   return Math.max(readSeq(path) + 1, Date.now());
 }
 
-function reportArgs({ paneId, state, seq }) {
-  return [
+/**
+ * Bound free text before it leaves the process: whitespace collapsed, secrets masked,
+ * absolute paths replaced, length capped. Returns undefined when nothing is left.
+ */
+export function sanitizeMessage(message) {
+  if (typeof message !== 'string') return undefined;
+  let out = message.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (out.length === 0) return undefined;
+  out = maskSecrets(out).replace(ABS_PATH_PATTERN, '[path]');
+  if (out.length > MAX_MESSAGE_LEN) out = `${out.slice(0, MAX_MESSAGE_LEN - 1)}…`;
+  return out;
+}
+
+function reportArgs({ paneId, state, seq, message }) {
+  const args = [
     'pane', 'report-agent', paneId,
     '--source', HERDR_BRIDGE_SOURCE,
     '--agent', HERDR_BRIDGE_AGENT,
     '--state', state,
     '--seq', String(seq),
   ];
+  if (message !== undefined) args.push('--message', message);
+  return args;
 }
 
 function runCli(bin, args, timeoutMs) {
@@ -249,10 +267,19 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const { state } = mapLifecycleState(event, payload);
     const seq = nextSeq(stateRoot);
     const paneId = env.HERDR_PANE_ID;
+    // Only a notification carries free text; every other state is reported without a message.
+    const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
     const transport = await deliver(env, {
       method: 'pane.report_agent',
-      params: { pane_id: paneId, source: HERDR_BRIDGE_SOURCE, agent: HERDR_BRIDGE_AGENT, state, seq },
-      cliArgs: reportArgs({ paneId, state, seq }),
+      params: {
+        pane_id: paneId,
+        source: HERDR_BRIDGE_SOURCE,
+        agent: HERDR_BRIDGE_AGENT,
+        state,
+        seq,
+        ...(message !== undefined ? { message } : {}),
+      },
+      cliArgs: reportArgs({ paneId, state, seq, message }),
     }, options.timeoutMs ?? CLI_TIMEOUT_MS);
     return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
