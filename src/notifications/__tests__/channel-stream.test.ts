@@ -373,6 +373,19 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(count('deleteMessage')).toBe(0);
   });
 
+  it('does not send a turn that ended before the daemon first saw it, and clears its pointer', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['progress', 'blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'old1', cwd: proj }, proj);
+    recordChannelStreamRow('PostToolUse', { session_id: 'old1', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+    recordChannelStreamRow('Stop', { session_id: 'old1', cwd: proj, last_assistant_message: 'done' }, proj);
+    await stream.tick(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('old1'))).toBe(false);
+  });
+
   it('writes nothing and sends nothing without the switch', async () => {
     delete process.env.OMC_CHANNEL_STREAM;
     const transcript = join(base, 'off.jsonl');
