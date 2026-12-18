@@ -568,9 +568,11 @@ const removedAfterJev = (record) => record.cascade_dropped > 0 || Boolean(record
  * SessionStart: move the session's module records to compaction.jsonl; after a compaction return
  * {context?, systemMessage?} for the hook output. `logDir` is the Jev log directory of the session's
  * state root (where shadow.jsonl goes). `writers` (optional) is the text cleaning module of the hook: with it
- * the changed files in the registry text are written exactly (see renderRegistry).
+ * the changed files in the registry text are written exactly (see renderRegistry). `journal` is true when the session journal's
+ * block (session-journal.mjs) goes into the same context: the registry text then stays out, since the block carries the same events.
+ * `registryDue` (in the result, after a compaction) says whether the registry rule wants the work state in the context at all.
  */
-export function afterSessionStart(data, { logDir, writers } = {}, env = process.env) {
+export function afterSessionStart(data, { logDir, writers, journal = false } = {}, env = process.env) {
   try {
     if (!compactionEnabled(env)) return {};
     const sessionId = data?.session_id || data?.sessionId;
@@ -595,9 +597,11 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
         rows.push({ ts: new Date(now).toISOString(), point: POINT, event: 'module_missing', session_id: sessionId, agent_id: data.agent_id ?? null, agent_type: data.agent_type ?? null });
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
-      if (!claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record)) {
+      const due = !claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record);
+      out.registryDue = due;
+      if (due) {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
-        const text = renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
+        const text = journal ? '' : renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
         // The owner's prohibitions go after the registry text, in the same context, after an empty line.
         const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
         const context = [text, binding].filter(Boolean).join('\n\n');

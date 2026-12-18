@@ -1037,6 +1037,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
+    /\[OMC: work state from before the compaction, session journal\]/,
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
@@ -1550,13 +1551,26 @@ async function checkHudInstallation(retryCount = 0) {
  * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
  * Returns {context?, systemMessage?}.
  */
-async function jevCompactionAfterSessionStart(data, logDirOf) {
+async function jevCompactionAfterSessionStart(data, logDirOf, journal = false) {
   if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
   try {
     const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined }) || {};
+    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, journal }) || {};
   } catch {
     return {};
+  }
+}
+
+/**
+ * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1). '' when the session has no rows;
+ * any failure leaves session start unchanged.
+ */
+async function journalStateBlock(omcRoot, sessionId, agentId) {
+  try {
+    const { journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    return journalBlock(omcRoot, sessionId, agentId);
+  } catch {
+    return '';
   }
 }
 
@@ -1795,8 +1809,14 @@ async function main() {
 
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));
+    // Session journal (OMC_COMPACT_STATE=1, see scripts/lib/session-journal.mjs): after a compaction its block replaces the registry text.
+    // The block goes in only where the registry rule would have put the work state in (compaction.registryDue).
+    const journalText = data.source === 'compact' && sessionId && process.env.OMC_COMPACT_STATE === '1'
+      ? await journalStateBlock(omcRoot, sessionId, data.agent_id ?? null)
+      : '';
+    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), journalText !== '');
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
+    if (journalText && compaction.registryDue !== false) messages.push(`<session-restore>\n\n${cleanBlock(journalText)}\n\n</session-restore>\n\n---\n`);
     // Pointers to the outputs that the compaction removed from the context (OMC_COMPRESS_POINTERS=1): the newest saved outputs
     // of this session, each with its output_fetch call. Advisory: session start goes on without them.
     if (process.env.OMC_COMPRESS_POINTERS === '1' && data.source === 'compact' && sessionId) {
@@ -1926,7 +1946,7 @@ async function main() {
     if (shouldRestoreModeState(omcRoot, 'ralph', ralphState, sessionId)) {
       messages.push(`<session-restore>
 
-[RALPH LOOP RESTORED]
+    [RALPH LOOP RESTORED]
 
 You have an active ralph-loop session.
 Original task: ${cleanHost(ralphState.prompt || 'Task in progress', 500)}
