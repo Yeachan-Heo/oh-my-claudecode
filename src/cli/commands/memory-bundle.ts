@@ -18,6 +18,7 @@ import {
   isConceptPath,
   lintBundle,
   readBundleDir,
+  syncMemory,
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
@@ -256,6 +257,36 @@ export async function memoryImportCommand(target: string, options: MemoryImportO
   }
 }
 
+export interface MemorySyncOptions {
+  project?: string;
+  dir: string;
+  push?: boolean;
+  pull?: boolean;
+}
+
+/** `omc memory sync --dir <folder> [--push|--pull]`: both directions when neither is given. Exit 2 when a bundle was rejected. */
+export async function memorySyncCommand(options: MemorySyncOptions): Promise<number> {
+  try {
+    const both = options.push !== true && options.pull !== true;
+    const report = await syncMemory({
+      projectRoot: projectRootOf(options.project),
+      dir: options.dir,
+      push: both || options.push === true,
+      pull: both || options.pull === true,
+    });
+    for (const pulled of report.pulled) {
+      console.log(`pulled ${pulled.device}: ${pulled.written} written, ${pulled.unchanged} unchanged, ${pulled.conflicts} conflicts`);
+    }
+    for (const rejected of report.rejected) console.error(`rejected ${rejected.device}: ${rejected.reason}`);
+    if (report.pushed > 0) console.log(`pushed ${report.pushed} files`);
+    console.log(`changed ${report.changed}`);
+    return report.code;
+  } catch (error) {
+    console.error(`memory sync failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
 /** Registers `omc memory export|lint|import` under the memory command. */
 export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
@@ -266,6 +297,17 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--project <dir>', 'Project directory (default: the current one)')
     .action(async (options: MemoryExportOptions) => {
       process.exitCode = await memoryExportCommand(options);
+    });
+
+  memoryCmd
+    .command('sync')
+    .description('Exchange memory bundles with the other devices through a shared folder you sync yourself')
+    .requiredOption('--dir <folder>', 'The shared folder')
+    .option('--push', 'Only write this device bundle')
+    .option('--pull', 'Only import the other devices bundles')
+    .option('--project <dir>', 'Project directory (default: the current one)')
+    .action(async (options: MemorySyncOptions) => {
+      process.exitCode = await memorySyncCommand(options);
     });
 
   memoryCmd

@@ -7,3 +7,4 @@ export * from './import.js';
 export * from './imported.js';
 export * from './lint.js';
 export * from './provider-import.js';
+export * from './sync.js';
