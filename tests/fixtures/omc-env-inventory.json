@@ -398,6 +398,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
