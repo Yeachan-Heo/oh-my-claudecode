@@ -168,6 +168,7 @@ const TIER = {
   contextWindow: rule.int(1),
   maxOutput: rule.int(1),
   input: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 

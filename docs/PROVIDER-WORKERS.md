@@ -22,6 +22,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `apiKey` | object with exactly one of `file`, `env`, `command` | required | `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
+| `models.<tier>.wireApi` | `anthropic`, `chat-completions` or `responses` | `anthropic` | Wire format of that model at the provider. `anthropic` sends the request unchanged. The other two translate requests and answers (text, tools, images, streams) through the gateway; a context overflow becomes a 400 `invalid_request_error` with `capability_rejected: prompt_too_long`. No auto-detection; any other value is a profile error that names the field. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
 | `shimNames` | string[] | `[]` | Extra shim names next to `claude`. |
 | `claudeBinary` | path or null | null | Real `claude` binary. |
