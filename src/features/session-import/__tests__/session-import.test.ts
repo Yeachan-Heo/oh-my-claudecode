@@ -82,3 +82,109 @@ describe('session import: Codex rollout', () => {
     expect(JSON.stringify(provenance)).not.toContain(root);
   });
 });
+
+describe('session import: Claude', () => {
+  let root: string;
+  let importsDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-session-import-claude-'));
+    importsDir = join(root, 'imports');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const transcriptLine = (record: unknown): string => JSON.stringify(record);
+
+  it('imports a Claude Code transcript with three user and assistant pairs in order, without thinking or tool calls', () => {
+    const source = join(root, 'session.jsonl');
+    writeFileSync(
+      source,
+      [
+        transcriptLine({ type: 'user', sessionId: 'cc-1', cwd: '/work/app', message: { role: 'user', content: 'question one' } }),
+        transcriptLine({
+          type: 'assistant',
+          sessionId: 'cc-1',
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'hidden reasoning' },
+              { type: 'text', text: 'answer one' },
+              { type: 'tool_use', name: 'Bash', input: { command: 'ls -la' } },
+            ],
+          },
+        }),
+        transcriptLine({ type: 'user', sessionId: 'cc-1', message: { role: 'user', content: [{ type: 'tool_result', content: 'listing' }] } }),
+        transcriptLine({ type: 'user', sessionId: 'cc-1', message: { role: 'user', content: 'question two' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer two' }] } }),
+        transcriptLine({ type: 'user', sessionId: 'cc-1', message: { role: 'user', content: 'question three' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer three' }] } }),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ provider: 'claude', format: 'claude-code-jsonl', messages: 6 });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('hidden reasoning');
+    expect(document).not.toContain('ls -la');
+    const order = ['question one', 'answer one', 'question two', 'answer two', 'question three', 'answer three'].map((text) =>
+      document.indexOf(text),
+    );
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  const exportFile = (root: string): string => {
+    const source = join(root, 'conversations.json');
+    writeFileSync(
+      source,
+      JSON.stringify([
+        {
+          uuid: 'conv-a',
+          name: 'Alpha',
+          created_at: '2026-01-01T00:00:00Z',
+          chat_messages: [
+            { sender: 'human', text: 'hello a' },
+            { sender: 'assistant', content: [{ type: 'text', text: 'hi a' }] },
+          ],
+        },
+        {
+          uuid: 'conv-b',
+          name: 'Beta',
+          created_at: '2026-01-02T00:00:00Z',
+          chat_messages: [{ sender: 'human', content: [{ type: 'text', text: 'hello b' }] }],
+        },
+      ]),
+    );
+    return source;
+  };
+
+  it('refuses a claude.ai export with several conversations and no conversation id, and names every conversation', () => {
+    const source = exportFile(root);
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(SessionImportError);
+    expect((caught as SessionImportError).code).toBe('conversation_required');
+    expect((caught as SessionImportError).message).toContain('conv-a');
+    expect((caught as SessionImportError).message).toContain('conv-b');
+  });
+
+  it('imports only the conversation named by the conversation id', () => {
+    const source = exportFile(root);
+
+    const result = importSessionFile(source, { importsDir, conversationId: 'conv-b' });
+
+    expect(result).toMatchObject({ provider: 'claude', format: 'claude-export-json', messages: 1 });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('hello b');
+    expect(document).not.toContain('hello a');
+  });
+});
