@@ -62,6 +62,42 @@
       "class": "internal"
     },
     {
+      "name": "OMC_COUNCIL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_CHAIR_FALLBACK_MAX",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL_CLAUDE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL_CODEX",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL_GEMINI",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_PROVIDER_MAX_PARALLEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_REQUIRE_CONTEXT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_ROSTER",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
     },
