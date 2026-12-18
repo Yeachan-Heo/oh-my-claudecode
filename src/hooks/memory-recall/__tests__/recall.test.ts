@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fsp from 'fs/promises';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { deletePage, writePage } from '../../wiki/storage.js';
@@ -113,7 +113,7 @@ describe('injection through runRecall', () => {
   it('is off by default and when the turn is no-recall', async () => {
     writePage(root, deployPage());
     expect((await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: {}, now: Date.now() })).context).toBeNull();
-    const noRecall = await runRecall({ root, sessionId: SESSION, prompt: `omc: no-recall ${PAST_PROMPT}`, env: ON, now: Date.now() });
+    const noRecall = await runRecall({ root, sessionId: SESSION, prompt: `omc: no-recall ${PAST_PROMPT}`, env: { ...ON, OMC_OFF_RECORD: '1' }, now: Date.now() });
     expect(noRecall.context).toBeNull();
   });
 

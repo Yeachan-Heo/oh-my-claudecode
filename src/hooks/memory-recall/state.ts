@@ -1,0 +1,67 @@
+/**
+ * Per-session state of the recall hook: the items injected in the last turns (dedupe, reminders, summary),
+ * the last seen candidates (hints), and the judge breaker and hint budget. One JSON file per session.
+ */
+
+import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { join } from 'path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { getSessionStateDir } from '../../lib/worktree-paths.js';
+
+/** Items injected in the last this many turns are not injected again. */
+export const DEDUPE_TURNS = 8;
+
+export interface InjectedRecord {
+  /** Turn number of the last injection. */
+  turn: number;
+  /** sha256 of the text injected, for the change reminder. */
+  sha256: string;
+  /** The text as it was injected, up to 220 characters. */
+  preview: string;
+}
+
+export interface RecallState {
+  turn: number;
+  injected: Record<string, InjectedRecord>;
+  /** sha256 of each candidate at the last turn, for the hint. */
+  seen: Record<string, string>;
+  seenReady: boolean;
+  judgeTimeouts: number;
+  judgeOffUntil: number;
+  /** Epoch ms of accepted hints, the last ten minutes only. */
+  hintTimes: number[];
+}
+
+export function emptyState(): RecallState {
+  return { turn: 0, injected: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
+}
+
+/** The state file of a session. The session id is validated by getSessionStateDir. */
+export function statePath(root: string, sessionId: string): string {
+  return join(getSessionStateDir(sessionId, root), 'memory-recall.json');
+}
+
+/** The stored state, or an empty one when the file is missing or unreadable. */
+export function readState(root: string, sessionId: string): RecallState {
+  const path = statePath(root, sessionId);
+  if (!existsSync(path)) return emptyState();
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<RecallState>;
+    return { ...emptyState(), ...parsed };
+  } catch {
+    return emptyState();
+  }
+}
+
+export function writeState(root: string, sessionId: string, state: RecallState): void {
+  const path = statePath(root, sessionId);
+  mkdirSync(join(path, '..'), { recursive: true });
+  atomicWriteFileSync(path, JSON.stringify(state));
+}
+
+/** Forget what was injected, so the next turn may inject it again (after a compaction removed it). */
+export function clearDedupe(root: string, sessionId: string): void {
+  if (!existsSync(statePath(root, sessionId))) return;
+  const state = readState(root, sessionId);
+  writeState(root, sessionId, { ...state, injected: {} });
+}
