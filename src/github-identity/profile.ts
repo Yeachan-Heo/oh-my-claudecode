@@ -1,0 +1,109 @@
+/**
+ * The GitHub identity of the agent's GitHub tools: one named profile (`githubIdentity` in .omc-config.json) whose gh runs
+ * use a private gh config directory under the OMC config directory, and, for a pat profile, the bot token. The caller's
+ * own gh login is not read or changed. The profile kinds and their rules follow the design in openclaw
+ * docs/gateway/config-tools/github-identity.md (MIT); the code is written for OMC.
+ */
+
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { join } from 'path';
+import { z } from 'zod';
+import { secretsEnvironment } from '../notifications/secrets-helper.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
+
+const CONFIG_FILE = '.omc-config.json';
+const BOT_TOKEN_NAME = 'OMC_GITHUB_BOT_TOKEN';
+/** gh reads these in its own precedence; a profile replaces them, so the caller's login cannot leak into its runs. */
+const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
+const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+const profileId = z
+  .string()
+  .regex(PROFILE_ID, 'profileId must be 1 to 40 lowercase letters, digits or dashes, starting with a letter or digit');
+const gitAuthor = z.object({ name: z.string().min(1), email: z.string().min(1) }).strict();
+const permissions = z.record(z.enum(['read', 'write']));
+const apiBaseUrl = z
+  .string()
+  .url()
+  .refine((value) => {
+    const url = new URL(value);
+    return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+  }, 'apiBaseUrl must be https, or http on a loopback address');
+
+const profileSchema = z.discriminatedUnion('kind', [
+  z.object({ profileId, kind: z.literal('pat'), gitAuthor: gitAuthor.optional() }).strict(),
+  z.object({ profileId, kind: z.literal('oauth'), gitAuthor: gitAuthor.optional() }).strict(),
+  z
+    .object({
+      profileId,
+      kind: z.literal('app-installation'),
+      gitAuthor: gitAuthor.optional(),
+      appId: z.number().int().positive(),
+      installationId: z.number().int().positive(),
+      permissions,
+      apiBaseUrl: apiBaseUrl.optional(),
+    })
+    .strict(),
+]);
+
+export type GithubProfile = z.infer<typeof profileSchema>;
+
+/**
+ * The profile of the config file, or undefined when none is configured. A profile that is present but invalid throws,
+ * so the tools refuse to act rather than fall back to the caller's login.
+ */
+export function loadGithubProfile(configDir: string = getClaudeConfigDir()): GithubProfile | undefined {
+  const file = join(configDir, CONFIG_FILE);
+  if (!existsSync(file)) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new Error(`githubIdentity: ${CONFIG_FILE} is not valid JSON`);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const section = (raw as Record<string, unknown>).githubIdentity;
+  if (section === undefined) return undefined;
+  const parsed = profileSchema.safeParse(section);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue.path.length > 0 ? `githubIdentity.${issue.path.join('.')}` : 'githubIdentity';
+    throw new Error(`${where}: ${issue.message}`);
+  }
+  return parsed.data;
+}
+
+/** The private gh config directory of a profile: `<config dir>/.omc/gh/<profileId>`. */
+export function ghConfigDirFor(profile: GithubProfile, configDir: string = getClaudeConfigDir()): string {
+  return join(configDir, '.omc', 'gh', profile.profileId);
+}
+
+/**
+ * The gh environment of a profile: its private directory and, for a pat profile, the bot token from OMC_GITHUB_BOT_TOKEN
+ * (read through the secrets helper when it is on). The token travels in the environment only, never in argv or a file.
+ */
+export function identityEnv(
+  profile: GithubProfile,
+  configDir: string = getClaudeConfigDir(),
+): { GH_CONFIG_DIR: string; GH_TOKEN?: string } {
+  const dir = ghConfigDirFor(profile, configDir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  if (profile.kind !== 'pat') return { GH_CONFIG_DIR: dir };
+  const token = secretsEnvironment()[BOT_TOKEN_NAME];
+  if (!token) {
+    throw new Error(`githubIdentity: ${BOT_TOKEN_NAME} is not set, so the pat profile "${profile.profileId}" has no token`);
+  }
+  return { GH_CONFIG_DIR: dir, GH_TOKEN: token };
+}
+
+/**
+ * The environment for a gh run under a profile: the process environment without any gh token variable, with the
+ * profile's overlay added. The caller's token therefore never reaches a profile run.
+ */
+export function identityProcessEnv(overlay: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of TOKEN_VARIABLES) delete env[name];
+  return { ...env, ...overlay };
+}
