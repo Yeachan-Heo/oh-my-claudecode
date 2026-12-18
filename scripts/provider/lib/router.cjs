@@ -8,6 +8,8 @@
 const { createHash } = require('node:crypto');
 const { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { Transform } = require('node:stream');
+const { StringDecoder } = require('node:string_decoder');
 const { sessionName } = require('./accounts.cjs');
 const { parseBody, replaceModel } = require('./fallback-route.cjs');
 
@@ -17,6 +19,8 @@ const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 const RETRY_WINDOW_MS = 60_000;
 // A session state older than this is not read.
 const STATE_TTL_MS = 7 * 24 * 3600_000;
+// The first event of an answer that is streamed is held until it ends; a longer first event is passed on unchanged.
+const FIRST_EVENT_LIMIT = 64 * 1024;
 
 class RouteError extends Error {
   constructor(code, message) {
@@ -91,6 +95,79 @@ function reasonOf(doc, digest, prior, now) {
   if (!hasTools(doc)) return 'direct';
   if (prior !== null && prior.digest === digest && now - prior.at <= RETRY_WINDOW_MS) return 'retry';
   return endsWithToolResult(doc) ? 'continuation' : 'user';
+}
+
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// The model of a routed answer is the virtual id the client asked for: the message_start event of a stream (the first
+// event) names it. Any other event, or a message_start without a model, is returned unchanged.
+function rewriteFirstEvent(event, model) {
+  return event.replace(/^data: (.*)$/m, (line, json) => {
+    let doc;
+    try {
+      doc = JSON.parse(json);
+    } catch {
+      return line;
+    }
+    if (!isPlain(doc) || doc.type !== 'message_start' || !isPlain(doc.message) || typeof doc.message.model !== 'string') return line;
+    doc.message.model = model;
+    return `data: ${JSON.stringify(doc)}`;
+  });
+}
+
+// The top-level model of a JSON answer set to the virtual id; null when the text is not a JSON object with a model.
+function rewriteJsonModel(text, model) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isPlain(doc) || typeof doc.model !== 'string') return null;
+  doc.model = model;
+  return JSON.stringify(doc);
+}
+
+// Passes an event stream through and rewrites its first event (see rewriteFirstEvent).
+class FirstEventRewriter extends Transform {
+  constructor(model) {
+    super();
+    this.model = model;
+    this.decoder = new StringDecoder('utf8');
+    this.pending = '';
+    this.open = true;
+  }
+
+  _transform(chunk, _encoding, done) {
+    if (!this.open) {
+      done(null, chunk);
+      return;
+    }
+    this.pending += this.decoder.write(chunk);
+    const cut = this.pending.indexOf('\n\n');
+    if (cut === -1) {
+      if (this.pending.length <= FIRST_EVENT_LIMIT) {
+        done();
+        return;
+      }
+      this.open = false;
+      const held = this.pending;
+      this.pending = '';
+      done(null, held);
+      return;
+    }
+    this.open = false;
+    const out = rewriteFirstEvent(this.pending.slice(0, cut + 2), this.model) + this.pending.slice(cut + 2);
+    this.pending = '';
+    done(null, out);
+  }
+
+  _flush(done) {
+    const tail = this.open ? this.pending + this.decoder.end() : this.decoder.end();
+    this.pending = '';
+    if (tail !== '') this.push(tail);
+    done();
+  }
 }
 
 // The module's answer, bounded by timeoutMs. A throw, a rejection or the timer ends the call with a RouteError.
@@ -169,10 +246,12 @@ function createRouter({ stateDir, mod, virtualModels, timeoutMs, models, logger,
     }
     const sentEffort = answer.effort ?? effort;
     writeJournal(stateDir, { ts: new Date(at).toISOString(), session: stateSession, reason, model: answer.model, effort: sentEffort, outcome: 'routed' }, logger);
-    return { body: next, model: answer.model, reason, effort: sentEffort };
+    return { body: next, model: answer.model, reason, effort: sentEffort, from: doc.model };
   }
 
   return { route };
 }
 
-module.exports = { createRouter, loadModule, RouteError, EFFORTS, RETRY_WINDOW_MS, STATE_TTL_MS };
+module.exports = {
+  createRouter, loadModule, rewriteFirstEvent, rewriteJsonModel, FirstEventRewriter, RouteError, EFFORTS, RETRY_WINDOW_MS, STATE_TTL_MS,
+};

@@ -1001,6 +1001,39 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
+// Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
+// (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
+// again, and an answer whose text cannot be rewritten is sent as it came.
+function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
+  const statusCode = upstreamRes.statusCode;
+  if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
+    return new Promise((done) => {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.flushHeaders();
+      pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
+    });
+  }
+  return collectBody(upstreamRes, maxBytes).then((buffer) => {
+    if (buffer === null) {
+      sendJson(res, 502, errorBody('upstream answer is too large or broke off'));
+      return;
+    }
+    const decoded = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    const isStream = String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream');
+    const rewritten = decoded === null ? null : (isStream
+      ? routerLib.rewriteFirstEvent(decoded, virtualModel)
+      : routerLib.rewriteJsonModel(decoded, virtualModel));
+    if (rewritten === null) {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.end(buffer);
+      return;
+    }
+    const out = Buffer.from(rewritten, 'utf8');
+    res.writeHead(statusCode, upstreamRes.statusMessage, [...keptHeaders(upstreamRes.rawHeaders), 'content-length', String(out.length)]);
+    res.end(out);
+  });
+}
+
 // auth: { key } for a single key source, or { pool, env } for the account pool (opts.pool).
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
@@ -1176,6 +1209,7 @@ function startServer(opts, auth, clientToken, onReady) {
       })();
       // The router goes first: the model it names decides the account route and the wire translation below.
       let clientBody = body.body;
+      let virtualModel = null;
       if (router) {
         let routed = null;
         try {
@@ -1191,6 +1225,7 @@ function startServer(opts, auth, clientToken, onReady) {
         }
         if (routed) {
           clientBody = routed.body;
+          virtualModel = routed.from;
           counters.routes++;
         }
       }
@@ -1200,7 +1235,7 @@ function startServer(opts, auth, clientToken, onReady) {
         const outcome = await poolRequest({
           req, res, body: clientBody, ctx: { upstream: opts.upstream, opts, method: req.method, target }, abort,
           session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), route: mainRoute,
-          agent: req.headers['x-claude-code-agent-id'],
+          agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
         attempts = outcome.attempts;
@@ -1216,6 +1251,7 @@ function startServer(opts, auth, clientToken, onReady) {
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
+      if (route && virtualModel !== null) route.model = virtualModel;
       const payload = route ? route.body : clientBody;
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method };
       const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
@@ -1240,6 +1276,7 @@ function startServer(opts, auth, clientToken, onReady) {
             status = code;
             if (wasRetried) counters.retry_successes++;
             if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
+            else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, opts.maxBufferedBodyBytes);
             else await forward(res, upstreamRes, [], false);
             return;
           }
@@ -1316,7 +1353,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
-  async function oneAttempt({ req, res, body, ctx, abort, key, account, session, pool, translated }) {
+  async function oneAttempt({ req, res, body, ctx, abort, key, account, session, pool, translated, virtualModel }) {
     const { opts: options } = ctx;
     const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
     const result = await attemptOnce(ctx, headers, body, abort.signal);
@@ -1331,6 +1368,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (code >= 200 && code < 400) {
       accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
       if (translated) await answerTranslated(res, upstreamRes, translated, options, secretsOf());
+      else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, options.maxBufferedBodyBytes);
       else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
@@ -1435,7 +1473,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // a bench, then answered. When no account is free, the request goes to the fallback profile (allowFallback, which is false
   // for a request already there) or gets the local answer. The body and path are translated for the route's profile models
   // when a model there has a wireApi other than anthropic. Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, ctx, abort, session, route, agent, allowFallback = true }) {
+  async function poolRequest({ req, res, body, ctx, abort, session, route, agent, virtualModel, allowFallback = true }) {
     const { pool, gateOf } = route;
     let translated = null;
     try {
@@ -1445,6 +1483,7 @@ function startServer(opts, auth, clientToken, onReady) {
       sendJson(res, error.status, wireErrorBody(error.status, error.message));
       return { status: error.status, attempts: 0 };
     }
+    if (translated && virtualModel !== null) translated.model = virtualModel;
     const sent = translated ? translated.body : body;
     const sentCtx = { ...ctx, path: ctx.upstream.basePath + (translated ? translated.path : ctx.target) };
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1470,7 +1509,7 @@ function startServer(opts, auth, clientToken, onReady) {
         const via = allowFallback ? toFallback(pool, body, ctx, session) : null;
         if (via) {
           const nested = await poolRequest({
-            req, res, body: via.body, ctx: via.ctx, abort, session, route: via.route, agent, allowFallback: false,
+            req, res, body: via.body, ctx: via.ctx, abort, session, route: via.route, agent, virtualModel, allowFallback: false,
           });
           return { ...nested, attempts: attempts + nested.attempts };
         }
@@ -1488,7 +1527,7 @@ function startServer(opts, auth, clientToken, onReady) {
       attempts += 1;
       let outcome;
       try {
-        outcome = await oneAttempt({ req, res, body: sent, ctx: sentCtx, abort, key: pool.key(account), account, session, pool, translated });
+        outcome = await oneAttempt({ req, res, body: sent, ctx: sentCtx, abort, key: pool.key(account), account, session, pool, translated, virtualModel });
       } finally {
         slot();
       }
