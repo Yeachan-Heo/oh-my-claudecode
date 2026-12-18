@@ -664,6 +664,7 @@ describe('git-guardrails hook', () => {
     // The omc commands that roll back or undo the work: a checkpoint rollback with --force, and undo (a reset of HEAD).
     ['omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
     ['npx omc undo --yes', 'omc undo'],
+    ['omc-cli checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
     ['npx -y oh-my-claudecode checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
     ['npx --package=oh-my-claudecode omc undo', 'omc undo'],
     ['sudo omc undo', 'omc undo'],

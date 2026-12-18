@@ -58,8 +58,8 @@ const INPUT_TEXT = '\u0001';
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
-// The names of the omc command: its binary and its package name (package.json bin and name).
-const OMC_NAMES = new Set(['omc', 'oh-my-claudecode']);
+// The names of the omc command: the bin names of this package (package.json bin).
+const OMC_NAMES = new Set(['omc', 'oh-my-claudecode', 'omc-cli']);
 // The options of npx that take a value as the next word: the package to install (-p, --package). npx -c TEXT is read as a shell text (commandStart).
 const NPX_VALUE_OPTIONS = new Set(['-p', '--package']);
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
