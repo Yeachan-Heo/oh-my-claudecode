@@ -49,9 +49,9 @@ export function apiOf(messages) {
 }
 
 /** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork } = {}) {
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork, complete } = {}) {
   const files = new Map();
-  const calls = { fetch: [], compact: 0, usage: 0, fork: [] };
+  const calls = { fetch: [], compact: 0, usage: 0, fork: [], complete: [], place: [] };
   const form = api ?? apiOf(messages);
   const $ = {
     env: { get: async (name) => env[name] },
@@ -82,8 +82,14 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
     },
     model: {
       fork: async (opts) => { calls.fork.push(opts); return fork ? fork(opts) : { isAnswered: true, text: '- decision: keep the harness' }; },
+      complete: async (opts) => { calls.complete.push(opts); return complete ? complete(opts) : { isAnswered: true, text: '' }; },
     },
-    ui: { log: () => {}, toast: () => {} },
+    ui: {
+      log: () => {},
+      toast: () => {},
+      place: async (args) => { calls.place.push(args); return { isPlaced: true, requestId: `row:${args.id}` }; },
+      resolve: () => ({ Text: (props) => ({ type: 'Text', ...props }) }),
+    },
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   const blockRequests = () => calls.fetch.filter((c) => c.body.state?.blocks);
