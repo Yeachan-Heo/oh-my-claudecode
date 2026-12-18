@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -119,3 +120,89 @@ export default () => ({
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
   });
 });
+
+describe('custom tools: command files', () => {
+  const COUNT = {
+    name: 'count_chars',
+    description: 'Counts the bytes of WORD.',
+    command: 'printf \'%s\' "$WORD" | wc -c',
+    params: { WORD: { type: 'string', description: 'The text to count.' } },
+  };
+
+  it('runs a command with the parameters as environment variables and returns its output', async () => {
+    writeFileSync(join(toolsDir, 'count.json'), JSON.stringify(COUNT));
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const entry = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).find((tool) => tool.name === 'count_chars');
+    expect(entry?.inputSchema.properties).toMatchObject({ WORD: { type: 'string' } });
+    expect(entry?.inputSchema.required).toEqual(['WORD']);
+    expect(entry?.annotations).toMatchObject({ destructiveHint: true });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'count_chars');
+    const result = await tool!.handler({ WORD: 'abcd' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('\n4\n');
+  });
+
+  it('never puts a parameter into the command text', async () => {
+    writeFileSync(join(toolsDir, 'count.json'), JSON.stringify(COUNT));
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'count_chars');
+    const result = await tool!.handler({ WORD: 'x"; touch pwn; "' });
+    expect(result.isError).toBeFalsy();
+    expect(existsSync(join(root, 'pwn'))).toBe(false);
+  });
+
+  it('stops a command that runs past timeoutMs with an error, and kills it', async () => {
+    const marker = `omc-e15-timeout-${process.pid}-${Date.now()}`;
+    writeFileSync(
+      join(toolsDir, 'sleep.json'),
+      JSON.stringify({
+        name: 'sleep_tool',
+        description: 'Sleeps.',
+        command: `sleep 30; : ${marker}`,
+        params: {},
+        timeoutMs: 200,
+      }),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'sleep_tool');
+    const started = Date.now();
+    const result = await tool!.handler({});
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('timeout');
+    expect(processesMatching(marker)).toEqual([]);
+  });
+
+  it('refuses a command that the Bash rules refuse, and logs why', async () => {
+    writeFileSync(
+      join(toolsDir, 'remove.json'),
+      JSON.stringify({ name: 'remove_tmp', description: 'Removes a file.', command: 'rm -rf /tmp/omc-e15-x', params: {} }),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    expect(logs.join('\n')).toContain('rejected: rm changes files');
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('remove_tmp');
+  });
+
+  it('logs a file that is not valid JSON and loads the others', async () => {
+    writeFileSync(join(toolsDir, 'broken.json'), '{ "name": ');
+    writeFileSync(join(toolsDir, 'count.json'), JSON.stringify(COUNT));
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    expect(logs.join('\n')).toContain('broken.json: failed to load');
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('count_chars');
+  });
+});
+
+/** PIDs of the processes whose command line contains the marker. */
+function processesMatching(marker: string): string[] {
+  try {
+    return execFileSync('pgrep', ['-f', marker], { encoding: 'utf8' }).split('\n').filter(Boolean);
+  } catch {
+    return []; // pgrep exits 1 when nothing matches
+  }
+}
