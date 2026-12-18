@@ -202,6 +202,8 @@ const LOCATOR_NAME = 'locator.json';
 const HOOKS_NAME = 'hooks';
 const ENTRY_NAME = 'change-window-hook.mjs';
 const WRAPPER_NAME = 'wrapper.sh';
+const SSH_NAME = 'ssh';
+const SSH_TEMPLATE_NAME = 'ssh.sh';
 const LEDGER_NAME = 'ledger.jsonl';
 const GIT_TIMEOUT_MS = 10_000;
 const ZERO_OID = /^0+$/;
@@ -267,6 +269,10 @@ function locatorOf(root) {
   return join(stateDirOf(root), LOCATOR_NAME);
 }
 
+function sshWrapperOf(root) {
+  return join(stateDirOf(root), SSH_NAME);
+}
+
 function configOf(root) {
   return join(root, CONFIG_PATH);
 }
@@ -318,6 +324,8 @@ export function installChangeWindow(root, config) {
     version: 1,
     hooksPath: localConfig(root, 'core.hooksPath'),
     previousHooksDir: effectiveHooksDir(root),
+    sshManaged: false,
+    previousSshCommand: localConfig(root, 'core.sshCommand'),
   };
   if (resolve(locator.previousHooksDir) === resolve(hooksDir)) {
     throw new ChangeWindowError('the previous hooks directory is the change window directory; run uninstall first');
@@ -326,6 +334,21 @@ export function installChangeWindow(root, config) {
   const entry = scriptPath(ENTRY_NAME);
   mkdirSync(hooksDir, { recursive: true });
   atomicWriteFileSync(configOf(root), `${JSON.stringify(config, null, 2)}\n`);
+  if (config.mode === 'strict') {
+    // The previous command runs after the refusal check; without a previous command git's default ssh runs.
+    const previous = locator.previousSshCommand ?? 'ssh';
+    writeWrapper(sshWrapperOf(root), readFileSync(scriptPath('change-window-hooks', SSH_TEMPLATE_NAME), 'utf8'), {
+      NODE: process.execPath,
+      ENTRY: entry,
+      COMMAND: `${previous} "$@"`,
+    });
+    git(root, ['config', '--local', 'core.sshCommand', shellQuote(sshWrapperOf(root))]);
+    locator.sshManaged = true;
+  } else if (locator.sshManaged) {
+    restoreLocalConfig(root, 'core.sshCommand', locator.previousSshCommand);
+    rmSync(sshWrapperOf(root), { force: true });
+    locator.sshManaged = false;
+  }
   atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
   for (const name of CLIENT_HOOKS) {
     writeWrapper(join(hooksDir, name), template, {
@@ -344,7 +367,9 @@ export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
   if (locator === null) return false;
   restoreLocalConfig(root, 'core.hooksPath', locator.hooksPath);
+  if (locator.sshManaged) restoreLocalConfig(root, 'core.sshCommand', locator.previousSshCommand);
   rmSync(hooksDirOf(root), { recursive: true, force: true });
+  rmSync(sshWrapperOf(root), { force: true });
   rmSync(locatorOf(root), { force: true });
   rmSync(configOf(root), { force: true });
   return true;
@@ -374,6 +399,12 @@ export function verifyChangeWindow(root) {
   const entry = scriptPath(ENTRY_NAME);
   for (const name of CLIENT_HOOKS) {
     if (!wrapperIsIntact(join(hooksDir, name), entry)) problems.push(`missing hook wrapper ${name}`);
+  }
+  if (readLocator(root).sshManaged) {
+    if (localConfig(root, 'core.sshCommand') !== shellQuote(sshWrapperOf(root))) {
+      problems.push('core.sshCommand does not point at the change window SSH wrapper');
+    }
+    if (!wrapperIsIntact(sshWrapperOf(root), entry)) problems.push('missing SSH wrapper');
   }
   return problems;
 }
@@ -451,6 +482,17 @@ export function resolveChange(root, id, state, now) {
   entries[index] = { ...entries[index], state, resolvedAt: formatInstant(now) };
   writeLedger(root, entries);
   return entries[index];
+}
+
+/** The SSH route of strict mode: refuses a push (git-receive-pack) while the window blocks; a fetch always passes. */
+export function runSshRoute({ args }) {
+  if (!args.some((arg) => arg.includes('git-receive-pack'))) return 0;
+  const root = repoRoot(process.cwd());
+  const config = readConfig(root);
+  if (config === null) return 0;
+  const now = changeWindowNow();
+  if (!isBlocked(now, config)) return 0;
+  return refuse(root, 'push', pushIdentity(root, args.join(' ')), nextEligibleAt(now, config), now);
 }
 
 // The hooks that check the window. reference-transaction checks only in strict mode.
