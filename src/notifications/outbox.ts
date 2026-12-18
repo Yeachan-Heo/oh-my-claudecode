@@ -9,7 +9,7 @@
  * Idea only, from clawhip (signed HTTP delivery with a stable request id) and
  * claude-mem (file queue with corrupt/ and expired/ folders). No code is copied.
  */
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -53,15 +53,30 @@ export function outboxEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_NOTIFY_OUTBOX === "1";
 }
 
+function parseUrl(url: string): URL | null {
+  try {
+    return new URL(url);
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHttp(parsed: URL): boolean {
+  return parsed.protocol === "http:" && LOOPBACK_LITERAL.test(parsed.hostname);
+}
+
 /** https always; plain http only to a loopback literal, and only with the switch. */
 export function isAcceptedWebhookUrl(url: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === "https:") return true;
-    return outboxEnabled(env) && parsed.protocol === "http:" && LOOPBACK_LITERAL.test(parsed.hostname);
-  } catch {
-    return false;
-  }
+  const parsed = parseUrl(url);
+  if (parsed === null) return false;
+  return parsed.protocol === "https:" || (outboxEnabled(env) && isLoopbackHttp(parsed));
+}
+
+/** The remote observation target: https, or plain http to a loopback literal. */
+export function isAcceptedRelayUrl(url: string): boolean {
+  const parsed = parseUrl(url);
+  if (parsed === null) return false;
+  return parsed.protocol === "https:" || isLoopbackHttp(parsed);
 }
 
 export function outboxRoot(): string {
@@ -100,6 +115,27 @@ export function queueDelivery(id: string, input: OutboxInput): boolean {
   }
   spawnOutboxFlush();
   return true;
+}
+
+/**
+ * Queues one captured observation for the relay (OMC_OBS_REMOTE=1). OMC_OBS_REMOTE_URL
+ * names the relay and OMC_OBS_REMOTE_SECRET_ENV names the variable with its secret. The
+ * event is already masked by the capture. Returns false when any of these is missing or
+ * the URL is not accepted; nothing is queued then.
+ */
+export function queueObservation(event: Record<string, unknown>, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.OMC_OBS_REMOTE !== "1") return false;
+  const url = env.OMC_OBS_REMOTE_URL;
+  const secretEnv = env.OMC_OBS_REMOTE_SECRET_ENV;
+  if (url === undefined || secretEnv === undefined || secretEnv === "") return false;
+  if (!isAcceptedRelayUrl(url) || resolveSecret(secretEnv) === undefined) return false;
+  return queueDelivery(randomUUID(), {
+    kind: "observation",
+    url,
+    method: "POST",
+    secretEnv,
+    body: { kind: "observation", session_id: typeof event.session === "string" ? event.session : "", event },
+  });
 }
 
 function spawnOutboxFlush(): void {

@@ -47,6 +47,8 @@ describe("remote observation capture", () => {
     home = mkdtempSync(join(tmpdir(), "omc-obs-remote-"));
     previousHome = process.env.OMC_HOME;
     process.env.OMC_HOME = home;
+    // The drain resolves the signing secret from the process environment.
+    process.env.OMC_TEST_RELAY_SECRET = SECRET;
   });
 
   afterEach(async () => {
@@ -57,6 +59,7 @@ describe("remote observation capture", () => {
     }
     if (previousHome === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = previousHome;
+    delete process.env.OMC_TEST_RELAY_SECRET;
     rmSync(home, { recursive: true, force: true });
   });
 
