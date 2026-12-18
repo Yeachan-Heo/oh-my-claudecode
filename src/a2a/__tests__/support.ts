@@ -48,5 +48,6 @@ export async function rpc(
     },
     body,
   });
-  return { status: response.status, json: await response.json() };
+  const json = (await response.json()) as { result?: any; error?: { code: number; message: string } };
+  return { status: response.status, json };
 }
