@@ -8,7 +8,7 @@
 //
 // Usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID]
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,7 @@ import {
   newLeaseOwner,
   projectMemoryRootOf,
   readJobs,
+  readSummary,
   realPathOf,
   releaseLease,
   writeJobs,
@@ -198,8 +199,27 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession }
   return report;
 }
 
+// The store of the project: the memory root and the directory of its autonomous memory.
+async function storeOf(project) {
+  const memoryRoot = projectMemoryRootOf(project);
+  return autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
+}
+
+async function view(project) {
+  const summary = readSummary(await storeOf(project));
+  process.stdout.write(summary ? `${summary}\n` : 'no autonomous memory summary for this project\n');
+  return 0;
+}
+
+// Deletes the store of this project only: a git repository's store, or the store of one directory without git.
+async function clear(project) {
+  rmSync(await storeOf(project), { recursive: true, force: true });
+  process.stdout.write('autonomous memory of this project cleared\n');
+  return 0;
+}
+
 function parseArgs(argv) {
-  const options = { rebuild: false, limit: MAX_SESSIONS_PER_RUN, project: process.cwd(), excludeSession: '' };
+  const options = { rebuild: false, limit: MAX_SESSIONS_PER_RUN, project: process.cwd(), excludeSession: '', words: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--rebuild') {
@@ -218,8 +238,10 @@ function parseArgs(argv) {
         if (!SESSION_ID_PATTERN.test(value)) throw new Error('invalid --exclude-session id');
         options.excludeSession = value;
       }
+    } else if (arg.startsWith('--')) {
+      throw new Error(`unknown option: ${arg}`);
     } else {
-      throw new Error(`unknown argument: ${arg}`);
+      options.words.push(arg);
     }
   }
   return options;
@@ -233,8 +255,10 @@ async function main(argv, env) {
     process.stderr.write(`${error.message}\nusage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID]\n`);
     return 2;
   }
+  if (options.words[0] === 'view') return view(options.project);
+  if (options.words[0] === 'clear') return clear(options.project);
   if (!options.rebuild) {
-    process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID]\n');
+    process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID] | view | clear [--project DIR]\n');
     return 2;
   }
   const report = await runRebuild({ project: options.project, env, limit: options.limit, excludeSession: options.excludeSession });

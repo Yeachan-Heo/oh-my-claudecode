@@ -1273,6 +1273,20 @@ memoryCmd
     process.exit(runAutoMemoryCommand(args));
   });
 
+memoryCmd
+  .command('view')
+  .description('Print the autonomous memory summary of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['view']));
+  });
+
+memoryCmd
+  .command('clear')
+  .description('Delete the autonomous memory of this project only')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['clear']));
+  });
+
 /**
  * Quality gates command - show normalized gate configuration and skill resolution.
  */
