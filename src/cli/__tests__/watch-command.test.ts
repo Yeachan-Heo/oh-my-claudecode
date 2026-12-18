@@ -62,8 +62,10 @@ describe('omc watch comments', () => {
     await watchCommand().parseAsync(['comments', '--print-mcp-config'], { from: 'user' });
     expect(process.exitCode).toBeUndefined();
     const printed = JSON.parse(String(log.mock.calls[0][0])) as {
-      mcpServers: Record<string, { command: string; args: string[] }>;
+      mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
     };
     expect(printed.mcpServers['omc-channel'].args[0]).toMatch(/channel-mcp\.cjs$/);
+    // The entry starts the inbox source, so a session launched from it still gets the AI comments.
+    expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'inbox' });
   });
 });
