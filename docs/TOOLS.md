@@ -873,6 +873,12 @@ Publishes a folder of files to a public URL through a provider. Opt-in group `ar
 
 A publish refuses, before anything is sent: a `.env*`, `*.pem` or `id_rsa*` file, a text file in which a credential-shaped token is found, a symbolic link, a file over 25 MiB, a folder over 100 MiB, a Markdown file, and any capability the provider does not host. Each artifact gets a receipt in `.omc/artifacts/<id>.json` that pins its provider and destination; an update or delete against another destination is refused.
 
+### Providers
+
+A provider is registered only when its settings are in the environment. The `provider` argument names one of the registered providers.
+
+**S3** (`provider="s3"`, static files only; also S3-compatible stores such as R2 and MinIO). Set `OMC_ARTIFACT_S3_BUCKET` and `OMC_ARTIFACT_S3_PUBLIC_BASE_URL`, the URL readers open the bucket at. Optional: `OMC_ARTIFACT_S3_ENDPOINT` (default `https://s3.<region>.amazonaws.com`; the path-style API origin), `OMC_ARTIFACT_S3_PREFIX` (folder for all artifacts), `OMC_ARTIFACT_S3_REGION` (default `AWS_REGION`, `AWS_DEFAULT_REGION` or `us-east-1`). Keys come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, or from the static keys of the `AWS_PROFILE` profile (default `default`) in `AWS_SHARED_CREDENTIALS_FILE` (default `~/.aws/credentials`). The keys need `s3:PutObject` and `s3:DeleteObject` on the prefix. Links are `<publicBaseUrl>/<prefix>/<id>/<file>`. Single-page apps and server code are refused.
+
 ### Tools
 
 #### `artifact_publish`

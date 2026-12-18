@@ -8,6 +8,7 @@ import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { artifactTools } from './artifact-tools.js';
+import { artifactProviders } from './artifact/providers.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -37,7 +38,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(artifactTools({ providers: {} }), TOOL_CATEGORIES.ARTIFACT)
+      ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
   ];
 }
