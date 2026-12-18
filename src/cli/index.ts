@@ -76,6 +76,7 @@ import {
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
+import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { graphCommand } from './graph.js';
@@ -291,6 +292,8 @@ Examples:
     }
 
     console.log(chalk.blue('Current configuration:\n'));
+    const activeProfile = describeActiveModelProfile(config);
+    if (activeProfile) console.log(chalk.gray(`${activeProfile}\n`));
     console.log(JSON.stringify(config, null, 2));
   });
 
@@ -702,6 +705,58 @@ Examples:
     }
   });
 
+
+/**
+ * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
+ */
+program
+  .command('config-star-reminder <state>')
+  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
+  .addHelpText('after', `
+Examples:
+  $ omc config-star-reminder on
+  $ omc config-star-reminder off`)
+  .action((state: string) => {
+    if (state !== 'on' && state !== 'off') {
+      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
+      process.exit(1);
+    }
+    const config = loadConfigForUpdate();
+    config.starReminder = state === 'on';
+    try {
+      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    } catch (error) {
+      console.error(chalk.red('Failed to write configuration:'), error);
+      process.exit(1);
+    }
+    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
+  });
+
+/**
+ * Model-profile subcommand - list, show, and activate named model profiles
+ */
+program
+  .command('model-profile [name]')
+  .description('Manage named model profiles for agent roles')
+  .option('--list', 'List profiles; the active one is marked with *')
+  .option('--show', 'Show a profile (default: the active one)')
+  .option('--use', 'Make the named profile active in the user config')
+  .option('--project', 'With --use, write the active profile to the project config')
+  .addHelpText('after', `
+Examples:
+  $ omc model-profile --list
+  $ omc model-profile eco --show
+  $ omc model-profile eco --use
+  $ omc model-profile eco --use --project
+
+  # One launch only (sets the profile and the main model):
+  $ omc launch --model-profile eco`)
+  .action((name: string | undefined, options) => {
+    const result = runModelProfileCommand(name, options);
+    result.stdout.forEach((line) => console.log(line));
+    result.stderr.forEach((line) => console.error(chalk.red(line)));
+    process.exitCode = result.exitCode;
+  });
 
 /**
  * Info command - Show system information
@@ -1697,6 +1752,20 @@ program
   .argument('[args...]', 'team subcommand arguments')
   .action(async (args: string[]) => {
     await teamCommand(args);
+  });
+
+/**
+ * Session coordinator command - an MCP server that drives background sessions for an external controller
+ */
+program
+  .command('session-coordinator [subcommand] [args...]')
+  .description('Session coordinator: serve | status (see docs/COORDINATOR.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
+    process.exitCode = await sessionCoordinatorCommand(subcommand, args ?? []);
   });
 
 /**

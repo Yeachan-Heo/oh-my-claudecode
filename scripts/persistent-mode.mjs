@@ -21,6 +21,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { recordTurnCompleted } from './lib/coordinator-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -2694,6 +2695,7 @@ async function main() {
       }
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
+    recordTurnCompleted(data); // the session coordinator's log: a no-op unless the session is coordinated or registered
     writeChildRalphRelease();
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {
