@@ -28,6 +28,7 @@ function route(overrides: Partial<ReplyRoute> = {}): ReplyRoute {
     mentionPatterns: [],
     historyLimit: 50,
     maxInjectChars: 4000,
+    visibleReplies: "auto",
     ...overrides,
   };
 }
