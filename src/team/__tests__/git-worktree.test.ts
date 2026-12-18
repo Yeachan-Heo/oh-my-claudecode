@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from 'fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -537,6 +537,62 @@ describe('git-worktree', () => {
       expect(result.preserved[0]?.path).toBe(metadataPath);
       expect(result.preserved[0]?.reason).toContain('worktree_metadata_unreadable');
       expect(existsSync(metadataPath)).toBe(true);
+    });
+  });
+
+  describe('OMC_PRESERVE_DIRTY on worker worktree removal', () => {
+    afterEach(() => {
+      delete process.env.OMC_PRESERVE_DIRTY;
+    });
+
+    // The worker directory is not a worktree any more: its copy goes to plain/ in the repository's git directory.
+    function expectPlainCopy(workerPath: string): void {
+      expect(existsSync(workerPath)).toBe(false);
+      const snapshots = readdirSync(join(repoDir, '.git', 'omc-preserve'));
+      expect(snapshots).toHaveLength(1);
+      expect(readFileSync(join(repoDir, '.git', 'omc-preserve', snapshots[0]!, 'plain', 'dirty.txt'), 'utf-8')).toBe('kept\n');
+    }
+
+    it('copies a registered worker tree that was replaced by a plain directory, then removes it', () => {
+      const info = createWorkerWorktree(teamName, 'worker-plain', repoDir);
+      rmSync(info.path, { recursive: true, force: true });
+      mkdirSync(info.path, { recursive: true });
+      writeFileSync(join(info.path, 'dirty.txt'), 'kept\n');
+      process.env.OMC_PRESERVE_DIRTY = '1';
+
+      removeWorkerWorktree(teamName, 'worker-plain', repoDir);
+
+      expectPlainCopy(info.path);
+    });
+
+    it('keeps the worker directory when require is set and its snapshot is incomplete', () => {
+      const info = createWorkerWorktree(teamName, 'worker-require', repoDir);
+      rmSync(info.path, { recursive: true, force: true });
+      mkdirSync(info.path, { recursive: true });
+      writeFileSync(join(info.path, 'dirty.txt'), 'kept\n');
+      process.env.OMC_PRESERVE_DIRTY = 'require';
+      process.env.OMC_PRESERVE_MAX_BYTES = '1';
+
+      try {
+        expect(() => removeWorkerWorktree(teamName, 'worker-require', repoDir)).toThrow('worktree_preserve_incomplete');
+        expect(readFileSync(join(info.path, 'dirty.txt'), 'utf-8')).toBe('kept\n');
+      } finally {
+        delete process.env.OMC_PRESERVE_MAX_BYTES;
+      }
+    });
+
+    it('copies an orphaned directory with a dangling .git file after git worktree prune', () => {
+      const info = createWorkerWorktree(teamName, 'worker-orphan', repoDir);
+      rmSync(info.path, { recursive: true, force: true });
+      execFileSync('git', ['worktree', 'prune'], { cwd: repoDir, stdio: 'pipe' });
+      mkdirSync(info.path, { recursive: true });
+      writeFileSync(join(info.path, '.git'), 'gitdir: /nonexistent/worktrees/worker-orphan\n');
+      writeFileSync(join(info.path, 'dirty.txt'), 'kept\n');
+      process.env.OMC_PRESERVE_DIRTY = '1';
+
+      removeWorkerWorktree(teamName, 'worker-orphan', repoDir);
+
+      expectPlainCopy(info.path);
     });
   });
 });

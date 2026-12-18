@@ -12,6 +12,7 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
+import { agentResultRetentionDays, sweepAgentResults } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 
@@ -403,6 +404,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
     // and empty session directories.
     const sessionsDir = path.join(stateDir, 'sessions');
     if (fs.existsSync(sessionsDir)) {
+      // Saved subagent results past their retention, in every session (OMC_AGENT_RESULT=1 only, the switch the results are written under).
+      const agentResultDays = process.env.OMC_AGENT_RESULT === '1' ? agentResultRetentionDays() : 0;
+      if (agentResultDays > 0) filesRemoved += sweepAgentResults(sessionsDir, agentResultDays);
       // Patterns that are safe to delete across every session dir:
       // these are short-lived markers/breakers that do not represent
       // live per-session state an active concurrent session is reading.
