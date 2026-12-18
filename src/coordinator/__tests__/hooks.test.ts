@@ -19,6 +19,7 @@ let stateDir: string;
 
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'coordinator-hooks-'));
+  process.env.OMC_HOME = join(tmp, 'omc-home'); // the test reads the same event files the hooks write
   home = join(tmp, 'home');
   project = join(tmp, 'project');
   stateDir = join(tmp, 'state');
@@ -27,6 +28,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+  delete process.env.OMC_HOME;
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -74,7 +76,7 @@ describe('coordinator gate hooks (settings-file hooks)', () => {
       encoding: 'utf8',
     });
     expect(result.status).toBe(0);
-    expect(eventsOf(key)).toEqual([expect.objectContaining({ type: 'turn_failed', session_id: 'sess-fail', error: 'rate_limit' })]);
+    expect(eventsOf(key)).toEqual([expect.objectContaining({ type: 'turn_failed', session_id: 'sess-fail', error: 'rate_limit', detail: 'quota' })]);
   });
 
   it('empty input, a bad mode and no session key all exit 0 and write nothing', () => {
@@ -103,12 +105,13 @@ describe('Stop and session end writers', () => {
   it('a Stop while ralph is active is blocked and writes no turn_completed', () => {
     const key = 'turn-key-ralph';
     const sessionId = 'sess-ralph';
-    const dir = join(project, '.omc', 'state', 'sessions', sessionId);
+    // With OMC_STATE_DIR set, a directory outside git keeps its state under <OMC_STATE_DIR>/non-git/state.
+    const dir = join(stateDir, 'non-git', 'state', 'sessions', sessionId);
     mkdirSync(dir, { recursive: true });
     const now = new Date().toISOString();
     writeFileSync(join(dir, 'ralph-state.json'), JSON.stringify({ active: true, session_id: sessionId, project_path: project, started_at: now, last_checked_at: now, iteration: 1, max_iterations: 10 }));
     const result = spawnSync(process.execPath, [PERSISTENT], { input: stopInput(sessionId), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8', timeout: 120_000 });
-    expect(result.stdout).toContain('"decision"');
+    expect(result.stdout).toContain('"decision":"block"');
     expect(eventsOf(key)).toEqual([]);
   });
 
@@ -116,7 +119,7 @@ describe('Stop and session end writers', () => {
     const sessionId = 'sess-plain';
     const result = spawnSync(process.execPath, [PERSISTENT], { input: stopInput(sessionId), env: hookEnv(), encoding: 'utf8', timeout: 120_000 });
     expect(result.status).toBe(0);
-    expect(existsSync(join(tmp, 'omc-home', 'state', 'coordinator'))).toBe(false);
+    expect(existsSync(coordinatorEventsPath(sessionId))).toBe(false);
   });
 
   it('a session end writes session_ended for the same key', () => {

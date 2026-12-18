@@ -27,3 +27,15 @@ export function hookCoordinatorKey(data: Record<string, unknown> | null | undefi
 export function recordTurnCompleted(data: Record<string, unknown> | null | undefined, env?: NodeJS.ProcessEnv): boolean;
 
 export function recordSessionEnded(data: Record<string, unknown> | null | undefined, env?: NodeJS.ProcessEnv): boolean;
+
+/** A pending gate record of a question or permission request. */
+export function coordinatorGatePath(id: string): string;
+
+/** The answer file a controller writes to a question gate. */
+export function coordinatorAnswerPath(id: string): string;
+
+/** The decision file a controller writes to a permission gate. */
+export function coordinatorPermissionPath(id: string): string;
+
+/** Writes a JSON file atomically (temporary file, then rename). */
+export function writeCoordinatorFile(path: string, value: unknown): string;

@@ -2,6 +2,7 @@ import { readHostAgents, type HostAgent } from './agents.js';
 import { startSession, stopSession } from './start.js';
 import { readEvents, watchEvents } from './events.js';
 import { readTail, readTurn, registerSession, sendPrompt, waitTurn } from './turns.js';
+import { decidePermission, listPermissionRequests, listQuestions, submitAnswer } from './gates.js';
 import { isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError, failResult, failureFrom, okResult, type CoordinatorResult } from './envelope.js';
 import { findEntry, readRegistry, type RegistryEntry } from './registry.js';
@@ -229,6 +230,57 @@ const SPECS: Record<string, ToolSpec> = {
       inputSchema: { type: 'object', properties: { session_id: { type: 'string', description: 'The full session id from claude agents --json' } }, required: ['session_id'] },
     },
     handler: (args, env) => registerSession(args, env),
+  },
+  list_questions: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_list_questions',
+      description: 'List the questions a session asked (AskUserQuestion) that no one has answered yet.',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP }, required: ['session'] },
+    },
+    handler: (args) => listQuestions(requireString(args, 'session')),
+  },
+  submit_answer: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_submit_answer',
+      description: 'Answer an open question: answers maps each question text to a label from its option list. Answered once; a late answer is question_expired.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question_id: { type: 'string' },
+          answers: { type: 'object', description: 'Question text to label (an array for multi-select questions)' },
+        },
+        required: ['question_id', 'answers'],
+      },
+    },
+    handler: (args) => submitAnswer(args),
+  },
+  list_permission_requests: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_list_permission_requests',
+      description: 'List the permission requests of a session that are still open (the tool input is masked).',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP }, required: ['session'] },
+    },
+    handler: (args) => listPermissionRequests(requireString(args, 'session')),
+  },
+  decide_permission: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_decide_permission',
+      description: 'Allow or deny an open permission request; deny may carry a message for the host. Decided once; a late decision is permission_expired.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          request_id: { type: 'string' },
+          decision: { type: 'string', enum: ['allow', 'deny'] },
+          message: { type: 'string', description: 'Why it was denied (deny only)' },
+        },
+        required: ['request_id', 'decision'],
+      },
+    },
+    handler: (args) => decidePermission(args),
   },
 };
 

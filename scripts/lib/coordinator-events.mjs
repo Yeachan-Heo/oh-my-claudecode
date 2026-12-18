@@ -1,6 +1,6 @@
 /* global process */
 /**
- * The session coordinator's event log and the hook-side writers of it (plan C4-09, a+d).
+ * The session coordinator's event log and the hook-side writers of it.
  *
  * One JSON row per event in <coordinator state>/events/<key>.jsonl. A row is written with one appendFileSync call and no lock:
  * a single small write in append mode is not interleaved with another one, and the reader numbers the rows by their line
@@ -11,7 +11,7 @@
  * the gate events). A session is recorded only when its key is known: the OMC_COORDINATOR_SESSION_KEY of its environment, or
  * the session_id of a session added with register_session while coordinator.enabled is true.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
@@ -29,6 +29,37 @@ export function isCoordinatorKey(value) {
 export function coordinatorEventsPath(key) {
   if (!isCoordinatorKey(key)) throw new Error('invalid_key: the key must be 1 to 128 letters, digits, "-" or "_"');
   return getGlobalOmcStatePath('coordinator', 'events', `${key}.jsonl`);
+}
+
+/** A pending gate record (the question or permission request) the controller reads: <state>/coordinator/gates/<id>.json. */
+export function coordinatorGatePath(id) {
+  return getGlobalOmcStatePath('coordinator', 'gates', `${assertId(id)}.json`);
+}
+
+/** The answer the controller writes to a question gate: <state>/coordinator/answers/<id>.json. */
+export function coordinatorAnswerPath(id) {
+  return getGlobalOmcStatePath('coordinator', 'answers', `${assertId(id)}.json`);
+}
+
+/** The decision the controller writes to a permission gate: <state>/coordinator/permissions/<id>.json. */
+export function coordinatorPermissionPath(id) {
+  return getGlobalOmcStatePath('coordinator', 'permissions', `${assertId(id)}.json`);
+}
+
+function assertId(id) {
+  if (!isCoordinatorKey(id)) throw new Error('invalid_key: the id must be 1 to 128 letters, digits, "-" or "_"');
+  return id;
+}
+
+/**
+ * Writes a small JSON file atomically: a temporary file in the same directory, then a rename. A reader never sees a half-written file.
+ */
+export function writeCoordinatorFile(path, value) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', mode: 0o600 });
+  renameSync(temporary, path);
+  return path;
 }
 
 // Masks every string of an event, at any depth; other values stay as they are.
