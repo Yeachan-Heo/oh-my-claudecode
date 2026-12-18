@@ -194,10 +194,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_HASHLINE",
-      "class": "public"
-    },
-    {
       "name": "OMC_HOME",
       "class": "internal"
     },
@@ -331,14 +327,6 @@
     },
     {
       "name": "OMC_LSP_TOOLS",
-      "class": "public"
-    },
-    {
-      "name": "OMC_MAGIC_EDIT",
-      "class": "public"
-    },
-    {
-      "name": "OMC_MAGIC_EDIT_MODEL",
       "class": "public"
     },
     {
