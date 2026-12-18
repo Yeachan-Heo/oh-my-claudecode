@@ -125,6 +125,45 @@ function archiveFormat(path: string): ArchiveFormat {
  */
 export async function openArchive(path: string): Promise<OpenArchive> {
   const format = archiveFormat(path);
+  if (format === 'zip') return openZip(path);
+  await checkArchiveFile(path);
+  const file = await readFile(path);
+  const container = format === 'tar.gz' ? await inflateTarContainer(file) : file;
+  const entries = new Map<string, ArchiveEntry>();
+  for (const record of parseTar(container)) {
+    entries.set(record.path, {
+      path: record.path,
+      isDirectory: record.isDirectory,
+      size: record.size,
+      read: async () => {
+        if (record.isDirectory) throw new Error(`Archive path is a directory: ${record.path}`);
+        return container.subarray(record.dataStart, record.dataStart + record.size);
+      },
+    });
+  }
+  return { format, entries, close: async () => {} };
+}
+
+/**
+ * Opens a zip by its file name, whatever the extension: a .docx, .xlsx or .pptx file is a zip package too. The entries
+ * are read as in openArchive.
+ */
+export async function openZip(path: string): Promise<OpenArchive> {
+  const info = await checkArchiveFile(path);
+  const entries = new Map<string, ArchiveEntry>();
+  const handle = await open(path, 'r');
+  try {
+    const records = await readZipDirectory(handle, info.size);
+    for (const record of records) addZipEntry(entries, handle, record);
+    return { format: 'zip', entries, close: () => handle.close() };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+/** The checks every archive open makes: a regular file within the archive size limit. Returns its size. */
+async function checkArchiveFile(path: string): Promise<{ size: number }> {
   const info = await stat(path);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
   if (info.size > MAX_ARCHIVE_BYTES) {
@@ -132,32 +171,7 @@ export async function openArchive(path: string): Promise<OpenArchive> {
       `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
     );
   }
-  const entries = new Map<string, ArchiveEntry>();
-  if (format !== 'zip') {
-    const file = await readFile(path);
-    const container = format === 'tar.gz' ? await inflateTarContainer(file) : file;
-    for (const record of parseTar(container)) {
-      entries.set(record.path, {
-        path: record.path,
-        isDirectory: record.isDirectory,
-        size: record.size,
-        read: async () => {
-          if (record.isDirectory) throw new Error(`Archive path is a directory: ${record.path}`);
-          return container.subarray(record.dataStart, record.dataStart + record.size);
-        },
-      });
-    }
-    return { format, entries, close: async () => {} };
-  }
-  const handle = await open(path, 'r');
-  try {
-    const records = await readZipDirectory(handle, info.size);
-    for (const record of records) addZipEntry(entries, handle, record);
-    return { format, entries, close: () => handle.close() };
-  } catch (error) {
-    await handle.close();
-    throw error;
-  }
+  return { size: info.size };
 }
 
 // ---------------------------------------------------------------------------
