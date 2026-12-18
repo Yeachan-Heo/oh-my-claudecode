@@ -749,6 +749,12 @@ The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|Mu
 
 Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
 
+#### Human Reward Record (`omc ultragoal reward`, `pre-tool-enforcer.mjs`)
+
+`omc ultragoal reward preview` checks a human judgment of one goal and prints a `preview_id`; it writes nothing. `omc ultragoal reward apply` with the same options and `--preview-id` appends one `human_reward` row to `decisions.jsonl` next to the ledger. The `--target` is the `ts` of that goal's `goal_started` row in the ledger, so the reward is bound to one run. `goals.json` and `ledger.jsonl` are never changed by it. `omc ultragoal status` lists each reward under its goal. The free-text fields (`--reason`, `--decision`, `--follow-up`) are checked with the public boundary rules and refused when they hold a credential, a local path or an organization marker, with no text echoed back.
+
+`apply` runs only in a terminal: it exits 2 and records nothing when `CLAUDE_CODE_CHILD_SESSION` is set or stdin is not a TTY. The hook refuses the agent route too, always and without a switch: a `Bash` command that runs `omc ultragoal reward apply`, and a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target is a `decisions.jsonl` under `.omc/ultragoal/` (or `.omc/ultragoal/plans/<id>/`), are denied. The denial goes through the [denial counter](#denial-counter) under the guard name `reward-record-guard`.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
