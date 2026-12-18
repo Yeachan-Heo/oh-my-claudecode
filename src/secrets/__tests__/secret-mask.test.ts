@@ -32,13 +32,15 @@ describe('the masking literals', () => {
   });
 
   it('masks every form in a text, and leaves the rest of the text alone', () => {
-    const literals = secretMaskLiterals([{ name: 'A_KEY', kind: 'env', value: VALUE, allowedHosts: [], updatedAt: '' }]);
+    const entry = { name: 'A_KEY', kind: 'env', value: VALUE, allowedHosts: [], updatedAt: '' };
+    const literals = secretMaskLiterals([entry]);
     const text = `raw ${VALUE} b64 ${Buffer.from(VALUE).toString('base64')} hex ${Buffer.from(VALUE).toString('hex')} keep this`;
     expect(maskSecretLiterals(text, literals)).toBe('raw [REDACTED] b64 [REDACTED] hex [REDACTED] keep this');
   });
 
   it('skips a value shorter than four characters, which would mask ordinary text', () => {
-    expect(secretMaskLiterals([{ name: 'S_KEY', kind: 'env', value: 'abc', allowedHosts: [], updatedAt: '' }])).toEqual([]);
+    const short = { name: 'S_KEY', kind: 'env', value: 'abc', allowedHosts: [], updatedAt: '' };
+    expect(secretMaskLiterals([short])).toEqual([]);
   });
 });
 
