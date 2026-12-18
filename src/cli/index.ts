@@ -1246,6 +1246,7 @@ program
   .requiredOption('--out <dir>', 'Directory to write the evidence files into')
   .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
   .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
+  .option('--no-mask', 'Write the captured text unmasked (secrets are masked by default)')
   .action(async (options) => {
     process.exitCode = await captureTerminalCommand(options);
   });

@@ -4,11 +4,12 @@
  * `--pane` captures a tmux pane twice: plain text (`capture-pane -p`) and ANSI text (`capture-pane -e -p`). A cmux or
  * herdr pane goes through the team pane capture, which returns plain text, so its ANSI file equals the plain file and
  * metadata records `ansi: false`. `--from-file` reads ANSI text that was saved earlier. Every run writes `terminal.txt`,
- * `terminal-ansi.txt`, `terminal.html` and `metadata.json` into the output directory.
+ * `terminal-ansi.txt`, `terminal.html` and `metadata.json` into the output directory. Secrets in the captured text are masked unless `--no-mask` is given.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { tmuxExec } from '../tmux-utils.js';
@@ -22,6 +23,8 @@ export interface CaptureTerminalOptions {
   out: string;
   cols?: number;
   rows?: number;
+  /** Mask secrets in the captured text; `false` when the caller passes `--no-mask`. Default: masked. */
+  mask?: boolean;
 }
 
 interface TerminalCapture {
@@ -182,7 +185,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     } else {
       return usageError('give --pane or --from-file');
     }
-    writeEvidence(out, capture);
+    writeEvidence(out, options.mask === false ? capture : { ...capture, plain: maskSecrets(capture.plain), ansi: maskSecrets(capture.ansi) });
   } catch (error) {
     console.error(`capture-terminal: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
