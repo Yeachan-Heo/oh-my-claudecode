@@ -27,6 +27,7 @@ export const HOOK_EVENTS = [
   'Stop',
   'StopFailure',
   'SessionEnd',
+  'InstructionsLoaded',
 ] as const;
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
