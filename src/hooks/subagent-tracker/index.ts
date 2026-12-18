@@ -37,6 +37,12 @@ import {
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
 import { subagentListBlock } from './task-list-stop.js';
+import { resolveSubagentReport } from './report-source.js';
+import { evaluateStopGate } from './stop-gate.js';
+
+// scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
+// and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
+export { resolveSubagentReport };
 
 // ============================================================================
 // Types
@@ -67,6 +73,8 @@ export interface SubagentInfo {
   telemetry_note?: string;
   /** Bounded dirty-worktree evidence recorded on abnormal termination (#3663). */
   worktree_evidence?: WorktreeDirtyEvidence;
+  /** Completion-gate reminders already sent for this agent (OMC_SUBAGENT_STOP_GATE=1). */
+  stop_gate_attempts?: number;
 }
 
 export interface ToolUsageEntry {
@@ -1067,6 +1075,25 @@ export function processSubagentStop(
       // so the running entry cannot leak as "running" forever.
       if (agentIndex === -1 && input.agent_id) {
         agentIndex = findReconcilableRunningAgent(state, input.agent_type);
+      }
+
+      // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
+      // stop without a tracked entry is not gated: it could never reach the reminder limit.
+      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
+        const gated = state.agents[agentIndex];
+        const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const verdict = evaluateStopGate({
+          report: report.text,
+          agentType: gated.agent_type || input.agent_type,
+          attempts: gated.stop_gate_attempts ?? 0,
+          abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
+          openTasks: [],
+        });
+        if (verdict.decision === "remind") {
+          gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
+          writeTrackingStateLocked(input.cwd, state, sessionId);
+          return { continue: true, decision: "block", reason: verdict.reason };
+        }
       }
 
       if (agentIndex !== -1) {
