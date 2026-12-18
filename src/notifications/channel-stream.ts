@@ -22,6 +22,10 @@ export const DRAFT_DELAY_MS = 1500;
 export const DRAFT_EDIT_INTERVAL_MS = 2000;
 /** A draft is deleted after this long without a row of its turn. */
 export const DRAFT_SILENCE_MS = 20000;
+/** The typing action is repeated this often while a turn runs (Telegram's action lasts about 5 s). */
+export const TYPING_INTERVAL_MS = 4000;
+/** A turn's typing stops after this many failed actions in a row. */
+const TYPING_FAILURES_MAX = 5;
 
 const RETRY_MS = 5000;
 const TURN_ROWS_MAX = 200;
@@ -41,6 +45,8 @@ export interface ChannelStreamOptions {
   onDraftSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null) => void;
   /** Directory of the pointers; default: the channel-stream directory under the global OMC state root. */
   pointerDir?: string;
+  /** Repeat interval of the typing action; default TYPING_INTERVAL_MS. */
+  typingIntervalMs?: number;
   log?: (message: string) => void;
 }
 
@@ -71,6 +77,9 @@ interface Turn {
   firstToolAt: number | null;
   lastRowAt: number;
   drafts: Map<ChannelDestination, Draft>;
+  /** When the typing action is due next; null once the turn has ended or typing failed too often. */
+  typingNextAt: number | null;
+  typingFailures: number;
 }
 
 /** The message of a failure, with any token masked, for the log. */
@@ -143,6 +152,12 @@ function readNewRows(turn: Turn): ProgressRow[] {
   return rows;
 }
 
+/** The typing repeat interval from OMC_CHANNEL_TYPING_INTERVAL_S (seconds); the default when unset or not positive. */
+export function typingIntervalMs(env: NodeJS.ProcessEnv): number {
+  const seconds = Number(env.OMC_CHANNEL_TYPING_INTERVAL_S);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : TYPING_INTERVAL_MS;
+}
+
 /** Parses the flags of OMC_CHANNEL_STREAM, keeping the known ones. */
 export function parseChannelStreamFlags(raw: string | undefined): Set<string> {
   const flags = new Set<string>();
@@ -157,11 +172,13 @@ export class ChannelStream {
   private readonly turns = new Map<string, Turn>();
   private readonly pointerDir: string;
   private readonly log: (message: string) => void;
+  private readonly typingInterval: number;
   private running = false;
 
   constructor(private readonly options: ChannelStreamOptions) {
     this.pointerDir = options.pointerDir ?? join(getGlobalOmcStateRoot(), 'channel-stream');
     this.log = options.log ?? (() => undefined);
+    this.typingInterval = options.typingIntervalMs ?? TYPING_INTERVAL_MS;
   }
 
   /** One pass at time `now` (ms): new pointers, new rows, draft sends, edits and deletes. Never rejects. */
@@ -197,6 +214,8 @@ export class ChannelStream {
         firstToolAt: null,
         lastRowAt: now,
         drafts: new Map(),
+        typingNextAt: null,
+        typingFailures: 0,
       });
     }
   }
@@ -211,6 +230,7 @@ export class ChannelStream {
 
     if (turn.ended === null) {
       await this.syncDrafts(turn, now);
+      await this.syncTyping(turn, now);
       return;
     }
     // An error keeps the draft in the chat; a reply to it still reaches the pane.
@@ -226,6 +246,8 @@ export class ChannelStream {
         turn.ended = null;
         turn.firstToolAt = null;
         turn.drafts.clear();
+        turn.typingNextAt = now;
+        turn.typingFailures = 0;
         break;
       case 'tool':
         turn.rows.push(row);
@@ -236,6 +258,7 @@ export class ChannelStream {
       case 'interrupt':
       case 'error':
         turn.ended = row.kind;
+        turn.typingNextAt = null;
         break;
       default:
         return;
@@ -276,6 +299,23 @@ export class ChannelStream {
         }
       }
       if (now - turn.lastRowAt >= DRAFT_SILENCE_MS) await this.deleteDraft(destination, draft);
+    }
+  }
+
+  /** Sends the typing action when it is due, while the turn runs and the platform has the action. */
+  private async syncTyping(turn: Turn, now: number): Promise<void> {
+    if (!this.options.flags.has('typing') || turn.typingNextAt === null || now < turn.typingNextAt) return;
+    turn.typingNextAt = now + this.typingInterval;
+    for (const destination of this.options.destinations) {
+      if (!destination.typing) continue;
+      try {
+        await destination.typing();
+        turn.typingFailures = 0;
+      } catch (error) {
+        turn.typingFailures += 1;
+        this.log(`channel typing ${destination.platform}: ${reasonOf(error)}`);
+        if (turn.typingFailures >= TYPING_FAILURES_MAX) turn.typingNextAt = null;
+      }
     }
   }
 
@@ -324,6 +364,7 @@ export function createDaemonChannelStream(
   return new ChannelStream({
     flags,
     destinations,
+    typingIntervalMs: typingIntervalMs(env),
     onDraftSent: (platform, messageId, sessionId, tmuxPaneId) => {
       // Only a draft shown in a pane can take replies; without a pane there is nowhere to route them.
       if (!tmuxPaneId) return;
