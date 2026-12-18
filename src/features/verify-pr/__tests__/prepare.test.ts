@@ -65,6 +65,18 @@ describe('verify-pr prepare', () => {
     expect(result.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('writes a waived approval with its reason and a boundary.json equal to it', () => {
+    const result = prepareRound(options({ execution: 'waived', reason: 'java recipe: PR code runs only in containers' }));
+    expect(result.context.executionApproval.mode).toBe('waived');
+    expect(result.context.executionApproval.reason).toBe('java recipe: PR code runs only in containers');
+    const boundary = JSON.parse(readFileSync(join(result.roundDir, 'boundary.json'), 'utf8'));
+    expect(boundary).toEqual(result.context.executionApproval);
+  });
+
+  it('refuses a waived round without a reason', () => {
+    expect(() => prepareRound(options({ execution: 'waived' }))).toThrow(/reason/);
+  });
+
   it('checks out the PR head in the round clone', () => {
     const result = prepareRound(options({ trustPrHead: true }));
     const clone = join(result.roundDir, 'clone');
