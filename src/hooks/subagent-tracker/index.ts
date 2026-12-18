@@ -139,9 +139,6 @@ export interface SubagentStopInput {
   agent_id?: string;
   agent_type?: string;
   output?: string;
-  last_assistant_message?: string;
-  stop_hook_active?: boolean;
-  agent_transcript_path?: string;
   /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
   success?: boolean;
   /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
