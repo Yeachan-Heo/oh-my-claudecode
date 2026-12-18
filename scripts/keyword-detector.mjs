@@ -28,6 +28,7 @@ import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -2764,8 +2765,12 @@ async function main() {
       }
     }
 
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
     if (resolved.length === 0 && additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       return;
     }
 
@@ -2774,7 +2779,10 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       return;
     }
   } catch (error) {
