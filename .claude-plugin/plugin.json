@@ -55,6 +55,7 @@
     "./skills/interrogate/",
     "./skills/ketchup/",
     "./skills/ketchup-video/",
+    "./skills/km/",
     "./skills/launch/",
     "./skills/loft/",
     "./skills/maintain-formal-verification-skill/",
