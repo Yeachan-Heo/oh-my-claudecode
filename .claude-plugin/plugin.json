@@ -17,6 +17,8 @@
   ],
   "skills": [
     "./skills/agent-doc-discipline/",
+    "./skills/agent-reproduce-align/",
+    "./skills/agent-reproduce-feature/",
     "./skills/ai-slop-cleaner/",
     "./skills/architect/",
     "./skills/architecture-survey/",
