@@ -8,7 +8,6 @@ import { addReplanHint } from '../../scripts/lib/replan-hints.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
-const T0 = new Date('2026-12-01T00:00:00.000Z');
 const BLOCK_MARK = '[REPLAN HINTS]';
 
 function runDetector(prompt: string, cwd: string, env: Record<string, string> = {}): string {
@@ -50,13 +49,14 @@ function blockOf(context: string): string {
 function repoWithHint(): string {
   const cwd = mkdtempSync(join(tmpdir(), 'replan-hints-repo-'));
   execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+  // The hook reads hints at the current time, so the hint is created now, not at a fixed date.
   addReplanHint(cwd, {
     hint_kind: 'prefer',
     summary: 'Prefer bounded work that produces validated outcome evidence.',
     strength: 'medium',
     topic: 'outcome evidence',
     source_refs: ['decision:abc123'],
-  }, T0);
+  });
   return cwd;
 }
 
