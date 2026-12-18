@@ -27,6 +27,7 @@ import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
 import { wikiToolsFor } from '../tools/wiki-tools.js';
 import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
+import { memoryGuardTools } from '../tools/memory-guard-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
@@ -65,6 +66,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
     ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
     ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    // Opt-in: the memory conflict tool is registered only when OMC_MEMORY_GUARD=1 is set when the server starts.
+    ...(env.OMC_MEMORY_GUARD === '1'
+      ? tagCategory(memoryGuardTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
     ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
     // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
     ...(isSharedMemoryEnabled()

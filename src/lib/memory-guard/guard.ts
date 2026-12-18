@@ -1,0 +1,182 @@
+/**
+ * The write guard (OMC_MEMORY_GUARD=1): judges a memory write and applies the
+ * conflict policy. A conflict flags both sides (manual_review), or the older side is
+ * replaced (newest_wins). Every entry point returns null when the guard is off.
+ */
+
+import { historyEnabled } from '../../hooks/wiki/history.js';
+import { readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
+import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import type { ProjectMemory } from '../../hooks/project-memory/types.js';
+import { judgeWrite, type WriteInput, type WriteJudgement } from './verdict.js';
+import { gatherCandidates } from './candidates.js';
+import { assertNotBlacklisted } from './blacklist.js';
+import { isAllowedPair } from './conflicts.js';
+import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
+import {
+  findMemoryItem,
+  inputOf,
+  isWikiId,
+  markConflict,
+  memoryItemsOf,
+  newRequestId,
+  removeMemoryItem,
+  wikiFilenameOf,
+  wikiIdOf,
+} from './items.js';
+
+export interface GuardDecision {
+  judgement: WriteJudgement;
+  policy: ConflictPolicy;
+}
+
+/**
+ * Judge a write against the stored memory. `memory` is the project memory to compare with (undefined loads
+ * it from disk); `exclude` is the id of an item that is being written and must not be compared with itself.
+ * Throws when the policy cannot be applied: newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1.
+ */
+export async function judgeMemoryWrite(
+  root: string,
+  input: WriteInput,
+  memory?: ProjectMemory | null,
+  exclude?: string,
+): Promise<GuardDecision | null> {
+  if (!memoryGuardEnabled()) return null;
+  assertNotBlacklisted(root, [input.title, input.text]);
+  const policy = conflictPolicy();
+  const candidates = (await gatherCandidates(root, input, memory, exclude))
+    .filter(candidate => !isAllowedPair(root, input.text, candidate.text));
+  const judgement = judgeWrite(input, candidates);
+  if (input.kind !== 'notepad' && policy === 'newest_wins' && judgement.verdict === 'conflict'
+    && judgement.with.some(isWikiId) && !historyEnabled()) {
+    throw new Error('OMC_MEMORY_CONFLICT_POLICY=newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1');
+  }
+  return { judgement, policy };
+}
+
+/** The line a tool result ends with for a write that is not clear. Empty for clear or when the guard is off. */
+export function guardLine(decision: GuardDecision | null): string {
+  if (!decision || decision.judgement.verdict === 'clear') return '';
+  const { verdict, with: ids } = decision.judgement;
+  return `\nMemory guard: ${verdict}${ids.length > 0 ? ` with ${ids.join(', ')}` : ''}`;
+}
+
+/** Set the conflict flags of a wiki page. MUST NOT be called while the project memory lock is held by the same caller. */
+export function flagWikiPage(root: string, filename: string, others: string[]): void {
+  withWikiLock(root, () => {
+    const page = readPage(root, filename);
+    if (!page) return;
+    const conflictWith = [...new Set([...(page.frontmatter.conflict_with ?? []), ...others])];
+    writePageUnsafe(root, {
+      ...page,
+      frontmatter: { ...page.frontmatter, conflicted: true, conflict_with: conflictWith },
+    }, { op: 'conflict' });
+    updateIndexUnsafe(root);
+  });
+}
+
+function revisionOf(root: string, id: string): number {
+  return readPage(root, wikiFilenameOf(id))?.frontmatter.revision ?? 1;
+}
+
+/**
+ * Write-path settlement for a new wiki page (wiki_ingest, wiki_add). `filename` is the page just written.
+ * Memory items are changed under their own lock, taken after the wiki lock is released.
+ */
+export async function settleWikiWrite(root: string, filename: string, decision: GuardDecision | null): Promise<void> {
+  if (!decision || decision.judgement.verdict !== 'conflict') return;
+  const id = wikiIdOf(filename);
+  for (const other of decision.judgement.with) {
+    if (decision.policy === 'manual_review') {
+      flagWikiPage(root, filename, [other]);
+      if (isWikiId(other)) flagWikiPage(root, wikiFilenameOf(other), [id]);
+      else await flagMemoryCounterpart(root, other, id);
+    } else if (decision.policy === 'newest_wins') {
+      if (isWikiId(other)) {
+        runWikiLifecycle(root, {
+          action: 'supersede',
+          page: filename,
+          replaces: [wikiFilenameOf(other)],
+          expectedRevision: revisionOf(root, id),
+          requestId: newRequestId(),
+          reason: 'memory guard: newest write wins',
+        });
+      } else {
+        await removeMemoryCounterpart(root, other);
+      }
+    }
+  }
+}
+
+async function flagMemoryCounterpart(root: string, id: string, other: string): Promise<void> {
+  await withProjectMemoryLock(root, async () => {
+    const memory = await loadProjectMemory(root);
+    if (!memory) return;
+    markConflict(memory, id, other);
+    await saveProjectMemory(root, memory);
+  });
+}
+
+async function removeMemoryCounterpart(root: string, id: string): Promise<void> {
+  await withProjectMemoryLock(root, async () => {
+    const memory = await loadProjectMemory(root);
+    if (!memory) return;
+    removeMemoryItem(memory, id);
+    await saveProjectMemory(root, memory);
+  });
+}
+
+/**
+ * Write-path settlement for a note or directive that is already in `memory` (the caller holds the project
+ * memory lock and saves the memory afterwards). Wiki sides are changed under the wiki lock.
+ */
+export function settleMemoryWrite(
+  root: string,
+  memory: ProjectMemory,
+  newId: string,
+  decision: GuardDecision | null,
+): void {
+  if (!decision || decision.judgement.verdict !== 'conflict') return;
+  for (const other of decision.judgement.with) {
+    if (decision.policy === 'manual_review') {
+      markConflict(memory, newId, other);
+      if (isWikiId(other)) flagWikiPage(root, wikiFilenameOf(other), [newId]);
+      else markConflict(memory, other, newId);
+    } else if (decision.policy === 'newest_wins') {
+      if (isWikiId(other)) {
+        runWikiLifecycle(root, {
+          action: 'withdraw',
+          page: wikiFilenameOf(other),
+          expectedRevision: revisionOf(root, other),
+          requestId: newRequestId(),
+          reason: 'memory guard: newest write wins',
+        });
+      } else {
+        removeMemoryItem(memory, other);
+      }
+    }
+  }
+}
+
+/**
+ * Judge the notes and directives of `next` that are new or changed against `previous` (project memory
+ * written as a whole). Each one is settled in `next`, which the caller saves.
+ */
+export async function settleChangedMemoryItems(
+  root: string,
+  previous: ProjectMemory | null,
+  next: ProjectMemory,
+): Promise<GuardDecision[]> {
+  if (!memoryGuardEnabled()) return [];
+  const before = new Map(previous ? memoryItemsOf(previous).map(({ id, item }) => [id, JSON.stringify(item)]) : []);
+  const decisions: GuardDecision[] = [];
+  for (const { id } of memoryItemsOf(next)) {
+    const item = findMemoryItem(next, id);
+    if (item === null || before.get(id) === JSON.stringify(item)) continue;
+    const decision = await judgeMemoryWrite(root, inputOf(item), next, id);
+    settleMemoryWrite(root, next, id, decision);
+    if (decision) decisions.push(decision);
+  }
+  return decisions;
+}
