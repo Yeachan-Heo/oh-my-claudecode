@@ -1,7 +1,7 @@
 // Tests for skills/plan-clusters/scripts/issues-snapshot.mjs. Each case runs the script as a child process with a fake
 // `gh` first on PATH. The fake answers from a fixture file and records every call; there is no network and no account.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
