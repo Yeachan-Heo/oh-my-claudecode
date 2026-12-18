@@ -4,11 +4,13 @@
  * entry when the archive is opened. This one does not: a zip is read from its central directory only, and an entry
  * is inflated in the tool worker when it is read.
  */
-import { open, stat, type FileHandle } from 'fs/promises';
+import { open, readFile, stat, type FileHandle } from 'fs/promises';
 import { runInWorker } from './run-in-worker.js';
 
 export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 export const MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+/** The tar container, after gunzip. A plain tar file is bounded by MAX_ARCHIVE_BYTES only. */
+export const MAX_TAR_CONTAINER_BYTES = 64 * 1024 * 1024;
 export const MAX_ENTRY_COUNT = 8192;
 export const MAX_PATH_DEPTH = 48;
 export const INFLATE_TIMEOUT_MS = 20_000;
@@ -20,7 +22,7 @@ const ZIP_MAX_COMMENT_BYTES = 0xffff;
 const ZIP_FLAG_ENCRYPTED = 0x0001;
 const ZIP_FLAG_UTF8_NAME = 0x0800;
 
-export type ArchiveFormat = 'zip';
+export type ArchiveFormat = 'zip' | 'tar' | 'tar.gz';
 
 /** One entry of an archive. `read` returns the bytes of a file entry. */
 export interface ArchiveEntry {
@@ -102,11 +104,21 @@ export function listArchiveDirectory(archive: OpenArchive, dir: string): Archive
   return [...children.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 }
 
-/** Opens an archive by its file name. Only the central directory is read; entry bytes are read on demand. */
+function archiveFormat(path: string): ArchiveFormat {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.zip')) return 'zip';
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) return 'tar.gz';
+  if (lower.endsWith('.tar')) return 'tar';
+  throw new Error(`Unsupported archive format: ${path}. Supported: .zip, .tar, .tar.gz, .tgz`);
+}
+
+/**
+ * Opens an archive by its file name. A zip is read from its central directory only, and an entry's bytes are read on
+ * demand. A tar is read into memory once, since its headers are spread through the file; a tar.gz is inflated once,
+ * in the tool worker, up to MAX_TAR_CONTAINER_BYTES.
+ */
 export async function openArchive(path: string): Promise<OpenArchive> {
-  if (!path.toLowerCase().endsWith('.zip')) {
-    throw new Error(`Unsupported archive format: ${path}. Supported: .zip`);
-  }
+  const format = archiveFormat(path);
   const info = await stat(path);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
   if (info.size > MAX_ARCHIVE_BYTES) {
@@ -114,12 +126,28 @@ export async function openArchive(path: string): Promise<OpenArchive> {
       `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
     );
   }
+  const entries = new Map<string, ArchiveEntry>();
+  if (format !== 'zip') {
+    const file = await readFile(path);
+    const container = format === 'tar.gz' ? await inflateTarContainer(file) : file;
+    for (const record of parseTar(container)) {
+      entries.set(record.path, {
+        path: record.path,
+        isDirectory: record.isDirectory,
+        size: record.size,
+        read: async () => {
+          if (record.isDirectory) throw new Error(`Archive path is a directory: ${record.path}`);
+          return container.subarray(record.dataStart, record.dataStart + record.size);
+        },
+      });
+    }
+    return { format, entries, close: async () => {} };
+  }
   const handle = await open(path, 'r');
   try {
     const records = await readZipDirectory(handle, info.size);
-    const entries = new Map<string, ArchiveEntry>();
     for (const record of records) addZipEntry(entries, handle, record);
-    return { format: 'zip', entries, close: () => handle.close() };
+    return { format, entries, close: () => handle.close() };
   } catch (error) {
     await handle.close();
     throw error;
@@ -173,9 +201,7 @@ async function readZipDirectory(handle: FileHandle, size: number): Promise<ZipRe
   if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
     throw new Error('ZIP64 archives are not supported yet');
   }
-  if (entryCount > MAX_ENTRY_COUNT) {
-    throw new Error(`Archive has too many entries (limit ${MAX_ENTRY_COUNT}). Extract a subset with a dedicated tool.`);
-  }
+  if (entryCount > MAX_ENTRY_COUNT) throw entryCountError();
 
   const endOffset = size - tailLength + eocd;
   if (centralSize > endOffset) throw invalidZip();
@@ -263,6 +289,12 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
   return result.data;
 }
 
+function entryCountError(): Error {
+  return new Error(
+    `Archive has too many entries (limit ${MAX_ENTRY_COUNT}). Extract a subset with a dedicated tool.`,
+  );
+}
+
 function entryLimitError(name: string): Error {
   return new Error(
     `Archive entry '${name.slice(0, 120)}' expands past the per-entry limit (${MAX_ENTRY_BYTES} bytes). Extract a subset with a dedicated tool.`,
@@ -271,4 +303,153 @@ function entryLimitError(name: string): Error {
 
 function sizeMismatch(name: string): Error {
   return new Error(`Archive entry does not match its size in the archive directory: ${name.slice(0, 120)}`);
+}
+
+// ---------------------------------------------------------------------------
+// tar and tar.gz
+// ---------------------------------------------------------------------------
+
+const TAR_BLOCK_BYTES = 512;
+const TAR_TYPE_REGULAR = 0x30; // '0'
+const TAR_TYPE_REGULAR_OLD = 0x00;
+const TAR_TYPE_DIRECTORY = 0x35; // '5'
+const TAR_TYPE_PAX_NEXT = 0x78; // 'x'
+const TAR_TYPE_PAX_GLOBAL = 0x67; // 'g'
+const TAR_TYPE_GNU_LONG_NAME = 0x4c; // 'L'
+
+interface TarRecord {
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  dataStart: number;
+}
+
+/** The fields a pax header can replace for the entries after it. */
+interface PaxOverrides {
+  path?: string;
+  size?: number;
+}
+
+async function inflateTarContainer(file: Buffer): Promise<Buffer> {
+  const result = (await runInWorker(
+    'inflate',
+    { data: file, gzip: true, maxOutputLength: MAX_TAR_CONTAINER_BYTES },
+    INFLATE_TIMEOUT_MS,
+  )) as InflateResult;
+  if ('overLimit' in result) {
+    throw new Error(
+      `Archive expands past the container limit (${MAX_TAR_CONTAINER_BYTES} bytes). Extract a subset with a dedicated tool.`,
+    );
+  }
+  return Buffer.from(result.data.buffer, result.data.byteOffset, result.data.byteLength);
+}
+
+function tarText(header: Buffer, start: number, length: number): string {
+  const end = header.indexOf(0, start);
+  const stop = end < 0 || end > start + length ? start + length : end;
+  return header.subarray(start, stop).toString('utf8');
+}
+
+function tarOctal(header: Buffer, start: number, length: number): number {
+  const text = tarText(header, start, length).trim();
+  if (text === '') return 0;
+  if (!/^[0-7]+$/.test(text)) return Number.NaN;
+  return Number.parseInt(text, 8);
+}
+
+function tarEntryName(header: Buffer): string {
+  const name = tarText(header, 0, 100);
+  const isUstar = tarText(header, 257, 5) === 'ustar';
+  const prefix = isUstar ? tarText(header, 345, 155) : '';
+  return prefix === '' ? name : `${prefix}/${name}`;
+}
+
+/** The records of one pax header: `<length> <key>=<value>\n`, where <length> counts the whole record. */
+function parsePaxRecords(data: Buffer): Map<string, string> {
+  const records = new Map<string, string>();
+  let index = 0;
+  while (index < data.length) {
+    const space = data.indexOf(0x20, index);
+    const length = space < 0 ? Number.NaN : Number(data.subarray(index, space).toString('latin1'));
+    if (!Number.isSafeInteger(length) || length <= 0 || index + length > data.length) {
+      throw new Error('Unsupported tar pax header');
+    }
+    if (data[index + length - 1] !== 0x0a) throw new Error('Unsupported tar pax header');
+    const record = data.subarray(space + 1, index + length - 1).toString('utf8');
+    const eq = record.indexOf('=');
+    if (eq < 0) throw new Error('Unsupported tar pax header');
+    records.set(record.slice(0, eq), record.slice(eq + 1));
+    index += length;
+  }
+  return records;
+}
+
+function paxOverrides(records: Map<string, string>): PaxOverrides {
+  const overrides: PaxOverrides = {};
+  const path = records.get('path');
+  if (path !== undefined) overrides.path = path;
+  const size = records.get('size');
+  if (size !== undefined) {
+    if (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) throw new Error('Unsupported tar size encoding');
+    overrides.size = Number(size);
+  }
+  return overrides;
+}
+
+/**
+ * Reads the headers of a tar container. A pax header or a GNU long name sets the name or size of the entry that
+ * follows it. Regular files and directories are kept; other types (links, devices) are skipped.
+ */
+function parseTar(container: Buffer): TarRecord[] {
+  const byPath = new Map<string, TarRecord>();
+  let offset = 0;
+  let entryCount = 0;
+  let longName: string | undefined;
+  let nextPax: PaxOverrides | undefined;
+  let globalPax: PaxOverrides = {};
+  while (offset + TAR_BLOCK_BYTES <= container.length) {
+    const header = container.subarray(offset, offset + TAR_BLOCK_BYTES);
+    if (header.every((byte) => byte === 0)) break;
+    const headerSize = tarOctal(header, 124, 12);
+    if (!Number.isSafeInteger(headerSize) || headerSize < 0) throw new Error('Unsupported tar size encoding');
+    const typeFlag = header[156];
+    let name = longName ?? tarEntryName(header);
+    let size = headerSize;
+    if (typeFlag !== TAR_TYPE_PAX_NEXT && typeFlag !== TAR_TYPE_PAX_GLOBAL && typeFlag !== TAR_TYPE_GNU_LONG_NAME) {
+      name = nextPax?.path ?? globalPax.path ?? name;
+      size = nextPax?.size ?? globalPax.size ?? size;
+      nextPax = undefined;
+    }
+    entryCount += 1;
+    if (entryCount > MAX_ENTRY_COUNT) throw entryCountError();
+
+    const dataStart = offset + TAR_BLOCK_BYTES;
+    const dataEnd = dataStart + size;
+    if (dataEnd > container.length) throw new Error('Truncated tar entry');
+    const data = container.subarray(dataStart, dataEnd);
+    offset = dataStart + Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+
+    if (typeFlag === TAR_TYPE_PAX_NEXT) {
+      nextPax = paxOverrides(parsePaxRecords(data));
+      continue;
+    }
+    if (typeFlag === TAR_TYPE_PAX_GLOBAL) {
+      globalPax = { ...globalPax, ...paxOverrides(parsePaxRecords(data)) };
+      continue;
+    }
+    if (typeFlag === TAR_TYPE_GNU_LONG_NAME) {
+      longName = data.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    longName = undefined;
+    const isRegular = typeFlag === TAR_TYPE_REGULAR || typeFlag === TAR_TYPE_REGULAR_OLD;
+    const isDirectory = typeFlag === TAR_TYPE_DIRECTORY;
+    if (!isRegular && !isDirectory) continue;
+    const path = normalizeEntryPath(name);
+    if (path === '') continue;
+    checkDepth(path);
+    if (isRegular && size > MAX_ENTRY_BYTES) throw entryLimitError(path);
+    byPath.set(path, { path, isDirectory, size: isDirectory ? 0 : size, dataStart });
+  }
+  return [...byPath.values()];
 }

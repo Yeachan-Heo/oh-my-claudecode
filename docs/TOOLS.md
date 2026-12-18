@@ -895,7 +895,7 @@ While a group is enabled, the server sends one instructions line for it.
 
 #### `archive_read`
 
-Lists and reads a zip archive without unpacking it to disk. The archive is read from its central directory; an entry is inflated when it is read. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused.
+Lists and reads a zip, tar, or tar.gz archive without unpacking it to disk. A zip is read from its central directory and an entry is inflated when it is read; a tar.gz is inflated once, up to 64 MB. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused, and so are archives with more than 8192 entries.
 
 ```
 archive_read(path="dist/build.zip")
