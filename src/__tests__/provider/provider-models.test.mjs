@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // Model discovery (provider-models.cjs): `discover` lists the model ids a profile's base URL serves, `detect` finds local engines
 // on their default addresses. The provider is a fake OpenAI-compatible server on 127.0.0.1; nothing leaves the machine.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
