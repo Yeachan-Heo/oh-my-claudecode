@@ -18,7 +18,7 @@ export const documentReadTool: ToolDefinition<{
 }> = {
   name: 'document_read',
   description:
-    'Reads the text of a docx, xlsx, pptx, odt, ods, odp or epub file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes, each epub chapter a section in reading order. Output is capped at 32 KB.',
+    'Reads the text of a docx, xlsx, pptx, odt, ods, odp, epub or rtf file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes, each epub chapter a section in reading order. Output is capped at 32 KB.',
   annotations: { readOnlyHint: true },
   schema: {
     path: z.string().describe(`Document file path (${DOCUMENT_EXTENSIONS})`),
