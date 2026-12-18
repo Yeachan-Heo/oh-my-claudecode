@@ -121,6 +121,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },
   { id: 'pc-auto', script: 'pre-compact.mjs', payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },
+  { id: 'pc-post', script: 'post-compact-reset.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
   { id: 'ctx-stop-payload80', script: 'context-guard-stop.mjs', payload: stop('Done.', { context_window: { used_percentage: 80, context_window_size: 200000 } }) },
   { id: 'drift-stop', script: 'workflow-drift-guard.mjs', payload: stop('All done, everything is fixed and ready to merge.') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
