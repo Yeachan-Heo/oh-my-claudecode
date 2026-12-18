@@ -747,9 +747,15 @@ omc tool-policy enable block-sudo [--scope local|user]
 omc tool-policy disable block-sudo
 omc tool-policy status
 omc tool-policy review      # decisions per policy from the hit log
+omc tool-policy trust .omc/tool-policies/my-rule.mjs   # run a custom policy file until it changes
+omc tool-policy add ./pack [--all | --policy a,b | --category c]
+omc tool-policy show ./pack.tar.gz                    # manifest and checksum state, no policy file loaded
+omc tool-policy remove pack
+omc tool-policy test --tool Bash --command "sudo ls" --expect deny [--file my-rule.mjs]
+omc tool-policy backtest block-sudo --days 7 [--session id]
 ```
 
-- The thirteen policies and their categories are in `docs/HOOKS.md` (Tool Policy Catalog).
+- The thirteen policies and their categories are in `docs/HOOKS.md` (Tool Policy Catalog). Custom policy files, packs, `test` and `backtest` are described there too; `OMC_TOOL_POLICY_TIMEOUT_MS` and `OMC_TOOL_POLICY_NO_DOWNLOAD` are set in the environment.
 - `observe` logs each hit as `would-deny` (or `would-ask`, `would-instruct`) to `tool-policy-log.jsonl` in the state directory and lets the call through.
 
 ### `omc lookout`
