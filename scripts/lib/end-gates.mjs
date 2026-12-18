@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { claimsCompletion } from './completion-claim.mjs';
+import { DISCIPLINE_STATE_FILE, disciplineOn, disciplineStopBlock } from './discipline.mjs';
 import { gitHead } from './finalize-receipts.mjs';
 import { evaluateFinalizeFromReceipts } from './finalize-verdict.mjs';
 import { readProjectFinalizeSection } from './finalize-config.mjs';
@@ -53,10 +54,16 @@ function release(systemMessage) {
  * system message. `reentry` is true when the host set stop_hook_active.
  */
 export function evaluateEndGates({ directory, omcRoot, sessionId, data, reentry = false, ultragoalActive = false }) {
+  const message = typeof data?.last_assistant_message === 'string' ? data.last_assistant_message : '';
+  if (sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
+    try {
+      const block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), message);
+      if (block) return block;
+    } catch { /* the discipline gate never breaks the stop */ }
+  }
   if (process.env.OMC_FINALIZE !== '1' || !sessionId || !SESSION_ID_RE.test(sessionId)) return null;
   const marker = join(sessionDir(omcRoot, sessionId), 'finalize-required.json');
   if (!existsSync(marker) && !ultragoalActive) return null;
-  const message = typeof data?.last_assistant_message === 'string' ? data.last_assistant_message : '';
   if (!claimsCompletion(message)) return null;
 
   const config = readProjectFinalizeSection(directory);

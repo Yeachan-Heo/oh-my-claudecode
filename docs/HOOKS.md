@@ -533,6 +533,14 @@ The denial text names the file and the marker that matched, and asks for the cha
 
 Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
 
+#### Discipline mode (`session-start.mjs`, `post-tool-verifier.mjs`, `end-gates.mjs`)
+
+Opt-in gates for development work (`scripts/lib/discipline.mjs`). Off by default. `omc discipline on|off|status` writes `~/.omc/discipline.json`. The session start adds a `<discipline>` directive. Each successful edit and each passing test, lint or typecheck run (no pipe, `||`, `;` or `&&`) is counted per session in `state/sessions/<id>/discipline.json`. The Stop gate blocks a completion claim while the last edit has no passing check after it, at most three times for that edit.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_DISCIPLINE` | (unset) | `1` turns discipline mode on and `0` turns it off, for the session. Any other value leaves the switch file in charge. |
+
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
 Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.

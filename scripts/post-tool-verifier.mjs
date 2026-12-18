@@ -1301,6 +1301,16 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in discipline mode (OMC_DISCIPLINE or ~/.omc/discipline.json): counts a successful edit and a passing check for the
+    // Stop gate (lib/discipline.mjs). Loaded only here, so the hook stays cheap while the mode is off.
+    try {
+      const discipline = await import(pathToFileURL(join(__dirname, 'lib', 'discipline.mjs')).href);
+      if (discipline.disciplineOn()) {
+        const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
+        discipline.recordDisciplineEvent(writePath, { toolName, command: toolInput?.command, failed: structuredWriteFailure === true });
+      }
+    } catch { /* never breaks the hook */ }
+
     // Generate contextual message
     const message = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {

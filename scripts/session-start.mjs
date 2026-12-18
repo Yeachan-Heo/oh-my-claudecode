@@ -1882,6 +1882,12 @@ async function main() {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
     }
 
+    // Opt-in discipline mode: the gate directive, loaded only when the switch is on (lib/discipline.mjs).
+    try {
+      const discipline = await import(new URL('./lib/discipline.mjs', import.meta.url));
+      if (discipline.disciplineOn()) messages.push(discipline.DISCIPLINE_DIRECTIVE);
+    } catch { /* the directive is advisory: a failed load starts the session without it */ }
+
     // Check for ralph loop state
     // Session-scoped ONLY when session_id exists — no legacy fallback
     let ralphState = null;
