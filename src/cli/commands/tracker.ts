@@ -1,0 +1,118 @@
+/**
+ * `omc tracker`: triage of a draft issue against the repository's issues, read with gh. Off unless OMC_TRACKER=1.
+ *
+ *   omc tracker dupcheck --title <text> --body-file <file> [--frames <file>] [--component <name>] [--path <path>] [--json]
+ *
+ * Exit codes: 0 answered; 1 gh failed (a degraded result is printed); 2 switch off or unreadable input;
+ * 3 gh is not installed or not on PATH.
+ */
+
+import { Command } from 'commander';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import { loadModel, type LogisticModel } from '../../lib/tracker/calibrate.js';
+import { dupcheck, type DupcheckInput, type DupcheckResult } from '../../lib/tracker/dupcheck.js';
+import { defaultGhRunner, type GhRunner } from '../../lib/tracker/gh.js';
+
+export const TRACKER_SWITCH = 'OMC_TRACKER';
+
+export interface CliResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface TrackerDeps {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  run: GhRunner;
+}
+
+export interface DupcheckCliOptions {
+  title: string;
+  bodyFile: string;
+  frames?: string;
+  component?: string;
+  path?: string;
+  json?: boolean;
+}
+
+const SWITCH_OFF: CliResult = { exitCode: 2, stdout: '', stderr: `omc tracker is off. Set ${TRACKER_SWITCH}=1 to use it.\n` };
+
+const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+function readLines(file: string): string[] {
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+}
+
+function exitCodeOf(result: DupcheckResult): number {
+  if (result.epistemic === 'unavailable') return 3;
+  if (result.epistemic === 'degraded') return 1;
+  return 0;
+}
+
+function renderText(result: DupcheckResult): string {
+  const lines = [`verdict: ${result.verdict}`, `epistemic: ${result.epistemic}`];
+  for (const item of result.items) {
+    const label = item.kind === 'pr' ? `PR #${item.number}` : `#${item.number}`;
+    lines.push(`${label} [${item.confidence}] ${item.title} ${item.url} (${item.reasons.join(', ')})`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export async function runDupcheckCommand(options: DupcheckCliOptions, deps: TrackerDeps): Promise<CliResult> {
+  if (deps.env[TRACKER_SWITCH] !== '1') return SWITCH_OFF;
+  let input: DupcheckInput;
+  try {
+    input = {
+      title: options.title,
+      body: readFileSync(resolve(deps.cwd, options.bodyFile), 'utf8'),
+      frames: options.frames ? readLines(resolve(deps.cwd, options.frames)) : [],
+      component: options.component,
+      path: options.path,
+    };
+  } catch (error) {
+    return { exitCode: 2, stdout: '', stderr: `omc tracker dupcheck: ${message(error)}\n` };
+  }
+  let model: LogisticModel | undefined;
+  try {
+    model = loadModel(deps.cwd);
+  } catch (error) {
+    return { exitCode: 1, stdout: '', stderr: `omc tracker dupcheck: ${message(error)}\n` };
+  }
+  const result = await dupcheck(input, { run: deps.run, model });
+  return {
+    exitCode: exitCodeOf(result),
+    stdout: options.json ? `${JSON.stringify(result, null, 2)}\n` : renderText(result),
+    stderr: result.warning ? `${result.warning}\n` : '',
+  };
+}
+
+function emit(result: CliResult): void {
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  process.exitCode = result.exitCode;
+}
+
+export function trackerCommand(): Command {
+  const cmd = new Command('tracker');
+  cmd.description(`Triage of draft issues against the repository's issues, read with gh (needs ${TRACKER_SWITCH}=1)`);
+
+  cmd
+    .command('dupcheck')
+    .description('Find a duplicate, a related issue, or a fix already in flight for a draft')
+    .requiredOption('--title <text>', 'draft title')
+    .requiredOption('--body-file <file>', 'draft body (Markdown)')
+    .option('--frames <file>', 'stack frames, one per line, most important first')
+    .option('--component <name>', 'component name (a label or a word in the issue)')
+    .option('--path <path>', 'path the fix would change')
+    .option('--json', 'print the result as JSON')
+    .action(async (options: DupcheckCliOptions) => {
+      emit(await runDupcheckCommand(options, { cwd: process.cwd(), env: process.env, run: defaultGhRunner }));
+    });
+
+  return cmd;
+}
