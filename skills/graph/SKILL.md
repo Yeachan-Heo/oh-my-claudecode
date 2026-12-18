@@ -67,6 +67,7 @@ anything needing adaptive re-planning mid-run (graphs are deterministic).
 
 ## Descriptor Schema (minimal)
 
+```json
 {
   "descriptor_version": 1,
   "run_id": "unique-pipeline-id",
@@ -76,17 +77,21 @@ anything needing adaptive re-planning mid-run (graphs are deterministic).
     { "id": "n1", "kind": "command", "title": "...", "timeout_ms": 60000,
       "max_attempts": 2, "effect_policy": { "policy": "side_effect_free" },
       "command": "npm test" },
+    { "id": "gate", "kind": "human-approval", "title": "...",
+      "prompt": "Proceed?" },
     { "id": "a1", "kind": "agent", "title": "...", "timeout_ms": 300000,
       "max_attempts": 1, "effect_policy": { "policy": "side_effect_free" },
-      "instructions": "..." },
-    { "id": "gate", "kind": "human-approval", "title": "...",
-      "prompt": "Proceed?" }
+      "instructions": "..." }
   ],
-  "edges": [ { "id": "e1", "kind": "fixed", "from": "n1", "to": "a1" } ],
+  "edges": [
+    { "id": "e1", "kind": "fixed", "from": "n1", "to": "gate" },
+    { "id": "e2", "kind": "fixed", "from": "gate", "to": "a1" }
+  ],
   "entry_node_ids": ["n1"],
   "concurrency_limit": 2,
   "terminal_verification_node_id": "a1"
 }
+```
 
 Edge kinds: fixed | conditional | fan_out/join pairs
 | back_edge (bounded retries via max_traversals). See src/graph/schema.ts for

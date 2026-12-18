@@ -7,10 +7,12 @@
 
 import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
+import { ZodError } from 'zod';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   canonicalJson,
+  GraphDescriptorValidationError,
   parseSealedGraphDescriptor,
   sealGraphDescriptor,
 } from '../graph/descriptor.js';
@@ -54,6 +56,9 @@ function errorMessage(error: unknown): string {
  */
 const CRASH_EXIT_CODE = 70;
 
+/** `omc graph validate` exit code for a draft descriptor that fails validation (CLI-only). */
+const INVALID_DESCRIPTOR_EXIT_CODE = 2;
+
 function fail(message: string, code: number): void {
   console.error(chalk.red(`Error: ${message}`));
   process.exitCode = code;
@@ -88,6 +93,70 @@ function questionMessage(request: HumanAskRequest, record: PendingApprovalRecord
     ].join('\n'),
     QUESTION_MESSAGE_MAX_BYTES,
   );
+}
+
+/** Issues of a rejected draft: the descriptor's own list, zod paths, or the raw message. */
+function descriptorIssues(error: unknown): string[] {
+  if (error instanceof GraphDescriptorValidationError) return [...error.issues];
+  if (error instanceof ZodError) {
+    return error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
+  }
+  return [errorMessage(error)];
+}
+
+/**
+ * Deterministic warnings for a valid draft. Built-in executors never emit a route, so
+ * conditional and back_edge edges end in route_required; human and gate nodes wait for a
+ * person or for gh.
+ */
+function validationWarnings(sealed: SealedGraphDescriptor, descriptorPath: string): string[] {
+  const warnings: string[] = [];
+  for (const edge of sealed.edges) {
+    if (edge.kind === 'conditional' || edge.kind === 'back_edge') {
+      warnings.push(
+        `route_required: edge ${edge.id} (${edge.kind}) needs a route from a custom executor; built-in executors never emit one`,
+      );
+    }
+  }
+  for (const node of sealed.nodes) {
+    if (node.kind === 'human-approval') {
+      warnings.push(`node ${node.id} (human-approval) must run interactively: ! omc graph run ${descriptorPath}`);
+    } else if (node.kind === 'human-ask') {
+      warnings.push(
+        `node ${node.id} (human-ask) waits for an answer: omc graph approvals answer; --suspend-when-blocked exits 22 while it waits`,
+      );
+    } else if (node.kind === 'gate') {
+      warnings.push(`node ${node.id} (gate) waits for its condition; a missing or unauthenticated gh keeps a gh gate open`);
+    }
+  }
+  return warnings;
+}
+
+/** Checks a draft descriptor without running it: exit 0 with its seal digest, or exit 2 with the issues. */
+function validateDescriptor(descriptorPath: string): void {
+  let source: string;
+  try {
+    source = readFileNoFollow(descriptorPath);
+  } catch (error) {
+    fail(`cannot read descriptor file "${descriptorPath}": ${errorMessage(error)}`, 1);
+    return;
+  }
+
+  let sealed: SealedGraphDescriptor;
+  try {
+    sealed = sealGraphDescriptor(JSON.parse(source));
+  } catch (error) {
+    console.error(`invalid graph descriptor "${descriptorPath}":`);
+    for (const issue of descriptorIssues(error)) console.error(`  - ${issue}`);
+    process.exitCode = INVALID_DESCRIPTOR_EXIT_CODE;
+    return;
+  }
+
+  console.log(`Valid graph descriptor ${sealed.run_id}`);
+  console.log(`descriptor_hash ${sealed.descriptor_hash}`);
+  for (const warning of validationWarnings(sealed, descriptorPath)) {
+    console.log(`warning: ${warning}`);
+  }
 }
 
 async function loadSealedDescriptor(
@@ -308,6 +377,7 @@ async function runAction(
  * Returns the `graph` command:
  *
  *   omc graph run <descriptorPath> [--runs-root <dir>]
+ *   omc graph validate <descriptorPath>
  */
 export function graphCommand(): Command {
   const command = new Command('graph');
@@ -389,6 +459,21 @@ Exit codes:
         await runAction(descriptorPath, options.runsRoot, options);
       },
     );
+
+  command
+    .command('validate <descriptorPath>')
+    .description('Check a draft graph descriptor without running it and print its seal digest')
+    .addHelpText(
+      'after',
+      `
+Exit codes:
+  0   valid (warnings may follow)
+  1   descriptor file cannot be read
+  2   invalid descriptor (issues listed)`,
+    )
+    .action((descriptorPath: string) => {
+      validateDescriptor(descriptorPath);
+    });
 
   const approvals = command
     .command('approvals')
