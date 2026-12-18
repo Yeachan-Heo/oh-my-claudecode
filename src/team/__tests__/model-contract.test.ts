@@ -21,6 +21,7 @@ import {
   _testInternals,
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
+  cliHomeEnv,
 } from '../model-contract.js';
 import type { CliAgentType } from '../model-contract.js';
 
@@ -1023,6 +1024,23 @@ describe('model-contract', () => {
         args: ['--yolo', '--model', 'composer-2.5', '--trust', '--force'],
       });
       expect(validated.args).toEqual(['--force', '--trust', '--model', 'composer-2.5']);
+    });
+  });
+
+  describe('cliHomeEnv (cli account of a role)', () => {
+    const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+
+    it('gives the worker of a role with an account its CLI home variable', () => {
+      expect(cliHomeEnv(home)).toEqual({ CODEX_HOME: '/home/tester/.codex-2' });
+    });
+
+    it('adds nothing for a role without an account', () => {
+      expect(cliHomeEnv(undefined)).toEqual({});
+    });
+
+    it('does not carry an inherited CODEX_HOME into a role without an account', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', { CODEX_HOME: '/home/tester/.codex' }, 'executor');
+      expect(env.CODEX_HOME).toBeUndefined();
     });
   });
 
