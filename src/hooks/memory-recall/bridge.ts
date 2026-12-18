@@ -12,6 +12,7 @@ import {
 } from './async.js';
 import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
+import { externalSessionStartText } from './external.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -101,6 +102,11 @@ export function recallAsyncTake(target: HookTarget): string | null {
 }
 
 export { recallFailedLogPath, recallHandlePath };
+
+/** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. */
+export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessEnv; budgetMs: number }): Promise<string | null> {
+  return within(externalSessionStartText(input.cwd, input.env ?? process.env), input.budgetMs, null);
+}
 
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */
 export function recallPreCompact(target: HookTarget): string {
