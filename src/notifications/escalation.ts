@@ -3,6 +3,9 @@
  *
  * State lives in `.omc/state/escalations.json` (written atomically). Settings live in the
  * `escalation` section of `.omc-config.json`, next to `notifications`.
+ *
+ * Design source: gastown docs/design/escalation.md (MIT): severity levels, routes per level,
+ * acknowledgement, and re-escalation of entries nobody acknowledged.
  */
 
 import { existsSync, readFileSync } from "fs";
@@ -10,6 +13,8 @@ import { randomBytes } from "crypto";
 import { atomicWriteJsonSync } from "../lib/atomic-write.js";
 import { resolveOmcPath } from "../lib/worktree-paths.js";
 import { getEscalationSection } from "./config.js";
+import { notify } from "./index.js";
+import type { DispatchResult, NotificationPlatform } from "./types.js";
 
 export const ESCALATION_SEVERITIES = ["MEDIUM", "HIGH", "CRITICAL"] as const;
 export type EscalationSeverity = (typeof ESCALATION_SEVERITIES)[number];
@@ -167,4 +172,38 @@ export function listEscalations(file: string, options: EscalationListOptions = {
 /** True when the entry was created more than `thresholdMinutes` ago. */
 export function isOlderThan(record: EscalationRecord, thresholdMinutes: number, now: Date): boolean {
   return now.getTime() - Date.parse(record.created_at) > thresholdMinutes * 60_000;
+}
+
+/** Notification platforms behind each route; `discord` and `slack` cover both the webhook and the bot form. */
+const ROUTE_PLATFORMS: Record<Exclude<EscalationRoute, "inbox">, NotificationPlatform[]> = {
+  telegram: ["telegram"],
+  discord: ["discord", "discord-bot"],
+  slack: ["slack", "slack-bot"],
+  webhook: ["webhook"],
+};
+
+export function escalationPlatforms(routes: readonly EscalationRoute[]): NotificationPlatform[] {
+  return routes.flatMap((route) => (route === "inbox" ? [] : ROUTE_PLATFORMS[route]));
+}
+
+export function escalationMessage(record: EscalationRecord): string {
+  return `[ESCALATION ${record.severity}] ${record.message}\n`
+    + `Source: ${record.source}. Id: ${record.id}. Acknowledge with: omc escalate ack ${record.id}`;
+}
+
+/**
+ * Sends the entry to the platforms its severity routes to. The `inbox` route is the SessionStart view and sends nothing.
+ * An entry whose route names no platform sends nothing.
+ */
+export async function routeEscalation(
+  record: EscalationRecord,
+  settings: EscalationSettings = getEscalationSettings(),
+): Promise<DispatchResult | null> {
+  const platforms = escalationPlatforms(settings.routes[record.severity]);
+  if (platforms.length === 0) return null;
+  return notify("escalation", {
+    sessionId: record.id,
+    message: escalationMessage(record),
+    platforms,
+  });
 }

@@ -419,6 +419,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // An escalation is raised on purpose (omc escalate) and must reach the user at any verbosity.
+  "escalation",
 ]);
 
 /**

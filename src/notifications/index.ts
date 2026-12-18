@@ -127,7 +127,12 @@ import { getOmcRoot } from "../lib/worktree-paths.js";
  */
 export async function notify(
   event: NotificationEvent,
-  data: Partial<NotificationPayload> & { sessionId: string; profileName?: string },
+  data: Partial<NotificationPayload> & {
+    sessionId: string;
+    profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+  },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
@@ -264,7 +269,7 @@ export async function notify(
 
     // Dispatch to all enabled platforms
     const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
+      config, event, payload, platformMessages, data.platforms,
     );
 
     // NEW: Register message IDs for reply correlation

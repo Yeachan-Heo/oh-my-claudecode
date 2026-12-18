@@ -16,6 +16,7 @@ import {
   closeEscalation,
   escalationStorePath,
   listEscalations,
+  routeEscalation,
   type EscalationRecord,
   type EscalationSeverity,
 } from "../../notifications/escalation.js";
@@ -62,7 +63,10 @@ async function create(message: string | undefined, options: CreateOptions): Prom
     details: options.details,
     source: options.source,
   });
-  if (!options.dryRun) appendEscalation(escalationStorePath(), record);
+  if (!options.dryRun) {
+    appendEscalation(escalationStorePath(), record);
+    await routeEscalation(record);
+  }
 
   if (options.json) return printJson(record);
   console.log(`${options.dryRun ? "Would record" : "Recorded"} ${record.id} (${record.severity}): ${record.message}`);
