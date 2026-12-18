@@ -128,6 +128,66 @@ function recordCrash(entry, env = process.env) {
   }
 }
 
+const INDEX_FILE = 'crash-index.json';
+const JOURNAL_READ_ORDER = ['crashes.jsonl.2', 'crashes.jsonl.1', FILE_NAME];
+const NUDGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** Every readable row of the journal and its rotated files, oldest file first. A torn line is skipped. */
+function readCrashRows(dir) {
+  const rows = [];
+  for (const name of JOURNAL_READ_ORDER) {
+    const file = join(dir, name);
+    if (!fs.existsSync(file)) continue;
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        rows.push(JSON.parse(line));
+      } catch {
+        // An interrupted write leaves a torn line; the rest of the journal stays readable.
+      }
+    }
+  }
+  return rows;
+}
+
+/** crash-index.json: { <signature>: { issue_url }, nudged_at }. A missing or broken file reads as empty. */
+function readCrashIndex(dir) {
+  const file = join(dir, INDEX_FILE);
+  if (!fs.existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCrashIndex(dir, index) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(join(dir, INDEX_FILE), `${JSON.stringify(index, null, 2)}\n`, 'utf8');
+}
+
+/**
+ * The line for the user (systemMessage, not the model) when some signature has no issue yet and the last nudge is more than
+ * 24 hours old. Writes the time of this nudge into the index. Undefined when there is nothing to say or the journal is off.
+ */
+function crashNudgeMessage(env = process.env, now = Date.now()) {
+  if (!crashLogEnabled(env)) return undefined;
+  try {
+    const dir = crashLogDir(env);
+    const index = readCrashIndex(dir);
+    const signatures = new Set(readCrashRows(dir).map((row) => row.signature));
+    const unreported = [...signatures].filter((signature) => !index[signature]?.issue_url).length;
+    if (unreported === 0) return undefined;
+    const last = Date.parse(index.nudged_at);
+    if (Number.isFinite(last) && now - last < NUDGE_INTERVAL_MS) return undefined;
+    writeCrashIndex(dir, { ...index, nudged_at: new Date(now).toISOString() });
+    return `omc: ${unreported} crash ${unreported === 1 ? 'signature' : 'signatures'} not reported yet. Run "omc crash list" to see them.`;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * For mcp and cli entry points: an uncaught exception or unhandled rejection writes one row and ends the process with
  * exit code 1, since the process does not continue in an unknown state. Registered only when OMC_CRASH_LOG=1.
@@ -154,9 +214,13 @@ function installCrashHandlers(component, env = process.env) {
 module.exports = {
   crashLogEnabled,
   crashLogDir,
+  crashNudgeMessage,
   crashSignature,
   installCrashHandlers,
   normalizeFrame,
   packageRepository,
+  readCrashIndex,
+  readCrashRows,
   recordCrash,
+  writeCrashIndex,
 };

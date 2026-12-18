@@ -6,13 +6,9 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { crashLogDir, packageRepository } from '../../../scripts/lib/crash-log.cjs';
+import { crashLogDir, packageRepository, readCrashIndex, readCrashRows, writeCrashIndex } from '../../../scripts/lib/crash-log.cjs';
 import { CRASH_RULES, sanitizeCrashText, type CrashRule } from '../../crash/sanitize.js';
 
-const JOURNAL_FILES = ['crashes.jsonl.2', 'crashes.jsonl.1', 'crashes.jsonl'];
-const INDEX_FILE = 'crash-index.json';
 const SIGNATURE = /^[0-9a-f]{64}$/;
 
 export interface CrashRow {
@@ -40,10 +36,6 @@ export interface CrashGroup {
   issue_url?: string;
 }
 
-interface IndexEntry {
-  issue_url?: string;
-}
-
 export type CrashReportResult =
   | { status: 'unknown-signature'; exitCode: 1 }
   | { status: 'refused'; reason: string; exitCode: 1 }
@@ -54,45 +46,13 @@ export type CrashReportResult =
   | { status: 'manual'; text: string; exitCode: 2 }
   | { status: 'failed'; text: string; error: string; exitCode: 1 };
 
-function readRows(dir: string): CrashRow[] {
-  const rows: CrashRow[] = [];
-  for (const name of JOURNAL_FILES) {
-    const file = join(dir, name);
-    if (!existsSync(file)) continue;
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        rows.push(JSON.parse(line) as CrashRow);
-      } catch {
-        // A torn line from an interrupted write is skipped, the rest of the journal stays readable.
-      }
-    }
-  }
-  return rows;
-}
-
-function readIndex(dir: string): Record<string, IndexEntry> {
-  const file = join(dir, INDEX_FILE);
-  if (!existsSync(file)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, IndexEntry> : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeIndex(dir: string, index: Record<string, IndexEntry>): void {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, INDEX_FILE), `${JSON.stringify(index, null, 2)}\n`, 'utf8');
-}
 
 /** Groups every row of the journal by signature, newest group first. */
 export function listCrashGroups(env: NodeJS.ProcessEnv = process.env): CrashGroup[] {
   const dir = crashLogDir(env);
-  const index = readIndex(dir);
+  const index = readCrashIndex(dir);
   const groups = new Map<string, CrashGroup>();
-  for (const row of readRows(dir)) {
+  for (const row of readCrashRows(dir) as CrashRow[]) {
     const existing = groups.get(row.signature);
     if (existing) {
       existing.count += 1;
@@ -121,7 +81,7 @@ export function listCrashGroups(env: NodeJS.ProcessEnv = process.env): CrashGrou
 
 /** Every row of one signature, oldest first. Empty when the signature is unknown. */
 export function showCrash(signature: string, env: NodeJS.ProcessEnv = process.env): CrashRow[] {
-  return readRows(crashLogDir(env))
+  return (readCrashRows(crashLogDir(env)) as CrashRow[])
     .filter((row) => row.signature === signature)
     .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
 }
@@ -219,9 +179,9 @@ export function crashReportCommand(
   const url = created.stdout.trim().split('\n').pop() ?? '';
   if (created.status !== 0 || !url) return { status: 'failed', text, error: 'gh issue create failed', exitCode: 1 };
 
-  const index = readIndex(crashLogDir(env));
+  const index = readCrashIndex(crashLogDir(env));
   index[signature] = { ...index[signature], issue_url: url };
-  writeIndex(crashLogDir(env), index);
+  writeCrashIndex(crashLogDir(env), index);
   return { status: 'reported', url, exitCode: 0 };
 }
 
