@@ -61,3 +61,19 @@ export function isDirectiveActive(directive: UserDirective, now: number): boolea
 export function activeDirectives(directives: UserDirective[], now: number): UserDirective[] {
   return directives.filter((directive) => isDirectiveActive(directive, now));
 }
+
+export interface DirectiveEntry extends UserDirective {
+  id: string;
+  active: boolean;
+}
+
+/**
+ * Every directive with its id and whether it is active at `now`, including expired ones.
+ */
+export function listDirectives(directives: UserDirective[], now: number): DirectiveEntry[] {
+  return directives.map((directive) => ({
+    ...directive,
+    id: directiveId(directive),
+    active: isDirectiveActive(directive, now),
+  }));
+}

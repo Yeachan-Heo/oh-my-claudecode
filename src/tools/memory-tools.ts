@@ -20,6 +20,7 @@ import {
   type UserDirective,
 } from '../hooks/project-memory/index.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { directiveId, listDirectives, resolveExpiry } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
 import { ToolDefinition } from './types.js';
 
@@ -74,8 +75,8 @@ export const projectMemoryReadTool: ToolDefinition<{
       };
 
       const key = sectionMap[section];
-      const data = key === 'notes' ? memory.customNotes
-                 : key === 'directives' ? memory.userDirectives
+      const data = section === 'directives' ? listDirectives(memory.userDirectives, Date.now())
+                 : key === 'notes' ? memory.customNotes
                  : memory[key as keyof ProjectMemory];
 
       return {
@@ -219,6 +220,8 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   directive: z.ZodString;
   context: z.ZodOptional<z.ZodString>;
   priority: z.ZodOptional<z.ZodEnum<['high', 'normal']>>;
+  ttl: z.ZodOptional<z.ZodString>;
+  expiresAt: z.ZodOptional<z.ZodNumber>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'project_memory_add_directive',
@@ -227,13 +230,17 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     directive: z.string().max(500).describe('The directive (e.g., "Always use TypeScript strict mode")'),
     context: z.string().max(500).optional().describe('Additional context for the directive'),
     priority: z.enum(['high', 'normal']).optional().describe('Priority level (default: normal)'),
+    ttl: z.string().max(10).optional().describe('Lifetime counted from now: a whole number and s, m, h or d (e.g. "2h"). Cannot be combined with expiresAt'),
+    expiresAt: z.number().int().positive().optional().describe('Absolute expiry in epoch milliseconds. Cannot be combined with ttl'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
-    const { directive, context = '', priority = 'normal', workingDirectory } = args;
+    const { directive, context = '', priority = 'normal', ttl, expiresAt, workingDirectory } = args;
 
     try {
       const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+
+      const expiry = resolveExpiry(expiresAt, ttl);
 
       return await withProjectMemoryLock(root, async () => {
         // Ensure memory exists
@@ -253,6 +260,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
           context,
           source: 'explicit',
           priority,
+          expiresAt: expiry,
         };
 
         memory.userDirectives = addDirective(memory.userDirectives, newDirective);
@@ -276,6 +284,62 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   }
 };
 
+// ============================================================================
+// project_memory_remove_directive - Remove a user directive by id
+// ============================================================================
+
+export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
+  id: z.ZodString;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'project_memory_remove_directive',
+  description: 'Remove a user directive from project memory by the id listed in project_memory_read (section: directives).',
+  schema: {
+    id: z.string().max(20).describe('Directive id (e.g. dir-1a2b3c4d)'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args) => {
+    const { id, workingDirectory } = args;
+
+    try {
+      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+
+      return await withProjectMemoryLock(root, async () => {
+        const memory = await loadProjectMemory(root);
+        if (!memory) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
+            }]
+          };
+        }
+
+        const index = memory.userDirectives.findIndex((d) => directiveId(d) === id);
+        if (index === -1) {
+          throw new Error('directive not found');
+        }
+        memory.userDirectives.splice(index, 1);
+        await saveProjectMemory(root, memory);
+
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Removed directive ${id} from project memory.`
+          }]
+        };
+      });
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error removing directive: ${error instanceof Error ? error.message : String(error)}`
+        }]
+      };
+    }
+  }
+};
+
 /**
  * All memory tools for registration
  */
@@ -284,4 +348,5 @@ export const memoryTools = [
   projectMemoryWriteTool,
   projectMemoryAddNoteTool,
   projectMemoryAddDirectiveTool,
+  projectMemoryRemoveDirectiveTool,
 ];
