@@ -1,4 +1,4 @@
-/* global process, Buffer, setTimeout */
+/* global process, Buffer, setTimeout, clearTimeout */
 // Request routing in the gateway (profile router.*). Each case starts a real detached gateway on port 0 whose upstream is a
 // fake provider on 127.0.0.1. The router module is a file written by the case; its answer comes from route-config.json,
 // which the case rewrites between requests, and every call of the module is appended to route-log.jsonl.
@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
