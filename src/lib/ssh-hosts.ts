@@ -1,0 +1,183 @@
+/**
+ * The ssh host registry: the named hosts that the ssh_exec tool may connect to.
+ *
+ * Two files hold the entries: the user file in the OMC config root and the project file in `.omc`. Every entry is
+ * validated on each read, not only when it is added, because a project file can come from another repository. When
+ * both files name the same host, the user entry wins and the project entry is skipped.
+ */
+
+import { readFileSync, statSync, watchFile } from 'fs';
+import { isAbsolute, join } from 'path';
+import { getGlobalOmcConfigRoot } from '../utils/paths.js';
+import { validateWorkingDirectory } from './worktree-paths.js';
+
+export type SshHostScope = 'user' | 'project';
+
+/** A registry entry as written in a registry file. */
+export interface SshHostEntry {
+  name: string;
+  host: string;
+  user?: string;
+  port?: number;
+  key?: string;
+}
+
+/** A valid entry together with the registry file it came from. */
+export interface SshHost extends SshHostEntry {
+  scope: SshHostScope;
+}
+
+export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; reason: string };
+
+const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+const WATCH_INTERVAL_MS = 2000;
+
+function isAddress(value: unknown): value is string {
+  return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
+}
+
+function isKeyFile(value: unknown): value is string {
+  if (typeof value !== 'string' || !isAbsolute(value)) return false;
+  try {
+    return statSync(value).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Checks one raw registry entry. A valid entry comes back with only the known fields. */
+export function validateSshHostEntry(value: unknown): SshEntryCheck {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { ok: false, reason: 'the entry is not an object' };
+  }
+  const { name, host, user, port, key } = value as Record<string, unknown>;
+  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
+    return { ok: false, reason: 'name must be 1 to 64 characters: letters, digits, "_" or "-"' };
+  }
+  if (!isAddress(host)) {
+    return {
+      ok: false,
+      reason: 'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"',
+    };
+  }
+  const entry: SshHostEntry = { name, host };
+  if (user !== undefined) {
+    if (!isAddress(user)) return { ok: false, reason: 'user has the same form as host' };
+    entry.user = user;
+  }
+  if (port !== undefined) {
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, reason: 'port must be an integer from 1 to 65535' };
+    }
+    entry.port = port;
+  }
+  if (key !== undefined) {
+    if (!isKeyFile(key)) return { ok: false, reason: 'key must be an absolute path to an existing file' };
+    entry.key = key;
+  }
+  return { ok: true, entry };
+}
+
+/** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
+export function sshTargetArgs(entry: SshHostEntry): string[] {
+  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
+  if (entry.port !== undefined) args.push('-p', String(entry.port));
+  if (entry.key !== undefined) args.push('-i', entry.key);
+  args.push('--', entry.user !== undefined ? `${entry.user}@${entry.host}` : entry.host);
+  return args;
+}
+
+export function userSshHostsPath(): string {
+  return join(getGlobalOmcConfigRoot(), 'ssh-hosts.json');
+}
+
+/** The project registry file, under the trusted project root. Throws when there is no trusted project root. */
+export function projectSshHostsPath(): string {
+  return join(validateWorkingDirectory(), '.omc', 'ssh-hosts.json');
+}
+
+function projectSshHostsPathOrWarn(): string | undefined {
+  try {
+    return projectSshHostsPath();
+  } catch (error) {
+    console.error(`ssh host registry (project) skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+/** The raw entries of a registry file, or [] when the file does not exist. Throws when the file is not a JSON array. */
+export function readSshHostFileEntries(path: string): unknown[] {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error('the registry file must contain a JSON array');
+  return parsed;
+}
+
+function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: string): void {
+  let entries: unknown[];
+  try {
+    entries = readSshHostFileEntries(path);
+  } catch (error) {
+    console.error(
+      `ssh host registry (${scope}) is ignored: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+  entries.forEach((raw, index) => {
+    const check = validateSshHostEntry(raw);
+    if (!check.ok) {
+      console.error(`ssh host registry (${scope}) entry ${index + 1} skipped: ${check.reason}`);
+      return;
+    }
+    const existing = hosts.get(check.entry.name);
+    if (existing) {
+      console.error(
+        `ssh host registry (${scope}) entry ${index + 1} skipped: "${check.entry.name}" is already registered in the ${existing.scope} registry`,
+      );
+      return;
+    }
+    hosts.set(check.entry.name, { ...check.entry, scope });
+  });
+}
+
+/** Every valid host: the user registry first, then the project registry without the names the user registry holds. */
+export function loadSshHosts(): SshHost[] {
+  const hosts = new Map<string, SshHost>();
+  addFileHosts(hosts, 'user', userSshHostsPath());
+  const projectPath = projectSshHostsPathOrWarn();
+  if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
+  return [...hosts.values()];
+}
+
+const changeListeners = new Set<() => void>();
+
+/** Calls `listener` after a registry file or a host-info file changed. Returns the function that removes it. */
+export function onSshHostsChanged(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+export function notifySshHostsChanged(): void {
+  for (const listener of changeListeners) listener();
+}
+
+/** Polls both registry files and notifies the listeners when one of them changes. */
+export function watchSshHostFiles(): void {
+  const paths = [userSshHostsPath()];
+  const projectPath = projectSshHostsPathOrWarn();
+  if (projectPath !== undefined) paths.push(projectPath);
+  for (const path of paths) {
+    watchFile(path, { interval: WATCH_INTERVAL_MS }, (curr, prev) => {
+      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
+    });
+  }
+}
