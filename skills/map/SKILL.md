@@ -83,6 +83,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
 
 ## Rules
 
