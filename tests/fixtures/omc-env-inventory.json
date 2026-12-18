@@ -138,6 +138,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_VERIFY_PR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_BRANCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_REPO",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
