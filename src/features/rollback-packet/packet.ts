@@ -6,7 +6,7 @@
 
 import { execFileSync } from "child_process";
 import { randomBytes } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 import { listCheckpoints } from "../checkpoint/index.js";
 import { checkRollbackPacketData, type PacketFinding } from "./check.js";
@@ -21,6 +21,18 @@ import {
 } from "./schema.js";
 
 export const PACKETS_DIR = ".omc/rollback-packets";
+export const LINKAGE_FILE = "linkage.jsonl";
+
+/** What a linked commit does for its goal: undoes it, replaces it, or validates it. */
+export const LINK_RELATIONS = ["compensates", "supersedes", "validates"] as const;
+export type LinkRelation = (typeof LINK_RELATIONS)[number];
+
+export interface LinkRow {
+  readonly commit: string;
+  readonly goal_id: string;
+  readonly relation: LinkRelation;
+  readonly linked_at: string;
+}
 
 /** Default validation command of a packet: a label that is safe to store and to repeat. */
 const DEFAULT_VALIDATION_COMMAND = "git diff --check";
@@ -217,6 +229,35 @@ export function createRollbackPacket(cwd: string, input: CreatePacketInput): Cre
   return { packet, file, warnings };
 }
 
+function readLinkage(cwd: string): LinkRow[] {
+  const file = join(packetsDir(cwd), LINKAGE_FILE);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as LinkRow);
+}
+
+/** Records that a commit compensates, supersedes or validates a goal (appends to `linkage.jsonl`). */
+export function linkCommit(cwd: string, commit: string, goalId: string, relation: LinkRelation = "compensates"): LinkRow {
+  const goal = goalId.trim();
+  if (goal === "") throw new RollbackPacketError("goal id must not be empty");
+  if (!(LINK_RELATIONS as readonly string[]).includes(relation)) {
+    throw new RollbackPacketError(`unknown relation "${relation}" (expected one of: ${LINK_RELATIONS.join(", ")})`);
+  }
+  const row: LinkRow = { commit: resolveCommit(cwd, commit), goal_id: goal, relation, linked_at: new Date().toISOString() };
+  const dir = packetsDir(cwd);
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(join(dir, LINKAGE_FILE), `${JSON.stringify(row)}\n`);
+  return row;
+}
+
+/** Links recorded for a commit (its full sha, or a hex prefix). */
+export function showCommitLinks(cwd: string, commit: string): LinkRow[] {
+  const full = resolveCommit(cwd, commit);
+  return readLinkage(cwd).filter((row) => row.commit === full);
+}
+
 /** A packet file path (a path, or a packet id under `.omc/rollback-packets/`). */
 function packetFile(cwd: string, ref: string): string {
   if (ref.endsWith(".json") || ref.includes("/")) return resolve(cwd, ref);
@@ -234,5 +275,7 @@ export function checkRollbackPacket(cwd: string, ref: string): PacketFinding[] {
   } catch {
     throw new RollbackPacketError(`packet ${ref} is not valid JSON`);
   }
-  return checkRollbackPacketData(raw, { goalLinked: false });
+  const goalId = typeof raw === "object" && raw !== null ? (raw as { goal_id?: unknown }).goal_id : undefined;
+  const goalLinked = typeof goalId === "string" && readLinkage(cwd).some((row) => row.goal_id === goalId);
+  return checkRollbackPacketData(raw, { goalLinked });
 }

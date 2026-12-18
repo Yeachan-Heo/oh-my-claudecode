@@ -7,7 +7,15 @@
 import { Command } from "commander";
 import chalk from "chalk";
 import { TRIGGER_KINDS } from "../features/rollback-packet/schema.js";
-import { checkRollbackPacket, createRollbackPacket } from "../features/rollback-packet/packet.js";
+import {
+  checkRollbackPacket,
+  createRollbackPacket,
+  LINK_RELATIONS,
+  linkCommit,
+  type LinkRelation,
+  RollbackPacketError,
+  showCommitLinks,
+} from "../features/rollback-packet/packet.js";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -23,6 +31,8 @@ function fail(error: unknown): void {
  *   omc rollback-packet create --goal-id <id> --trigger <kind> --summary <text>
  *       [--commit <sha>] [--kind git_revert|history_rewrite] [--checkpoint <id>]
  *   omc rollback-packet check <packet id or path>
+ *   omc rollback-packet link --commit <sha> --goal-id <id> [--relation <relation>]
+ *   omc rollback-packet show --commit <sha>
  */
 export function rollbackPacketCommand(): Command {
   const command = new Command("rollback-packet");
@@ -68,6 +78,39 @@ export function rollbackPacketCommand(): Command {
           console.log(`${finding.code}  ${finding.path || "-"}  ${finding.message}`);
         }
         process.exitCode = 1;
+      } catch (error) {
+        fail(error);
+      }
+    });
+
+  command
+    .command("link")
+    .description("Link a commit to a goal (appends to .omc/rollback-packets/linkage.jsonl)")
+    .requiredOption("--commit <sha>", "Commit (hex prefix, 4 to 40 characters)")
+    .requiredOption("--goal-id <id>", "Goal the commit compensates, supersedes or validates")
+    .option("--relation <relation>", `Relation: ${LINK_RELATIONS.join(", ")}`, "compensates")
+    .action((options: { commit: string; goalId: string; relation: string }) => {
+      try {
+        const row = linkCommit(process.cwd(), options.commit, options.goalId, options.relation as LinkRelation);
+        console.log(`Linked ${row.commit} to ${row.goal_id} (${row.relation}).`);
+      } catch (error) {
+        fail(error);
+      }
+    });
+
+  command
+    .command("show")
+    .description("Show which goal a commit compensates, supersedes or validates")
+    .requiredOption("--commit <sha>", "Commit (hex prefix, 4 to 40 characters)")
+    .action((options: { commit: string }) => {
+      try {
+        const rows = showCommitLinks(process.cwd(), options.commit);
+        if (rows.length === 0) {
+          throw new RollbackPacketError(`no link for commit ${options.commit} (see: omc rollback-packet link)`);
+        }
+        for (const row of rows) {
+          console.log(`${row.goal_id}  ${row.relation}  ${row.commit}`);
+        }
       } catch (error) {
         fail(error);
       }
