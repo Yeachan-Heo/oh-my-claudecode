@@ -3,14 +3,15 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addCache, backupDir, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirBlocks, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, backupDir, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirBlocks, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // CLAUDE_CONFIG_DIR may hold a literal home path (`~`, `~/x`, `~\x`), for example from a settings env block; the
 // runtime expands it (scripts/lib/config-dir.mjs). Every command of the omc-doctor script and every shell block of the
 // skill that computes the directory must expand it the same way, so none of them probes a `~` directory under the
 // working directory.
-// The shell blocks as written (they are run), selected by what they read outside their comment lines.
-const blocks = configDirBlocks();
+// The shell blocks as written (they are run), selected by what they read outside their comment lines. Some of them are in the
+// guide that the skill prints on request, so the blocks are taken from both.
+const blocks = configDirBlocks(skillAndGuide);
 const EXPAND = String.raw`const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim(); const configDir = !configured ? path.join(home, '.claude') : configured === '~' ? home : /^~[/\\]/.test(configured) ? path.join(home, configured.slice(2)) : path.normalize(configured);`;
 // The expansion is config-dir.sh, which the blocks source as their first line. A relative value is made absolute against the
 // physical working directory (pwd -P), then folded as text the way the runtime folds it (path.normalize), whether or not the
