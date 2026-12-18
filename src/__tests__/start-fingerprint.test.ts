@@ -1,0 +1,216 @@
+import { execFileSync, spawnSync } from 'child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { doctorCacheCommand } from '../cli/commands/doctor-cache.js';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
+import {
+  orderStableFirst,
+  readStartFingerprintRuns,
+  recordStartFingerprint,
+  sectionHash,
+  sectionMarker,
+  stableSectionPredicate,
+  startFingerprintPath,
+} from '../../scripts/lib/start-fingerprint.mjs';
+
+const REPO_ROOT = join(import.meta.dirname, '../..');
+const SESSION_ID = 'fp-session-0001';
+const NOTE_ONE = 'note-one-7f3a unique text';
+const NOTE_TWO = 'note-two-9c1e unique text';
+
+let root: string;
+let project: string;
+let omcRoot: string;
+let claudeDir: string;
+const savedEnv = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, OMC_STATE_DIR: process.env.OMC_STATE_DIR };
+
+function writeNotepad(text: string): void {
+  writeFileSync(join(omcRoot, 'notepad.md'), `## Priority Context\n\n${text}\n\n## Manual\n\nmanual text\n`);
+}
+
+// The hook environment: no OMC_* switch and no plugin root from the developer's shell, the home and the config dir inside the fixture.
+function hookEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('OMC_') || key === 'CLAUDE_PLUGIN_ROOT' || key === 'CLAUDE_CONFIG_DIR') delete env[key];
+  }
+  return {
+    ...env,
+    HOME: join(root, 'home'),
+    USERPROFILE: join(root, 'home'),
+    XDG_CONFIG_HOME: join(root, 'home', '.config'),
+    CLAUDE_CONFIG_DIR: claudeDir,
+    ...extra,
+  };
+}
+
+function runStart(extra: Record<string, string> = {}): Record<string, unknown> {
+  const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
+    cwd: project,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION_ID, cwd: project, source: 'startup' }),
+    encoding: 'utf8',
+    env: hookEnv(extra),
+    timeout: 30_000,
+  });
+  const line = result.stdout.trim().split('\n').pop() ?? '{}';
+  return JSON.parse(line) as Record<string, unknown>;
+}
+
+function contextOf(out: Record<string, unknown>): string {
+  const specific = out.hookSpecificOutput as { additionalContext?: string } | undefined;
+  return String(specific?.additionalContext ?? '');
+}
+
+function threeRuns(): void {
+  runStart();
+  runStart();
+  writeNotepad(NOTE_TWO);
+  runStart();
+}
+
+async function doctorReport(): Promise<Record<string, any>> {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    expect(await doctorCacheCommand({ json: true }, project)).toBe(0);
+    return JSON.parse(String(log.mock.calls.at(-1)?.[0])) as Record<string, any>;
+  } finally {
+    log.mockRestore();
+  }
+}
+
+function assistantRow(id: string, read: number, creation: number) {
+  return {
+    type: 'assistant',
+    timestamp: '2026-12-17T10:00:00.000Z',
+    message: {
+      role: 'assistant',
+      id,
+      model: 'claude-test',
+      content: [{ type: 'text', text: 'ok' }],
+      usage: { input_tokens: 5, output_tokens: 3, cache_read_input_tokens: read, cache_creation_input_tokens: creation },
+    },
+  };
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'start-fingerprint-'));
+  project = join(root, 'project');
+  claudeDir = join(root, 'home', '.claude');
+  mkdirSync(project, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+  execFileSync('git', ['init', '-q', '-b', 'main', '.'], { cwd: project });
+  omcRoot = join(project, '.omc');
+  mkdirSync(omcRoot, { recursive: true });
+  writeNotepad(NOTE_ONE);
+  process.env.CLAUDE_CONFIG_DIR = claudeDir;
+  delete process.env.OMC_STATE_DIR;
+});
+
+afterEach(() => {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('start-context fingerprint: recording', () => {
+  it('writes one line per hook run, and the line changes only where the section text changed', () => {
+    threeRuns();
+    const runs = readStartFingerprintRuns(startFingerprintPath(omcRoot));
+    expect(runs).toHaveLength(3);
+    expect(runs[0].sections.length).toBeGreaterThan(0);
+    const hashes = runs.map((run) => run.sections.map((section) => section.sha256));
+    expect(hashes[1]).toEqual(hashes[0]);
+    expect(hashes[2]).not.toEqual(hashes[1]);
+  });
+
+  it('keeps no section text in the file: a unique phrase of a section is not found by grep', () => {
+    threeRuns();
+    const text = readFileSync(startFingerprintPath(omcRoot), 'utf8');
+    expect(text).not.toContain('7f3a');
+    expect(text).not.toContain('9c1e');
+  });
+
+  it('keeps the last 50 runs', () => {
+    const dir = join(root, 'state-root');
+    for (let index = 0; index < 55; index += 1) {
+      recordStartFingerprint(dir, { sessionId: `s-${index}`, source: 'startup', sections: ['[SECTION]\nbody'] });
+    }
+    const runs = readStartFingerprintRuns(startFingerprintPath(dir));
+    expect(runs).toHaveLength(50);
+    expect(runs[0].session).toBe('s-5');
+    expect(runs[49].session).toBe('s-54');
+  });
+
+  it('takes the marker only from a bracketed heading or an opening tag, never from body text', () => {
+    expect(sectionMarker('[PROJECT MEMORY]\nsecret body')).toBe('[PROJECT MEMORY]');
+    expect(sectionMarker('<handoff-context>\nsecret body')).toBe('<handoff-context>');
+    expect(sectionMarker('plain secret body')).toBe('(unlabelled)');
+  });
+});
+
+describe('omc doctor cache: report', () => {
+  it('shows the section that changed as variable in 1 of 3 runs and the others as stable', async () => {
+    threeRuns();
+    const report = await doctorReport();
+    const variable = (report.sections as Array<{ changed: number; windowRuns: number }>).filter((section) => section.changed > 0);
+    expect(variable).toHaveLength(1);
+    expect(variable[0].changed).toBe(1);
+    expect(variable[0].windowRuns).toBe(3);
+  });
+
+  it('reads the first assistant row of each session: 90% and 0% cache read share', async () => {
+    const dir = join(claudeDir, 'projects', encodeProjectPath(project));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'aaaaaaaa-0000-4000-8000-000000000001.jsonl'), [
+      { type: 'user', timestamp: '2026-12-17T09:59:00.000Z', message: { role: 'user', content: 'hi' } },
+      assistantRow('m1', 9000, 1000),
+      assistantRow('m2', 500, 0),
+    ].map((row) => JSON.stringify(row)).join('\n') + '\n');
+    writeFileSync(join(dir, 'aaaaaaaa-0000-4000-8000-000000000002.jsonl'), `${JSON.stringify(assistantRow('m3', 0, 10000))}\n`);
+
+    const report = await doctorReport();
+    const byId = new Map((report.firstTurns as Array<{ session: string; share: number | null }>).map((turn) => [turn.session, turn]));
+    expect(byId.get('aaaaaaaa-0000-4000-8000-000000000001')?.share).toBeCloseTo(0.9, 6);
+    expect(byId.get('aaaaaaaa-0000-4000-8000-000000000002')?.share).toBe(0);
+  });
+});
+
+describe('OMC_START_STABLE_FIRST: order only', () => {
+  it('prints the same sections in the same set with the switch on', () => {
+    const off = contextOf(runStart());
+    const on = contextOf(runStart({ OMC_START_STABLE_FIRST: '1' }));
+    expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
+  });
+
+  it('keeps the same sections under a budget smaller than their sum, with and without the switch', () => {
+    const budget = { OMC_SESSION_START_CONTEXT_BUDGET: '600' };
+    const off = contextOf(runStart(budget));
+    const on = contextOf(runStart({ ...budget, OMC_START_STABLE_FIRST: '1' }));
+    expect(off.length).toBeGreaterThan(0);
+    expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
+  });
+
+  it('puts the sections that held their hash for the last five runs first and keeps the rest in order', () => {
+    const stable = '[STABLE A]\nbody a';
+    const alsoStable = '[STABLE B]\nbody b';
+    const changing = '[CHANGING]\nbody c';
+    const run = {
+      sections: [stable, alsoStable].map((text, position) => ({
+        marker: sectionMarker(text), bytes: text.length, sha256: sectionHash(text), position,
+      })),
+    };
+    const isStable = stableSectionPredicate(Array.from({ length: 5 }, () => run));
+    expect(orderStableFirst([changing, stable, alsoStable], isStable)).toEqual([stable, alsoStable, changing]);
+  });
+
+  it('treats every section as variable before five runs of history', () => {
+    const text = '[STABLE A]\nbody a';
+    const run = { sections: [{ marker: sectionMarker(text), bytes: text.length, sha256: sectionHash(text), position: 0 }] };
+    const isStable = stableSectionPredicate([run]);
+    expect(orderStableFirst(['[CHANGING]\nbody c', text], isStable)).toEqual(['[CHANGING]\nbody c', text]);
+  });
+});
