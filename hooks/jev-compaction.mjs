@@ -277,7 +277,7 @@ import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
+import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -856,6 +856,8 @@ function freshState() {
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     // The facts before a compaction (memoryFlush): saved once per compaction cycle (a compaction of the main loop and a session start end the cycle), and the run in progress.
     memoryFlushed: false, memoryFlushRun: undefined,
+    // The keep-warm of the prompt cache (cacheWarm): the usage of the last request of the main loop, and the pause in progress ({ count, turnEnd, timer }).
+    lastMainUsage: undefined, warm: undefined,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -892,6 +894,9 @@ export async function readConfig($) {
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_MEMORY_FLUSH: await $.env.get('OMC_MEMORY_FLUSH'),
+    OMC_CACHE_WARM: await $.env.get('OMC_CACHE_WARM'),
+    OMC_CACHE_WARM_TTL_S: await $.env.get('OMC_CACHE_WARM_TTL_S'),
+    OMC_CACHE_WARM_MAX: await $.env.get('OMC_CACHE_WARM_MAX'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1025,6 +1030,10 @@ export async function readConfig($) {
     // OMC_MEMORY_FLUSH=active or shadow (off otherwise, and off while the point is off): the facts saved before a compaction (memoryFlush).
     memoryFlush: mode === 'off' ? 'off' : memoryFlushModeOf(env.OMC_MEMORY_FLUSH),
     memoryDir: stateDir ? `${stateDir}/memory-flush` : undefined,
+    // OMC_CACHE_WARM=1: the keep-warm of the prompt cache between turns (cacheWarm), with the TTL it assumes in seconds and the cap of its asks in one pause.
+    cacheWarm: env.OMC_CACHE_WARM === '1',
+    cacheWarmTtl: positiveInt(env.OMC_CACHE_WARM_TTL_S, CACHE_WARM_TTL_S),
+    cacheWarmMax: positiveInt(env.OMC_CACHE_WARM_MAX, CACHE_WARM_MAX),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -4479,8 +4488,11 @@ async function measureAfter($, usage) {
 // turn.step: every model request passes through here; the first one of the main loop after a compaction of this module that brings usage
 // writes the `after` record. The measurement never breaks a request.
 async function* firstRequest($, e, next) {
+  // A request of the main loop begins a turn: the keep-warm pause in progress ends with it, and the turn's end arms the next one.
+  if (e.agentId === undefined) stopCacheWarm();
   const result = yield* next(e);
   try {
+    if (e.agentId === undefined) session.lastMainUsage = result?.usage;
     // Bounded: a session id or a write that never settles must not hold the model request (the pending entry is already taken).
     if (e.agentId === undefined && session.pendingAfter) await withDeadline($, measureAfter($, result?.usage), HOST_MS);
   } catch { /* the measurement never breaks a request */ }
@@ -8372,6 +8384,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
 }
 
 async function compact($, e, next) {
+  if (e.agentId === undefined) stopCacheWarm();
   // The point is off or its configuration unreadable: the built-in summary runs. One that replaces the messages of the main loop also ends the
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
   const passThrough = async () => {
@@ -8517,6 +8530,39 @@ async function memoryFlush($, cfg) {
 // The settled state of the facts before a compaction, for the tests of the switch (the run is in the background, so a turn does not wait for it).
 export const memoryFlushForTests = { settled: () => session.memoryFlushRun ?? Promise.resolve() };
 
+// The keep-warm of the prompt cache (OMC_CACHE_WARM=1; the helpers are in scripts/lib/omc-compaction-extras.mjs). After a turn of the main loop whose last
+// request wrote the five-minute cache, a clock asks a fork of the session for one short answer every 90 % of the TTL, so the next turn reads the cache
+// instead of writing it again. A pause ends at its cap, 30 minutes after the turn, at a miss, and at the next request of the main loop or a compaction;
+// the next turn arms a new one. The answers are not part of the history. Nothing here throws into a turn (ownThreshold catches it).
+function stopCacheWarm() {
+  const warm = session.warm;
+  session.warm = undefined;
+  try { warm?.timer?.cancel(); } catch { /* the clock is gone */ }
+}
+
+function armCacheWarm($, cfg) {
+  stopCacheWarm();
+  if (!cfg.cacheWarm || !cacheWriteFiveMinutes(session.lastMainUsage)) return;
+  const warm = { count: 0, turnEnd: Date.now(), timer: undefined };
+  session.warm = warm;
+  warm.timer = $.clock.every(cacheWarmIntervalMs(cfg.cacheWarmTtl), () => { void cacheWarmAsk($, cfg, warm); });
+}
+
+// One ask of a pause: the window and the cap are checked first, and a miss ends the pause. Never rejects.
+async function cacheWarmAsk($, cfg, warm) {
+  try {
+    if (session.warm !== warm) return;
+    if (!cacheWarmDue(warm, Date.now(), cfg.cacheWarmMax)) { stopCacheWarm(); return; }
+    warm.count++;
+    const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: CACHE_WARM_PROMPT })), CACHE_WARM_MS);
+    // A request of the main loop or a compaction ended the pause meanwhile: its answer is not read.
+    if (session.warm !== warm) return;
+    if (cacheWarmMiss(got.value?.usage)) stopCacheWarm();
+  } catch {
+    if (session.warm === warm) stopCacheWarm();
+  }
+}
+
 async function ownThreshold($, e, next) {
   const result = await next(e);
   try {
@@ -8525,6 +8571,8 @@ async function ownThreshold($, e, next) {
     // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
     if (session.cachedConfig && session.cachedConfig.blocks !== 'off') void backgroundBlockVerdicts($, session.cachedConfig);
     if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+    // The keep-warm of this turn: a turn that wrote a five-minute cache arms it, and it ends the pause of the turn before.
+    armCacheWarm($, session.cachedConfig);
     // The facts before a compaction are checked every turn until they are saved, not only every MIN_TURNS_BETWEEN turns.
     if (session.cachedConfig.memoryFlush !== 'off' && !session.memoryFlushed && !session.memoryFlushRun) session.memoryFlushRun = memoryFlush($, session.cachedConfig).finally(() => { session.memoryFlushRun = undefined; });
     // While the growth gate is armed every turn reads the usage, not only every MIN_TURNS_BETWEEN turns.
