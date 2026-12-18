@@ -48,10 +48,11 @@ describe('replay of the two-chat fixture', () => {
       handled.push(window);
     });
     await replayEvents(readReplayFile(FIXTURE), observer);
+    // The work chat has been quiet for 10 minutes at the 10:15 tick, so it is handed over before the group's second window.
     expect(handled.map(window => [window.chatName, window.lines.length])).toEqual([
       ['Weekend crew', 3],
-      ['Weekend crew', 2],
       ['Work', 1],
+      ['Weekend crew', 2],
     ]);
   });
 });
