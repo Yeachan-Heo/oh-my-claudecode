@@ -20,6 +20,7 @@ import {
   getWorkerEnv as getModelWorkerEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
+  removeWorkerContainer,
   resolveValidatedBinaryPath,
   type CliAgentType,
 } from "./model-contract.js";
@@ -2631,6 +2632,15 @@ export async function scaleDownOwned(
       }
 
       for (const w of targetWorkers) {
+        if (w.launch_descriptor) {
+          try {
+            removeWorkerContainer(w.launch_descriptor, sanitized, w.name);
+          } catch (err) {
+            const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
+            await markScaleDownFailed(reason);
+            return { ok: false, error: reason };
+          }
+        }
         if (w.worktree_path) {
           try {
             if (w.worktree_created) {

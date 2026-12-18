@@ -98,6 +98,7 @@ import {
   getWorkerEnv as getModelWorkerEnv,
   isPromptModeAgent,
   getPromptModeArgs,
+  removeWorkerContainer,
   resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
@@ -1002,6 +1003,7 @@ export type ShutdownTeamV2Result =
       outcome: "failed";
       reason:
         | "tmux_cleanup_failed"
+        | "worker_container_cleanup_failed"
         | "worktree_cleanup_failed"
         | "state_cleanup_failed";
       detail: string;
@@ -10143,6 +10145,20 @@ export async function shutdownTeamV2(
       return {
         outcome: "failed",
         reason: "tmux_cleanup_failed",
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // Stopping a pane stops only the runtime client; a worker container is removed by name.
+  for (const worker of config.workers) {
+    if (!worker.launch_descriptor) continue;
+    try {
+      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
+    } catch (err) {
+      return {
+        outcome: "failed",
+        reason: "worker_container_cleanup_failed",
         detail: err instanceof Error ? err.message : String(err),
       };
     }

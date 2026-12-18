@@ -10,8 +10,10 @@ import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } fr
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
+  buildContainerRemoveArgv,
   buildContainerRunArgv,
   containerNameFor,
+  containerRuntimeOfDescriptor,
   readContainerTeamConfig,
   resolveExecutionBackend,
   type ContainerRuntime,
@@ -581,6 +583,27 @@ function buildContainerWorkerLaunchDescriptor(
     args,
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
+}
+
+/**
+ * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
+ * client, so every teardown path calls this. A container that is already gone counts as removed.
+ */
+export function removeWorkerContainer(
+  descriptor: WorkerLaunchDescriptor,
+  teamName: string,
+  workerName: string,
+): void {
+  const name = containerNameFor(teamName, workerName);
+  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
+  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.status === 0) return;
+  if (!result.error && /no such container|no container with name or id/i.test(result.stderr)) return;
+  throw new Error(`team_container_remove_failed: ${name}`);
 }
 
 /**
