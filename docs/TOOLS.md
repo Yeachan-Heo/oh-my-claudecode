@@ -867,6 +867,47 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Enabling Tool Groups
+
+Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
+
+```bash
+export OMC_ENABLE_TOOLS="sqlite,github"
+```
+
+While a group is enabled, the server sends one instructions line for it.
+
+| Group | Tools |
+|-------|-------|
+| `sqlite` | `sqlite_read` |
+| `mermaid` | `render_mermaid` |
+| `archive` | `archive_read` |
+| `conflict` | `conflict_list`, `conflict_resolve` |
+| `github` | `github_view` |
+| `telegram` | `telegram_send_file` |
+| `codegraph` | `codegraph` |
+| `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
+| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
+| `ssh` | `ssh_exec` |
+| `image` | `generate_image` |
+| `acp` | `acp_run` (also needs `OMC_ACP=1`) |
+
+## Session Resources
+
+With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
+
+The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out, secrets are redacted, and the text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
+
+---
+
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`), and the tool is not registered without them.
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Files over 50 MiB are refused. The bot token never appears in the result.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -890,5 +931,8 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `acp` | `acp_run` |
+
+The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.

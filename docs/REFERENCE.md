@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (85 Total)](#skills-85-total)
+|- [Skills (86 Total)](#skills-86-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -161,6 +161,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. Gate blocks operations when free memory falls below this. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_MAX_SIBLING_SESSIONS` | `8` | Maximum concurrent OMC sessions before gating expensive operations. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
+| `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
 
 #### Headless factory and AFK settings
@@ -431,6 +432,16 @@ Your custom system prompt here...
 
 Bundled OMC agent prompts currently do **not** ship an `effort:` frontmatter field. Any effort language inside `agents/*.md` is behavioral guidance for the prompt body, while runtime effort inherits from the parent Claude Code session unless the agent markdown explicitly declares an override.
 
+#### Session ownership (`OMC_SESSION_OWNERSHIP`)
+
+Default `off`. With `observe`, a prompt sent to a session that another live Claude Code host already owns (for example a second terminal that ran `claude --resume <id>`) gets a notice. With `enforce`, that prompt is blocked.
+
+- The owner is the host process: `OMC_SESSION_OWNER_PID` when set, otherwise the parent process of the hook. Its record is `session-owners/<session_id>.json` under the global OMC state root, so every project and worktree sees the same owner.
+- `enforce` blocks the prompt and names the command `claude --resume <id> --fork-session`. `observe` lets the prompt through and adds the same text as a system message.
+- A live owner is recognised by PID and start identity. A dead owner, or a PID now used by another process, is taken over without a notice. If the identity probe gives no answer within 500 ms, the prompt goes on with a warning.
+- SessionStart claims the session and SessionEnd releases it. Neither warns or blocks.
+- `OMC_SKIP_HOOKS=keyword-detector` and `DISABLE_OMC=1` also turn off this check, because the prompt check runs in the keyword detector. Team workers (`OMC_TEAM_WORKER`) never check.
+
 #### Extra disallowed tools (`OMC_AGENT_EXTRA_DISALLOWED_TOOLS`)
 
 Set `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` to a comma-separated list of tool names or patterns to add them to the `disallowedTools` list of every agent. Tokens are trimmed, empty tokens and tokens with a line break are ignored, and duplicates are removed. The `~/.claude/agents/` copy is plain YAML text, so there a token that YAML would not read as plain text (a colon followed by a space, a space followed by `#`, a leading `-`, `?`, `#`, `&`, `*`, `!`, `|`, `>`, `%`, `@`, a quote, a backtick, `[` or `{`, an extra line-break character such as U+2028, or a word YAML reads as null, a boolean or a number) is skipped with one line naming it in the install log; a `*` inside a pattern such as `mcp__server__*` is fine. The extra tokens are appended after the agent's own entries (read-only agents keep `Write, Edit`); the option never removes an entry. The value `desktop` expands to `Artifact`, `ArtifactComments`, `ArtifactData`, `ArtifactCheck`, `mcp__ccd_turn__*`, `mcp__ccd_session__*`, `mcp__visualize__*` and `mcp__Claude_Browser__*`, and can be combined with other tokens, for example `desktop,mcp__server__*`. The bundled `agents/*.md` files already list these patterns after their own entries, so the variable is for further tokens. The bundled lists of `designer`, `test-engineer` and `verifier` stop at the seven patterns before `mcp__Claude_Browser__*`, because these agents may need the browser tool; the `desktop` value is the same for every agent and adds that pattern to them, so list the tokens you want explicitly instead of using `desktop` if one of these agents needs the browser tool. `omc capabilities lock` records the effective list, so run `lock` and `check` with the same value of the variable. With the variable unset or empty, every agent keeps the list of its file. OMC passes each entry through unchanged; how Claude Code matches a name or a `*` pattern is up to Claude Code.
@@ -500,6 +511,31 @@ Tag behavior:
 - Telegram: `alice` is normalized to `@alice`
 - Discord: supports `@here`, `@everyone`, numeric user IDs (`<@id>`), and role tags (`role:<id>` -> `<@&id>`)
 - `file` callbacks ignore tag options
+
+### Channel sources (`omc channel`)
+
+`omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
+
+```bash
+OMC_CHANNEL=1 omc channel launch --sources inbox,email -- --model sonnet
+OMC_CHANNEL=1 omc channel print-config --sources inbox
+```
+
+Variables read by the server process:
+
+| Variable                      | Default | Description |
+| ----------------------------- | ------- | ----------- |
+| `OMC_CHANNEL_SOURCES`         | empty   | Comma-separated source names to start. With the default no source runs. `omc channel launch` sets it from `--sources` (default `inbox`, the AI comments that `omc watch comments --sink channel` writes). |
+| `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
+| `OMC_EMAIL`                   | off     | `1` registers the `email` channel source, which reads the agent's mailbox through the `himalaya` CLI. Start it with `email` in `OMC_CHANNEL_SOURCES`. See the `agent-mailbox` skill. |
+| `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
+| `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |
+| `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass`, or for `spf` or `dkim` passing for the From domain. |
+| `OMC_EMAIL_TRUST_FROM`        | off     | `1` skips the sender authentication check. Use it only when nothing but the owner can write to the mailbox. |
+| `OMC_EMAIL_SKIP_ATTACHMENTS`  | off     | `1` does not save attachments to `.omc/email/<id>/`. |
+| `OMC_MAIL_TRIGGER`            | off     | `1` lets the `email` source start an isolated `claude -p` run for each admitted mail. Needs `trigger.json` in `<claude config dir>/.omc/mail/`: `allowedSenders` (addresses or `@domains`, an empty list disables the account), `min` (`verified` by default, or `asserted`, `unverified`), `maxAgeMinutes`, optional `tokens` (address token to the one sender it admits), `delivery` (`isolated` or `inject`), `deliver` (send the reply to the Telegram or Discord bot), and optional `ingress` (`port`, `token`) for the local `POST /hook/mail` receiver. `verified` needs DMARC from the optional `mailauth` package. |
+
+A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
 
 ---
 
@@ -710,6 +746,24 @@ omc session friction report --project all --json
 - Does not print raw prompt, response, or tool-result content by default; output uses counts, sizes, timestamps, and signal codes
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
+
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
 
 ### `omc checkpoint`
 
@@ -996,7 +1050,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (85 Total)
+## Skills (86 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1008,6 +1062,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | ------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------- |
 | `ai-slop-cleaner`         | Anti-slop cleanup workflow with optional reviewer-only `--review` pass        | `/oh-my-claudecode:ai-slop-cleaner`         |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
+| `agent-mailbox`           | Manual setup of the agent's own mailbox: himalaya, the email channel source with sender checks, replies in the sender's thread | `/oh-my-claudecode:agent-mailbox` |
 | `architect`               | Parallel design exploration before cross-boundary code; decision with rejected alternatives | `/oh-my-claudecode:architect`             |
 | `architecture-survey`     | Shipyard survey: report ranked architecture-deepening candidates with evidence, never edit code | `/oh-my-claudecode:architecture-survey`     |
 | `arena`                   | N-candidate bakeoff: parallel attempts, cross-judge, pick by rubric, graft the best parts      | `/oh-my-claudecode:arena`                   |
@@ -1073,6 +1128,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
+| `session-audit`           | Audit the session premises in a fresh context (critic verdict)                 | `/oh-my-claudecode:session-audit`          |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
 | `sharpen`                 | Aim a task at its real objective: consumer, expert lens, done-check, non-goals | `/oh-my-claudecode:sharpen`                 |
 | `stacked-delivery`         | Deliver a queue as one linear stacked PR chain, bottom-up landing              | `/oh-my-claudecode:stacked-delivery`        |
@@ -1484,6 +1540,31 @@ Enable a supported preset for agent and context visibility in your status line:
 - **[MarginLab.ai](https://marginlab.ai)** - SWE-Bench-Pro performance tracking with statistical significance testing for detecting Claude model degradation
 
 ---
+
+## ACP client (`omc acp`)
+
+Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+
+An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
+
+Permission requests (`session/request_permission`) follow `acp.permissions` in `.omc/config.json`:
+
+- `approve-reads` (default): allows tool calls of kind `read`, `search` or `think`; refuses the others.
+- `deny`: refuses every request. `approve-all`: allows every request.
+- `ask`: needs a person. A non-interactive run fails the turn with `PermissionPromptUnavailableError`; with `acp.nonInteractivePermissions: "deny"` the request is refused instead.
+
+The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
+
+Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs.
+
+- `omc acp steer [target] --message <text>` queues an instruction; it is sent as the next prompt of the same session when the running turn ends. Without a running turn it fails with `ACP_SESSION_IDLE`.
+- `omc acp cancel [target]` cancels the running turn: `session/cancel`, held permission requests answer `cancelled`, and the turn ends within one second with exit code 130.
+- `omc acp close [target]` marks the session closed; a closed session cannot be resumed.
+- `omc acp status|sessions [target]` read the records in `.omc/state/acp/sessions/<id>.json`. A target is a session id, a label, or, when omitted, the project's most recent record; an unknown target fails with `Unable to resolve session target`.
+- `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
+- `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
+
+MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
 
 ## Troubleshooting
 

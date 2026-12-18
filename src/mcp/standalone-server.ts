@@ -21,6 +21,10 @@ import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
+import { optInInstructions } from '../tools/opt-in-tools.js';
+import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -34,18 +38,26 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
+// Opt-in groups add one instructions line each; the default server sends no instructions.
+const instructions = optInInstructions(process.env);
+
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
     version: '1.0.0',
   },
   {
-    capabilities: {
-      tools: {},
-    },
+    capabilities: serverCapabilities(sessionResources),
+    ...(instructions ? { instructions } : {}),
   }
 );
+
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+}
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
@@ -115,6 +127,10 @@ registerStandaloneShutdownHandlers({
 
 // Start the server
 async function main() {
+  const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
+  if (unknownGroups.length > 0) {
+    console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('OMC Tools MCP Server running on stdio');

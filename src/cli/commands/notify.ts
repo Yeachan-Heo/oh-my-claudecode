@@ -1,0 +1,178 @@
+import { Command } from 'commander';
+import { readFileSync } from 'fs';
+import { approvePairing } from '../../notifications/platforms/pairing.js';
+import { platformSwitchName } from '../../notifications/platforms/registry.js';
+import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { dispatchNotifications } from '../../notifications/dispatcher.js';
+import { redactTokens } from '../../notifications/redact.js';
+import type { NotificationConfig, NotificationPayload } from '../../notifications/types.js';
+
+const SEND_EVENT = 'script-message';
+
+/** The switch that turns on each built-in platform. Adapters use their OMC_<ID> switch. */
+const BUILTIN_SWITCHES: Record<string, string> = {
+  telegram: 'OMC_TELEGRAM',
+  discord: 'OMC_DISCORD',
+  'discord-bot': 'OMC_DISCORD',
+  slack: 'OMC_SLACK',
+  'slack-bot': 'OMC_SLACK',
+  webhook: 'OMC_WEBHOOK',
+};
+
+export interface NotifySendOptions {
+  message?: string;
+  /** A file to read the message from; `-` reads stdin. */
+  file?: string;
+  /** A first line put before the message. */
+  subject?: string;
+  /** Comma-separated platform ids. */
+  to?: string;
+  list?: boolean;
+  quiet?: boolean;
+  json?: boolean;
+}
+
+export interface NotifySendDeps {
+  config: NotificationConfig | null;
+  readFile(path: string): string;
+  readStdin(): Promise<string>;
+  stdinIsTTY: boolean;
+}
+
+export interface NotifySendOutcome {
+  /** 0 sent to every platform, 1 a delivery failed, 2 a usage or configuration error. */
+  code: 0 | 1 | 2;
+  stdout: string[];
+  stderr: string[];
+}
+
+function refuse(message: string): NotifySendOutcome {
+  return { code: 2, stdout: [], stderr: [message] };
+}
+
+/** Runs `omc notify send`. The command is off unless OMC_NOTIFY_SEND=1, because a model can call it through Bash. */
+export async function runNotifySend(options: NotifySendOptions, deps: NotifySendDeps): Promise<NotifySendOutcome> {
+  if (process.env.OMC_NOTIFY_SEND !== '1') {
+    return refuse('omc notify send is off: set OMC_NOTIFY_SEND=1 to let this command send chat messages.');
+  }
+  if (!deps.config) {
+    return refuse('No notification config: set the notifications block in .omc-config.json or the OMC_* platform variables.');
+  }
+
+  const enabled = getEnabledPlatforms(deps.config, SEND_EVENT);
+  if (options.list) {
+    return { code: 0, stdout: options.json ? [JSON.stringify(enabled)] : enabled, stderr: [] };
+  }
+
+  if (!options.to) return refuse('--to is required: name the platforms, for example --to telegram.');
+  const targets = options.to.split(',').map((target) => target.trim()).filter((target) => target.length > 0);
+  if (targets.length === 0) return refuse('--to names no platform.');
+  for (const target of targets) {
+    if (!enabled.includes(target)) {
+      return refuse(`platform ${target} is not enabled: set ${BUILTIN_SWITCHES[target] ?? platformSwitchName(target)}=1 and configure it.`);
+    }
+  }
+
+  let body: string;
+  try {
+    if (options.message !== undefined) {
+      body = options.message;
+    } else if (options.file !== undefined) {
+      if (options.file === '-' && deps.stdinIsTTY) return refuse('no message: stdin is a terminal and no text was given.');
+      body = options.file === '-' ? await deps.readStdin() : deps.readFile(options.file);
+    } else if (deps.stdinIsTTY) {
+      return refuse('no message: pass a message, --file, or pipe the text on stdin.');
+    } else {
+      body = await deps.readStdin();
+    }
+  } catch (error) {
+    return refuse(`cannot read the message: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const text = body.replace(/\r?\n$/, '');
+  if (text.trim() === '') return refuse('the message is empty.');
+
+  const payload: NotificationPayload = {
+    event: SEND_EVENT,
+    sessionId: 'omc-notify-send',
+    message: options.subject ? `${options.subject}\n${text}` : text,
+    timestamp: new Date().toISOString(),
+  };
+  const dispatch = await dispatchNotifications(deps.config, SEND_EVENT, payload, undefined, targets);
+
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  for (const result of dispatch.results) {
+    if (result.success) {
+      stdout.push(`${result.platform}: sent`);
+    } else {
+      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}`);
+    }
+  }
+  const sent = dispatch.results.length > 0 && dispatch.results.every((result) => result.success);
+  if (options.json) {
+    const results = dispatch.results.map((result) => ({
+      platform: result.platform,
+      success: result.success,
+      ...(result.messageId !== undefined && { messageId: result.messageId }),
+      ...(result.error !== undefined && { error: redactTokens(result.error) }),
+    }));
+    return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results })], stderr };
+  }
+  return { code: sent ? 0 : 1, stdout: options.quiet ? [] : stdout, stderr };
+}
+
+async function readAllStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function sendCommand(): Command {
+  return new Command('send')
+    .description('Send a message to chat platforms (needs OMC_NOTIFY_SEND=1)')
+    .argument('[message]', 'Message text; without it the text comes from --file or stdin')
+    .option('--to <platforms>', 'Comma-separated platform ids, for example telegram')
+    .option('--file <path>', 'Read the message from a file; - reads stdin')
+    .option('--subject <line>', 'First line put before the message')
+    .option('--list', 'Print the enabled platforms and exit')
+    .option('--quiet', 'Print nothing on stdout when the send succeeds')
+    .option('--json', 'Print the result as JSON')
+    .action(async (message: string | undefined, options: NotifySendOptions) => {
+      const outcome = await runNotifySend(
+        { ...options, message },
+        {
+          config: getNotificationConfig(),
+          readFile: (path) => readFileSync(path, 'utf8'),
+          readStdin: readAllStdin,
+          stdinIsTTY: process.stdin.isTTY === true,
+        },
+      );
+      for (const line of outcome.stdout) console.log(line);
+      for (const line of outcome.stderr) console.error(line);
+      process.exitCode = outcome.code;
+    });
+}
+
+export function notifyCommand(): Command {
+  const pair = new Command('pair').description('Pair a chat sender that is not allowed yet');
+  pair
+    .command('approve')
+    .description('Allow the sender that holds this pairing code on a platform')
+    .argument('<platform>', 'Chat platform id, for example ntfy')
+    .argument('<code>', 'Pairing code sent to the owner')
+    .action((platform: string, code: string) => {
+      const result = approvePairing(platform, code);
+      if (!result.ok) {
+        console.error(result.error);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Paired ${platform} sender ${result.senderId}`);
+    });
+
+  return new Command('notify')
+    .description('Chat notification platforms')
+    .addCommand(pair)
+    .addCommand(sendCommand());
+}
