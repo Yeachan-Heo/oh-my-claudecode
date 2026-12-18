@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   ACP: 'acp',
   SECRETS: 'secrets',
   MEM: 'mem',
+  A2A: 'a2a',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

@@ -11,6 +11,7 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { secretTools } from './secret-tools.js';
 import { memTools } from './mem-tools.js';
+import { a2aTools } from './a2a-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -31,6 +32,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request, secret_list and secret_delete manage stored secrets; no tool returns a value.',
   [TOOL_CATEGORIES.MEM]: 'mem: mem_search, mem_timeline and mem_get search prior transcripts in three steps.',
+  [TOOL_CATEGORIES.A2A]: 'a2a: a2a_send sends one message to an accepted A2A peer and returns its reply as untrusted text.',
 };
 
 /**
@@ -46,6 +48,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
     ...(groupOn(TOOL_CATEGORIES.MEM, env)
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
+    ...(groupOn(TOOL_CATEGORIES.A2A, env) ? tagCategory(a2aTools, TOOL_CATEGORIES.A2A) : []),
   ];
 }
 

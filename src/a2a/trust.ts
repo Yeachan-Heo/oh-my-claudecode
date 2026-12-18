@@ -23,6 +23,8 @@ const cardSchema = z
     name: nameSchema,
     address: z.string().url().optional(),
     publicKey: z.string().min(1),
+    /** X25519 key of the protected channel (OMC_A2A_GUARD=1); absent on a card made without it. */
+    channelKey: z.string().min(1).optional(),
   })
   .strict();
 
@@ -89,8 +91,13 @@ export function decodeCard(text: string): PeerCard {
   return parseCard(json);
 }
 
-export function cardOf(identity: Identity): PeerCard {
-  return { name: identity.name, address: identity.address, publicKey: identity.publicKey };
+export function cardOf(identity: Identity, channelKey?: string): PeerCard {
+  return {
+    name: identity.name,
+    address: identity.address,
+    publicKey: identity.publicKey,
+    ...(channelKey !== undefined ? { channelKey } : {}),
+  };
 }
 
 export function readIdentity(stateDir: string): Identity | undefined {
