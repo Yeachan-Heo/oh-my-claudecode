@@ -43,10 +43,12 @@ export function runAcpAgent(io: AcpAgentIo): Promise<void> {
   });
 }
 
-/** A session running in this process: its conversation and its saved record. */
+/** A session running in this process: its conversation, its saved record and its remembered answers. */
 interface LiveSession {
   session: AgentSession;
   record: AgentSessionRecord;
+  /** allow_always and reject_always answers for this thread, per tool name. */
+  remembered: Map<string, boolean>;
 }
 
 class AcpAgentServer {
@@ -147,7 +149,7 @@ class AcpAgentServer {
         saveAgentSession(record);
       },
     });
-    this.sessions.set(record.id, { session, record });
+    this.sessions.set(record.id, { session, record, remembered: new Map() });
     saveAgentSession(record);
   }
 
@@ -171,8 +173,14 @@ class AcpAgentServer {
     return {};
   }
 
-  /** Asks the editor (session/request_permission). Anything but allow_once, or no answer, denies the tool. */
+  /**
+   * Asks the editor (session/request_permission). allow_always and reject_always are kept for the rest
+   * of the thread. A cancelled request, no answer or a closed connection denies the tool.
+   */
   private async requestPermission(sessionId: string, request: PermissionRequest): Promise<boolean> {
+    const live = this.sessions.get(sessionId);
+    const remembered = live?.remembered.get(request.toolName);
+    if (remembered !== undefined) return remembered;
     try {
       const response = await this.peer.request('session/request_permission', {
         sessionId,
@@ -180,10 +188,17 @@ class AcpAgentServer {
         options: [
           { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
           { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+          { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+          { optionId: 'reject_always', name: 'Always reject', kind: 'reject_always' },
         ],
       });
       const outcome = recordOf(recordOf(response).outcome);
-      return outcome.outcome === 'selected' && outcome.optionId === 'allow_once';
+      if (outcome.outcome !== 'selected') return false;
+      const allowed = outcome.optionId === 'allow_once' || outcome.optionId === 'allow_always';
+      if (outcome.optionId === 'allow_always' || outcome.optionId === 'reject_always') {
+        live?.remembered.set(request.toolName, allowed);
+      }
+      return allowed;
     } catch {
       return false;
     }
