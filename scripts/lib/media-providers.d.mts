@@ -40,7 +40,7 @@ export interface MediaAdapter<H = unknown> {
   start(request: {
     kind: MediaKind;
     prompt: string;
-    idempotencyKey: string;
+    idempotencyKey?: string;
     config: MediaConfig;
     env: MediaEnv;
   }): Promise<H>;
