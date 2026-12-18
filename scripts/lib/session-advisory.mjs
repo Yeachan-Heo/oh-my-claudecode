@@ -20,6 +20,9 @@ process.once('message', async ({ step, options, deadline }) => {
       } else if (step === 'reconcile') {
         const { runsReconciliationContext } = await import('../runs-reconciler.mjs');
         result = await runsReconciliationContext(options);
+      } else if (step === 'escalation') {
+        const { escalationStartContext } = await import('./escalation-start.mjs');
+        result = escalationStartContext(options);
       }
     }
   } catch {

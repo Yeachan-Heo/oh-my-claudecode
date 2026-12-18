@@ -1041,6 +1041,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
+    /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
     /<model-overlay/,
@@ -1662,12 +1663,15 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+  // Opt-in (OMC_ESCALATION=1): the open escalations of the project, and the stale re-escalation they start.
+  const escalation = process.env.OMC_ESCALATION === '1' ? settledStep(runAbsorbedStep('escalation', { directory })) : null;
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
-  const [wiki, summary] = await Promise.all([
+  const [wiki, summary, open] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
-    projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+    projectMemory ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+    escalation,
   ]);
-  return [wiki, summary, ...(await runs)].filter(Boolean);
+  return [wiki, summary, open, ...(await runs)].filter(Boolean);
 }
 
 function settledStep(step) {
