@@ -17,7 +17,11 @@ vi.mock("https", async () => {
     request: vi.fn((options: Record<string, unknown>, callback: (res: unknown) => void) => {
       const record = { options, body: Buffer.alloc(0) };
       telegram.requests.push(record);
-      const req = new EventEmitter() as EventEmitter & Record<string, unknown>;
+      const req = new EventEmitter() as import("events").EventEmitter & {
+        write(chunk: Buffer | string): boolean;
+        destroy(): void;
+        end(chunk?: Buffer | string): void;
+      };
       req.write = (chunk: Buffer | string) => {
         record.body = Buffer.concat([record.body, Buffer.from(chunk)]);
         return true;
@@ -26,7 +30,7 @@ vi.mock("https", async () => {
       req.end = (chunk?: Buffer | string) => {
         if (chunk !== undefined) req.write(chunk);
         setImmediate(() => {
-          const res = new EventEmitter() as EventEmitter & Record<string, unknown>;
+          const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
           res.statusCode = telegram.status;
           callback(res);
           res.emit("data", Buffer.from(telegram.responseBody));
