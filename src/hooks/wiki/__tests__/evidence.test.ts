@@ -1,0 +1,110 @@
+/**
+ * Tests for evidence descriptors (wiki_evidence): attach, the sha256 read check and reconcile.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fsp from 'fs/promises';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import {
+  attachEvidence,
+  evidenceState,
+  readEvidence,
+  reconcileEvidence,
+} from '../evidence.js';
+import { sha256Hex } from '../history.js';
+
+const ONE_MIB = 1024 * 1024;
+
+describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-evidence-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    fs.mkdirSync(path.join(tempDir, 'docs'));
+    fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), 'alpha\nbeta\ngamma\n');
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
+  it('stores the sha256 of the file and a copy of it up to 1 MiB', () => {
+    const descriptor = attachEvidence(tempDir, {
+      kind: 'file',
+      path: 'docs/a.md',
+      lines: { from: 1, to: 2 },
+      quote: 'beta',
+      privacyTier: 'internal',
+    });
+    expect(descriptor.sha256).toBe(sha256Hex(fs.readFileSync(path.join(tempDir, 'docs', 'a.md'))));
+    expect(descriptor.copied).toBe(`files/${descriptor.id}/a.md`);
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'evidence', 'files', descriptor.id, 'a.md'))).toBe(true);
+    expect(readEvidence(tempDir, descriptor.id)).toEqual(descriptor);
+  });
+
+  it('keeps only the descriptor for a file over 1 MiB', () => {
+    fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), Buffer.alloc(ONE_MIB + 1, 7));
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/big.bin', privacyTier: 'internal' });
+    expect(descriptor.copied).toBeUndefined();
+    expect(descriptor.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('refuses paths outside the project', () => {
+    expect(() => attachEvidence(tempDir, { kind: 'file', path: '../outside.md', privacyTier: 'internal' }))
+      .toThrow(/project file/);
+    expect(() => attachEvidence(tempDir, { kind: 'file', path: '/etc/hosts', privacyTier: 'internal' }))
+      .toThrow(/project file/);
+  });
+
+  it('keeps url evidence as a reference with no hash to check', () => {
+    const descriptor = attachEvidence(tempDir, {
+      kind: 'url',
+      ref: 'https://example.com/spec',
+      quote: 'limit 100',
+      privacyTier: 'public',
+    });
+    expect(descriptor.sha256).toBeUndefined();
+    expect(evidenceState(tempDir, descriptor)).toEqual({ state: 'not-hashed' });
+  });
+
+  it('reports drift when the file changes, and the stored hash stays as it was', () => {
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'internal' });
+    expect(evidenceState(tempDir, descriptor)).toEqual({ state: 'ok' });
+
+    fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), 'alpha\nBETA\ngamma\n');
+    expect(evidenceState(tempDir, descriptor)).toEqual({ state: 'drift' });
+
+    const dryRun = reconcileEvidence(tempDir, true);
+    expect(dryRun).toEqual([{ id: descriptor.id, path: 'docs/a.md', state: 'drift', updated: false }]);
+    expect(readEvidence(tempDir, descriptor.id)?.sha256).toBe(descriptor.sha256);
+  });
+
+  it('applies the new hash on reconcile without dryRun', () => {
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'internal' });
+    fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), 'changed\n');
+    const applied = reconcileEvidence(tempDir, false);
+    expect(applied).toEqual([{ id: descriptor.id, path: 'docs/a.md', state: 'drift', updated: true }]);
+    const stored = readEvidence(tempDir, descriptor.id);
+    expect(stored?.sha256).toBe(sha256Hex('changed\n'));
+    expect(stored?.reconciledAt).toBeDefined();
+    expect(evidenceState(tempDir, stored!)).toEqual({ state: 'ok' });
+  });
+
+  it('reports a missing file', () => {
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'internal' });
+    fs.unlinkSync(path.join(tempDir, 'docs', 'a.md'));
+    expect(evidenceState(tempDir, descriptor)).toEqual({ state: 'missing' });
+  });
+});
