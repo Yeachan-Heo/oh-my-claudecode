@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process';
 import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { deflateRawSync } from 'zlib';
+import { deflateRawSync, gzipSync } from 'zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { archiveTools } from '../archive-tools.js';
 
@@ -98,6 +98,64 @@ function writeArchive(name: string, bytes: Buffer): string {
   const path = join(sandbox, name);
   writeFileSync(path, bytes);
   return path;
+}
+
+interface TarSpec {
+  name: string;
+  data?: string;
+  /** '0' regular file (default), '5' directory, '2' symbolic link. */
+  type?: '0' | '2' | '5';
+  /** Bytes written for the data; defaults to the data length. */
+  size?: number;
+}
+
+function tarHeader(name: string, size: number, type: string): Buffer {
+  const header = Buffer.alloc(512);
+  header.write(name.slice(0, 100), 0, 'utf8');
+  header.write('0000644\0', 100);
+  header.write('0000000\0', 108);
+  header.write('0000000\0', 116);
+  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124);
+  header.write('00000000000\0', 136);
+  header.write('        ', 148);
+  header.write(type, 156);
+  header.write('ustar\0', 257);
+  header.write('00', 263);
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148);
+  return header;
+}
+
+/** A pax record `<len> path=<value>\n`, where <len> counts the whole record, its own digits included. */
+function paxPathRecord(path: string): Buffer {
+  const body = ` path=${path}\n`;
+  for (let digits = 1; ; digits++) {
+    const total = digits + body.length;
+    if (String(total).length === digits) return Buffer.from(`${total}${body}`, 'utf8');
+  }
+}
+
+function padToBlock(data: Buffer): Buffer {
+  const padding = (512 - (data.length % 512)) % 512;
+  return Buffer.concat([data, Buffer.alloc(padding)]);
+}
+
+/** Writes a ustar archive. A name longer than 100 bytes goes into a pax `path` record, as tar writes it. */
+function buildTar(specs: TarSpec[]): Buffer {
+  const parts: Buffer[] = [];
+  for (const spec of specs) {
+    const type = spec.type ?? '0';
+    const data = Buffer.from(spec.data ?? '', 'utf8');
+    const size = spec.size ?? data.length;
+    if (Buffer.byteLength(spec.name) > 100) {
+      const pax = paxPathRecord(spec.name);
+      parts.push(tarHeader('././@PaxHeader', pax.length, 'x'), padToBlock(pax));
+    }
+    parts.push(tarHeader(spec.name, size, type));
+    if (type === '0') parts.push(padToBlock(data));
+  }
+  parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
 }
 
 async function readTool(args: { path: string; entry?: string; offset?: number; limit?: number }) {
@@ -197,5 +255,74 @@ describe('archive_read on a zip archive', () => {
     const plain = writeArchive('notes.rar', Buffer.from('not an archive'));
     const result = await readTool({ path: plain });
     expect(result.isError).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C2-04b: tar and tar.gz, with pax headers and the container limit.
+// ---------------------------------------------------------------------------
+
+describe('archive_read on tar and tar.gz archives', () => {
+  const longName = `${'deep-directory-name/'.repeat(6)}report-with-a-long-name.txt`;
+
+  it('returns the full name of an entry whose name is longer than 100 characters (pax path)', async () => {
+    expect(longName.length).toBeGreaterThan(100);
+    const tgz = writeArchive(
+      'long-names.tar.gz',
+      gzipSync(buildTar([{ name: longName, data: 'long name content\n' }, { name: 'short.txt', data: 'short\n' }])),
+    );
+    const listing = await readTool({ path: tgz });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain(longName.split('/')[0]);
+    const content = await readTool({ path: tgz, entry: longName });
+    expect(content.isError).toBe(false);
+    expect(content.text).toContain('long name content');
+  });
+
+  it('reads a plain tar and a .tgz file', async () => {
+    const tar = writeArchive('plain.tar', buildTar([{ name: 'notes/todo.txt', data: 'write tests\n' }]));
+    const tgz = writeArchive('plain.tgz', gzipSync(buildTar([{ name: 'notes/todo.txt', data: 'write tests\n' }])));
+    for (const path of [tar, tgz]) {
+      const result = await readTool({ path, entry: 'notes/todo.txt' });
+      expect(result.isError).toBe(false);
+      expect(result.text).toContain('write tests');
+    }
+  });
+
+  it('lists a directory entry from the tar headers', async () => {
+    const tar = writeArchive(
+      'dirs.tar',
+      buildTar([{ name: 'src/', type: '5' }, { name: 'src/index.ts', data: 'export {};\n' }]),
+    );
+    const result = await readTool({ path: tar, entry: 'src' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('index.ts');
+  });
+
+  it('refuses a tar with more than 8192 entries', async () => {
+    const specs: TarSpec[] = Array.from({ length: 9000 }, (_, index) => ({ name: `f${index}.txt` }));
+    const many = writeArchive('many.tar', buildTar(specs));
+    const result = await readTool({ path: many });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/too many entries/);
+  }, 30_000);
+
+  it('refuses a tar.gz that expands past 64 MB', async () => {
+    const fifteenMb = 15 * 1024 * 1024;
+    const specs: TarSpec[] = Array.from({ length: 5 }, (_, index) => ({
+      name: `zeros-${index}.bin`,
+      data: '\0'.repeat(fifteenMb),
+    }));
+    const big = writeArchive('big.tar.gz', gzipSync(buildTar(specs)));
+    const result = await readTool({ path: big });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/64 MB|limit/);
+  }, 60_000);
+
+  it('refuses a tar entry whose name climbs out with ..', async () => {
+    const evil = writeArchive('traversal.tar', buildTar([{ name: '../escape.txt', data: 'x' }]));
+    const result = await readTool({ path: evil });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/climbs out/);
   });
 });
