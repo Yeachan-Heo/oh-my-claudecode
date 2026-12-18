@@ -867,6 +867,24 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Test Report
+
+Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `.omc/test-reports/`; queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
+
+### Tools
+
+#### `test_report_import`
+
+Imports a report file of the project (`relativePath`, for example `reports/vitest.json`) and returns its `reportId`, a summary and the first failures. Importing the same bytes again returns the same `reportId`. Refused with an error code: a path outside the project or a symlink that points outside it (`PATH_OUTSIDE_WORKSPACE`), a file that is not a regular file (`INVALID_REPORT`), a file over 10 MiB or a report over 2000 files or 20000 assertions (`REPORT_TOO_LARGE`).
+
+Create the report with the Vitest JSON reporter:
+
+```bash
+npx vitest run --reporter=default --reporter=json --outputFile.json=reports/vitest.json
+```
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +908,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `testreport` | `test_report_import`, `test_report_query` |
 
 ## Disabling Tool Groups
 
