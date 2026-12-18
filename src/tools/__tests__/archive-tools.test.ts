@@ -203,7 +203,7 @@ async function readTool(args: { path: string; entry?: string; offset?: number; l
 }
 
 // ---------------------------------------------------------------------------
-// C2-04a: zip, read from the central directory, with the entry checks.
+// Zip: listing and reading from the central directory, with the entry checks.
 // ---------------------------------------------------------------------------
 
 describe('archive_read on a zip archive', () => {
@@ -298,7 +298,7 @@ describe('archive_read on a zip archive', () => {
 });
 
 // ---------------------------------------------------------------------------
-// C2-04b: tar and tar.gz, with pax headers and the container limit.
+// Tar and tar.gz: pax headers, entry limits and the container limit.
 // ---------------------------------------------------------------------------
 
 describe('archive_read on tar and tar.gz archives', () => {
@@ -367,7 +367,7 @@ describe('archive_read on tar and tar.gz archives', () => {
 });
 
 // ---------------------------------------------------------------------------
-// C2-04c: ZIP64 records and the agreement of local headers with the central directory.
+// ZIP64 records and the agreement of local headers with the central directory.
 // ---------------------------------------------------------------------------
 
 describe('archive_read on zip archives: ZIP64 records and local headers', () => {
@@ -434,8 +434,8 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
 });
 
 // ---------------------------------------------------------------------------
-// C2-04d: paging. offset and limit page through text lines and listing entries; a page ends at 32 KB and names the
-// offset to continue from.
+// Paging: offset and limit page through text lines and listing entries; a page ends at 32 KB and names the offset to
+// continue from.
 // ---------------------------------------------------------------------------
 
 const pad = (n: number): string => String(n).padStart(4, '0');
