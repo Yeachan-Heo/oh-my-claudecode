@@ -12,6 +12,7 @@ import { resolveOmcStateRoot } from './state-root.mjs';
 export const REPORT_METRIC_TITLE_MAX = 80;
 export const REPORT_METRIC_LABEL_MAX = 32;
 export const REPORT_METRIC_ROWS_MAX = 8;
+export const REPORT_METRIC_CHARTS_MAX = 4;
 export const REPORT_METRIC_RECORD_VERSION = 1;
 export const REPORT_METRIC_FILE_MAX_BYTES = 256 * 1024;
 const MAIN = 'main';
@@ -65,6 +66,24 @@ export function metricKey(agentId) {
 
 export const metricsDir = (omcRoot, sessionId) => join(omcRoot, 'state', 'sessions', sessionId, 'metrics');
 
+// The charts an agent's file holds, in call order. A missing, oversized or damaged file holds none: the next call starts it again.
+function readStoredCharts(path) {
+  try {
+    if (statSync(path).size > REPORT_METRIC_FILE_MAX_BYTES) return [];
+    const record = JSON.parse(readFileSync(path, 'utf8'));
+    if (!record || !Array.isArray(record.charts)) return [];
+    return record.charts.map((chart) => checkChart(chart)).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+// A chart with the same title replaces the stored one and becomes the newest; past REPORT_METRIC_CHARTS_MAX the oldest falls out.
+export function mergeCharts(stored, chart) {
+  const kept = stored.filter((old) => old.title !== chart.title);
+  return [...kept, chart].slice(-REPORT_METRIC_CHARTS_MAX);
+}
+
 // Hook side: stores the chart of a report_metric call. Returns true when the file was written. A call of another tool, a
 // refused shape, an unsafe session or agent id, or a failed write stores nothing and never throws.
 export async function recordReportMetric(data, now = Date.now()) {
@@ -82,8 +101,9 @@ export async function recordReportMetric(data, now = Date.now()) {
     const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : (data.directory || process.cwd()));
     const dir = metricsDir(omcRoot, sessionId);
     mkdirSync(dir, { recursive: true });
-    const record = { version: REPORT_METRIC_RECORD_VERSION, agent: key, updated_at: now, charts: [saved] };
-    atomicWriteFileSync(join(dir, `${key}.json`), JSON.stringify(record, null, 1));
+    const path = join(dir, `${key}.json`);
+    const record = { version: REPORT_METRIC_RECORD_VERSION, agent: key, updated_at: now, charts: mergeCharts(readStoredCharts(path), saved) };
+    atomicWriteFileSync(path, JSON.stringify(record, null, 1));
     return true;
   } catch {
     return false;
