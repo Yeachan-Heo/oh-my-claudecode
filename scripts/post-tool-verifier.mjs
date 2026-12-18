@@ -23,6 +23,7 @@ import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId }
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { isOffRecord, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1257,7 +1258,9 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      processRememberTags(clippedToolOutput, directory);
+      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
+      const offRecord = offRecordSwitchOn() && await isOffRecord(sessionId, directory);
+      if (!offRecord) processRememberTags(clippedToolOutput, directory);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
