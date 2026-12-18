@@ -49,7 +49,7 @@ describe('render_mermaid registration', () => {
   });
 
   it('limits the diagram to 20000 characters and the spacing options to 0 to 20', () => {
-    const schema = z.object(renderTool().schema);
+    const schema = z.object(renderTool().schema as z.ZodRawShape);
     expect(schema.safeParse({ mermaid: 'x'.repeat(20_001) }).success).toBe(false);
     expect(schema.safeParse({ mermaid: FLOW, config: { paddingX: 21 } }).success).toBe(false);
     expect(schema.safeParse({ mermaid: FLOW, config: { useAscii: true, paddingX: 0 } }).success).toBe(true);
