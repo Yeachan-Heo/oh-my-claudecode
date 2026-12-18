@@ -84,22 +84,22 @@ describe("loadConfig() — named model profiles", () => {
       agents: { executor: { model: "opus" } },
       modelProfiles: { eco: { agents: { executor: { model: "haiku" } } } },
     }));
-    process.env.OMC_MODEL_PROFILE = "brak";
+    process.env.OMC_MODEL_PROFILE = "missing";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const config = loadConfig(tempDir);
 
     expect(config.agents?.executor?.model).toBe("opus");
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/brak[\s\S]*eco/));
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/missing[\s\S]*eco/));
   });
 
   it("rejects an unknown activeModelProfile from a config file with the list of names", () => {
     writeProject(JSON.stringify({
-      activeModelProfile: "brak",
+      activeModelProfile: "missing",
       modelProfiles: { eco: { agents: { executor: { model: "haiku" } } } },
     }));
 
-    expect(() => loadConfig(tempDir)).toThrow(/brak[\s\S]*eco/);
+    expect(() => loadConfig(tempDir)).toThrow(/missing[\s\S]*eco/);
   });
 
   it("takes the profile definition from the project file over the user file", () => {

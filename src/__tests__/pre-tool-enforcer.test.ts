@@ -2583,7 +2583,7 @@ describe('pre-tool-enforcer agents.<name>.model injection (issue #3242)', () => 
         toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
         session_id: 'session-profile-unknown',
       },
-      { OMC_MODEL_PROFILE: 'brak' },
+      { OMC_MODEL_PROFILE: 'missing' },
     );
     expect(updatedModel(output)).toBe('opus');
   });

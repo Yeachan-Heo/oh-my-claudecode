@@ -81,10 +81,10 @@ describe("omc model-profile", () => {
     writeUser(`{ "modelProfiles": { "eco": { "agents": {} } } }`);
     const before = readFileSync(userConfig, "utf-8");
 
-    const result = runModelProfileCommand("brak", { use: true }, tempDir);
+    const result = runModelProfileCommand("missing", { use: true }, tempDir);
 
     expect(result.exitCode).toBe(2);
-    expect(result.stderr.join("\n")).toMatch(/brak[\s\S]*eco/);
+    expect(result.stderr.join("\n")).toMatch(/missing[\s\S]*eco/);
     expect(readFileSync(userConfig, "utf-8")).toBe(before);
   });
 
@@ -121,7 +121,7 @@ describe("omc model-profile", () => {
 
     expect(describeActiveModelProfile(config, "eco")).toBe("Active model profile: eco (main: haiku)");
     expect(describeActiveModelProfile(config, undefined)).toBeUndefined();
-    expect(describeActiveModelProfile(config, "brak")).toBe("Active model profile: brak (not defined)");
+    expect(describeActiveModelProfile(config, "missing")).toBe("Active model profile: missing (not defined)");
   });
 
   it("does not create a project config when --use runs in the user scope", () => {

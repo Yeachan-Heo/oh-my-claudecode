@@ -59,10 +59,10 @@ describe('omc model-profile (CLI)', () => {
       const original = '{ "modelProfiles": { "eco": { "main": "haiku" } } }';
       writeFileSync(userConfig, original);
 
-      const result = runCli(['model-profile', 'brak', '--use'], root, configHome);
+      const result = runCli(['model-profile', 'missing', '--use'], root, configHome);
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toMatch(/brak[\s\S]*eco/);
+      expect(result.stderr).toMatch(/missing[\s\S]*eco/);
       expect(readFileSync(userConfig, 'utf-8')).toBe(original);
     } finally {
       rmSync(root, { recursive: true, force: true });
