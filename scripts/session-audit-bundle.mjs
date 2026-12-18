@@ -23,10 +23,13 @@ import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
 import { judgeAnswer } from './session-audit-verdict.mjs';
+
+hardenWindowsExeSearch();
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
