@@ -432,3 +432,74 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
     expect(result.text).toMatch(/does not match/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// C2-04d: paging. offset and limit page through text lines and listing entries; a page ends at 32 KB and names the
+// offset to continue from.
+// ---------------------------------------------------------------------------
+
+const pad = (n: number): string => String(n).padStart(4, '0');
+
+describe('archive_read paging', () => {
+  const longLines = Array.from({ length: 1200 }, (_, index) => `line ${pad(index + 1)} ${'x'.repeat(90)}`).join('\n');
+  const longText = writeArchive('paged-text.zip', buildZip([{ name: 'long.txt', data: `${longLines}\n`, method: 8 }]));
+
+  it('returns at most 32 KB of a 100 KB text file and the offset to continue from', async () => {
+    expect(Buffer.byteLength(longLines)).toBeGreaterThan(100 * 1024);
+    const result = await readTool({ path: longText, entry: 'long.txt' });
+    expect(result.isError).toBe(false);
+    expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(32 * 1024);
+    expect(result.text).toContain(`line ${pad(1)} `);
+    expect(result.text).not.toContain(`line ${pad(1200)} `);
+    expect(result.text).toMatch(/next offset \d+/);
+  });
+
+  it('continues from the offset without repeating a line', async () => {
+    const first = await readTool({ path: longText, entry: 'long.txt' });
+    const next = Number(/next offset (\d+)/.exec(first.text)?.[1]);
+    expect(next).toBeGreaterThan(0);
+    const second = await readTool({ path: longText, entry: 'long.txt', offset: next });
+    expect(second.isError).toBe(false);
+    expect(second.text).toContain(`line ${pad(next + 1)} `);
+    expect(second.text).not.toContain(`line ${pad(next)} `);
+  });
+
+  it('returns exactly limit lines when limit is given', async () => {
+    const result = await readTool({ path: longText, entry: 'long.txt', limit: 3, offset: 10 });
+    expect(result.text).toContain(`line ${pad(11)} `);
+    expect(result.text).toContain(`line ${pad(13)} `);
+    expect(result.text).not.toContain(`line ${pad(14)} `);
+    expect(result.text).toContain('next offset 13');
+  });
+
+  it('cuts one line longer than a page and continues from the line after it', async () => {
+    const wide = writeArchive(
+      'paged-wide-line.zip',
+      buildZip([{ name: 'wide.txt', data: `${'y'.repeat(100 * 1024)}\nsecond line\n` }]),
+    );
+    const first = await readTool({ path: wide, entry: 'wide.txt' });
+    expect(Buffer.byteLength(first.text)).toBeLessThanOrEqual(32 * 1024);
+    expect(first.text).toMatch(/bytes cut/);
+    const second = await readTool({ path: wide, entry: 'wide.txt', offset: 1 });
+    expect(second.text).toContain('second line');
+    expect(second.text).not.toContain('yyyy');
+  });
+
+  it('pages a long directory listing with limit and offset', async () => {
+    const names = Array.from({ length: 3000 }, (_, index) => ({
+      name: `entry-${pad(index)}-${'n'.repeat(50)}.txt`,
+    }));
+    const wide = writeArchive('paged-listing.zip', buildZip(names));
+    const first = await readTool({ path: wide });
+    expect(Buffer.byteLength(first.text)).toBeLessThanOrEqual(32 * 1024);
+    const next = Number(/next offset (\d+)/.exec(first.text)?.[1]);
+    expect(next).toBeGreaterThan(0);
+    const second = await readTool({ path: wide, offset: next });
+    expect(second.text).toContain(`entry-${pad(next)}-`);
+    expect(second.text).not.toContain(`entry-${pad(next - 1)}-`);
+
+    const limited = await readTool({ path: wide, limit: 5 });
+    expect(limited.text.split('\n').filter((line) => line.includes('entry-'))).toHaveLength(5);
+    expect(limited.text).toContain('next offset 5');
+  });
+});
