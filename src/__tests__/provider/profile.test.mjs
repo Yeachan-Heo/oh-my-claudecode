@@ -207,6 +207,18 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     }
   });
 
+  it('models.<tier>.pricing: USD per million tokens, read as given; a negative price exits 2 with the field name', () => {
+    const priced = writeProfile(join(tmp.dir, 'price-ok'), {
+      models: { sonnet: { id: 'acme-large[1m]', pricing: { input: 3, output: 15, cacheWrite: 3.75, cacheRead: 0.3 } } },
+    });
+    expect(profile.loadProfile(priced.env).profile.models.sonnet.pricing).toEqual({ input: 3, output: 15, cacheWrite: 3.75, cacheRead: 0.3 });
+    expect(profile.loadProfile(writeProfile(join(tmp.dir, 'price-none')).env).profile.models.sonnet.pricing).toBeUndefined();
+    const bad = writeProfile(join(tmp.dir, 'price-bad'), { models: { sonnet: { id: 'acme-large[1m]', pricing: { input: -1 } } } });
+    const error = codeOf(() => profile.loadProfile(bad.env));
+    expect(error).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(error.message).toContain('models.sonnet.pricing.input');
+  });
+
   it('rejects wrong types and ranges with exit 2 and the field name in the message', () => {
     const bad = [
       [{ limits: { maxSessions: -1 } }, 'limits.maxSessions'],
