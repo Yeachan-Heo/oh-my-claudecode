@@ -7,11 +7,13 @@
  * - Support for 25+ programming languages
  */
 import { z } from "zod";
-import { readFileSync, readdirSync, statSync, writeFileSync } from "fs";
+import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
 import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import { isToolPathRestricted } from "../lib/security-config.js";
+import { safeRealpath } from "../lib/safe-realpath.js";
+import { atomicReplaceUserFileSync } from "../lib/atomic-write.js";
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
 // tools will return a helpful error message instead of crashing
@@ -76,6 +78,24 @@ export function validateToolPath(inputPath) {
     const rel = relative(normalizedRoot, normalizedPath);
     if (rel.startsWith("..") || isAbsolute(rel)) {
         throw new Error(`Path restricted: '${inputPath}' is outside the project root '${projectRoot}'. ` +
+            `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
+    }
+    // The lexical check does not follow symlinks. Compare real paths as well, so a
+    // link under the root cannot reach a file outside it. A path that cannot be
+    // resolved (for example a dangling link) is refused.
+    let realRoot;
+    let realPath;
+    try {
+        realRoot = safeRealpath(normalizedRoot, { strict: true });
+        realPath = safeRealpath(normalizedPath, { strict: true });
+    }
+    catch (error) {
+        throw new Error(`Path restricted: '${inputPath}' cannot be resolved (${error.message}). ` +
+            `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
+    }
+    const realRel = relative(realRoot, realPath);
+    if (realRel.startsWith("..") || isAbsolute(realRel)) {
+        throw new Error(`Path restricted: '${inputPath}' resolves outside the project root '${projectRoot}'. ` +
             `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
     }
     return resolved;
@@ -430,9 +450,23 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
             const multiCaptureNames = new Set(Array.from(pattern.matchAll(/(?<![\w$])\$\$\$([A-Z_][A-Z0-9_]*)(?![\w$])/g), (m) => m[1]));
             const changes = [];
             let totalReplacements = 0;
+            const failed = [];
+            const fallbackFiles = [];
             for (const filePath of files) {
                 try {
-                    const content = readFileSync(filePath, "utf-8");
+                    // Read through a descriptor: the identity and mtime taken here are what the
+                    // write checks the file against.
+                    const fd = openSync(filePath, "r");
+                    let content;
+                    let snapshot;
+                    try {
+                        const stats = fstatSync(fd, { bigint: true });
+                        snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+                        content = readFileSync(fd, "utf-8");
+                    }
+                    finally {
+                        closeSync(fd);
+                    }
                     const root = sg.parse(lang, content).root();
                     const matches = root.findAll(pattern);
                     if (matches.length === 0)
@@ -491,29 +525,45 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
                     });
                     // Apply the kept edits from end to start
                     let newContent = content;
+                    const fileChanges = [];
                     for (const edit of keptEdits.reverse()) {
                         const before = newContent.slice(edit.start, edit.end);
                         newContent =
                             newContent.slice(0, edit.start) +
                                 edit.replacement +
                                 newContent.slice(edit.end);
-                        changes.push({
+                        fileChanges.push({
                             file: filePath,
                             before,
                             after: edit.replacement,
                             line: edit.line,
                         });
-                        totalReplacements++;
                     }
                     if (!dryRun && edits.length > 0) {
-                        writeFileSync(filePath, newContent, "utf-8");
+                        try {
+                            // The path restriction applies to the resolved target, checked right before the write.
+                            validateToolPath(safeRealpath(filePath, { strict: true }));
+                            if (atomicReplaceUserFileSync(filePath, newContent, snapshot).fallback) {
+                                fallbackFiles.push(filePath);
+                            }
+                        }
+                        catch (error) {
+                            // A write failure is reported, not counted as a replacement.
+                            failed.push({
+                                file: filePath,
+                                message: error instanceof Error ? error.message : String(error),
+                            });
+                            continue;
+                        }
                     }
+                    changes.push(...fileChanges);
+                    totalReplacements += fileChanges.length;
                 }
                 catch {
                     // Skip files that fail to parse
                 }
             }
-            if (changes.length === 0) {
+            if (changes.length === 0 && failed.length === 0) {
                 return {
                     content: [
                         {
@@ -532,6 +582,10 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
             const footer = changes.length > 50
                 ? `\n\n... and ${changes.length - 50} more changes`
                 : "";
+            const notices = [
+                ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
+                ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+            ].join("\n");
             return {
                 content: [
                     {
@@ -539,6 +593,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
                         text: header +
                             changeList +
                             footer +
+                            (notices ? `\n\n${notices}` : "") +
                             (dryRun ? "\n\nTo apply changes, run with dryRun: false" : ""),
                     },
                 ],

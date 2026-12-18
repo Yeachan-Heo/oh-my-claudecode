@@ -209,6 +209,7 @@ function loadAgentPrompt(agentName: string): string {
 - Analysis agents: Add `['WebSearch', 'WebFetch']`
 - Execution agents: Add `['Edit', 'Write', 'Bash', 'TodoWrite']`
 - Data agents: Add `['python_repl']`
+- Bundled agents: `parseTools(name)` reads the `tools:` allowlist from `agents/<name>.md` and drops plugin-session MCP names (`mcp__plugin_oh-my-claudecode_*`); an agent without `tools:` gets all tools.
 
 ## Dependencies
 

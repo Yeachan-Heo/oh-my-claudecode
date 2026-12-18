@@ -273,6 +273,50 @@ describe('task list: state hook (PostToolUse)', () => {
   });
 });
 
+describe('task list: one switch (the PostToolUse verifier saves the list)', () => {
+  it('with OMC_TASK_LIST=1 the verifier saves the list of a list call and answers continue', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }, { tool_use_id: 'tu1' }));
+    expect(w.code).toBe(0);
+    expect(JSON.parse(w.stdout).continue).toBe(true);
+    expect(listOf(sid, 'main').items).toHaveLength(2);
+  });
+
+  it('without OMC_TASK_LIST the verifier writes no list', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }] }, { tool_use_id: 'tu1' }), envFor({ OMC_TASK_LIST: undefined }));
+    expect(existsSync(listFile(sid, 'main'))).toBe(false);
+  });
+
+  it('OMC_SKIP_HOOKS=task-list turns the verifier write off', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }] }, { tool_use_id: 'tu1' }), envFor({ OMC_SKIP_HOOKS: 'task-list' }));
+    expect(existsSync(listFile(sid, 'main'))).toBe(false);
+  });
+
+  it('the verifier and the state hook run on the same call at once: the list advances once', async () => {
+    const sid = session();
+    await hook('jev-task-list-state.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }, { tool_use_id: 'tu0' }));
+    const before = listOf(sid, 'main').updates;
+    const advance = postToolUse(sid, LIST_TOOL, { advance: true }, { tool_use_id: 'tu2' });
+    const [a, b] = await Promise.all([hook('post-tool-verifier.mjs', advance), hook('jev-task-list-state.mjs', advance)]);
+    expect(JSON.parse(a.stdout).continue).toBe(true);
+    expect(b.json).toEqual({ continue: true, suppressOutput: true });
+    const l = listOf(sid, 'main');
+    expect(statuses(l.items)).toBe('completed,in_progress,pending');
+    expect(l.updates - before).toBe(1);
+  });
+
+  it('calls of two tool_use_ids in the order x, y, x, y advance the list twice: a repeated id is one call', () => {
+    const sid = session();
+    const env = envFor();
+    const call = (tool_input, tool_use_id) => L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input, tool_use_id }, env);
+    call({ items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }, { content: 'Delta', status: 'pending' }] }, 'set');
+    for (const id of ['x', 'y', 'x', 'y']) call({ advance: true }, id);
+    expect(statuses(L.readList(sid, 'main', env).items)).toBe('completed,completed,in_progress,pending');
+  });
+});
+
 describe('task list: batch hook (not registered)', () => {
   it('writes one row per batch for the main thread and a subagent, through the runner', async () => {
     const sid = session();
@@ -307,15 +351,14 @@ describe('task list: batch hook (not registered)', () => {
 });
 
 describe('task list: storage library', () => {
-  it('the state hook is not registered in hooks/hooks.json; the matcher shown in docs/HOOKS.md names exactly the list tools', () => {
+  it('the state hook is not registered in hooks/hooks.json; the verifier is registered for every tool and the docs ask for no registration', () => {
     expect(JSON.stringify(HOOKS)).not.toContain('jev-task-list-state');
+    const verifier = HOOKS.hooks.PostToolUse.find((e) => e.matcher === '*' && e.hooks.some((h) => h.args?.some((a) => a.endsWith('post-tool-verifier.mjs'))));
+    expect(verifier).toBeDefined();
     const doc = readFileSync(join(ROOT, 'docs', 'HOOKS.md'), 'utf8');
-    const section = doc.slice(doc.indexOf('#### Task List'));
-    const snippet = JSON.parse(section.match(/```json\n([\s\S]*?)\n```/)[1]);
-    const entry = snippet.hooks.PostToolUse[0];
-    expect([...entry.matcher.split('|')].sort()).toEqual([...L.LIST_TOOL_NAMES].sort());
-    expect(entry.hooks[0].timeout).toBe(3);
-    expect(entry.hooks[0].command).toBe('node "<plugin-root>/scripts/run.cjs" "<plugin-root>/scripts/jev-task-list-state.mjs"');
+    const start = doc.indexOf('#### Task List');
+    const section = doc.slice(start).split(/\n#{2,4} /)[0];
+    expect(section).not.toContain('register it yourself');
     expect(L.LIST_TOOL_NAMES.every((name) => L.isListTool(name))).toBe(true);
   });
 
@@ -1720,5 +1763,86 @@ describe('task list: the hook accepts what the task_list tool accepts', () => {
     expect(readListFile(sid, 'main')).toBeNull();
     const saved = L.recordListCall(postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: [{ content: 'A', status: 'pending', note: 5 }] }), envFor());
     expect(saved.items.map((x) => x.content)).toEqual(['A']);
+  });
+});
+
+describe('task list: the open tasks line of SessionStart', () => {
+  const items = [
+    { content: 'Alpha', status: 'completed' },
+    { content: 'Beta', status: 'in_progress', note: 'Working on it.' },
+    { content: 'Gamma', status: 'pending' },
+  ];
+  const OPEN = 'Open tasks: [in progress] Beta; [pending] Gamma';
+
+  it('openTasksLine lists the open tasks in order, skips completed ones, and is empty without open tasks', () => {
+    expect(L.openTasksLine({ items })).toBe(OPEN);
+    expect(L.openTasksLine({ items: [{ content: 'Alpha', status: 'completed' }] })).toBe('');
+    expect(L.openTasksLine({ items: [] })).toBe('');
+    expect(L.openTasksLine(null)).toBe('');
+  });
+
+  it('openTasksLine shows at most 10 open tasks of at most 120 characters each, and counts the rest', () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ content: `task ${i + 1} ${'z'.repeat(200)}`, status: 'pending' }));
+    const parts = L.openTasksLine({ items: many }).split('; ');
+    expect(parts).toHaveLength(11);
+    expect(parts[10]).toBe('+2 more');
+    for (const part of parts.slice(0, 10)) expect(part.replace('Open tasks: ', '').length).toBeLessThanOrEqual('[pending] '.length + 120);
+    expect(parts[0]).toMatch(/^Open tasks: \[pending\] task 1 z+…$/);
+  });
+
+  const sessionStart = (sid, source, env, transcript_path) => hook('session-start.mjs', {
+    session_id: sid,
+    cwd: PROJECT,
+    source,
+    transcript_path: transcript_path ?? TRANSCRIPT(),
+    hook_event_name: 'SessionStart',
+  }, env);
+  const contextOf = (out) => out.json?.hookSpecificOutput?.additionalContext ?? '';
+  const openLines = (out) => contextOf(out).split('Open tasks: ').length - 1;
+  let PROJECT;
+  beforeAll(() => {
+    PROJECT = join(TMP, 'project');
+    mkdirSync(join(PROJECT, '.git'), { recursive: true });
+  });
+
+  it('compact and resume add the open tasks once, startup and a run without the switch add nothing', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items });
+    const home = join(TMP, 'home-open-tasks');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home });
+    const compact = await sessionStart(sid, 'compact', env);
+    expect(compact.code).toBe(0);
+    expect(openLines(compact)).toBe(1);
+    expect(contextOf(compact)).toContain(OPEN);
+    expect(contextOf(compact)).not.toContain('Alpha');
+    const resume = await sessionStart(sid, 'resume', env);
+    expect(openLines(resume)).toBe(1);
+    expect(contextOf(resume)).toContain(OPEN);
+    const startup = await sessionStart(sid, 'startup', env);
+    expect(contextOf(startup)).not.toContain('Open tasks: ');
+    const off = await sessionStart(sid, 'compact', envFor({ HOME: home, USERPROFILE: home, OMC_TASK_LIST: undefined }));
+    expect(contextOf(off)).not.toContain('Open tasks: ');
+  });
+
+  it('compact adds no second open tasks line when the work-state registry already shows them', async () => {
+    const sid = session();
+    const home = join(TMP, 'home-open-tasks-registry');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home, OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' });
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items }), env);
+    const out = await sessionStart(sid, 'compact', env);
+    expect(contextOf(out)).toContain(OPEN);
+    expect(openLines(out)).toBe(1);
+  });
+
+  it('a subagent transcript names the list of that agent', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Sub task', status: 'pending' }] }, { agent_id: 'a1b2' });
+    const home = join(TMP, 'home-open-tasks-sub');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home });
+    const out = await sessionStart(sid, 'compact', env, join(TMP, sid, 'subagents', 'agent-a1b2.jsonl'));
+    expect(contextOf(out)).toContain('Open tasks: [pending] Sub task');
   });
 });

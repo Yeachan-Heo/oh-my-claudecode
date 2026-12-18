@@ -482,6 +482,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RALPH_VERIFY_REUSE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
     },
@@ -566,6 +570,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -631,6 +639,10 @@
     },
     {
       "name": "OMC_SUBAGENT_STOP_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_TOKEN_LIMIT",
       "class": "public"
     },
     {
@@ -848,6 +860,10 @@
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
+      "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
