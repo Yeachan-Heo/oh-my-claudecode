@@ -28,6 +28,18 @@ export function splitSheet(sheet: RgbaImage, cols: number, rows: number): RgbaIm
   return cells;
 }
 
+/**
+ * The grid of a sheet with one cell per frame: the rows are the largest divisor of the count that is at most its square
+ * root, so every cell is used (9 frames make 3 by 3, 5 make 5 by 1).
+ */
+export function gridFor(frameCount: number): { cols: number; rows: number } {
+  let rows = 1;
+  for (let r = 2; r * r <= frameCount; r++) {
+    if (frameCount % r === 0) rows = r;
+  }
+  return { cols: frameCount / rows, rows };
+}
+
 /** The frames, all of one size, laid out in reading order on a cols by rows grid. Cells past the last frame stay clear. */
 export function joinSheet(frames: RgbaImage[], cols: number, rows: number): RgbaImage {
   const { width, height } = frames[0];
