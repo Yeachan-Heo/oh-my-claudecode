@@ -8,9 +8,11 @@
  */
 
 import { Command } from 'commander';
+import { readFileSync } from 'node:fs';
 import { probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { buildWebchatPack } from '../../features/webchat/pack.js';
-import { copyClipboardText } from '../../features/webchat/clipboard.js';
+import { copyClipboardText, readClipboardText } from '../../features/webchat/clipboard.js';
+import { applyWebchatBlocks, parseWebchatBlocks } from '../../features/webchat/patch.js';
 import { WebchatError } from '../../features/webchat/types.js';
 
 export function webchatEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -65,6 +67,23 @@ export function webchatCommand(): Command {
         });
         const method = copyClipboardText(pack, root);
         console.log(method === 'OSC 52' ? 'Sent code context to the terminal clipboard (OSC 52).' : 'Copied code context to clipboard');
+      });
+    });
+
+  cmd
+    .command('paste')
+    .description('Apply the file blocks of a chat answer, read from the clipboard or from --from-file')
+    .option('--dry-run', 'check the blocks and list the changes without writing', false)
+    .option('--from-file <file>', 'read the answer from this file instead of the clipboard')
+    .action((options: { dryRun?: boolean; fromFile?: string }) => {
+      guarded(() => {
+        const root = repositoryRoot(process.cwd());
+        const answer = options.fromFile ? readFileSync(options.fromFile, 'utf-8') : readClipboardText(root);
+        const blocks = parseWebchatBlocks(answer);
+        if (blocks.length === 0) throw new WebchatError('no file block or SEARCH/REPLACE section found in the answer');
+        const changes = applyWebchatBlocks(root, blocks, { dryRun: options.dryRun === true });
+        for (const change of changes) console.log(`${change.action}: ${change.path}`);
+        if (options.dryRun === true) console.log('Dry run: nothing was written.');
       });
     });
 
