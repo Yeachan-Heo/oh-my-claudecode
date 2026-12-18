@@ -34,8 +34,8 @@ let otherProjectDir: string;
 let savedEnv: Record<string, string | undefined>;
 const clients: Client[] = [];
 
-function user(text: string): Record<string, unknown> {
-  return { type: 'user', message: { role: 'user', content: text } };
+function user(content: string | unknown[]): Record<string, unknown> {
+  return { type: 'user', message: { role: 'user', content } };
 }
 
 function assistant(content: unknown[]): Record<string, unknown> {
