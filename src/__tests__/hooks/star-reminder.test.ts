@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -379,4 +379,61 @@ describe('star reminder line at session start (session-start.mjs)', () => {
     expect(message).toContain(LINE);
     expect(typeof readState().shownAt).toBe('string');
   }, 60_000);
+});
+
+const CLI_ENTRY = fileURLToPath(new URL('../../cli/index.ts', import.meta.url));
+const SETUP_JSON = fileURLToPath(new URL('../../../scripts/setup-json.mjs', import.meta.url));
+
+describe('star reminder switch (omc config-star-reminder, setup)', () => {
+  let home: string;
+  let configFile: string;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-star-switch-'));
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    configFile = join(home, '.claude', '.omc-config.json');
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  function runCli(args: string[]): { status: number | null; stderr: string } {
+    const result = spawnSync(process.execPath, ['--import', 'tsx', CLI_ENTRY, ...args], {
+      cwd: join(SESSION_START, '..', '..'),
+      env: { HOME: home, XDG_STATE_HOME: join(home, 'state'), CLAUDE_CONFIG_DIR: join(home, '.claude'), PATH: process.env.PATH ?? '' },
+      encoding: 'utf-8',
+      timeout: 120_000,
+    });
+    return { status: result.status, stderr: result.stderr };
+  }
+
+  function readConfig(): Record<string, unknown> {
+    return JSON.parse(readFileSync(configFile, 'utf-8'));
+  }
+
+  it('turns the request on and keeps keys it does not own', () => {
+    writeFileSync(configFile, JSON.stringify({ silentAutoUpdate: false, foreignKey: 'keep' }));
+
+    expect(runCli(['config-star-reminder', 'on']).status).toBe(0);
+    expect(readConfig()).toMatchObject({ starReminder: true, silentAutoUpdate: false, foreignKey: 'keep' });
+
+    expect(runCli(['config-star-reminder', 'off']).status).toBe(0);
+    expect(readConfig()).toMatchObject({ starReminder: false, foreignKey: 'keep' });
+  }, 180_000);
+
+  it('rejects a value other than on or off and leaves the config alone', () => {
+    writeFileSync(configFile, JSON.stringify({ silentAutoUpdate: false }));
+    const result = runCli(['config-star-reminder', 'maybe']);
+    expect(result.status).not.toBe(0);
+    expect(readConfig()).toEqual({ silentAutoUpdate: false });
+  }, 180_000);
+
+  it('turns the request on for the setup skill through setup-json', () => {
+    writeFileSync(configFile, JSON.stringify({ silentAutoUpdate: false, foreignKey: 'keep' }));
+    const temp = join(home, 'config.tmp');
+    execFileSync(process.execPath, [SETUP_JSON, 'star', configFile, temp, 'on'], { stdio: 'ignore' });
+    writeFileSync(configFile, readFileSync(temp));
+    expect(readConfig()).toMatchObject({ starReminder: true, foreignKey: 'keep' });
+  });
 });
