@@ -51,6 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -218,6 +219,18 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .allowUnknownOption()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 
 
