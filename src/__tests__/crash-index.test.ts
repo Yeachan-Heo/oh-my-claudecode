@@ -79,16 +79,20 @@ describe('omc crash list and show', () => {
   it('omc crash list --json prints the groups as JSON through the CLI', async () => {
     recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3 }, env);
     const savedDir = process.env.OMC_CRASH_LOG_DIR;
+    const savedSkip = process.env.OMC_CLI_SKIP_PARSE;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
     process.env.OMC_CRASH_LOG_DIR = env.OMC_CRASH_LOG_DIR;
     const lines: string[] = [];
     const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
     try {
       const { buildProgram } = await import('../cli/index.js');
-      await buildProgram().parseAsync(['node', 'omc', 'crash', 'list', '--json'], { from: 'user' });
+      await buildProgram().parseAsync(['crash', 'list', '--json'], { from: 'user' });
     } finally {
       spy.mockRestore();
       if (savedDir === undefined) delete process.env.OMC_CRASH_LOG_DIR;
       else process.env.OMC_CRASH_LOG_DIR = savedDir;
+      if (savedSkip === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = savedSkip;
     }
     const groups = JSON.parse(lines.join('\n')) as Array<{ count: number }>;
     expect(groups).toHaveLength(1);
