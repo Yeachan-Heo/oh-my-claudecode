@@ -459,6 +459,16 @@ export function formatAskUserQuestion(payload: NotificationPayload): string {
 }
 
 /**
+ * Format the output of a scheduled cron script.
+ * The job name is the session id without its `cron:` prefix.
+ */
+export function formatCronOutput(payload: NotificationPayload): string {
+  const job = payload.sessionId.replace(/^cron:/, "");
+  const lines = [`**cron ${job}**`, "", payload.cronOutput ?? "", "", buildFooter(payload, true)];
+  return lines.join("\n");
+}
+
+/**
  * Format notification message based on event type.
  * Returns a markdown-formatted string suitable for Discord/Telegram.
  */
@@ -476,6 +486,8 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatApprovalRequest(payload);
     case "agent-call":
       return formatAgentCall(payload);
+    case "cron-output":
+      return formatCronOutput(payload);
     default:
       return payload.message || `Event: ${payload.event}`;
   }

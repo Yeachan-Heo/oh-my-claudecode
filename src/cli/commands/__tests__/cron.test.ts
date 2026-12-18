@@ -213,9 +213,15 @@ describe('omc cron run', () => {
 
   it('without platforms and deliver notify: exit 1, message, and the output is kept in last.txt', async () => {
     registerJob('disk', "printf 'disk 91%%\\n'\n");
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
     const code = await runCli(['run', 'disk', '--cwd', cwd]);
+    spy.mockRestore();
 
     expect(code).toBe(1);
+    expect(errors.join('\n')).toContain('no notification platform delivered');
     expect(dispatchNotifications).not.toHaveBeenCalled();
     expect(readFileSync(join(cwd, '.omc', 'cron', 'disk.last.txt'), 'utf8')).toContain('disk 91%');
   });

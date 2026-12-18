@@ -164,30 +164,41 @@ export interface SchedulePlan {
   schtaskArgs?: string[];
 }
 
+export interface ScheduleIdentity {
+  /** Windows Task Scheduler task name */
+  taskName: string;
+  /** Trailing crontab comment that identifies the entry */
+  marker: string;
+}
+
+const INTAKE_SCHEDULE_IDENTITY: ScheduleIdentity = { taskName: TASK_NAME, marker: CRONTAB_MARKER };
+
 /** Build the host-native registration plan from the parsed cron expression. */
-export function buildSchedulePlan(platform: 'linux' | 'darwin' | 'win32', expr: string, runCommand: string): SchedulePlan | { refused: string } {
+export function buildSchedulePlan(platform: 'linux' | 'darwin' | 'win32', expr: string, runCommand: string, identity: ScheduleIdentity = INTAKE_SCHEDULE_IDENTITY): SchedulePlan | { refused: string } {
   if (platform !== 'win32') {
-    return { platform: 'cron', crontabLine: `${expr} ${runCommand} ${CRONTAB_MARKER}` };
+    return { platform: 'cron', crontabLine: `${expr} ${runCommand} ${identity.marker}` };
   }
   const parsed = parseSimpleCron(expr);
   if (parsed.kind === 'unsupported') {
     return { refused: `unsupported cron expression for Windows Task Scheduler: "${expr}". Supported forms: "*/N * * * *" (every N minutes, N divides 60) and "M H * * *" (daily at H:M). For anything richer, run the schedule on a unix host or register the schtasks entry yourself.` };
   }
   if (parsed.kind === 'minutes') {
-    return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', TASK_NAME, '/SC', 'MINUTE', '/MO', String(parsed.every), '/TR', runCommand, '/F'] };
+    return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', identity.taskName, '/SC', 'MINUTE', '/MO', String(parsed.every), '/TR', runCommand, '/F'] };
   }
   const hh = String(parsed.hour).padStart(2, '0');
   const mm = String(parsed.minute).padStart(2, '0');
-  return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', TASK_NAME, '/SC', 'DAILY', '/ST', `${hh}:${mm}`, '/TR', runCommand, '/F'] };
+  return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', identity.taskName, '/SC', 'DAILY', '/ST', `${hh}:${mm}`, '/TR', runCommand, '/F'] };
 }
 
-/** Keep (remove=false) or drop (remove=true) the marked crontab lines. When
- * installing (remove=false), `installLine` is appended after the cleanup. */
-export function filterCrontabLines(existing: string, remove: boolean, installLine?: string): string {
+/** Keep (remove=false) or drop (remove=true) the crontab lines that end with
+ * `marker`. Matching on the line end keeps `# omc-cron:a` from matching
+ * `# omc-cron:ab`. When installing (remove=false), `installLine` is appended
+ * after the cleanup. */
+export function filterCrontabLines(existing: string, remove: boolean, installLine?: string, marker: string = CRONTAB_MARKER): string {
   const kept = existing
     .split('\n')
     .filter((line) => line.trim().length > 0)
-    .filter((line) => !line.includes(CRONTAB_MARKER));
+    .filter((line) => !line.trimEnd().endsWith(marker));
   if (!remove && installLine) kept.push(installLine);
   return kept.join('\n');
 }
