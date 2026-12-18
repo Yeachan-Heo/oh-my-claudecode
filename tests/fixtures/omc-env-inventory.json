@@ -398,10 +398,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_MEMORY_EXTERNAL_CONFIG",
-      "class": "public"
-    },
-    {
       "name": "OMC_MEMORY_JUDGE_MODE",
       "class": "public"
     },

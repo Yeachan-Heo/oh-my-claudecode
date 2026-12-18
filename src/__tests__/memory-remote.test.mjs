@@ -15,8 +15,10 @@ const tempDirs = [];
 const servers = [];
 let bridge;
 
+// A git repository of its own: the state root of a project is its .omc, so each test directory has a state root of its own.
 function tempDir(prefix) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   tempDirs.push(dir);
   return dir;
 }

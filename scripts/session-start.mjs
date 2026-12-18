@@ -1705,13 +1705,16 @@ const indivisibleMessages = new Set();
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+  // The external context is a remote request that does not read the memory: it starts before the rescan, so the rescan does not
+  // take its time from the budget.
+  const externalPending = externalStartMessage(directory, deadline);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const [wiki, summary, autoMemory, observations, external] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     observationIndexMessage(omcRoot),
-    externalStartMessage(directory, deadline),
+    externalPending,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
