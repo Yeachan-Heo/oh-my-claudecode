@@ -155,7 +155,7 @@ describe('custom tools: command files', () => {
   });
 
   it('stops a command that runs past timeoutMs with an error, and kills it', async () => {
-    const marker = `omc-e15-timeout-${process.pid}-${Date.now()}`;
+    const marker = `omc-custom-timeout-${process.pid}-${Date.now()}`;
     writeFileSync(
       join(toolsDir, 'sleep.json'),
       JSON.stringify({
@@ -180,7 +180,7 @@ describe('custom tools: command files', () => {
   it('refuses a command that the Bash rules refuse, and logs why', async () => {
     writeFileSync(
       join(toolsDir, 'remove.json'),
-      JSON.stringify({ name: 'remove_tmp', description: 'Removes a file.', command: 'rm -rf /tmp/omc-e15-x', params: {} }),
+      JSON.stringify({ name: 'remove_tmp', description: 'Removes a file.', command: 'rm -rf omc-custom-remove-target', params: {} }),
     );
     await load({ OMC_ENABLE_TOOLS: 'custom' });
 
