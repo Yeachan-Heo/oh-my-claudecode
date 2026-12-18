@@ -88607,6 +88607,7 @@ var init_context_text_loader = __esm({
 // src/hooks/pre-compact/index.ts
 var pre_compact_exports = {};
 __export(pre_compact_exports, {
+  collectCurrentWork: () => collectCurrentWork,
   collectPlanRefs: () => collectPlanRefs,
   createCompactCheckpoint: () => createCompactCheckpoint,
   default: () => pre_compact_default,
@@ -88766,11 +88767,86 @@ function collectPlanRefs(directory, sessionId) {
   }
   return Object.keys(refs).length > 0 ? refs : void 0;
 }
-async function createCompactCheckpoint(directory, trigger, sessionId) {
+function currentWorkMask(text) {
+  try {
+    const masked = maskJevState(text);
+    return typeof masked === "string" ? masked : "";
+  } catch {
+    return "";
+  }
+}
+function currentWorkPathOf(input) {
+  if (typeof input.file_path === "string" && input.file_path) return input.file_path;
+  if (typeof input.notebook_path === "string" && input.notebook_path) return input.notebook_path;
+  return void 0;
+}
+function collectCurrentWork(transcriptPath) {
+  try {
+    if (!transcriptPath || !(0, import_fs118.existsSync)(transcriptPath)) return void 0;
+    const stat4 = (0, import_fs118.statSync)(transcriptPath);
+    if (!stat4.isFile() || stat4.size <= 0) return void 0;
+    const fd = (0, import_fs118.openSync)(transcriptPath, "r");
+    let tail;
+    try {
+      const size = Math.min(stat4.size, CURRENT_WORK_TAIL_BYTES);
+      const buf = Buffer.alloc(size);
+      const read = (0, import_fs118.readSync)(fd, buf, 0, size, stat4.size - size);
+      tail = buf.toString("utf8", 0, read);
+    } finally {
+      (0, import_fs118.closeSync)(fd);
+    }
+    const rows = tail.split("\n").filter((row) => row.length > 0).reverse();
+    let lastUserMessage;
+    let lastToolCall;
+    const recentFiles = [];
+    for (const row of rows) {
+      if (lastUserMessage !== void 0 && lastToolCall !== void 0 && recentFiles.length >= CURRENT_WORK_FILES) break;
+      let entry2;
+      try {
+        entry2 = JSON.parse(row);
+      } catch {
+        continue;
+      }
+      const message2 = entry2?.message;
+      const content = message2?.content;
+      const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+      if (lastUserMessage === void 0 && entry2?.isMeta !== true && message2?.role === "user") {
+        const text = blocks.flatMap((b) => b?.type === "text" && typeof b.text === "string" && b.text.length > 0 && !currentWorkMeta(b.text) ? [b.text] : []).join(" ").trim();
+        if (text) lastUserMessage = currentWorkClip(currentWorkMask(text), CURRENT_WORK_CHARS);
+      }
+      if (Array.isArray(content)) {
+        for (const block of blocks) {
+          if (block?.type !== "tool_use" || !block.name) continue;
+          const name = String(block.name);
+          const input = block.input && typeof block.input === "object" ? block.input : {};
+          const file = currentWorkPathOf(input);
+          if (lastToolCall === void 0) {
+            const raw = file ?? String(input.command ?? input.pattern ?? input.url ?? "");
+            const where = currentWorkClip(currentWorkMask(raw), CURRENT_WORK_WHERE_CHARS);
+            lastToolCall = { tool: name, ...where ? { where } : {} };
+          }
+          if (file !== void 0 && CURRENT_WORK_FILE_TOOLS.has(name) && recentFiles.length < CURRENT_WORK_FILES) {
+            const path17 = currentWorkMask(file);
+            if (path17 && !recentFiles.includes(path17)) recentFiles.push(path17);
+          }
+        }
+      }
+    }
+    const work = {};
+    if (lastUserMessage) work.last_user_message = lastUserMessage;
+    if (lastToolCall !== void 0) work.last_tool_call = lastToolCall;
+    if (recentFiles.length > 0) work.recent_files = recentFiles;
+    return Object.keys(work).length > 0 ? work : void 0;
+  } catch (error) {
+    console.error("[PreCompact] Error collecting current work:", error);
+    return void 0;
+  }
+}
+async function createCompactCheckpoint(directory, trigger, sessionId, extra) {
   const activeModes = await saveModeSummary(directory, sessionId);
   const todoSummary = await readTodoSummary(directory, sessionId);
   const planRefs = collectPlanRefs(directory, sessionId);
-  return {
+  const checkpoint = {
     created_at: (/* @__PURE__ */ new Date()).toISOString(),
     session_id: sessionId,
     trigger,
@@ -88779,6 +88855,8 @@ async function createCompactCheckpoint(directory, trigger, sessionId) {
     wisdom_exported: false,
     plan_refs: planRefs
   };
+  if (extra?.currentWorkActive) checkpoint.current_work = collectCurrentWork(extra.transcriptPath);
+  return checkpoint;
 }
 function formatCompactSummary2(checkpoint, cleaner) {
   const quote = (text) => cleaner ? cleaner.cleanHostText(text, MAX_MODE_PROMPT_CHARS) : text;
@@ -88870,7 +88948,10 @@ function formatCompactSummary2(checkpoint, cleaner) {
 }
 async function doProcessPreCompact(input) {
   const directory = input.cwd;
-  const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id);
+  const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id, {
+    transcriptPath: input.transcript_path,
+    currentWorkActive: process.env.OMC_JEV_CHECKPOINT === "active"
+  });
   const { wisdom, exported } = await exportWisdomToNotepad(directory);
   checkpoint.wisdom_exported = exported;
   const checkpointPath2 = getCheckpointPath(directory);
@@ -88932,7 +89013,7 @@ function isCompactionInProgress(directory) {
 function getCompactionQueueDepth(directory) {
   return compactionQueueDepth.get(directory) ?? 0;
 }
-var import_fs118, import_crypto41, import_path135, CHECKPOINT_DIR, inflightCompactions, compactionQueueDepth, MAX_MODE_PROMPT_CHARS, pre_compact_default;
+var import_fs118, import_crypto41, import_path135, CHECKPOINT_DIR, inflightCompactions, compactionQueueDepth, CURRENT_WORK_CHARS, CURRENT_WORK_WHERE_CHARS, CURRENT_WORK_FILES, CURRENT_WORK_TAIL_BYTES, CURRENT_WORK_FILE_TOOLS, currentWorkMeta, currentWorkClip, MAX_MODE_PROMPT_CHARS, pre_compact_default;
 var init_pre_compact = __esm({
   "src/hooks/pre-compact/index.ts"() {
     "use strict";
@@ -88944,11 +89025,22 @@ var init_pre_compact = __esm({
     init_prd();
     init_boulder_state();
     init_context_text_loader();
+    init_jev_state_mask();
     init_task_list_read();
     init_todo_continuation();
     CHECKPOINT_DIR = "checkpoints";
     inflightCompactions = /* @__PURE__ */ new Map();
     compactionQueueDepth = /* @__PURE__ */ new Map();
+    CURRENT_WORK_CHARS = 200;
+    CURRENT_WORK_WHERE_CHARS = 120;
+    CURRENT_WORK_FILES = 5;
+    CURRENT_WORK_TAIL_BYTES = 64 * 1024;
+    CURRENT_WORK_FILE_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "Read"]);
+    currentWorkMeta = (text) => /^(<system-reminder>|<task-notification>|\[SYSTEM NOTIFICATION)/i.test(text.trim());
+    currentWorkClip = (text, max) => {
+      const one = text.replace(/\s+/g, " ").trim();
+      return one.length > max ? one.slice(0, max - 1) + "\u2026" : one;
+    };
     MAX_MODE_PROMPT_CHARS = 500;
     pre_compact_default = processPreCompact;
   }
