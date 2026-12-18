@@ -6,6 +6,11 @@
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { getTenantToken, type FeishuDomain } from "../../notifications/feishu.js";
 import { replyDocCommentVerified, syncDocComments } from "../../notifications/lark-doc-comments.js";
+import { syncKanban } from "../../notifications/lark-kanban.js";
+import { teamStateRoot } from "../../team/state-paths.js";
+import { listTasks } from "../../team/state/tasks.js";
+import { normalizeTaskRecord } from "../../team/team-ops.js";
+import type { TeamTask } from "../../team/types.js";
 import { ackItem, catchUpInbox, listItems, replyItem } from "../../notifications/lark-inbox.js";
 import { larkProviderEnabled, resolveLarkProfiles } from "../../notifications/lark-profiles.js";
 
@@ -167,6 +172,35 @@ export async function larkDocsReplyCommand(options: { fileToken: string; fileTyp
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return result.verified ? 0 : 1;
+  } catch (error) {
+    return fail(error);
+  }
+}
+
+function isTeamTask(value: unknown): value is TeamTask {
+  const task = value as Partial<TeamTask> | null;
+  return typeof task === "object" && task !== null && typeof task.id === "string" && typeof task.subject === "string" && typeof task.status === "string";
+}
+
+/** omc lark kanban sync --team <name> --app-token <token> --table-id <id>: the team tasks into a Base table. */
+export async function larkKanbanSyncCommand(options: { team: string; appToken: string; tableId: string }): Promise<number> {
+  try {
+    const runtime = larkRuntime();
+    const tasks = await listTasks(options.team, process.cwd(), {
+      teamDir: (name, cwd) => teamStateRoot(cwd, name),
+      isTeamTask,
+      normalizeTask: (task) => normalizeTaskRecord(task),
+    });
+    const result = await syncKanban({
+      stateDir: runtime.stateDir,
+      domain: runtime.domain,
+      token: await tokenOf(runtime),
+      appToken: options.appToken,
+      tableId: options.tableId,
+      tasks: tasks.map((task) => ({ id: task.id, subject: task.subject, status: task.status, owner: task.owner })),
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
   } catch (error) {
     return fail(error);
   }

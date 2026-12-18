@@ -56,7 +56,7 @@ import { consentGrantCommand, consentListCommand, consentRevokeCommand } from '.
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
-import { larkDocsReplyCommand, larkDocsSyncCommand, larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
+import { larkDocsReplyCommand, larkDocsSyncCommand, larkKanbanSyncCommand, larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1475,6 +1475,20 @@ larkDocsCmd
   .option('--file-type <type>', 'Drive file type', 'docx')
   .action(async (options) => {
     process.exit(await larkDocsSyncCommand(options));
+  });
+
+const larkKanbanCmd = larkCmd
+  .command('kanban')
+  .description('Team tasks projected into a Lark Base table');
+
+larkKanbanCmd
+  .command('sync')
+  .description('Write new and changed tasks to the Base table (public fields only)')
+  .requiredOption('--team <name>', 'Team name')
+  .requiredOption('--app-token <token>', 'Base app token')
+  .requiredOption('--table-id <id>', 'Base table id')
+  .action(async (options) => {
+    process.exit(await larkKanbanSyncCommand(options));
   });
 
 larkDocsCmd

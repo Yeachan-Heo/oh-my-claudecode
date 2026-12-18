@@ -393,3 +393,45 @@ export async function replyDocComment(options: {
   const replyId = (body.data as { reply_id?: unknown } | undefined)?.reply_id;
   return typeof replyId === "string" ? replyId : undefined;
 }
+
+/** Create one record of a Base table (`POST /open-apis/bitable/v1/apps/:app_token/tables/:table_id/records`). */
+export async function createBaseRecord(options: {
+  domain: FeishuDomain;
+  token: string;
+  appToken: string;
+  tableId: string;
+  fields: Record<string, string>;
+}): Promise<string> {
+  const { domain, token, appToken, tableId, fields } = options;
+  const body = await callFeishu(
+    `${FEISHU_BASE_URL[domain]}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ fields }),
+    },
+  );
+  const recordId = (body.data as { record?: { record_id?: unknown } } | undefined)?.record?.record_id;
+  if (typeof recordId !== "string") throw new FeishuApiError(0, "Base did not return the record id");
+  return recordId;
+}
+
+/** Update one record of a Base table (`PUT .../records/:record_id`). */
+export async function updateBaseRecord(options: {
+  domain: FeishuDomain;
+  token: string;
+  appToken: string;
+  tableId: string;
+  recordId: string;
+  fields: Record<string, string>;
+}): Promise<void> {
+  const { domain, token, appToken, tableId, recordId, fields } = options;
+  await callFeishu(
+    `${FEISHU_BASE_URL[domain]}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records/${encodeURIComponent(recordId)}`,
+    {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ fields }),
+    },
+  );
+}
