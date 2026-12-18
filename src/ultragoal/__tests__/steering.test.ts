@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -63,6 +63,75 @@ async function completeActiveGoal(cwd: string, evidence: string, options: { fina
     qualityGate: options.final ? cleanQualityGate() : undefined,
   });
 }
+
+describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
+  const CEILING_ENV = 'OMC_ULTRAGOAL_MAX_STEER_GOALS';
+  let originalCeiling: string | undefined;
+
+  beforeEach(() => {
+    originalCeiling = process.env[CEILING_ENV];
+    delete process.env[CEILING_ENV];
+  });
+
+  afterEach(() => {
+    if (originalCeiling === undefined) delete process.env[CEILING_ENV];
+    else process.env[CEILING_ENV] = originalCeiling;
+  });
+
+  const addSubgoal = (cwd: string, index: number) => steerUltragoal(cwd, {
+    kind: 'add_subgoal',
+    title: `Extra ${index}`,
+    objective: `Do extra step ${index}.`,
+    evidence: 'review found a gap',
+    rationale: 'needed for the brief',
+  });
+
+  it('defaults to 10 steering-created goals and refuses the eleventh add_subgoal, naming the variable', async () => {
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
+      for (let index = 1; index <= 10; index += 1) {
+        expect((await addSubgoal(cwd, index)).accepted).toBe(true);
+      }
+
+      await expect(addSubgoal(cwd, 11)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
+      expect((await readUltragoalPlan(cwd)).goals).toHaveLength(11);
+    });
+  });
+
+  it('counts split children and refuses the sixth split of two children, naming the variable', async () => {
+    await withTempRepo(async (cwd) => {
+      const goals = Array.from({ length: 6 }, (_, index) => ({ title: `Goal ${index + 1}`, objective: `Finish goal ${index + 1}.` }));
+      await createUltragoalPlan(cwd, { brief: 'brief', goals });
+      const split = (index: number) => steerUltragoal(cwd, {
+        kind: 'split_subgoal',
+        goalId: `G00${index}-goal-${index}`,
+        children: [{ title: `Part ${index} a`, objective: 'Do part a.' }, { title: `Part ${index} b`, objective: 'Do part b.' }],
+        evidence: 'the goal covers two checks', rationale: 'split for review',
+      });
+      for (let index = 1; index <= 5; index += 1) {
+        expect((await split(index)).accepted).toBe(true);
+      }
+
+      await expect(split(6)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
+    });
+  });
+
+  it('honours an explicit ceiling and 0 as no ceiling', async () => {
+    process.env[CEILING_ENV] = '2';
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
+      await addSubgoal(cwd, 1);
+      await addSubgoal(cwd, 2);
+      await expect(addSubgoal(cwd, 3)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS=2/);
+    });
+    process.env[CEILING_ENV] = '0';
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
+      for (let index = 1; index <= 12; index += 1) await addSubgoal(cwd, index);
+      expect((await readUltragoalPlan(cwd)).goals).toHaveLength(13);
+    });
+  });
+});
 
 describe('ultragoal steer: split, reorder, revise and mark-blocked', () => {
   it('split_subgoal supersedes a pending goal and the first replacement starts next', async () => {
