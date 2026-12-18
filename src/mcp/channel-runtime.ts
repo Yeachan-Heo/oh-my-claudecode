@@ -1,4 +1,5 @@
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ChannelGate } from './channel-gate.js';
 import {
@@ -9,6 +10,7 @@ import {
   refreshLease,
   releaseLease,
 } from './channel-lease.js';
+import { PendingChannelStore, channelAckTool } from './channel-pending.js';
 import { registerChannelTool, sendChannelEvent } from './channel-server.js';
 import {
   type ChannelSourceContext,
@@ -62,11 +64,17 @@ export function planChannelSources(
   return { omcRoot: options.omcRoot, owner, started, heldElsewhere, leases, unknown };
 }
 
-/** Instruction lines for the server that describe sources this process does not start. */
+/** Instruction lines for the server: sources another session holds, and how to acknowledge durable events. */
 export function sourceInstructions(plan: ChannelSourcePlan): string[] {
-  return plan.heldElsewhere.map(
+  const lines = plan.heldElsewhere.map(
     (name) => `Source "${name}" runs in another session and is not started here.`,
   );
+  if (plan.started.some((source) => source.durable)) {
+    lines.push(
+      'After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id.',
+    );
+  }
+  return lines;
 }
 
 /**
@@ -81,9 +89,14 @@ export function startChannelSources(
 ): ChannelRuntime {
   const gate = new ChannelGate(options.allowedSenders);
   const controllers = new Map<string, AbortController>();
+  const stores: PendingChannelStore[] = [];
   for (const source of plan.started) {
     const controller = new AbortController();
     controllers.set(source.name, controller);
+    const store = source.durable
+      ? new PendingChannelStore(join(plan.omcRoot, 'state', 'channel', source.name))
+      : undefined;
+    if (store) stores.push(store);
     const ctx: ChannelSourceContext = {
       omcRoot: plan.omcRoot,
       server,
@@ -93,17 +106,35 @@ export function startChannelSources(
           console.error(`[omc-channel] dropped an event from source ${source.name}: sender not allowed`);
           return false;
         }
-        await sendChannelEvent(server, { content: event.content, meta: event.meta ?? {} });
+        const meta = event.meta ?? {};
+        if (!store) {
+          await sendChannelEvent(server, { content: event.content, meta });
+          return true;
+        }
+        // The event is stored before it is sent, so a crash after the send does not lose it.
+        const eventId = event.eventId ?? randomUUID();
+        store.append({ eventId, content: event.content, meta });
+        await sendChannelEvent(server, { content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
       registerTool: (tool) => registerChannelTool(server, tool),
     };
     Promise.resolve()
-      .then(() => source.factory(ctx))
+      .then(async () => {
+        // Unacknowledged events from earlier runs go out before this run's events.
+        for (const row of store?.takeForRedelivery() ?? []) {
+          await sendChannelEvent(server, {
+            content: row.content,
+            meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
+          });
+        }
+        await source.factory(ctx);
+      })
       .catch((error: unknown) => {
         console.error(`[omc-channel] source ${source.name} failed: ${error instanceof Error ? error.message : String(error)}`);
       });
   }
+  if (stores.length > 0) registerChannelTool(server, channelAckTool(stores));
 
   const refreshTimers = plan.leases.map((lease) => {
     const timer = setInterval(() => {
