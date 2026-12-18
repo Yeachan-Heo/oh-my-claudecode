@@ -15,6 +15,7 @@ import { signalAdapter } from "./signal.js";
 import { simplexAdapter } from "./simplex.js";
 import { smsAdapter } from "./sms.js";
 import { synologyChatAdapter } from "./synology-chat.js";
+import { teamsAdapter } from "./teams.js";
 import { wecomAdapter } from "./wecom.js";
 import { weixinAdapter } from "./weixin.js";
 import { zaloBotAdapter } from "./zalo-bot.js";
@@ -37,4 +38,5 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   nextcloudTalkAdapter,
   synologyChatAdapter,
   zaloBotAdapter,
+  teamsAdapter,
 ];
