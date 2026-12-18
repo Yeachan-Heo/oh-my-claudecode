@@ -1,0 +1,273 @@
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { Database } from 'better-sqlite3';
+import { openCodeIndex, refreshCodeIndex } from '../refresh.js';
+import {
+  calleesOf,
+  callersOf,
+  diagramOf,
+  enclosingAt,
+  historyOf,
+  impactOf,
+  lexicalSearch,
+  searchCode,
+  testGate,
+  testsFor,
+} from '../graph.js';
+import { pointerBlock, POINTER_HEADER, promptQuery, codePointersEnabled, codePointersAgentsEnabled } from '../pointers.js';
+import { parseFileBatch } from '../parse.js';
+
+const GIT_ENV = {
+  GIT_AUTHOR_NAME: 'Fixture',
+  GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+  GIT_COMMITTER_NAME: 'Fixture',
+  GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+};
+
+const RETRY_TS = `import { put } from './client';
+
+export async function retryUpload(key: string, body: string, attempts = 3): Promise<void> {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await put(key, body);
+      return;
+    } catch (error) {
+      if (attempt === attempts) throw error;
+    }
+  }
+}
+`;
+
+const CLIENT_TS = `export async function put(key: string, body: string): Promise<void> {
+  void key;
+  void body;
+}
+`;
+
+const RETRY_TEST_TS = `import { retryUpload } from './retry';
+
+it('retries the upload', async () => {
+  await retryUpload('key', 'body');
+});
+`;
+
+const README_MD = `# Project
+
+## Uploads
+
+\`retryUpload\` retries a failed upload and calls \`put\` from the client.
+`;
+
+let roots: string[] = [];
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, { cwd, env: { ...process.env, ...GIT_ENV }, stdio: ['ignore', 'ignore', 'pipe'] });
+}
+
+function write(root: string, rel: string, content: string | Buffer): void {
+  mkdirSync(dirname(join(root, rel)), { recursive: true });
+  writeFileSync(join(root, rel), content);
+}
+
+/** A git repository with two commits: retryUpload is defined in uploads/retry.ts and documented in README.md. */
+function makeRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'omc-code-index-'));
+  roots.push(root);
+  git(root, ['init', '-q', '-b', 'main']);
+  write(root, 'uploads/retry.ts', RETRY_TS);
+  write(root, 'uploads/client.ts', CLIENT_TS);
+  write(root, 'uploads/retry.test.ts', RETRY_TEST_TS);
+  write(root, 'README.md', README_MD);
+  write(root, 'notes/backoff.txt', 'The retry backoff doubles after each attempt.\n');
+  write(root, 'bin/data.dat', Buffer.from('\0backoff\n'));
+  write(root, 'big/generated.ts', `export function bigFn(): number {\n  return 1;\n}\n// ${'x'.repeat(1_100_000)}\n`);
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-q', '-m', 'add uploads']);
+  // The second commit changes a line inside retryUpload, so its history has two entries.
+  write(root, 'uploads/retry.ts', RETRY_TS.replace('attempts = 3', 'attempts = 4'));
+  git(root, ['commit', '-q', '-am', 'raise attempts']);
+  return root;
+}
+
+let root: string;
+let db: Database;
+
+beforeEach(async () => {
+  root = makeRepo();
+  // Untracked file: listed by git ls-files --others, so indexed too.
+  write(root, 'uploads/fresh.ts', 'export function freshUpload(): void {}\n');
+  await refreshCodeIndex(root);
+  db = openCodeIndex(root);
+});
+
+afterEach(() => {
+  db.close();
+  for (const dir of roots) rmSync(dir, { recursive: true, force: true });
+  roots = [];
+});
+
+describe('index contents', () => {
+  it('indexes tracked and untracked files, skips files over 1 MB and binary files', () => {
+    expect(lexicalSearch(db, 'fresh upload', { limit: 10, defsOnly: true }).map((hit) => hit.name)).toContain('freshUpload');
+    expect(lexicalSearch(db, 'bigFn', { limit: 10, defsOnly: true })).toEqual([]);
+    const backoff = lexicalSearch(db, 'backoff', { limit: 10 });
+    expect(backoff.length).toBeGreaterThan(0);
+    expect(new Set(backoff.map((hit) => hit.path))).toEqual(new Set(['notes/backoff.txt']));
+  });
+
+  it('a changed file is seen by the next query', async () => {
+    appendFileSync(join(root, 'uploads/retry.ts'), 'export function retryDelay(): number {\n  return 1;\n}\n');
+    await refreshCodeIndex(root);
+    expect(lexicalSearch(db, 'retry delay', { limit: 10, defsOnly: true }).map((hit) => hit.name)).toContain('retryDelay');
+  });
+});
+
+describe('code_search and code_enclosing', () => {
+  it('ranks the definition that matches both words first for "retry upload"', async () => {
+    const result = await searchCode(root, db, { query: 'retry upload', mode: 'lexical', limit: 10 });
+    const first = result.data[0];
+    expect(first.name).toBe('retryUpload');
+    expect(first.path).toBe('uploads/retry.ts');
+    expect(first.line).toBe(3);
+    expect(first.endLine).toBe(12);
+    expect(first.epistemic).toBe('name-match');
+  });
+
+  it('returns the enclosing definition for a line in its body', () => {
+    const hit = enclosingAt(db, 'uploads/retry.ts', 6);
+    expect(hit?.name).toBe('retryUpload');
+    expect(enclosingAt(db, 'notes/backoff.txt', 1)?.epistemic).toBe('text');
+  });
+});
+
+describe('graph', () => {
+  it('callers of put include retryUpload, and ambiguity is false for a unique name', () => {
+    const result = callersOf(root, db, 'put');
+    expect(result.data.callers.map((node) => node.name)).toContain('retryUpload');
+    expect(result.data.ambiguous).toBe(false);
+    expect(result.epistemic).toBe('name-match');
+  });
+
+  it('callees of retryUpload include put', () => {
+    expect(calleesOf(root, db, 'retryUpload').data.callees.map((node) => node.name)).toContain('put');
+  });
+
+  it('impact to depth 2 reaches retryUpload and the test file', () => {
+    const paths = impactOf(root, db, 'put', 2).data.nodes.map((node) => `${node.path}`);
+    expect(impactOf(root, db, 'put', 2).data.nodes.map((node) => node.name)).toContain('retryUpload');
+    expect(paths).toContain('uploads/retry.test.ts');
+  });
+
+  it('tests_for retryUpload gives the test file', () => {
+    expect(testsFor(root, db, 'retryUpload').data.tests).toEqual(['uploads/retry.test.ts']);
+  });
+
+  it('documented_in gives the Markdown section that names the symbol in backticks', () => {
+    const documented = callersOf(root, db, 'retryUpload').data.documented_in;
+    expect(documented).toEqual([expect.objectContaining({ path: 'README.md', heading: 'Uploads', line: 5 })]);
+  });
+
+  it('history lists both commits that changed the definition', () => {
+    expect(historyOf(root, db, 'retryUpload').data.commits).toHaveLength(2);
+  });
+
+  it('diagram is Mermaid source with the symbol as a node', () => {
+    const source = diagramOf(root, db, 'put', 1);
+    expect(source.startsWith('graph LR')).toBe(true);
+    expect(source).toContain('retryUpload');
+  });
+});
+
+describe('test gate', () => {
+  it('reports a changed test file as changed_test evidence', () => {
+    const gate = testGate(root, db, ['uploads/retry.test.ts']);
+    expect(gate.data.tests).toContain('uploads/retry.test.ts');
+    expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'changed_test', test: 'uploads/retry.test.ts' }));
+  });
+
+  it('maps a changed source file to its tests as test_map evidence', () => {
+    const gate = testGate(root, db, ['uploads/retry.ts']);
+    expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'test_map', test: 'uploads/retry.test.ts' }));
+  });
+
+  it('adds coverage evidence when coverage/lcov.info exists', () => {
+    write(root, 'coverage/lcov.info', 'SF:uploads/retry.ts\nDA:3,1\nDA:6,4\nend_of_record\n');
+    const gate = testGate(root, db, ['uploads/retry.ts']);
+    expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'coverage', file: 'uploads/retry.ts' }));
+  });
+});
+
+describe('semantic mode', () => {
+  const semanticHit = { path: 'uploads/retry.ts', startLine: 3, endLine: 9, score: 0.8, snippet: 'retry' };
+  const lowHit = { path: 'uploads/client.ts', startLine: 1, endLine: 3, score: 0.3, snippet: 'put' };
+
+  it('finds the symbol that a semantic hit covers, and drops hits under 0.4', async () => {
+    const searchSemantic = async () => ({ state: 'ok' as const, hits: [semanticHit, lowHit] });
+    const result = await searchCode(root, db, { query: 'user login', mode: 'semantic', limit: 10 }, { searchSemantic });
+    expect(result.data.map((item) => item.name)).toContain('retryUpload');
+    expect(result.data.map((item) => item.path)).not.toContain('uploads/client.ts');
+    expect(result.data.find((item) => item.name === 'retryUpload')?.sources).toContain('semantic');
+  });
+
+  it('lexical mode does not find the same symbol for words it does not share', async () => {
+    const result = await searchCode(root, db, { query: 'user login', mode: 'lexical', limit: 10 });
+    expect(result.data).toEqual([]);
+  });
+
+  it('semantic mode fails with the switch name when the index is off', async () => {
+    const searchSemantic = async () => ({ state: 'disabled' as const });
+    await expect(searchCode(root, db, { query: 'user login', mode: 'semantic', limit: 10 }, { searchSemantic })).rejects.toThrow(
+      'OMC_SEMANTIC_INDEX',
+    );
+  });
+
+  it('hybrid mode keeps the lexical results and says the index is off', async () => {
+    const searchSemantic = async () => ({ state: 'disabled' as const });
+    const result = await searchCode(root, db, { query: 'retry upload', mode: 'hybrid', limit: 10 }, { searchSemantic });
+    expect(result.data[0].name).toBe('retryUpload');
+    expect(result.notice).toContain('OMC_SEMANTIC_INDEX');
+  });
+});
+
+describe('prompt pointers', () => {
+  it('takes the request out of task wrappers and cuts it to 2000 characters', () => {
+    expect(promptQuery('<task>Fix the retry upload backoff in the uploader</task>')).toBe('Fix the retry upload backoff in the uploader');
+    expect(promptQuery('x'.repeat(5000)).length).toBeLessThanOrEqual(2000);
+  });
+
+  it('drops sentences that describe how to work and redacts keys', () => {
+    expect(promptQuery('Always answer in English. Fix the retry upload.')).toBe('Fix the retry upload.');
+    const query = promptQuery('Use key xai-abcdefghijklmnopqrst to call the API. Fix the retry upload.');
+    expect(query).toContain('[redacted]');
+    expect(query).not.toContain('xai-');
+  });
+
+  it('gives the enclosing definition as a pointer line', async () => {
+    const block = await pointerBlock(root, 'Fix the retry upload backoff in the uploader');
+    expect(block.startsWith(POINTER_HEADER)).toBe(true);
+    expect(block).toContain('- uploads/retry.ts:3-12 retryUpload');
+  });
+
+  it('gives no block for a message that is not a task', async () => {
+    expect(await pointerBlock(root, 'thanks')).toBe('');
+  });
+
+  it('reads the switches from the environment', () => {
+    expect(codePointersEnabled({})).toBe(false);
+    expect(codePointersEnabled({ OMC_CODE_POINTERS: '1' })).toBe(true);
+    expect(codePointersAgentsEnabled({ OMC_CODE_POINTERS: '1' })).toBe(false);
+    expect(codePointersAgentsEnabled({ OMC_CODE_POINTERS_AGENTS: '1' })).toBe(true);
+  });
+});
+
+describe('parse batch', () => {
+  it('returns text windows and a sha256 key for a file without symbol rules', async () => {
+    const [parsed] = await parseFileBatch(root, ['notes/backoff.txt']);
+    expect(parsed.lang).toBeNull();
+    expect(parsed.windows[0]).toMatchObject({ startLine: 1, endLine: 1 });
+    expect(parsed.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
