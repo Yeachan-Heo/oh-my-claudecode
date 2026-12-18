@@ -125,6 +125,8 @@ describe('Builtin Skills', () => {
       // which were ungated in 5.0.0.
       const expectedSkills = [
         'agent-doc-discipline',
+        'agent-reproduce-align',
+        'agent-reproduce-feature',
         'ai-slop-cleaner',
         'architect',
         'architecture-survey',
