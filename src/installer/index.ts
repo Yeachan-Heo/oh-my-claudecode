@@ -312,6 +312,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',
+  'herdr-bridge.mjs',
   'model-routing-override-message.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
