@@ -51,6 +51,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { ProfileError, PROFILE_DEFAULTS, advisorModel, loadProfile } = require('./lib/profile.cjs');
 const { isForeignProvider, stripOverrides, stripProviderEnv } = require('./lib/env.cjs');
 const { shimDir } = require('./lib/settings.cjs');
@@ -414,7 +415,16 @@ const run = () => {
         }
         const limitLine = limit.enabled(env) ? `ADVISOR-LIMIT: ${consultationSlot ? consultationSlot.left : 0} left\n` : '';
         const canonStatus = parsed.state !== 'ok' && parsed.reason === 'empty' ? S.EMPTY_ANSWER_ON_ZERO_EXIT : parsed.state !== 'ok' && parsed.reason === S.NO_VERDICT ? S.NO_VERDICT : decision.status; // the parser reasons mapped to canonical statuses
-        process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
+        const printAnswer = () => process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
+        // A final GO that passed the gate is an approval receipt for HEAD (only with OMC_FINALIZE=1). A failed write never changes the answer.
+        if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO') {
+          import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
+            .then((core) => core.recordAdvisorGo(process.cwd()))
+            .catch(() => false)
+            .then(printAnswer);
+        } else {
+          printAnswer();
+        }
         return;
       }
       if (!answer.trim() && journal.enabled(env)) finish(0, S.EMPTY_ANSWER_ON_ZERO_EXIT, '', question.length, 0, result); // (the status only with the journal on; with it off an empty answer is stdout '\n', status ok)
