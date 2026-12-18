@@ -328,7 +328,7 @@ const SCHEMA = {
   },
   accountPool: {
     enabled: rule.bool,
-    transport: rule.oneOf('gateway'),
+    transport: rule.oneOf('gateway', 'process'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),

@@ -16,7 +16,9 @@
 //     is aborted with exit 3. Claude roles: provider variables are removed from the env. Without OMC_TEAM_ROLE the role comes from
 //     the persistent team state (config.json, then manifest.json); exit 5 when no source names the role.
 //     The model of a task team comes from the task itself (see the task model section below), the model and effort of
-//     other teams from the profile (worker.model, worker.effort).
+//     other teams from the profile (worker.model, worker.effort). A Claude role of a profile with accountPool.enabled takes a lease of an
+//     account of the pool for the run of the child: gateway transport (the lead's account session passes its keys on) or process transport
+//     (the leased account's token in the child environment only; refused with exit 2 when ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
 //     settings the call is refused (exit 3), because without provider credentials a subscription token would go to that address.
 //
@@ -30,7 +32,9 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, hasSubscriptionAccount, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const accountsLib = require('./lib/accounts.cjs');
+const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const instructionsLib = require('./lib/instructions.cjs');
@@ -86,6 +90,13 @@ const startDirect = () => {
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
+// True when a settings file names an apiKeyHelper. A missing file names none; an unreadable or unparsable one throws.
+const apiKeyHelperSet = (file) => {
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+  const data = JSON.parse(text);
+  return Boolean(data && typeof data === 'object' && data.apiKeyHelper);
+};
 
 // Mode 1: a nested claude inside a provider process (env of the session inherited, including ANTHROPIC_AUTH_TOKEN with the provider key).
 if (env.OMC_PROVIDER_SETTINGS_FILE) {
@@ -164,6 +175,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
   }
   const onProvider = profile.roles.includes(role);
+  // A Claude role of a profile with the account pool takes part in the pool; a provider role never does.
+  const poolWorker = !onProvider && profile.accountPool.enabled;
   const maxToolCalls = profile.worker.maxToolCalls;
   const provider = onProvider ? profile.name : 'claude';
   // The variable of an `env` key source of any account reaches every pane, because provider-team forwards it so that a provider role can read the key;
@@ -455,6 +468,58 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', (taskModel && taskModel.value) || profile.worker.model);
     strip(finalArgs, '--effort'); finalArgs = withFlag(finalArgs, '--effort', profile.worker.effort);
   }
+  // Claude role of a profile with the account pool (see poolWorker). Gateway transport: the lead runs as an account session, so the seven gateway
+  // keys reach this worker through the environment (the worker allow-list), and the account lease only records which account the worker takes.
+  // Process transport: the token of the leased account goes into the child environment only (CLAUDE_CODE_OAUTH_TOKEN), with the scrub switch.
+  // Both: the scrub switch and OMC_CLAUDE_CONFIG_DIR (the scrub drops CLAUDE_CONFIG_DIR, so hooks of the child read the lead's directory).
+  // The lease is held while the child runs and released after it ends; a lease whose process is gone counts for nothing at the next choice.
+  let accountLease = null; // { owner, account } from the lease until its release
+  const poolEnv = {};
+  const releaseAccount = () => {
+    if (!accountLease) return;
+    try { accountsLib.releaseLease(profile, env, { owner: accountLease.owner }); } catch { /* a lease of a process that has ended is dropped by the next choice */ }
+    accountLease = null;
+  };
+  if (poolWorker) {
+    const refuse = (message, result, code) => {
+      record({ ...baseRow, session_id: null, result, reason: message });
+      fail(code, `${message}; worker start aborted`);
+    };
+    const transport = profile.accountPool.transport;
+    if (transport === 'gateway' && !isAccountPoolGateway(env)) {
+      refuse('the account pool is on for this profile, so a Claude worker starts only through the account gateway: the lead must run as an account session (provider-accounts-launch)', RESULT.ABORTED_BAD_CONFIG, 3);
+    }
+    if (transport === 'process') {
+      const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
+      const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
+      if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
+      let helper;
+      try { helper = apiKeyHelperSet(join(configDir, 'settings.json')); } catch { refuse('the worker settings file cannot be read to check for an apiKeyHelper', RESULT.ABORTED_BAD_CONFIG, 2); }
+      if (helper) refuse('an apiKeyHelper is set in the worker settings and would take precedence over the account token of the process transport', RESULT.ABORTED_BAD_CONFIG, 2);
+    }
+    const owner = randomUUID();
+    let leased;
+    try { leased = accountsLib.lease(profile, env, { owner, pid: process.pid }); } catch (e) {
+      if (!(e instanceof accountsLib.AccountsError)) throw e;
+      refuse(`the account pool state cannot be used: ${e.message}`, RESULT.ABORTED_NO_ACCOUNT, 3);
+    }
+    if (!leased.ok) {
+      const reset = leased.resetAt ? `; the first reset is at ${new Date(leased.resetAt).toISOString()}` : '';
+      refuse(`the account pool has no free account for this worker${reset}`, RESULT.ABORTED_NO_ACCOUNT, 3);
+    }
+    accountLease = { owner, account: leased.account };
+    if (transport === 'process') {
+      const entry = accountsOf(profile).find((item) => item.id === leased.account);
+      const read = obtainKey(keySourcesOf(entry.key), env);
+      if (!read.key) {
+        releaseAccount();
+        refuse(mask(read.error), RESULT.ABORTED_NO_KEY, 3);
+      }
+      poolEnv.CLAUDE_CODE_OAUTH_TOKEN = read.key;
+    }
+    poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+    poolEnv.OMC_CLAUDE_CONFIG_DIR = configDir;
+  }
   const childEnv = childEnvFor(token);
   // What the wrapper did not carry from the project files, and how many instruction sections it
   // read: in the start row of a provider role, next to the per-file stderr lines above.
@@ -491,6 +556,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // A signal during an `await` before the spawn (the quota gate above) is not lost: checked here (before the spawn, after taking the slot), the slot is released and the exit code is 128 + signal.
   if (interrupted) {
     if (slot) releaseSlot(slot.file);
+    releaseAccount();
     fail(signalCode(interrupted), `interrupted by ${interrupted} before claude started`);
   }
   // The child claude is run with spawn and awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
@@ -502,11 +568,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   });
   let result;
   try {
-    result = await runChild(finalArgs, childEnv);
+    result = await runChild(finalArgs, { ...childEnv, ...poolEnv });
     // No retry: a child ended by a signal (status === null, result.signal) or a signal to the wrapper (`interrupted`) starts no new claude, exit 128 + signal number (below),
     // and the model and effort of a provider role are fixed, so an error must be visible.
   } finally {
     if (slot) releaseSlot(slot.file);
+    releaseAccount();
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);

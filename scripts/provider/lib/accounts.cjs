@@ -546,16 +546,25 @@ function clearBench(profile, env, { account = null, model = null, now = Date.now
   });
 }
 
-// Takes an account for a worker: the first account in order that is free for the model, recorded as the lease of the
-// worker's pid. A lease whose pid is gone is dropped at the next write.
+// Takes an account for a worker: among the accounts free for the model, the one with the fewest leases (the leases of other owners
+// count), then the order of the pool. The lease is recorded under the worker's pid. A lease whose pid is gone is dropped before the
+// choice, so it counts for nothing.
 function lease(profile, env, { owner, pid, model = null, now = Date.now() } = {}) {
   checkName(owner, 'owner');
   checkModel(model);
   checkNow(now);
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new AccountsError('bad_argument', 'pid must be a positive whole number');
   return transact(profile, env, now, (state, at) => {
-    const target = accountOrder(profile).find((id) => blockOf(state, id, model, at) === null);
-    if (target === undefined) return { result: { ok: false, reason: 'exhausted', resetAt: nearestReset(profile, state, model, at) }, rows: [] };
+    for (const [name, held] of Object.entries(state.leases)) {
+      if (!pidAlive(held.pid)) delete state.leases[name];
+    }
+    const leasesOn = (id) => Object.entries(state.leases).filter(([name, held]) => name !== owner && held.account === id).length;
+    const free = accountOrder(profile).filter((id) => blockOf(state, id, model, at) === null);
+    if (free.length === 0) {
+      const nearest = nearestReset(profile, state, model, at);
+      return { result: { ok: false, reason: 'exhausted', resetAt: nearest ? nearest.until : null, account: nearest ? nearest.account : null }, rows: [] };
+    }
+    const target = free.reduce((best, id) => (leasesOn(id) < leasesOn(best) ? id : best));
     const current = own(state.leases, owner);
     if (current && current.account === target && current.pid === pid) return { result: { ok: true, account: target }, rows: [] };
     state.leases[owner] = { account: target, pid, startedAt: at };
