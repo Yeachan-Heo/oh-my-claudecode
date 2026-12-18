@@ -15,6 +15,7 @@ import { gatewayDir, startGateway } from '../../../scripts/provider/provider-cop
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
 const GATEWAY = fileURLToPath(new URL('../../../scripts/provider/provider-copilot.mjs', import.meta.url));
+const PROXY = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 
 // Fake adapter: reads one request line on stdin, appends it to the log, then prints the scripted answer lines for its operation.
 function fakeAdapter(dir, scriptFile, logFile) {
@@ -320,4 +321,61 @@ describe('gateway: context window and call counter', () => {
     expect(run.stdout).toContain('200000');
     expect(run.stdout).toContain('128000');
   });
+});
+
+describe('acceptance: an Anthropic streaming request through the provider proxy', () => {
+  it('reaches the gateway and the adapter and comes back as Anthropic events', async () => {
+    const s = setup();
+    const gw = await startGateway({ dir: gatewayDir(s.env), port: 0, env: s.env, python: s.env.OMC_COPILOT_PYTHON });
+    const proxyDir = join(s.t.dir, 'proxy');
+    s.script({
+      login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }, SIGNED_IN],
+      call: [
+        { delta: 'Hel' },
+        { delta: 'lo' },
+        { result: { text: 'Hello', tool_calls: [], usage: { input_tokens: 3, output_tokens: 2 }, finish: 'stop' } },
+      ],
+    });
+    try {
+      const login = runNode(GATEWAY, ['login', '--allow-plaintext', '--port', String(gw.port), '--opus', 'gpt-x'], { env: s.env });
+      expect(login.status).toBe(0);
+      const started = runNode(PROXY, ['start', '--profile', 'copilot', '--state-dir', proxyDir, '--port', '0'], { env: s.env, timeoutMs: 60000 });
+      expect(started.status).toBe(0);
+      const port = Number(/port=(\d+)/.exec(started.stdout)?.[1]);
+      expect(port).toBeGreaterThan(0);
+      const clientToken = readFileSync(join(proxyDir, 'client-token'), 'utf8').trim();
+      const res = await new Promise((resolve, reject) => {
+        const payload = JSON.stringify({ model: 'gpt-x', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'ping' }] });
+        const req = http.request({
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/messages',
+          headers: { host: `127.0.0.1:${port}`, authorization: `Bearer ${clientToken}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+        }, (response) => {
+          const chunks = [];
+          response.on('data', (chunk) => chunks.push(chunk));
+          response.on('end', () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        });
+        req.on('error', reject);
+        req.end(payload);
+      });
+      expect(res.status).toBe(200);
+      expect(res.text).toContain('event: message_start');
+      expect(res.text).toContain('event: message_stop');
+      const text = res.text
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)))
+        .filter((event) => event.delta?.type === 'text_delta')
+        .map((event) => event.delta.text)
+        .join('');
+      expect(text).toBe('Hello');
+      expect(res.text).not.toContain(gw.token);
+    } finally {
+      runNode(PROXY, ['stop', '--state-dir', proxyDir], { env: s.env });
+      await gw.close();
+      s.t.cleanup();
+    }
+  }, 90000);
 });
