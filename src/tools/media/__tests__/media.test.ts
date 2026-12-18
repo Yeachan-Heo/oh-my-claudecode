@@ -268,11 +268,10 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     const ok = await runTo('hello');
     expect(ok.poll.state).toBe('done');
     const download = await ADAPTERS.command.download(ok.handle, { config, env, kind: 'video' });
-    expect(readFileSync(download.file, 'utf8')).toBe('video:hello');
+    expect(readFileSync(download.file as string, 'utf8')).toBe('video:hello');
 
     const failed = await runTo('fail');
-    expect(failed.poll).toMatchObject({ state: 'failed' });
-    expect(failed.poll.error).toMatch(/exit 3/);
+    expect(failed.poll).toMatchObject({ state: 'failed', error: expect.stringMatching(/exit 3/) });
   });
 
   it('saveDownload writes the body with its extension and refuses a body above the limit, leaving no file', async () => {
@@ -585,7 +584,7 @@ describe('media delivery at session start (08.6)', () => {
     const ids = finishedJobs(7, (index) => index === 6);
     createJob(omcRoot, { kind: 'video', prompt: 'running', candidates: [] }, 9_000);
 
-    const lines = undeliveredSummary(omcRoot).split('\n');
+    const lines = (undeliveredSummary(omcRoot) ?? '').split('\n');
 
     expect(lines).toHaveLength(6);
     expect(lines[1]).toContain(ids[5]);
