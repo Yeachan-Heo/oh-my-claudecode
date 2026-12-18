@@ -1,3 +1,4 @@
+/* global process, Buffer */
 /**
  * Tests for the secret scanner hint: scripts/lib/secret-scanner-check.mjs (the trace check) and the
  * `secret-scan-hint` command of scripts/omc-doctor.mjs (the text that deepinit and the doctor print).
