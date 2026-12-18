@@ -1,4 +1,6 @@
 // Loop guard for PreToolUse (opt-in OMC_LOOP_GUARD=warn|stop, off by default; loaded lazily by pre-tool-enforcer.mjs).
+// OMC_LOOP_GUARD_AGENTS=type=mode[:warnAt[:stopAt]],... sets the mode and the counts for one agent type (agent_type of the hook
+// input), see resolveGuardSettings.
 //
 // Per session and agent, and per prompt id: the count of identical consecutive calls (tool name and input, the same
 // signature as tool-loop-warning.mjs). A new prompt id starts over. The call that reaches the warn count gets a note.
@@ -13,12 +15,12 @@
 // State: <state root>/state/sessions/<session>/loop-guard-<main or agent id>.json, written under a lock file. Only
 // digests, counters and the file paths of the edit spiral are kept; no tool input or output.
 
-import { readFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { appendFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
-import { resolveSessionStatePathsForHook } from './state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { judgeRule } from './content-rule-judge.mjs';
 import { callSignature, isExempt, loopWarningConfig } from '../tool-loop-warning.mjs';
 
@@ -46,6 +48,10 @@ const SPIRAL_CLASSIFIER = {
     choices: ['stuck', 'progress'],
   },
 };
+const AGENT_OVERRIDE_MODES = new Set(['off', 'warn', 'stop']);
+const POSITIVE_INTEGER = /^[1-9]\d*$/;
+const JOURNAL_EVENT_INVALID_AGENTS = 'invalid-agent-override';
+const JOURNAL_VALUE_MAX = 200;
 
 /** The mode of the guard: 'warn' or 'stop' when set to that value, else 'off'. */
 export function loopGuardMode(env = process.env) {
@@ -72,6 +78,75 @@ export function loopGuardConfig(env = process.env) {
     readStreakAt: nonNegativeInt(env.OMC_LOOP_GUARD_READ_STREAK, DEFAULT_READ_STREAK_AT),
     spiralEdits: positiveInt(env.OMC_LOOP_GUARD_SPIRAL_EDITS, DEFAULT_SPIRAL_EDITS),
   };
+}
+
+/**
+ * OMC_LOOP_GUARD_AGENTS: comma-separated `type=mode[:warnAt[:stopAt]]` entries, the type matched exactly. Returns a Map from
+ * type to { mode, warnAt, stopAt } (a count that is not given is undefined), or null when the list is malformed. An empty
+ * list is an empty Map. A malformed list is ignored as a whole, never per entry.
+ */
+function parseAgentOverrides(value) {
+  const text = String(value ?? '').trim();
+  const entries = new Map();
+  if (!text) return entries;
+  for (const segment of text.split(',')) {
+    const entry = segment.trim();
+    const eq = entry.indexOf('=');
+    if (eq <= 0) return null;
+    const type = entry.slice(0, eq);
+    if (/\s/.test(type) || entries.has(type)) return null;
+    const [mode, ...counts] = entry.slice(eq + 1).split(':');
+    if (!AGENT_OVERRIDE_MODES.has(mode) || counts.length > 2) return null;
+    if (!counts.every((count) => POSITIVE_INTEGER.test(count))) return null;
+    entries.set(type, {
+      mode,
+      warnAt: counts[0] === undefined ? undefined : Number(counts[0]),
+      stopAt: counts[1] === undefined ? undefined : Number(counts[1]),
+    });
+  }
+  return entries;
+}
+
+/**
+ * The settings of the guard for one agent type (hook input agent_type): the OMC_LOOP_GUARD_AGENTS entry for that exact type
+ * sets its mode and the counts it gives, the rest comes from the global switches. Without an entry, the global settings.
+ */
+export function resolveGuardSettings(agentType, env = process.env) {
+  const global = loopGuardConfig(env);
+  const entry = typeof agentType === 'string' && agentType ? parseAgentOverrides(env.OMC_LOOP_GUARD_AGENTS)?.get(agentType) : undefined;
+  if (!entry) return global;
+  return {
+    ...global,
+    mode: entry.mode,
+    warnAt: entry.warnAt ?? global.warnAt,
+    stopAt: entry.stopAt ?? global.stopAt,
+  };
+}
+
+/**
+ * One row in the guard journal (<state root>/state/loop-guard/loop-guard.jsonl) for a malformed OMC_LOOP_GUARD_AGENTS value.
+ * A value is journaled once: a later call with the same value adds no row. Fail-open.
+ */
+async function journalInvalidAgents(value, directory) {
+  try {
+    const text = value.slice(0, JOURNAL_VALUE_MAX);
+    const path = join(await resolveOmcStateRoot(directory), 'state', 'loop-guard', 'loop-guard.jsonl');
+    if (existsSync(path)) {
+      const seen = readFileSync(path, 'utf8').split('\n').some((line) => {
+        try {
+          const row = JSON.parse(line);
+          return row.event === JOURNAL_EVENT_INVALID_AGENTS && row.value === text;
+        } catch {
+          return false;
+        }
+      });
+      if (seen) return;
+    }
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), event: JOURNAL_EVENT_INVALID_AGENTS, value: text })}\n`, 'utf8');
+  } catch {
+    // the journal never breaks the hook
+  }
 }
 
 const isReadCall = (tool) => READ_TOOLS.has(tool)
@@ -174,7 +249,9 @@ function spiralVerdict(tool, file, sessionId) {
  * the refusal reason and the stop reason. Errors and a lock that is not taken give null: the guard never blocks a broken state.
  */
 export async function evaluateLoopGuard(data, directory, env = process.env) {
-  const config = loopGuardConfig(env);
+  const list = String(env.OMC_LOOP_GUARD_AGENTS ?? '').trim();
+  if (list && parseAgentOverrides(list) === null) await journalInvalidAgents(list, directory);
+  const config = resolveGuardSettings(data?.agent_type, env);
   if (config.mode === 'off') return null;
   const tool = typeof data?.tool_name === 'string' ? data.tool_name : '';
   if (!tool) return null;
@@ -246,7 +323,7 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
  * call is refused in the PreToolUse of the same prompt. Does nothing outside stop mode.
  */
 export async function markLoopGuardStopped(data, directory, env = process.env) {
-  if (loopGuardMode(env) !== 'stop') return;
+  if (resolveGuardSettings(data?.agent_type, env).mode !== 'stop') return;
   const tool = typeof data?.tool_name === 'string' ? data.tool_name : '';
   if (!tool) return;
   const path = await statePathOf(data, directory);

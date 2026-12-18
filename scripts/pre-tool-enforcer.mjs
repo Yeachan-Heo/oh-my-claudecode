@@ -3333,9 +3333,10 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, lib/loop-guard.mjs): a note rides on the output; in stop mode a call that repeats
-    // past the stop count is refused and ends the turn. Fail-open: any error leaves the hook behaving as without the guard.
-    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim())) {
+    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, or a per-agent list in OMC_LOOP_GUARD_AGENTS; lib/loop-guard.mjs): a note rides on
+    // the output; in stop mode a call that repeats past the stop count is refused and ends the turn. Fail-open: any error leaves the
+    // hook behaving as without the guard.
+    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim()) || String(process.env.OMC_LOOP_GUARD_AGENTS ?? '').trim()) {
       try {
         const { evaluateLoopGuard } = await import('./lib/loop-guard.mjs');
         const verdict = await evaluateLoopGuard(data, directory);
