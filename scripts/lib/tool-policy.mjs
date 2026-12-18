@@ -5,6 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { POLICIES, bashPipelines, maskArgv } from './tool-policy-catalog.mjs';
+import { evaluateCustomPolicies, policyTimeoutMs } from './tool-policy-custom.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
 export const LOG_FILE = 'tool-policy-log.jsonl';
@@ -96,45 +97,57 @@ function appendLog(stateDir, rows) {
   }
 }
 
-// The decision for one tool call under the switch: null when no enabled policy hits or the switch is off, otherwise
-// { decision, policy, reason } with decision deny, ask or instruct. Observe mode logs each hit as would-<decision> and lets the call
-// through. Every hit is logged in both modes; the first hit in catalog order is the one enforced.
-export function evaluateToolPolicies({
+// The decision for one tool call under the switch: null when nothing hits or the switch is off, otherwise { decision, policy, reason }
+// with decision deny, ask or instruct. The hits are the enabled catalog policies, then the custom policy files and their outcomes;
+// the first hit is the one enforced. Observe mode logs each hit as would-<decision> and lets the call through. Every hit, and every
+// untrusted, failed or timed-out custom policy, adds a row to the log. dryRun (omc tool-policy test) enforces in every mode and logs
+// nothing.
+export async function evaluateToolPolicies({
   toolName,
   toolInput,
+  payload = {},
+  sessionId = '',
   cwd,
   home = homedir(),
   permissionMode = '',
   careful = false,
   stateDir,
   env = process.env,
+  dryRun = false,
 }) {
   if (env.OMC_TOOL_POLICIES === '0') return null;
   const config = loadToolPolicyConfig(cwd, home);
-  if (config.enabled.size === 0) return null;
-  const candidates = POLICIES.filter((policy) => config.enabled.has(policy.name) && policy.tools.includes(toolName));
-  if (candidates.length === 0) return null;
   const input = isObject(toolInput) ? toolInput : {};
-  const bash = toolName === 'Bash' && typeof input.command === 'string' ? bashPipelines(input.command) : null;
   const hits = [];
-  for (const policy of candidates) {
+  const bash = toolName === 'Bash' && typeof input.command === 'string' ? bashPipelines(input.command) : null;
+  for (const policy of POLICIES) {
+    if (!config.enabled.has(policy.name) || !policy.tools.includes(toolName)) continue;
     const result = policy.decide({ toolName, toolInput: input, cwd, params: config.paramsOf(policy.name), bash });
-    if (result.decision !== 'allow') hits.push({ policy, reason: result.reason, decision: decisionFor(policy, result.decision, { permissionMode, careful }) });
+    if (result.decision === 'allow') continue;
+    const decision = decisionFor(policy, result.decision, { permissionMode, careful });
+    hits.push({ policy: policy.name, category: policy.category, decision, reason: result.reason });
   }
-  if (hits.length === 0) return null;
-  const observe = config.mode === 'observe';
+  const call = { eventType: 'PreToolUse', toolName, toolInput: input, payload, sessionId };
+  const outcomes = await evaluateCustomPolicies({ call, cwd, home, timeoutMs: policyTimeoutMs(env) });
+  for (const outcome of outcomes) {
+    if (outcome.status === 'ok' && outcome.decision !== 'allow') {
+      hits.push({ policy: outcome.policy, category: undefined, decision: outcome.decision, reason: outcome.reason });
+    }
+  }
+  const observe = config.mode === 'observe' && !dryRun;
   const at = new Date().toISOString();
   const argv = maskArgv(describeCall(input)).slice(0, 300);
-  appendLog(
-    stateDir,
-    hits.map((hit) => ({ at, policy: hit.policy.name, decision: observe ? `would-${hit.decision}` : hit.decision, tool: toolName, argv })),
-  );
-  if (observe) return null;
-  const [{ policy, reason, decision }] = hits;
-  let text = `[tool-policy ${policy.name}] ${reason}.`;
-  if (decision === 'deny' && policy.category === 'destructive') text += ` ${CONFIRM_HINT}`;
+  const rows = [
+    ...hits.map((hit) => ({ policy: hit.policy, decision: observe ? `would-${hit.decision}` : hit.decision })),
+    ...outcomes.filter((outcome) => outcome.status !== 'ok').map((outcome) => ({ policy: outcome.policy, decision: outcome.status })),
+  ];
+  if (!dryRun) appendLog(stateDir, rows.map((row) => ({ at, ...row, tool: toolName, argv })));
+  if (observe || hits.length === 0) return null;
+  const [hit] = hits;
+  let text = `[tool-policy ${hit.policy}] ${hit.reason}.`;
+  if (hit.decision === 'deny' && hit.category === 'destructive') text += ` ${CONFIRM_HINT}`;
   if (config.hint) text += ` ${config.hint}`;
-  return { decision, policy: policy.name, reason: text };
+  return { decision: hit.decision, policy: hit.policy, reason: text };
 }
 
 // The hit log summarised: the rows, and the count of each decision per policy (what `omc tool-policy review` prints).

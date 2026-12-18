@@ -3514,9 +3514,11 @@ async function main() {
     if (process.env.OMC_TOOL_POLICIES !== '0') {
       try {
         const { evaluateToolPolicies } = await import('./lib/tool-policy.mjs');
-        const verdict = evaluateToolPolicies({
+        const verdict = await evaluateToolPolicies({
           toolName,
           toolInput: data.toolInput || data.tool_input || {},
+          payload: data,
+          sessionId,
           cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
           permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
           careful: sessionId !== '' && process.env.OMC_SESSION_GUARD === '1' && readGuardState(stateDir, sessionId)?.careful === true,

@@ -56,7 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
-import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus } from './commands/tool-policy.js';
+import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus, toolPolicyTrust } from './commands/tool-policy.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1340,6 +1340,13 @@ toolPolicyCmd
   .option('--scope <scope>', 'switch file: project, local or user', 'project')
   .action((name: string, options: { scope: string }) => {
     process.exitCode = toolPolicySetEnabled(name, options.scope, false, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('trust <file>')
+  .description('Record the SHA-256 of a custom policy file in ~/.omc/tool-policy-trust.json, so the hook runs it until it changes')
+  .action((file: string) => {
+    process.exitCode = toolPolicyTrust(file, { cwd: process.cwd() });
   });
 
 toolPolicyCmd

@@ -1,10 +1,12 @@
 import { existsSync } from "fs";
 import { homedir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { LOG_FILE, SCOPES, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { POLICIES } from "../../../scripts/lib/tool-policy-catalog.mjs";
+// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
+import { trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
 // @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
 import { resolveOmcStateRoot } from "../../../scripts/lib/state-root.mjs";
 
@@ -62,6 +64,19 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
   try {
     const path = setPolicyEnabled({ cwd: ctx.cwd, home: homeOf(ctx), scope, name, enabled });
     out(`${enabled ? "enabled" : "disabled"} ${name} in ${path}`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Records the SHA-256 of a custom policy file, so the hook runs it until its bytes change. */
+export function toolPolicyTrust(file: string, ctx: ToolPolicyContext): number {
+  const out = printerOf(ctx);
+  try {
+    const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), home: homeOf(ctx) }) as { path: string; sha256: string };
+    out(`trusted ${path} (sha256 ${sha256})`);
     return 0;
   } catch (error) {
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);

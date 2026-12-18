@@ -264,7 +264,7 @@ describe('custom tool policies: a file runs only after trust', () => {
     const started = Date.now();
     expect(await directCall('ls', { OMC_TOOL_POLICY_TIMEOUT_MS: '500' })).toBeNull();
     expect(Date.now() - started).toBeLessThan(10000);
-    expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'spin', decision: 'timeout' }));
+    expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'spin.mjs', decision: 'timeout' }));
   });
 });
 
