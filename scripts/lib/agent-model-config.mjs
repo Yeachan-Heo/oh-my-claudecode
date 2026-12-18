@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Per-agent model resolution for the registered PreToolUse hook.
  *
