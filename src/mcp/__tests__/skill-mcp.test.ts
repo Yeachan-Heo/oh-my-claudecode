@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createServer, type IncomingMessage, type Server as HttpServer } from 'http';
+import { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
 import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
@@ -320,4 +325,84 @@ describe('skill MCP server start, environment and errors', () => {
     expect(failed.isError).toBe(true);
     expect(textOf(failed)).toContain('after 3 attempts');
   }, 30_000);
+});
+
+function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    request.on('end', () => resolve(data ? JSON.parse(data) : undefined));
+    request.on('error', reject);
+  });
+}
+
+/** A streamable HTTP MCP server on 127.0.0.1 with one tool, `echo`, that answers `web:<text>`. */
+async function startWebServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const http: HttpServer = createServer(async (request, response) => {
+    const body = await readJsonBody(request);
+    const mcp = new McpServer({ name: 'web', version: '1.0.0' }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [{ name: 'echo', description: 'Echoes over HTTP.', inputSchema: { type: 'object', properties: {} } }],
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async (req) => ({
+      content: [{ type: 'text', text: `web:${String(req.params.arguments?.text ?? '')}` }],
+    }));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    response.on('close', () => {
+      void transport.close();
+      void mcp.close();
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(request, response, body);
+  });
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = http.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        http.closeAllConnections();
+        http.close(() => resolve());
+      }),
+  };
+}
+
+describe('skill MCP servers over HTTP', () => {
+  let root: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-http-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['sse', 'http'])('calls a server declared with type %s', async (type) => {
+    const web = await startWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { web: { type, url: web.url } });
+      const result = await toolNamed('skill_mcp_call').handler({
+        skill: 'fx',
+        server: 'web',
+        tool: 'echo',
+        arguments: { text: 'hi' },
+      });
+      expect(result.isError).toBeFalsy();
+      expect(textOf(result)).toContain('web:hi');
+    } finally {
+      await web.close();
+    }
+  });
 });
