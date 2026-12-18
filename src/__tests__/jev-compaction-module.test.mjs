@@ -5838,7 +5838,9 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
 });
 
 describe('jev-compaction module: the one-line summary of a removed step (OMC_JEV_COMPACT_STEP_SUMMARY)', () => {
-  const ON = { ...ACTIVE_ENV, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' };
+  // The target keeps a tenth of the characters, so that the compaction removes all three results (the default keeps half and stops after the Grep).
+  const TARGET = { OMC_JEV_COMPACT_TARGET: '0.1' };
+  const ON = { ...ACTIVE_ENV, ...TARGET, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' };
   // Three results that Jev scores 0 (no marker): a Grep of 20 KB, a Read of 8 KB and a Bash of 5 KB.
   const STEPS = [
     { tool: 'Grep', input: { pattern: 'TODO', path: '/work/src' }, chars: 20000 },
@@ -5917,7 +5919,7 @@ describe('jev-compaction module: the one-line summary of a removed step (OMC_JEV
   });
 
   it('shadow asks and writes a record; the traces stay as they are', async () => {
-    const { fake, texts } = await runSteps({ ...ACTIVE_ENV, OMC_JEV_COMPACT_STEP_SUMMARY: 'shadow' }, STEPS, () => THREE);
+    const { fake, texts } = await runSteps({ ...ACTIVE_ENV, ...TARGET, OMC_JEV_COMPACT_STEP_SUMMARY: 'shadow' }, STEPS, () => THREE);
     expect(fake.calls.model).toHaveLength(1);
     expect(texts).not.toContain('Grep finds 3 TODO lines');
     expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ mode: 'shadow', sent: 3, answered: 3 });
