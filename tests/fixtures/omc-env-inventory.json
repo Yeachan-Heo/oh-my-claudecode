@@ -642,6 +642,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAMS_AUTO_MERGE",
       "class": "internal"
     },

@@ -64,6 +64,7 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { readReportMetricCharts } from "../../scripts/lib/report-metric.mjs";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -533,6 +534,11 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const missionBoard = missionBoardEnabled
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
+    // report_metric charts of this session, read only when the element is on (the hook writes them while OMC_REPORT_METRIC=1).
+    const metricCharts =
+      config.elements.metrics && currentSessionId
+        ? readReportMetricCharts(getOmcRoot(cwd), currentSessionId)
+        : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
@@ -562,6 +568,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       backgroundTasks: getRunningTasks(hudState),
       cwd,
       missionBoard,
+      metricCharts,
       lastSkill: transcriptData.lastActivatedSkill || null,
       rateLimitsResult,
       customBuckets,

@@ -1,0 +1,119 @@
+/* global process */
+/**
+ * Chart of a subagent's progress (the report_metric tool). Holds the shape check shared by the tool and the PostToolUse
+ * hook, the cleaning of the text that is saved, the writer of the file of an agent and the reader the HUD uses.
+ * File: <omcRoot>/state/sessions/<session>/metrics/<agent_id|main>.json, written by one hook call at a time.
+ */
+import { mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+
+export const REPORT_METRIC_TITLE_MAX = 80;
+export const REPORT_METRIC_LABEL_MAX = 32;
+export const REPORT_METRIC_ROWS_MAX = 8;
+export const REPORT_METRIC_RECORD_VERSION = 1;
+export const REPORT_METRIC_FILE_MAX_BYTES = 256 * 1024;
+const MAIN = 'main';
+const SESSION_ID = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
+const AGENT_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const TOOL_NAME = /^mcp__(?:plugin_oh-my-claudecode_)?t__report_metric$/;
+
+const textOk = (text, max) => typeof text === 'string' && text.length <= max && text.trim() !== '';
+
+// The shape of a call: a title of 1 to 80 characters, 1 to 8 rows, each with a label of 1 to 32 characters and a finite
+// non-negative value. Returns the chart, or null for any other shape. Lengths are checked before a row is read, so a call
+// with a huge list is refused without being walked.
+export function checkChart(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  if (!textOk(input.title, REPORT_METRIC_TITLE_MAX)) return null;
+  const rows = input.rows;
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > REPORT_METRIC_ROWS_MAX) return null;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+    if (!textOk(row.label, REPORT_METRIC_LABEL_MAX)) return null;
+    if (typeof row.value !== 'number' || !Number.isFinite(row.value) || row.value < 0) return null;
+  }
+  return { title: input.title, rows: rows.map((row) => ({ label: row.label, value: row.value })) };
+}
+
+// Escape sequences go first (a CSI or OSC sequence, or a two-character escape), then the remaining control characters.
+// Only then is the text cut, so the length limit applies to what is shown.
+// eslint-disable-next-line no-control-regex
+const ESCAPE_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/g;
+export function cleanText(text, max) {
+  return text.replace(ESCAPE_SEQUENCE, '').replace(CONTROL_CHARACTER, '').slice(0, max);
+}
+
+// The chart as it is saved: cleaned, and refused when nothing printable is left of its title or a label.
+export function sanitizeChart(chart) {
+  const title = cleanText(chart.title, REPORT_METRIC_TITLE_MAX);
+  const rows = chart.rows.map((row) => ({ label: cleanText(row.label, REPORT_METRIC_LABEL_MAX), value: row.value }));
+  if (title.trim() === '' || rows.some((row) => row.label.trim() === '')) return null;
+  return { title, rows };
+}
+
+// The name of the file of an agent: main when the call has no agent_id, otherwise the id itself. An id outside the safe
+// pattern gives null, so no file is written for it.
+export function metricKey(agentId) {
+  if (agentId === undefined || agentId === null || agentId === '') return MAIN;
+  const id = String(agentId);
+  return AGENT_ID.test(id) ? id : null;
+}
+
+export const metricsDir = (omcRoot, sessionId) => join(omcRoot, 'state', 'sessions', sessionId, 'metrics');
+
+// Hook side: stores the chart of a report_metric call. Returns true when the file was written. A call of another tool, a
+// refused shape, an unsafe session or agent id, or a failed write stores nothing and never throws.
+export async function recordReportMetric(data, now = Date.now()) {
+  try {
+    const toolName = typeof data?.tool_name === 'string' ? data.tool_name : '';
+    if (!TOOL_NAME.test(toolName)) return false;
+    const chart = checkChart(data.tool_input);
+    if (!chart) return false;
+    const sessionId = data.session_id || data.sessionId;
+    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
+    const key = metricKey(data.agent_id ?? data.agentId);
+    if (key === null) return false;
+    const saved = sanitizeChart(chart);
+    if (!saved) return false;
+    const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : (data.directory || process.cwd()));
+    const dir = metricsDir(omcRoot, sessionId);
+    mkdirSync(dir, { recursive: true });
+    const record = { version: REPORT_METRIC_RECORD_VERSION, agent: key, updated_at: now, charts: [saved] };
+    atomicWriteFileSync(join(dir, `${key}.json`), JSON.stringify(record, null, 1));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Reader side (HUD): the charts of each agent of a session, the main thread first. Files that are too large, unreadable or
+// not in the record shape are skipped; no chart that the writer would refuse is returned.
+export function readReportMetricCharts(omcRoot, sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return [];
+  const dir = metricsDir(omcRoot, sessionId);
+  let names;
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const agents = [];
+  for (const name of names) {
+    try {
+      const path = join(dir, name);
+      if (statSync(path).size > REPORT_METRIC_FILE_MAX_BYTES) continue;
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      if (!record || typeof record !== 'object' || record.version !== REPORT_METRIC_RECORD_VERSION) continue;
+      if (typeof record.agent !== 'string' || typeof record.updated_at !== 'number' || !Array.isArray(record.charts)) continue;
+      const charts = record.charts.map((chart) => checkChart(chart)).filter(Boolean);
+      if (charts.length > 0) agents.push({ agent: record.agent, updated_at: record.updated_at, charts });
+    } catch {
+      // an unreadable file is skipped
+    }
+  }
+  return agents.sort((a, b) => (a.agent === MAIN ? -1 : b.agent === MAIN ? 1 : a.agent.localeCompare(b.agent)));
+}

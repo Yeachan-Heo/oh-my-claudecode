@@ -20,6 +20,7 @@ export const TOOL_CATEGORIES = {
   DEEPINIT: 'deepinit',
   WIKI: 'wiki',
   TASK_LIST: 'task-list',
+  REPORT_METRIC: 'report-metric',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
