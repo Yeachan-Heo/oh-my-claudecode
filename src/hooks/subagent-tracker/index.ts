@@ -37,6 +37,7 @@ import {
 } from './worktree-evidence.js';
 import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate } from './stop-gate.js';
+import { subagentListBlock } from './task-list-stop.js';
 
 // ============================================================================
 // Types
@@ -141,10 +142,11 @@ export interface SubagentStopInput {
   output?: string;
   /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
   success?: boolean;
+  /** True when this Stop follows a block of a Stop hook of the same agent. */
+  stop_hook_active?: boolean;
+  last_assistant_message?: string;
   /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
   agent_transcript_path?: string;
-  last_assistant_message?: string;
-  stop_hook_active?: boolean;
 }
 
 export interface SubagentStopOptions {
@@ -154,6 +156,9 @@ export interface SubagentStopOptions {
 
 export interface HookOutput {
   continue: boolean;
+  /** 'block' sends `reason` back to the agent, which then keeps working (SubagentStop). */
+  decision?: "block";
+  reason?: string;
   hookSpecificOutput?: {
     hookEventName: string;
     additionalContext?: string;
@@ -1889,7 +1894,9 @@ export async function handleSubagentStart(
 export async function handleSubagentStop(
   input: SubagentStopInput,
 ): Promise<HookOutput> {
-  return processSubagentStop(input);
+  // The list decision comes before processSubagentStop, so a blocked agent is not recorded as completed.
+  const blocked = await subagentListBlock(input);
+  return blocked ?? processSubagentStop(input);
 }
 
 /**

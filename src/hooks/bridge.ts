@@ -1173,6 +1173,8 @@ export interface HookInput {
 export interface HookOutput {
   /** Whether to continue with the operation */
   continue: boolean;
+  /** 'block' sends `reason` back to a subagent, which keeps working (SubagentStop) */
+  decision?: "block";
   /** Optional message to inject into context */
   message?: string;
   /** Reason for blocking (when continue=false) */
@@ -3240,7 +3242,7 @@ async function processHookImpl(
         ) {
           return { continue: true };
         }
-        const { processSubagentStop } =
+        const { handleSubagentStop } =
           await import("./subagent-tracker/index.js");
         // Reconstruct snake_case fields from normalized camelCase input.
         // Same normalization mismatch as subagent-start: cwd→directory, session_id→sessionId.
@@ -3262,7 +3264,7 @@ async function processHookImpl(
         };
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
-        return processSubagentStop(stopInput);
+        return handleSubagentStop(stopInput);
       }
 
       case "pre-compact": {
