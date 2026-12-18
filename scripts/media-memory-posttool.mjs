@@ -9,7 +9,7 @@
 import { resolve } from 'node:path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { mediaStoreDir, recognizeMediaFile, recordFileRecognized } from './lib/media-memory.mjs';
+import { addMediaFile } from './lib/media-memory.mjs';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 
@@ -38,12 +38,16 @@ async function main() {
   const payloadId = typeof data.session_id === 'string' ? data.session_id.trim() : '';
   const sessionId = payloadId || process.env.OMC_SESSION_ID?.trim() || 'unknown';
 
-  const rec = recognizeMediaFile(resolve(cwd, filePath));
-  if (!rec) return console.log(SILENT);
-  recordFileRecognized(mediaStoreDir(await resolveOmcStateRoot(cwd), sessionId), rec);
+  const result = await addMediaFile({
+    omcRoot: await resolveOmcStateRoot(cwd),
+    sessionId,
+    filePath: resolve(cwd, filePath),
+  });
+  if (!result.recognized) return console.log(SILENT);
+  if (!result.policy.ok) process.stderr.write(`media-memory: ${result.policy.error}\n`);
   console.log(JSON.stringify({
     continue: true,
-    hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: handleLine(rec) },
+    hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: handleLine(result.rec) },
   }));
 }
 

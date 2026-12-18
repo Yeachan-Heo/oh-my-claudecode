@@ -11,7 +11,8 @@
  * the file/version split and the staging of policy outputs are taken from it.
  */
 
-import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
@@ -24,6 +25,8 @@ const HEAD_BYTES = 65536;
 const HASH_CHUNK_BYTES = 1 << 20;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const NO_SIZE = { width: null, height: null };
+const TOOL_TIMEOUT_MS = 20_000;
+const UNAVAILABLE = Symbol('unavailable');
 
 const sha256Text = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -277,4 +280,100 @@ export async function runPolicy({ dir, invocationId, file, outputs }) {
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
+}
+
+// Runs one external command with an argv (no shell). A command that is not installed gives UNAVAILABLE; a failure or a
+// time limit throws, which fails the policy.
+function runTool(command, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { timeout: timeoutMs, maxBuffer: 8 << 20, encoding: 'utf8', windowsHide: true }, (error, stdout) => {
+      if (!error) return resolve(stdout);
+      if (error.code === 'ENOENT') return resolve(UNAVAILABLE);
+      reject(new Error(`${command} ${error.killed ? 'passed the time limit' : 'failed'}`));
+    });
+  });
+}
+
+/** OCR of an image with tesseract (text on stdout). */
+export function ocrOutput({ timeoutMs = TOOL_TIMEOUT_MS } = {}) {
+  return {
+    kind: 'ocr',
+    producer: 'tesseract',
+    async produce(file) {
+      const out = await runTool('tesseract', [file.path, 'stdout'], timeoutMs);
+      return out === UNAVAILABLE ? { text: '', coverage: 'unavailable' } : { text: out.trim(), coverage: 'complete' };
+    },
+  };
+}
+
+function summarizeProbe(json) {
+  const parts = [];
+  if (json.format?.duration) parts.push(`duration ${Number(json.format.duration).toFixed(2)} s`);
+  for (const stream of json.streams ?? []) {
+    if (stream.codec_type === 'video') parts.push(`video ${stream.codec_name ?? '?'} ${stream.width ?? '?'}x${stream.height ?? '?'}`);
+    else if (stream.codec_type === 'audio') parts.push(`audio ${stream.codec_name ?? '?'}`);
+  }
+  return parts.join('; ');
+}
+
+/** Duration and streams of an audio or video file with ffprobe. */
+export function probeOutput({ timeoutMs = TOOL_TIMEOUT_MS } = {}) {
+  return {
+    kind: 'probe',
+    producer: 'ffprobe',
+    async produce(file) {
+      const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file.path];
+      const out = await runTool('ffprobe', args, timeoutMs);
+      return out === UNAVAILABLE ? { text: '', coverage: 'unavailable' } : { text: summarizeProbe(JSON.parse(out)), coverage: 'complete' };
+    },
+  };
+}
+
+// The transcript of an audio file, cached by its SHA-256 under the media cache so the same bytes are recognised once.
+export function transcriptOutput({ transcribe, cacheDir, timeoutMs }) {
+  return {
+    kind: 'transcript',
+    producer: 'stt',
+    async produce(file) {
+      if (!transcribe) return { text: '', coverage: 'unavailable' };
+      const cachePath = cacheDir ? join(cacheDir, `${file.sha256}.transcript.json`) : null;
+      if (cachePath && existsSync(cachePath)) {
+        return { text: String(JSON.parse(readFileSync(cachePath, 'utf8')).text ?? ''), coverage: 'complete' };
+      }
+      const { text } = await transcribe(file.path, { timeoutMs });
+      if (cachePath) {
+        ensureDirSync(cacheDir);
+        atomicWriteFileSync(cachePath, JSON.stringify({ text }));
+      }
+      return { text, coverage: 'complete' };
+    },
+  };
+}
+
+function policyOutputsFor(kind, { omcRoot, deps }) {
+  if (kind === 'image') return [ocrOutput()];
+  if (kind === 'audio') {
+    return [probeOutput(), transcriptOutput({ transcribe: deps.transcribe ?? null, cacheDir: join(omcRoot, 'state', 'media-cache') })];
+  }
+  return [probeOutput()];
+}
+
+/**
+ * One media file end to end: FileRecognized, then the policies of its kind. A policy whose output is already recorded with
+ * text is not run again for the same bytes. `deps.transcribe` is the speech function for audio, when there is one.
+ */
+export async function addMediaFile({ omcRoot, sessionId, filePath, deps = {} }) {
+  const rec = recognizeMediaFile(filePath);
+  if (!rec) return { recognized: false };
+  const dir = mediaStoreDir(omcRoot, sessionId);
+  const { entry, created } = recordFileRecognized(dir, rec);
+  const file = { path: rec.canonicalPath, fileId: entry.fileId, fileVersionId: entry.fileVersionId, sha256: rec.sha256, name: rec.name };
+  const done = new Set(readMediaEntries(dir)
+    .filter((e) => e.fileVersionId === file.fileVersionId && e.coverage === 'complete')
+    .map((e) => e.kind));
+  const outputs = policyOutputsFor(rec.kind, { omcRoot, deps }).filter((output) => !done.has(output.kind));
+  const policy = outputs.length > 0
+    ? await runPolicy({ dir, invocationId: randomUUID(), file, outputs })
+    : { ok: true, published: 0 };
+  return { recognized: true, rec, created, entry, policy };
 }
