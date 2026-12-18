@@ -1,9 +1,12 @@
 import { Command } from "commander";
 import { getFollowThroughConfig } from "../../notifications/config.js";
+import { openSharedInbox, type Inbox } from "../../features/commitments/inbox.js";
+import { buildPrompt, parseAnswer, readBatch, runClaude } from "../../features/commitments/scan.js";
 import {
   acceptEntry,
   commitmentsPath,
   correctEntry,
+  EXIT_INTAKE_PAUSED,
   EXIT_REFUSED,
   followThroughEnabled,
   loadStore,
@@ -24,6 +27,9 @@ import {
 export interface CommitmentsDeps {
   storePath(): string;
   config(): FollowThroughPolicy;
+  inbox(): Inbox;
+  /** Sends one prompt to the model and returns its answer. */
+  runModel(prompt: string): Promise<string>;
   now(): Date;
   out(line: string): void;
   err(line: string): void;
@@ -33,6 +39,8 @@ export interface CommitmentsDeps {
 const defaultDeps: CommitmentsDeps = {
   storePath: commitmentsPath,
   config: getFollowThroughConfig,
+  inbox: openSharedInbox,
+  runModel: runClaude,
   now: () => new Date(),
   out: (line) => console.log(line),
   err: (line) => console.error(line),
@@ -73,14 +81,14 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
   commitments.description("Follow the promises made in authorized private chats (requires OMC_FOLLOW_THROUGH=1)");
 
   /** Runs one subcommand: the switch first, then the action; a refusal prints its reason and sets its exit code. */
-  const guarded = (action: () => void): void => {
+  const guarded = async (action: () => void | Promise<void>): Promise<void> => {
     if (!followThroughEnabled()) {
       deps.err("omc commitments requires OMC_FOLLOW_THROUGH=1");
       deps.exit(1);
       return;
     }
     try {
-      action();
+      await action();
     } catch (error) {
       const exitCode = error instanceof CommitmentError ? error.exitCode : EXIT_REFUSED;
       deps.err(error instanceof Error ? error.message : String(error));
@@ -184,6 +192,60 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
           return;
         }
         for (const entry of sorted) deps.out(formatLine(entry));
+      }),
+    );
+
+  commitments
+    .command("batch")
+    .description("Print the new messages from followThrough.sources as JSON and consume them")
+    .action(() =>
+      guarded(() => {
+        const path = deps.storePath();
+        const store = loadStore(path);
+        const inbox = deps.inbox();
+        const batch = readBatch(inbox, deps.config(), store.inboxCursor);
+        if (batch.messages.length > 0) {
+          store.inboxCursor = batch.lastId;
+          saveStore(path, store);
+          inbox.consumeThrough(batch.lastId);
+        }
+        deps.out(JSON.stringify(batch.messages, null, 2));
+      }),
+    );
+
+  commitments
+    .command("scan")
+    .description("Read the new messages, ask claude -p for the owner's promises and propose them")
+    .action(() =>
+      guarded(async () => {
+        const path = deps.storePath();
+        const store = loadStore(path);
+        if (store.intakePaused) {
+          throw new CommitmentError("intake is paused; run `omc commitments resume --all`", EXIT_INTAKE_PAUSED);
+        }
+        const policy = deps.config();
+        const inbox = deps.inbox();
+        const batch = readBatch(inbox, policy, store.inboxCursor);
+        if (batch.messages.length === 0) {
+          deps.out("0 new messages");
+          return;
+        }
+        const answer = parseAnswer(await deps.runModel(buildPrompt(batch.messages)), batch.messages);
+        let proposed = 0;
+        let rejected = answer.rejected;
+        for (const item of answer.proposals) {
+          try {
+            const outcome = proposeEntry(store, { source: item.source, text: item.text, due: item.due ?? undefined }, policy, deps.now());
+            if (outcome.created) proposed++;
+          } catch (error) {
+            if (!(error instanceof CommitmentError)) throw error;
+            rejected++;
+          }
+        }
+        store.inboxCursor = batch.lastId;
+        saveStore(path, store);
+        inbox.consumeThrough(batch.lastId);
+        deps.out(`${proposed} proposed, ${rejected} rejected, ${batch.messages.length} messages read`);
       }),
     );
 

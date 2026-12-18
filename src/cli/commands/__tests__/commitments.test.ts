@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commitmentsCommand, type CommitmentsDeps } from "../commitments.js";
 import type { FollowThroughPolicy } from "../../../features/commitments/store.js";
+import { captureMessage, openInbox, type Inbox } from "../../../features/commitments/inbox.js";
 
 const NOW = new Date("2026-12-19T10:00:00Z");
 
@@ -15,6 +16,9 @@ describe("omc commitments", () => {
   let exits: number[];
   let policy: FollowThroughPolicy;
   let saved: string | undefined;
+  let inbox: Inbox;
+  let prompts: string[];
+  let answer: string;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "omc-commitments-cli-"));
@@ -25,6 +29,9 @@ describe("omc commitments", () => {
     policy = { ownerId: "42", sources: ["tg:1"] };
     saved = process.env.OMC_FOLLOW_THROUGH;
     process.env.OMC_FOLLOW_THROUGH = "1";
+    inbox = openInbox(":memory:");
+    prompts = [];
+    answer = '{"commitments":[]}';
   });
 
   afterEach(() => {
@@ -37,6 +44,11 @@ describe("omc commitments", () => {
     return {
       storePath: () => path,
       config: () => policy,
+      inbox: () => inbox,
+      runModel: async (prompt) => {
+        prompts.push(prompt);
+        return answer;
+      },
       now: () => NOW,
       out: (line) => stdout.push(line),
       err: (line) => stderr.push(line),
@@ -112,5 +124,50 @@ describe("omc commitments", () => {
   it("exits 2 for an unknown id", async () => {
     expect(await run(["correct", "missing", "--due", "2026-12-19"])).toBe(2);
     expect(stderr.join("\n")).toContain("missing");
+  });
+
+  function receive(messageId: string, senderId: string, text: string): void {
+    captureMessage({ channel: "tg", chat: "1", messageId, senderId, text }, policy.sources, inbox, NOW);
+  }
+
+  it("batch prints the new source messages once and consumes them", async () => {
+    receive("42", "42", "wyśleć raport do piątku");
+    expect(await run(["batch"])).toBe(0);
+    const first = JSON.parse(stdout[stdout.length - 1]);
+    expect(first).toEqual([
+      expect.objectContaining({ source: "tg:1:42", sender: "42", fromOwner: true }),
+    ]);
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual([]);
+  });
+
+  it("scan proposes only the owner's promises, reads the batch once and writes the cursor", async () => {
+    receive("42", "42", "wyśleć raport");
+    receive("43", "99", "wyśleć raport własnie");
+    answer = JSON.stringify({
+      commitments: [
+        { source: "tg:1:42", text: "wyśleć raport", due: "2026-12-18" },
+        { source: "tg:1:43", text: "wyśleć raport", due: null },
+      ],
+    });
+    expect(await run(["scan"])).toBe(0);
+    expect(stdout[stdout.length - 1]).toBe("1 proposed, 1 rejected, 2 messages read");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("tg:1:42");
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments).toHaveLength(1);
+
+    expect(await run(["scan"])).toBe(0);
+    expect(stdout[stdout.length - 1]).toBe("0 new messages");
+    expect(prompts).toHaveLength(1);
+  });
+
+  it("scan refuses with exit 3 and does not read or ask the model while intake is paused", async () => {
+    receive("42", "42", "wyśleć raport");
+    expect(await run(["pause", "--all"])).toBe(0);
+    expect(await run(["scan"])).toBe(3);
+    expect(prompts).toHaveLength(0);
+    expect(await run(["resume", "--all"])).toBe(0);
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
   });
 });

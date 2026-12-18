@@ -72,6 +72,7 @@ import {
   openIngressQueue,
   type IngressQueue,
 } from "./ingress-queue.js";
+import { noteFollowThroughMessage } from "../features/commitments/inbox.js";
 import {
   recordStartupFailure,
   startupVerdict,
@@ -1367,24 +1368,20 @@ async function pollDiscord(
     const sorted = [...messages].reverse();
 
     for (const msg of sorted) {
+      const inbound: InboundMessage = {
+        platform: "discord-bot",
+        chat: config.discordChannelId ?? "",
+        senderId: msg.author.id,
+        sender: msg.author.username ?? msg.author.id,
+        messageId: msg.id,
+        text: msg.content,
+      };
+      noteFollowThroughMessage(inbound, log);
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
         ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
         : null;
-      if (
-        !repliedTo &&
-        routeInbound(
-          {
-            platform: "discord-bot",
-            chat: config.discordChannelId ?? "",
-            senderId: msg.author.id,
-            sender: msg.author.username ?? msg.author.id,
-            messageId: msg.id,
-            text: msg.content,
-          },
-          config,
-        )
-      ) {
+      if (!repliedTo && routeInbound(inbound, config)) {
         state.discordLastMessageId = msg.id;
         writeDaemonState(state);
         continue;
@@ -1577,11 +1574,13 @@ export async function pollTelegram(
         continue;
       }
 
+      const inbound = telegramInbound(msg);
+      noteFollowThroughMessage(inbound, log);
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (!repliedTo && routeInbound(telegramInbound(msg), config)) {
+      if (!repliedTo && routeInbound(inbound, config)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -2047,22 +2046,18 @@ async function pollLoop(): Promise<void> {
             // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
             const threadRoot =
               event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const inbound: InboundMessage = {
+              platform: "slack-bot",
+              chat: slackChannelId,
+              thread: threadRoot,
+              senderId: event.user,
+              sender: event.user,
+              messageId: event.ts,
+              text: event.text,
+            };
+            noteFollowThroughMessage(inbound, log);
             const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
-            if (
-              !repliedTo &&
-              routeInbound(
-                {
-                  platform: "slack-bot",
-                  chat: slackChannelId,
-                  thread: threadRoot,
-                  senderId: event.user,
-                  sender: event.user,
-                  messageId: event.ts,
-                  text: event.text,
-                },
-                config,
-              )
-            ) {
+            if (!repliedTo && routeInbound(inbound, config)) {
               return;
             }
 
