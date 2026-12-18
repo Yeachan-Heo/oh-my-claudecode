@@ -46,7 +46,7 @@ full interface, trust boundary, trigger stages, and residual risk, see
 Opt out of auto-routing for specific keyword-detector skills without turning the
 whole hook off. The UserPromptSubmit keyword detector routes shipped skill names
 such as `ralph`, `autopilot`, `ralplan`, `deep-interview`, `ai-slop-cleaner`,
-`tdd`, `code-review`, `security-review`, `ultrathink`, `deepsearch`, and
+`tdd`, `code-review`, `security-review`, `deepsearch`, and
 `analyze`. List the routed skill names to suppress here.
 
 Read from the OMC config surface above, project `.claude/omc.jsonc` first, then
@@ -118,7 +118,7 @@ When no profiles are configured, `/autopilot` keeps its existing behavior.
 
 ## Jev variables in the `env` block
 
-Jev reads the variables below from the process environment first. A variable that is unset or empty there is read from the `env` block of the settings file in the Claude Code configuration directory (`settings.json` in `CLAUDE_CONFIG_DIR`, default `~/.claude`), the same block the hooks receive. Put them in that block so that every session sees them. The one exception is `TYPESAFE_API_KEY`: an empty value in the process environment stays empty, so the key of the settings is read only when the process environment does not set the variable at all. The hooks read the block at session start; the HUD reads it at each refresh, so a change can show in the HUD before a running session restarts. Project settings (`.claude/settings.json`) are not read by `omc jev status`, `omc doctor jev` or the HUD. The judgment points and the complete variable list are in `docs/HOOKS.md`.
+Jev reads the variables below from the process environment first. A variable that is unset or empty there is read from the `env` block of the settings file in the Claude Code configuration directory (`settings.json` in `CLAUDE_CONFIG_DIR`, default `~/.claude`), the same block the hooks receive. Put them in that block so that every session sees them. The one exception is `TYPESAFE_API_KEY`: an empty value in the process environment stays empty, so the key of the settings is read only when the process environment does not set the variable at all. The hooks read the block at session start; the HUD reads it at each refresh, so a change can show in the HUD before a running session restarts. Project settings (`.claude/settings.json`) are not read by `omc jev status`, `omc doctor jev` or the HUD. See [Jev judgment points](JEV.md#jev-judgment-points) for the complete variable list.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
@@ -135,6 +135,7 @@ Jev reads the variables below from the process environment first. A variable tha
 | `OMC_STATE_DIR` | unset (`.omc/` in the project) | Centralized OMC state root, `$OMC_STATE_DIR/<project>/`. parseJevConfig computes the default Jev log directory (`state/jev`) under it. The Jev commands read this variable from the env block of settings.json, as they read the Jev variables. |
 | `OMC_DISABLE_MULTIREPO` | unset | `1` turns off the workspace marker (`.omc-workspace`), so the OMC root is not taken from it. The Jev commands read it from the env block of settings.json when the process environment does not set it. |
 | `OMC_JEV_LOG_DIR` | `state/jev` under the OMC root | Directory of the Jev logs, including `shadow.jsonl`. |
+| `OMC_JEV_DIAG` | off | `1` writes one row per request to `diag.jsonl` in the Jev log directory: a held-back request (`event` `skip-circuit-open` or `skip-cap`), a failed one (`failure`, with its HTTP status or no-response error and the breaker's end) or a sent one (`sent`). Rows hold ids and error fields, never the state. Only the resolver script (`scripts/jev-resolve.mjs`, which the hook scripts use) writes them. The file rotates under `OMC_JEV_LOG_MAX_MB`. |
 | `OMC_JEV_LOG_MAX_MB` | unset (no rotation) | Size limit in MiB of each Jev log file; a larger file is renamed before the next append. |
 | `OMC_JEV_QUIET` | unset | `1` silences the stderr warnings about these variables. |
 

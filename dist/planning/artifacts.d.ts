@@ -44,4 +44,3 @@ export declare function isPlanningComplete(artifacts: PlanningArtifacts): boolea
 export declare function readApprovedExecutionLaunchHint(cwd: string, mode: "team" | "ralph", options?: ApprovedExecutionLaunchHintReadOptions): ApprovedExecutionLaunchHint | null;
 export declare function readApprovedExecutionLaunchHintOutcome(cwd: string, mode: "team" | "ralph", options?: ApprovedExecutionLaunchHintReadOptions): ApprovedExecutionLaunchHintOutcome;
 export {};
-//# sourceMappingURL=artifacts.d.ts.map

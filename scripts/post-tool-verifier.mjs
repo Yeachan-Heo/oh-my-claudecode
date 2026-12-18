@@ -99,7 +99,7 @@ const PREEMPTIVE_COOLDOWN_MS = readPositiveIntegerEnv(
   'OMC_PREEMPTIVE_COMPACTION_COOLDOWN_MS',
   DEFAULT_PREEMPTIVE_COOLDOWN_MS,
 );
-const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'taskcreate', 'taskupdate', 'taskoutput']);
+const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'agent', 'taskcreate', 'taskupdate', 'taskoutput']);
 const QUIET_LEVEL = getQuietLevel();
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
@@ -795,10 +795,14 @@ export function summarizeAgentResult(output, maxChars = AGENT_OUTPUT_SUMMARY_LIM
   return `${normalized.slice(0, Math.max(0, maxChars - 20)).trimEnd()} … [truncated]`;
 }
 
+function isAgentDelegationTool(toolName) {
+  return typeof toolName === 'string' && /^(?:task|agent)$/i.test(toolName);
+}
+
 function clipToolOutputForAnalysis(toolName, output) {
   if (typeof output !== 'string') return { clipped: '', wasTruncated: false };
 
-  const isAgentResultTool = toolName === 'Task' || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
+  const isAgentResultTool = isAgentDelegationTool(toolName) || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
   if (!isAgentResultTool || output.length <= AGENT_OUTPUT_ANALYSIS_LIMIT) {
     return { clipped: output, wasTruncated: false };
   }
@@ -1077,8 +1081,11 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     toolInput = {},
   } = options;
   let message = '';
+  const normalizedToolName = isAgentDelegationTool(toolName)
+    ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
+    : toolName;
 
-  switch (toolName) {
+  switch (normalizedToolName) {
     case 'Bash':
       if (isNonZeroExitWithOutput(toolOutput)) {
         // Non-zero exit with valid output — warning, not error (issue #960)
@@ -1093,6 +1100,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
       break;
 
     case 'Task':
+    case 'Agent':
     case 'TaskCreate':
     case 'TaskUpdate': {
       const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL, sessionId);
@@ -1102,7 +1110,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         QUIET_LEVEL < 2 &&
         (isBackgroundToolInvocation(toolInput) || detectAnnouncedBackgroundLaunch(toolOutput))
       ) {
-        message = 'Background task launched. Use TaskOutput to check results when needed.';
+        message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
       } else if (QUIET_LEVEL < 2 && toolCount > 5) {
         message = `Multiple tasks delegated (${toolCount} total). Track their completion status.`;
       }
@@ -1218,11 +1226,32 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
 
+    // Opt-in task list (OMC_TASK_LIST=1): this hook saves the list call, so the list needs no hook of its own (see jev-task-list.mjs).
+    let listRecord = null;
+    if (process.env.OMC_TASK_LIST === '1') {
+      try {
+        const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
+        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) listRecord = await lib.recordListCall(data, await lib.hookEnv(data));
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
     if ((process.env.OMC_JEV || '').includes('compaction')) {
       try {
-        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data);
+        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
       } catch { /* never breaks the hook */ }
+    }
+
+    // On-request handoff (opt-in OMC_HANDOFF=1): a successful write of the handoff file records the marker that a later /clear injects.
+    if (process.env.OMC_HANDOFF === '1' && structuredWriteSuccess) {
+      try {
+        const { recordHandoffWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href);
+        recordHandoffWrite(await resolveOmcStateRoot(directory), {
+          sessionId: data.session_id || data.sessionId || '',
+          directory,
+          filePath: toolInput.file_path || toolInput.path || '',
+        });
+      } catch { /* best-effort: never breaks the hook */ }
     }
 
     // Update session statistics
@@ -1236,8 +1265,7 @@ async function main() {
 
     // Process <remember> tags from Task agent output
     if (
-      toolName === 'Task' ||
-      toolName === 'task' ||
+      isAgentDelegationTool(toolName) ||
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {

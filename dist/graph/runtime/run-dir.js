@@ -174,4 +174,3 @@ export function resolveRunDirHandle(runsRoot, runId) {
         closeSync(runsRootFd);
     }
 }
-//# sourceMappingURL=run-dir.js.map

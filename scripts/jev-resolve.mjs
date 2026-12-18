@@ -302,6 +302,8 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
     }
   }
   if (off) return "off";
+  // Retired (#5039): `all` must not switch it on either.
+  if (point === "intent") return "off";
   if (NAMED_ONLY_POINTS.has(point)) {
     sawAll = false;
     activateAll = false;
@@ -641,6 +643,20 @@ const STATE_NOT_SENT = "[state not sent: mask failed]";
 const STATE_NOT_SENT_PATH = "[state not sent: secret path]";
 
 /**
+ * One diagnostic row to diag.jsonl in the Jev log directory, only with OMC_JEV_DIAG=1 (see diag in lib/jev-breaker.mjs).
+ * row() builds the row and runs only with the switch on. Fail-open: a failure here never affects the request.
+ */
+async function writeJevDiag(env, row) {
+  if (String(env.OMC_JEV_DIAG ?? "").trim() !== "1") return;
+  try {
+    const { diag } = await import("./lib/jev-breaker.mjs");
+    diag(env, await logDirFor(env), row(), (path) => rotateJevLog(path, resolveJevLogMaxBytes(env)));
+  } catch {
+    // Diagnostics never affect a request.
+  }
+}
+
+/**
  * Mirror of the resolver's shadow-log entry (ShadowLogEntry): the jev-eval
  * tool compares lines regardless of which side wrote them. maxBytes is the
  * rotation limit (resolveJevLogMaxBytes, from this process's environment
@@ -770,6 +786,7 @@ export async function resolveRequest(
         await logDirFor(env),
         resolveJevLogMaxBytes(env),
       );
+      await writeJevDiag(env, () => ({ point: request.point, event: "skip-" + skip.mode, ...logContext, ...guard.breaker.skipLogFields(skip) }));
       return {
         mode: skip.mode,
         answer: null,
@@ -875,6 +892,15 @@ export async function resolveRequest(
   // Tell the breaker before the log write, so concurrent callers see it at once.
   const failureClass = guard && failure ? guard.breaker.classifyFailure(failure) : undefined;
   const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass, Date.now(), request.point) : undefined;
+  await writeJevDiag(env, () => ({
+    point: request.point,
+    event: entryMode === "degraded" ? "failure" : "sent",
+    ...logContext,
+    ...(guard && failure ? guard.breaker.failureLogFields(guard.settings, failure, granted, failureClass) : {}),
+    ...(opened ? { breaker_until: new Date(opened.until).toISOString(), breaker_reason: opened.reason, ...(opened.scope ? { breaker_scope: opened.scope } : {}) } : {}),
+    ...(granted !== undefined ? { rpm_count: granted } : {}),
+    durationMs,
+  }));
   await writeShadowLog(
     {
       ts: new Date().toISOString(),
@@ -983,7 +1009,9 @@ export function readRequestFile(path) {
 const isMain =
   Boolean(process.argv[1]) &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+// Kept in a function, not top-level await: the CLI bundle (scripts/build-cli.mjs, cjs) imports this module
+// through lib/jev-task-list.mjs, and esbuild rejects top-level await in cjs output.
+async function runAsMain() {
   try {
     const requestFileFlag = process.argv.indexOf("--request-file");
     const requestFile =
@@ -1006,4 +1034,8 @@ if (isMain) {
       }),
     );
   }
+}
+
+if (isMain) {
+  void runAsMain();
 }

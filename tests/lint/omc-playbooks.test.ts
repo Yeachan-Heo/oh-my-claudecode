@@ -318,6 +318,201 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('reads a block-list extends as one list of base skills', () => {
+    const { root, skillsRoot } = buildProject();
+    mkdirSync(join(skillsRoot, 'verify'), { recursive: true });
+    writeFileSync(
+      join(skillsRoot, 'verify', 'SKILL.md'),
+      '---\nname: verify\n---\n\n# Verify\n\nCheck the result.\n',
+    );
+    writePlaybook(
+      root,
+      'block-list.md',
+      '---\nextends:\n  - tdd\n  - verify\nwhen: A block list names both bases.\n---\n\n**After** "Write the failing test first." keep the output artifact path.\n',
+    );
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(0);
+    expect(r.stderr).not.toContain('missing an "extends:"');
+    expect(r.stderr).not.toContain('does not appear in any extended skill');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    '- tdd',
+    '  - tdd # base skill',
+    '  - "tdd" # base skill',
+    "  - 'tdd' # base skill",
+    '  - "tdd\n    " # base skill',
+  ])('accepts a block base written as %s', (item) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'base.md', `---\nextends:\n${item}\nwhen: Base skill.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    'extends:\n  -\n    tdd',
+    'extends:\n  - # base\n    "tdd" # skill',
+    'extends: # base skills\n  - tdd',
+  ])('reads block bases after empty YAML indicators: %s', (bases) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'base.md', `---\n${bases}\nwhen: Base skill.\n---\n\nBody.\n`);
+    expect(runChecker(root, skillsRoot).status).toBe(0);
+  });
+
+  it.each([
+    '  -\n  tdd',
+    '  - tdd\n  - # base\n "tdd"',
+    '-\ntdd',
+  ])('rejects a scalar not nested under a bare marker: %s', (items) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'base.md', `---\nextends:\n${items}\nwhen: Base skill.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('indent the skill name');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('does not treat a non-breaking space as YAML comment separation', () => {
+    const { root, skillsRoot } = buildProject();
+    const base = 'tdd\u00a0# missing';
+    writePlaybook(root, 'hash.md', `---\nextends:\n- ${base}\nwhen: Base.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`invalid extended skill name "${base}"`);
+  });
+
+  it('keeps literal hashes while stripping trailing block comments', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'hash.md', '---\nextends:\n- "tdd # literal" # note\n- tdd#suffix # note\nwhen: Bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid extended skill name "tdd # literal"');
+    expect(r.stderr).toContain('invalid extended skill name "tdd#suffix"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps collecting block bases across blank and whitespace-only lines', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(
+      root,
+      'blank-lines.md',
+      '---\nextends:\n\n  - tdd\n   \n  - unknown-base\nwhen: Check all bases.\n---\n\nBody.\n',
+    );
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('extends "unknown-base" but no bundled skill named "unknown-base" exists');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('validates continued block-list scalars and subsequent bases', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'continued.md', '---\nextends:\n  - tdd\n    missing\n  - unknown-base\nwhen: Continued base.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid extended skill name "tdd missing"');
+    expect(r.stderr).toContain('unknown-base');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['"', "'"])('preserves literal hash lines inside %s block items', (quote) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'quoted.md', `---\nextends:\n  - ${quote}tdd\n    # missing\n    ${quote}\nwhen: Continued base.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid extended skill name "tdd # missing"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['"', "'"])('keeps mapping keys inside a continued %s block item', (quote) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'keys.md', `---\nextends:\n  - ${quote}missing\nextends:\n  - tdd\nwhen: injected${quote}\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing a "when:" field');
+    expect(r.stderr).toContain('invalid extended skill name "missing extends: - tdd when: injected"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['"', String.raw`tdd\" # literal`],
+    ["'", "tdd'' # literal"],
+  ])('preserves hashes after escaped %s in block items', (quote, value) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'escape.md', `---\nextends:\n  - ${quote}${value}${quote} # comment\nwhen: Escapes.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`invalid extended skill name "${value}"`);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('rejects a non-list line before the first block item', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'prefix.md', '---\nextends:\n  missing\n  - tdd\nwhen: Mixed bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing an "extends:" field');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('ignores comments outside quoted block items', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'comments.md', '---\nextends:\n  # before\n  - "tdd"\n    # after\nwhen: Comments.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('does not replace a scalar extends with a following block item', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'mixed.md', '---\nextends: missing\n  - tdd\nwhen: Mixed bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no bundled skill');
+    expect(r.stderr).toContain('missing');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['""', 'A request.'])('rejects a block-list when containing %s', (item) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'list.md', `---\nextends: tdd\nwhen:\n  - ${item}\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing a "when:"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['- ""', '-'])('reports no skills for a block list containing only %s', (item) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'empty.md', `---\nextends:\n  ${item}\nwhen: No bases.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('"extends:" lists no skills');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('ignores empty block items around a valid base', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'mixed.md', '---\nextends:\n  -\n  - tdd\n  - ""\nwhen: Mixed bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('rejects an empty block-list extends', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(
+      root,
+      'empty-block-list.md',
+      '---\nextends:\nwhen: An empty list names nothing.\n---\n\nBody.\n',
+    );
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing an "extends:" field');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('rejects a symlinked playbook instead of skipping it', { skip: process.platform === 'win32' }, () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(root, 'real.md', '---\nextends: tdd\nwhen: Real playbook.\n---\n\nBody.\n');

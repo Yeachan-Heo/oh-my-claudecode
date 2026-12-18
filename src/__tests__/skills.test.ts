@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { createBuiltinSkills, getBuiltinSkill, listBuiltinSkillNames, clearSkillsCache, renderBundledSkillBody } from '../features/builtin-skills/skills.js';
+import { createBuiltinSkills, getBuiltinSkill, getBuiltinSkillPath, listBuiltinSkillNames, clearSkillsCache, renderBundledSkillBody } from '../features/builtin-skills/skills.js';
 
 describe('Builtin Skills', () => {
   const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (85 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (86 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 87 entries: 85 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(87);
+      // 88 entries: 86 canonical skills + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(88);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -155,6 +155,7 @@ describe('Builtin Skills', () => {
         'fix-merge-conflicts',
         'get-pr-comments',
         'graph',
+        'handoff',
         'harbor',
         'hillclimb',
         'how',
@@ -330,7 +331,8 @@ describe('Builtin Skills', () => {
       expect(skill?.template).toContain('`.omc/specs/deep-interview-{slug}.md`');
       expect(skill?.template).toContain('Why now: {one_sentence_targeting_rationale}');
       expect(skill?.template).toContain('cite the repo evidence');
-      expect(skill?.template).toContain('Ontology-style question for scope-fuzzy tasks');
+      const examples = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'examples.md'), 'utf-8');
+      expect(examples).toContain('Ontology-style question for scope-fuzzy tasks');
       expect(skill?.template).toContain('Every round explicitly names the weakest dimension and why it is the next target');
       expect(skill?.argumentHint).toContain('--autoresearch');
       expect(skill?.template).toContain('zero-learning-curve setup lane for the stateful `autoresearch` skill');
@@ -359,7 +361,9 @@ describe('Builtin Skills', () => {
       expect(t).toContain('rotate targeting across active components');
       expect(t).toContain('topology.last_targeted_component_id');
       expect(t).toContain('## Topology');
-      expect(t).toContain('user-confirmed deferral reason');
+      const specTemplate = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'spec-template.md'), 'utf-8');
+      expect(specTemplate).toContain('## Topology');
+      expect(specTemplate).toContain('user-confirmed deferral reason');
       expect(t).toContain('Phase 4 must cover each confirmed component in `## Topology` or explicitly list a user-confirmed deferral');
       expect(t).toContain('Review UI` is the one detailed component');
       expect(t).toContain('must not collapse or stand in for the less-detailed sibling components');
@@ -460,9 +464,12 @@ describe('Builtin Skills', () => {
 
       expect(t).toContain('resolved threshold for this run'); // Purpose/Execution_Policy
       expect(t).toContain('Gate: ≤15% ambiguity');    // ASCII pipeline diagram
-      expect(t).toContain('(threshold: 15%)');        // Early-exit example message
-      expect(t).toContain('ambiguity ≤ 15%');         // Advanced pipeline description
-      expect(t).toContain('"ambiguityThreshold": 0.15,'); // Advanced config snippet
+      // Helper files are not rendered; they keep the markers that the model substitutes.
+      const examplesFile = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'examples.md'), 'utf-8');
+      expect(examplesFile).toContain('(threshold: <resolvedThresholdPercent>)'); // Early-exit example message
+      const referenceFile = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'reference.md'), 'utf-8');
+      expect(referenceFile).toContain('ambiguity ≤ <resolvedThresholdPercent>'); // Advanced pipeline description
+      expect(referenceFile).toContain('"ambiguityThreshold": <resolvedThreshold>,'); // Advanced config snippet
 
       // Ensure none of the conflicting hardcoded 20% signals remain at those sites
       expect(t).not.toContain('(default: 20%)');
@@ -473,8 +480,51 @@ describe('Builtin Skills', () => {
       expect(t).not.toContain('"ambiguityThreshold": 0.2,');
     });
 
+    it('splits deep-interview into a core SKILL.md and three helper files', () => {
+      const skillDir = join(originalCwd, 'skills', 'deep-interview');
+      const helperNames = ['spec-template.md', 'examples.md', 'reference.md'];
+      const raw = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+      const template = getBuiltinSkill('deep-interview')?.template ?? '';
+
+      // The loader lists bundled helper files in the rendered template.
+      expect(template).toContain('Phase 0: Resolve Ambiguity Threshold');
+      expect(template).toContain('Round 0');
+      for (const name of helperNames) {
+        expect(template).toContain(`\`${name}\``);
+      }
+
+      // The core part ends with the arguments line.
+      const coreLines = raw.trimEnd().split('\n');
+      expect(coreLines[coreLines.length - 1]).toBe('Task: {{ARGUMENTS}}');
+
+      // Every link to a helper file sits on a line with the Phase 0 threshold sentence.
+      const rawLines = raw.split('\n');
+      for (const name of helperNames) {
+        const linkLines = rawLines.filter((line) => line.includes(`](${name})`));
+        expect(linkLines.length, `link to ${name}`).toBeGreaterThan(0);
+        for (const line of linkLines) {
+          expect(line, `threshold sentence next to ${name}`).toMatch(/threshold values from Phase 0/);
+        }
+      }
+
+      // Helper files use only the three threshold markers and no hardcoded default.
+      const knownMarkers = new Set(['<resolvedThreshold>', '<resolvedThresholdPercent>', '<resolvedThresholdSource>']);
+      for (const name of helperNames) {
+        const text = readFileSync(join(skillDir, name), 'utf-8');
+        for (const marker of text.match(/<resolved[A-Za-z]*>/g) ?? []) {
+          expect(knownMarkers.has(marker), `${name} uses unknown marker ${marker}`).toBe(true);
+        }
+        expect(text, name).not.toContain('20%');
+        expect(text, name).not.toMatch(/(?<![\d.])0\.2(?!\d)/);
+      }
+
+      // The core does not point at a moved section with "below".
+      expect(raw).not.toMatch(/(Frontier Rounds Mode|Challenge Agent Modes|Ambiguity Score Interpretation|Brownfield vs Greenfield Weights|Integration with Ralplan Gate) below/);
+    });
+
     it('preserves non-OMC hooks when fixing legacy settings hooks (issue #4277)', () => {
-      const raw = readFileSync(join(originalCwd, 'skills', 'omc-doctor', 'SKILL.md'), 'utf-8');
+      // The fix for a legacy hook is a guide section of the skill (printed on request), so the rules are read from both.
+      const raw = readFileSync(join(originalCwd, 'skills', 'omc-doctor', 'SKILL.md'), 'utf-8') + readFileSync(join(originalCwd, 'scripts', 'omc-doctor-guide.md'), 'utf-8');
       const fingerprintIndex: {
         schemaVersion: number;
         provenance: { algorithm: string; tagCount: number };
@@ -493,7 +543,27 @@ describe('Builtin Skills', () => {
           if (entry.isDirectory()) return collectNodeHookPaths(join(directory, entry.name), relativePath);
           return entry.isFile() && entry.name.endsWith('.mjs') ? [relativePath] : [];
         });
-      const expectedNodeHookPaths = collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')).sort();
+      // The installer copies these helpers from scripts/lib; their tagged history stays under templates/hooks/lib in the index.
+      const retiredHookLibPaths = [
+        'atomic-write.mjs',
+        'bounded-git-timeout.mjs',
+        'cache-occupancy.mjs',
+        'config-dir.mjs',
+        'model-routing-override-message.mjs',
+        'precompact-publisher.mjs',
+        'precompact-restore.mjs',
+        'skill-entitlements.mjs',
+        'state-root.mjs',
+        'stdin.mjs',
+        'utf8-bom.mjs',
+        'windows-search.mjs',
+        'workflow-profile-runtime.mjs',
+        'workflow-stage-prompts.mjs',
+      ].map((name) => `templates/hooks/lib/${name}`);
+      const expectedNodeHookPaths = [
+        ...collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')),
+        ...retiredHookLibPaths,
+      ].sort();
       const indexedHashes = fingerprintIndex.payloads.flatMap(({ fingerprints, workingTree }) => [
         ...fingerprints.map(({ sha256 }) => sha256),
         ...(workingTree ? [workingTree.sha256] : []),
@@ -639,8 +709,9 @@ describe('Builtin Skills', () => {
       expect(raw).toContain('settings files were read, threshold was resolved');
       expect(raw).toContain('ambiguity drops below <resolvedThresholdPercent>');
       expect(raw).toContain('Gate: ≤<resolvedThresholdPercent> ambiguity');
-      expect(raw).toContain('"ambiguityThreshold": <resolvedThreshold>,');
-      expect(raw).toContain('At or below the resolved threshold');
+      const referenceRaw = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'reference.md'), 'utf-8');
+      expect(referenceRaw).toContain('"ambiguityThreshold": <resolvedThreshold>,');
+      expect(referenceRaw).toContain('At or below the resolved threshold');
       expect(raw).toContain('Normalize oversized initial context before state init');
       expect(raw).toContain('prompt-safe initial-context summary');
       expect(raw).toContain('Wait until the summary exists before ambiguity scoring');
@@ -651,7 +722,8 @@ describe('Builtin Skills', () => {
       expect(raw).toContain('before designing Round 1 questions');
       expect(raw).toContain('`.omc/specs/deep-interview-{slug}.md` exactly');
       expect(raw).toContain('Ephemeral interview artifacts');
-      expect(raw).toContain('`.omc/state/` or in-memory state via `state_write`');
+      const specTemplateRaw = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'spec-template.md'), 'utf-8');
+      expect(specTemplateRaw).toContain('`.omc/state/` or in-memory state via `state_write`');
       expect(raw).toContain('Round 0: Topology Enumeration Gate');
       expect(raw).toContain('before any Phase 2 ambiguity scoring');
       expect(raw).toContain('"topology": {');
@@ -828,29 +900,37 @@ describe('Builtin Skills', () => {
     it('should accept native Windows psmux before emitting WSL-required team guidance', () => {
       const skill = getBuiltinSkill('team');
       expect(skill).toBeDefined();
-      expect(skill?.template).toContain('Windows psmux tmux-compatible gate');
-      expect(skill?.template).toContain('do **not** tell users that `/team` requires WSL');
-      expect(skill?.template).toContain('Treat a successful psmux-backed `tmux -V` as tmux available');
-      expect(skill?.template).toContain('continue the normal Team flow; do not emit WSL-required guidance');
-      expect(skill?.template).toContain('Only when no tmux-compatible binary is available');
+      // The psmux gate is a section of the team skill's reference.md, which SKILL.md points to.
+      const skillPath = getBuiltinSkillPath('team');
+      expect(skillPath).toBeDefined();
+      const doc = `${skill?.template}\n${readFileSync(join(skillPath!, '..', 'reference.md'), 'utf8')}`;
+      expect(doc).toContain('Windows psmux tmux-compatible gate');
+      expect(doc).toContain('do **not** tell users that `/team` requires WSL');
+      expect(doc).toContain('Treat a successful psmux-backed `tmux -V` as tmux available');
+      expect(doc).toContain('continue the normal Team flow; do not emit WSL-required guidance');
+      expect(doc).toContain('Only when no tmux-compatible binary is available');
     });
 
     it('documents fail-closed provider preflight instead of implicit Claude fallback', () => {
       const skill = getBuiltinSkill('team');
       expect(skill).toBeDefined();
-      expect(skill?.template).toContain('Missing CLI preflight');
-      expect(skill?.template).toContain(
+      // The routing preflight reference lives in the team skill's reference.md, which SKILL.md links to.
+      const skillPath = getBuiltinSkillPath('team');
+      expect(skillPath).toBeDefined();
+      const doc = `${skill?.template}\n${readFileSync(join(skillPath!, '..', 'reference.md'), 'utf8')}`;
+      expect(doc).toContain('Missing CLI preflight');
+      expect(doc).toContain(
         'strictly preflights only providers that are effective for its initial workers',
       );
-      expect(skill?.template).toContain(
+      expect(doc).toContain(
         'fails before team state or multiplexer side effects are created',
       );
-      expect(skill?.template).toContain(
+      expect(doc).toContain(
         'never silently changes a selected role to Claude when its provider is unavailable',
       );
-      expect(skill?.template).toContain('fail closed if it is unavailable');
-      expect(skill?.template).toContain('omc doctor --team-routing');
-      expect(skill?.template).not.toContain('only when the Claude CLI is resolvable');
+      expect(doc).toContain('fail closed if it is unavailable');
+      expect(doc).toContain('omc doctor --team-routing');
+      expect(doc).not.toContain('only when the Claude CLI is resolvable');
     });
 
 
@@ -877,7 +957,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(85);
+      expect(names).toHaveLength(86);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -919,7 +999,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(87);
+      expect(names).toHaveLength(88);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

@@ -71,4 +71,3 @@ export declare const wikiTools: (ToolDefinition<{
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>)[];
 export {};
-//# sourceMappingURL=wiki-tools.d.ts.map

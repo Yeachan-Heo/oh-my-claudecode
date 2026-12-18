@@ -12,12 +12,6 @@ import {
   getWorktreeNotepadPath,
   getWorktreeProjectMemoryPath,
   getOmcRoot,
-  resolvePlanPath,
-  resolveResearchPath,
-  resolveLogsPath,
-  resolveWisdomPath,
-  isPathUnderOmc,
-  ensureAllOmcDirs,
   clearWorktreeCache,
   getProcessSessionId,
   resetProcessSessionId,
@@ -185,58 +179,13 @@ describe('worktree-paths', () => {
 
     it('getWorktreeProjectMemoryPath returns correct path', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'project-memory.json'));
+      expect(dirname(result)).toBe(join(TEST_DIR, '.omc', 'project-memory'));
+      expect(basename(result)).toMatch(/^worktree-paths-test-\w+-[0-9a-f]{16}\.json$/);
     });
 
     it('getOmcRoot returns correct path', () => {
       const result = getOmcRoot(TEST_DIR);
       expect(result).toBe(join(TEST_DIR, '.omc'));
-    });
-
-    it('resolvePlanPath returns correct path', () => {
-      const result = resolvePlanPath('my-feature', TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'plans', 'my-feature.md'));
-    });
-
-    it('resolveResearchPath returns correct path', () => {
-      const result = resolveResearchPath('api-research', TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'research', 'api-research'));
-    });
-
-    it('resolveLogsPath returns correct path', () => {
-      const result = resolveLogsPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'logs'));
-    });
-
-    it('resolveWisdomPath returns correct path', () => {
-      const result = resolveWisdomPath('my-plan', TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'notepads', 'my-plan'));
-    });
-  });
-
-  describe('isPathUnderOmc', () => {
-    it('should return true for paths under .omc', () => {
-      expect(isPathUnderOmc(join(TEST_DIR, '.omc', 'state', 'ralph.json'), TEST_DIR)).toBe(true);
-      expect(isPathUnderOmc(join(TEST_DIR, '.omc'), TEST_DIR)).toBe(true);
-    });
-
-    it('should return false for paths outside .omc', () => {
-      expect(isPathUnderOmc(join(TEST_DIR, 'src', 'file.ts'), TEST_DIR)).toBe(false);
-      expect(isPathUnderOmc('/etc/passwd', TEST_DIR)).toBe(false);
-    });
-  });
-
-  describe('ensureAllOmcDirs', () => {
-    it('should create all standard .omc subdirectories', () => {
-      ensureAllOmcDirs(TEST_DIR);
-
-      expect(existsSync(join(TEST_DIR, '.omc'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'state'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'plans'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'research'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'logs'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'notepads'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'drafts'))).toBe(true);
     });
   });
 
@@ -747,57 +696,7 @@ describe('worktree-paths', () => {
     it('getWorktreeProjectMemoryPath should resolve under centralized dir', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
       const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'project-memory.json'));
-    });
-
-    it('resolvePlanPath should resolve under centralized dir', () => {
-      const result = resolvePlanPath('my-feature', TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'plans', 'my-feature.md'));
-    });
-
-    it('resolveResearchPath should resolve under centralized dir', () => {
-      const result = resolveResearchPath('api-research', TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'research', 'api-research'));
-    });
-
-    it('resolveLogsPath should resolve under centralized dir', () => {
-      const result = resolveLogsPath(TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'logs'));
-    });
-
-    it('resolveWisdomPath should resolve under centralized dir', () => {
-      const result = resolveWisdomPath('my-plan', TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'notepads', 'my-plan'));
-    });
-
-    it('isPathUnderOmc should check against centralized dir', () => {
-      const projectId = 'non-git';
-      const centralPath = join(stateDir, projectId, 'state', 'ralph.json');
-      expect(isPathUnderOmc(centralPath, TEST_DIR)).toBe(true);
-
-      // Legacy path should NOT be under omc when centralized
-      expect(isPathUnderOmc(join(TEST_DIR, '.omc', 'state', 'ralph.json'), TEST_DIR)).toBe(false);
-    });
-
-    it('ensureAllOmcDirs should create dirs under centralized path', () => {
-      ensureAllOmcDirs(TEST_DIR);
-      const projectId = 'non-git';
-      const centralRoot = join(stateDir, projectId);
-
-      expect(existsSync(centralRoot)).toBe(true);
-      expect(existsSync(join(centralRoot, 'state'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'plans'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'research'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'logs'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'notepads'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'drafts'))).toBe(true);
-
-      // Legacy .omc/ should NOT be created
-      expect(existsSync(join(TEST_DIR, '.omc'))).toBe(false);
+      expect(dirname(result)).toBe(join(stateDir, projectId, 'project-memory'));
     });
 
     it('ensureOmcDir should create dir under centralized path', () => {

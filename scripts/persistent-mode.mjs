@@ -5,7 +5,7 @@
  * Minimal continuation enforcer for all OMC modes.
  * Stripped down for reliability — no optional imports, no PRD, no notepad pruning.
  *
- * Supported modes: ralph, ultragoal, autopilot, autoresearch, ultrapilot, swarm, pipeline, team
+ * Supported modes: ralph, ultragoal, autopilot, autoresearch, team
  */
 
 import {
@@ -114,6 +114,8 @@ async function recordLearnerExtractionShadow(data) {
       questions: LEARNER_EXTRACTION_QUESTIONS,
       heuristic,
       permissionMode: data.permission_mode,
+      // The answer is read only for the learner hint; without it the Stop does not wait for it.
+      waitForAnswer: isJevFlagOn("OMC_JEV_LEARNER_HINT"),
     });
     if (isJevFlagOn("OMC_JEV_LEARNER_HINT")) {
       const noul = jevNoulOf(jevResult, "extractable_moment");
@@ -1200,6 +1202,36 @@ function stopProgressEnabled() {
   return String(process.env.OMC_JEV_STOP_PROGRESS ?? "").trim() === "1";
 }
 
+// OMC_JEV_STOP_BACKGROUND_WAIT=1 (inside the OMC_JEV_STOP_PROGRESS=1 branch): a Stop while the session waits on its own
+// background work is released without spending the block counter. Any other value leaves the progress branch unchanged.
+function stopBackgroundWaitEnabled() {
+  return String(process.env.OMC_JEV_STOP_BACKGROUND_WAIT ?? "").trim() === "1";
+}
+
+// OMC_JEV_STOP_CONTEXT_OUTPUT=1: the ultragoal Stop block carries its text in hookSpecificOutput.additionalContext
+// instead of reason. Any other value keeps reason.
+function stopContextOutputEnabled() {
+  return String(process.env.OMC_JEV_STOP_CONTEXT_OUTPUT ?? "").trim() === "1";
+}
+
+function nonEmptyWait(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === "object") return Object.keys(value).length > 0;
+  return typeof value === "number" && value > 0;
+}
+
+// The Stop payload waits on background work when background_tasks or session_crons is a non-empty array, a non-empty
+// object or a positive count.
+function waitsOnBackgroundWork(data) {
+  return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+// The ultragoal Stop block output: reason by default, additionalContext with OMC_JEV_STOP_CONTEXT_OUTPUT=1.
+function stopBlockOutput(reason) {
+  if (stopContextOutputEnabled()) return { decision: "block", hookSpecificOutput: { hookEventName: "Stop", additionalContext: reason } };
+  return { decision: "block", reason };
+}
+
 // With OMC_JEV_STOP_PROGRESS=1 the Stop rows go to denials.jsonl in the Jev log directory (the writer never throws): a
 // release row and an end row for the ultragoal release at the progress threshold, at the reinforcement ceiling and on the
 // acknowledged blocked exit. The other releases of the Stop write no row.
@@ -1841,10 +1873,14 @@ function delegateToBridge(input) {
   // supervisor 19.5s, so a second candidate must not get a fresh budget; a
   // synchronous spawn also blocks this script's own watchdog.
   const deadline = Date.now() + BRIDGE_DELEGATION_TIMEOUT_MS;
+  const failures = [];
 
   for (const { command, args } of candidates) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
+    if (remaining <= 0) {
+      failures.push("deadline");
+      break;
+    }
     try {
       const result = spawnSync(command, args, {
         input: JSON.stringify(input),
@@ -1857,13 +1893,20 @@ function delegateToBridge(input) {
           OMC_CLI_SKIP_PARSE: "1",
         },
       });
-      if (result.status !== 0) continue;
+      if (result.status !== 0) {
+        failures.push(String(result.status ?? result.signal ?? result.error?.code ?? "no exit status"));
+        continue;
+      }
       const adapted = adaptBridgeOutput(result.stdout);
       if (adapted) return adapted;
+      failures.push("no usable output");
     } catch {
+      failures.push("spawn threw");
       continue;
     }
   }
+  const reason = failures.join(", ") || "no candidate ran";
+  console.error(`[omc persistent-mode] bridge delegation failed (${reason}); reviewer gate skipped`);
   return null;
 }
 
@@ -2083,19 +2126,6 @@ async function main() {
       "autopilot-state.json",
       sessionId,
     );
-    const ultrapilot = readStateFileWithSession(
-      stateDir,
-      globalStateDir,
-      "ultrapilot-state.json",
-      sessionId,
-    );
-
-    const pipeline = readStateFileWithSession(
-      stateDir,
-      globalStateDir,
-      "pipeline-state.json",
-      sessionId,
-    );
     const team = readStateFileWithSession(
       stateDir,
       globalStateDir,
@@ -2130,10 +2160,6 @@ async function main() {
       emit({ continue: true, suppressOutput: true });
       return;
     }
-
-    // Swarm uses swarm-summary.json (not swarm-state.json) + marker file
-    const swarmMarker = existsSync(join(stateDir, "swarm-active.marker"));
-    const swarmSummary = readJsonFile(join(stateDir, "swarm-summary.json"));
 
     // OMC_JEV_APPLIED_LOG: the noul of a child Ralph that Jev released while its autopilot parent decides the Stop;
     // its row is written only if the parent then releases the Stop too.
@@ -2332,6 +2358,14 @@ async function main() {
           const maxReinforcements = ultragoal.state.max_reinforcements || 50;
           const progressState = readStopProgressState(ultragoal.state);
 
+          // Waiting on the session's own background work is neither done nor a counted block: the Stop is released
+          // and the block counter and the progress state are left as they are.
+          if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
+            writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
+            return;
+          }
+
           // The acknowledged blocked exit: the agent declared itself blocked
           // in the final message, the counter is not spent and the state is
           // not rewritten on this path.
@@ -2372,7 +2406,7 @@ async function main() {
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
-              emit({ decision: "block", reason: `[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.` });
+              emit(stopBlockOutput(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`));
               return;
             }
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
@@ -2409,7 +2443,7 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit({ decision: "block", reason });
+          emit(stopBlockOutput(reason));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2443,7 +2477,7 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit({ decision: "block", reason });
+        emit(stopBlockOutput(reason));
         return;
       }
     }
@@ -2619,111 +2653,6 @@ async function main() {
     if (autoresearch) {
       emit(autoresearch);
       return;
-    }
-
-    // Priority 3: Ultrapilot (parallel autopilot)
-    if (
-      ultrapilot.state?.active &&
-      !isStaleState(ultrapilot.state) &&
-      (hasValidSessionId
-        ? ultrapilot.state.session_id === sessionId
-        : !ultrapilot.state.session_id || ultrapilot.state.session_id === sessionId) &&
-      isStateForCurrentProject(ultrapilot.state, directory, ultrapilot.isGlobal)
-    ) {
-      const workers = ultrapilot.state.workers || [];
-      const incomplete = workers.filter(
-        (w) => w.status !== "complete" && w.status !== "failed",
-      ).length;
-      if (incomplete > 0) {
-        const newCount = (ultrapilot.state.reinforcement_count || 0) + 1;
-        if (newCount <= 20) {
-          const toolError = readLastToolError(toolErrorPath);
-          const errorGuidance = getToolErrorRetryGuidance(toolError);
-
-          ultrapilot.state.reinforcement_count = newCount;
-          ultrapilot.state.last_checked_at = new Date().toISOString();
-          writeJsonFile(ultrapilot.path, ultrapilot.state);
-
-          let reason = `[ULTRAPILOT] ${incomplete} workers still running. Continue working. When all workers complete, run /oh-my-claudecode:cancel to cleanly exit and clean up state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.`;
-          if (errorGuidance) {
-            reason = errorGuidance + reason;
-          }
-
-          emit({
-            decision: "block",
-            reason,
-          });
-          return;
-        }
-      }
-    }
-
-    // Priority 4: Swarm (coordinated agents with SQLite)
-    if (
-      swarmMarker &&
-      swarmSummary?.active &&
-      !isStaleState(swarmSummary) &&
-      isStateForCurrentProject(swarmSummary, directory, false)
-    ) {
-      const pending =
-        (swarmSummary.tasks_pending || 0) + (swarmSummary.tasks_claimed || 0);
-      if (pending > 0) {
-        const newCount = (swarmSummary.reinforcement_count || 0) + 1;
-        if (newCount <= 15) {
-          const toolError = readLastToolError(toolErrorPath);
-          const errorGuidance = getToolErrorRetryGuidance(toolError);
-
-          swarmSummary.reinforcement_count = newCount;
-          swarmSummary.last_checked_at = new Date().toISOString();
-          writeJsonFile(join(stateDir, "swarm-summary.json"), swarmSummary);
-
-          let reason = `[SWARM ACTIVE] ${pending} tasks remain. Continue working. When all tasks are done, run /oh-my-claudecode:cancel to cleanly exit and clean up state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.`;
-          if (errorGuidance) {
-            reason = errorGuidance + reason;
-          }
-
-          emit({
-            decision: "block",
-            reason,
-          });
-          return;
-        }
-      }
-    }
-
-    // Priority 5: Pipeline (sequential stages)
-    if (
-      pipeline.state?.active &&
-      !isStaleState(pipeline.state) &&
-      (hasValidSessionId
-        ? pipeline.state.session_id === sessionId
-        : !pipeline.state.session_id || pipeline.state.session_id === sessionId) &&
-      isStateForCurrentProject(pipeline.state, directory, pipeline.isGlobal)
-    ) {
-      const currentStage = pipeline.state.current_stage || 0;
-      const totalStages = pipeline.state.stages?.length || 0;
-      if (currentStage < totalStages) {
-        const newCount = (pipeline.state.reinforcement_count || 0) + 1;
-        if (newCount <= 15) {
-          const toolError = readLastToolError(toolErrorPath);
-          const errorGuidance = getToolErrorRetryGuidance(toolError);
-
-          pipeline.state.reinforcement_count = newCount;
-          pipeline.state.last_checked_at = new Date().toISOString();
-          writeJsonFile(pipeline.path, pipeline.state);
-
-          let reason = `[PIPELINE - Stage ${currentStage + 1}/${totalStages}] Pipeline not complete. Continue working. When all stages complete, run /oh-my-claudecode:cancel to cleanly exit and clean up state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.`;
-          if (errorGuidance) {
-            reason = errorGuidance + reason;
-          }
-
-          emit({
-            decision: "block",
-            reason,
-          });
-          return;
-        }
-      }
     }
 
     // Priority 6: Team (native Claude Code teams / staged pipeline)

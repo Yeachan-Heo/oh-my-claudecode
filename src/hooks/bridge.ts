@@ -27,8 +27,8 @@ import {
   getOmcRoot,
   getSessionStateDir as resolveSessionStateDir,
   listSessionIds,
-  resolveStatePath,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
+  validateSessionId,
 } from "../lib/worktree-paths.js";
 import {
   canClearStateForSession,
@@ -105,7 +105,6 @@ import {
 } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
 import {
-  ULTRATHINK_MESSAGE,
   SEARCH_MESSAGE,
   ANALYZE_MESSAGE,
   TDD_MESSAGE,
@@ -353,7 +352,8 @@ function cleanupSessionModeStateFiles(directory: string, sessionId: string): voi
   for (const { file, mode } of SESSION_END_MODE_STATE_FILES) {
     let filePath: string;
     try {
-      filePath = resolveSessionStatePath(mode, sessionId, directory);
+      validateSessionId(sessionId);
+      filePath = resolveSessionStatePaths(mode, sessionId, directory).sessionScoped;
     } catch {
       continue;
     }
@@ -375,7 +375,7 @@ function cleanupSessionModeStateFiles(directory: string, sessionId: string): voi
 
 function cleanupMissionStateForSession(directory: string, sessionId: string): void {
   try {
-    const missionStatePath = resolveStatePath("mission-state", directory);
+    const missionStatePath = resolveSessionStatePaths("mission-state", undefined, directory).legacy;
     writeStateFileLockedIf(
       missionStatePath,
       (current) => {
@@ -539,11 +539,11 @@ function getSessionStateDir(directory: string, sessionId?: string): string {
   if (sessionId && SAFE_SESSION_ID_PATTERN.test(sessionId)) {
     return resolveSessionStateDir(sessionId, directory);
   }
-  return dirname(resolveStatePath("session-state", directory));
+  return dirname(resolveSessionStatePaths("session-state", undefined, directory).legacy);
 }
 
 function getStateDir(directory: string): string {
-  return dirname(resolveStatePath("team", directory));
+  return dirname(resolveSessionStatePaths("team", undefined, directory).legacy);
 }
 
 function getScheduledWakeupStatePath(directory: string, sessionId?: string): string {
@@ -609,8 +609,8 @@ function getModeStatePaths(directory: string, modeName: string, sessionId?: stri
     : undefined;
 
   return [
-    safeSessionId ? resolveSessionStatePath(modeName, safeSessionId, directory) : null,
-    resolveStatePath(modeName, directory),
+    safeSessionId ? resolveSessionStatePaths(modeName, safeSessionId, directory).sessionScoped : null,
+    resolveSessionStatePaths(modeName, undefined, directory).legacy,
   ].filter((statePath): statePath is string => Boolean(statePath));
 }
 
@@ -969,7 +969,7 @@ function readTeamStopBreakerCount(
 ): number {
   const breakerPath = sessionId
     ? join(getSessionStateDir(directory, sessionId), "team-stop-breaker.json")
-    : join(dirname(resolveStatePath("team", directory)), "team-stop-breaker.json");
+    : join(dirname(resolveSessionStatePaths("team", undefined, directory).legacy), "team-stop-breaker.json");
 
   try {
     if (!existsSync(breakerPath)) {
@@ -1005,7 +1005,7 @@ function writeTeamStopBreakerCount(
 ): void {
   const breakerPath = sessionId
     ? join(getSessionStateDir(directory, sessionId), "team-stop-breaker.json")
-    : join(dirname(resolveStatePath("team", directory)), "team-stop-breaker.json");
+    : join(dirname(resolveSessionStatePaths("team", undefined, directory).legacy), "team-stop-breaker.json");
   const safeCount = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
 
   if (safeCount === 0) {
@@ -1414,7 +1414,7 @@ function tombstoneWorkflowSlot(
 
 function resolveStatePathSafe(stateName: string, directory: string): string {
   try {
-    return resolveStatePath(stateName, directory);
+    return resolveSessionStatePaths(stateName, undefined, directory).legacy;
   } catch {
     return "";
   }
@@ -1426,7 +1426,7 @@ function resolveSessionStatePathSafe(
   directory: string,
 ): string {
   try {
-    return resolveSessionStatePath(stateName, sessionId, directory);
+    return resolveSessionStatePaths(stateName, sessionId, directory).sessionScoped;
   } catch {
     return "";
   }
@@ -1729,10 +1729,6 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
         messages.push(RALPH_MESSAGE);
         break;
       }
-
-      case "ultrathink":
-        messages.push(ULTRATHINK_MESSAGE);
-        break;
 
       case "deepsearch":
         messages.push(SEARCH_MESSAGE);
@@ -3254,6 +3250,7 @@ async function processHookImpl(
           agent_id: normalizedStop.agent_id as string,
           agent_type: normalizedStop.agent_type as string,
           transcript_path: normalizedStop.transcript_path as string,
+          agent_transcript_path: normalizedStop.agent_transcript_path as string | undefined,
           permission_mode: normalizedStop.permission_mode as string,
           hook_event_name: "SubagentStop",
           output: normalizedStop.output as string | undefined,
@@ -3507,6 +3504,10 @@ export function isSameEntryRealpath(
 }
 
 function isMainModule(): boolean {
+  // src/cli/index.ts already dispatches --hook and calls main(); no second run.
+  if ((globalThis as unknown as Record<symbol, unknown>)[Symbol.for("omc.hookViaCli")]) {
+    return false;
+  }
   try {
     // First check: must have --hook=<type> argument, otherwise this is not a hook invocation
     const hasHookArg = process.argv.slice(2).some((a) => a.startsWith("--hook="));

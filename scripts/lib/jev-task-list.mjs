@@ -1,6 +1,6 @@
 /* global process, console, Buffer */
 // Task lists of agents: storage, update semantics and the PostToolUse entry point.
-// Opt-in: the state hooks do nothing unless OMC_TASK_LIST=1 (see scripts/jev-task-list-state.mjs).
+// Opt-in: the hooks do nothing unless OMC_TASK_LIST=1 (see scripts/post-tool-verifier.mjs and scripts/jev-task-list-state.mjs).
 // The list of every agent is what the agent itself sent to a list tool (source of truth: the tool_input of a call that ran, as the
 // PostToolUse hook gets it); nothing here judges the work.
 //   <logdir>/lists/<session_id>/<agent_id|main>.json   the list of one agent (main = the main thread, no agent_id in the hook input)
@@ -392,6 +392,17 @@ export function applyUpdate(items, input, noteField) {
   return list;
 }
 
+// The tasks without an id are the ones this list owns (a task with an id is held by the host, so its status is not changed here): at most
+// one of them stays in progress, the first, and when no task of the list is in progress the first pending one without an id starts.
+function normalizeInProgress(list) {
+  const own = list.filter((x) => x.id === undefined);
+  for (const x of own.filter((y) => y.status === 'in_progress').slice(1)) x.status = 'pending';
+  if (list.some((x) => x.status === 'in_progress')) return list;
+  const next = own.find((x) => x.status === 'pending');
+  if (next) next.status = 'in_progress';
+  return list;
+}
+
 // The id of a task from the TaskCreate result: an object with an id (task.id, taskId, id) or the text "Task #<id> created successfully".
 export function taskIdOf(response) {
   const fromObject = (o) => {
@@ -446,7 +457,10 @@ export function nextList(record, data, env = process.env, broken = false) {
   const input = data?.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
   const items = Array.isArray(record?.items) ? record.items : [];
   if (broken && !replacesList(tool, input)) return null;
-  if (LIST_TOOL_RE.test(tool)) return applyUpdate(items, input, 'note');
+  if (LIST_TOOL_RE.test(tool)) {
+    const list = applyUpdate(items, input, 'note');
+    return list ? normalizeInProgress(list) : null; // applyUpdate returns fresh copies, so the normalized list is new as well
+  }
   if (tool === 'mcp__ccd_turn__update_plan') return applyUpdate(items, input, null);
   if (tool === 'mcp__ccd_turn__wrap_up') return items.length ? items.map((x) => ({ ...x, status: 'completed' })) : null; // wrap_up checks off the task list (its description)
   if (tool === 'TodoWrite') {
@@ -919,7 +933,14 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   let settled = 0;
   while (settled < ordered.length && eventMs(ordered[settled].name) + LATE_EVENT_MS < horizon) settled += 1;
   const toBase = late.length ? ordered : ordered.slice(0, settled);
+  // Two hooks that see one call (post-tool-verifier and jev-task-list-state) write two events for it, without a lock: the fold applies the
+  // first and skips the rest. A call with no tool_use_id is never a repeat. `seen` covers this whole fold, and the last applied call of the base.
+  const seen = new Set(initial?.tool_use_id ? [initial.tool_use_id] : []);
   const step = (state, { event }) => {
+    if (event.tool_use_id) {
+      if (seen.has(event.tool_use_id)) return state;
+      seen.add(event.tool_use_id);
+    }
     const record = applyEvent(state.record, event, key, env, state.broken);
     return record === state.record ? state : { record, broken: false };
   };
@@ -1016,6 +1037,22 @@ export function readList(sessionId, key, env = process.env) {
   } catch {
     return null;
   }
+}
+
+// The agent whose transcript a SessionStart names (<session>/subagents/agent-<id>.jsonl), else undefined.
+export const transcriptAgent = (path) => { const m = /[\\/]subagents[\\/]agent-([^\\/]+)\.jsonl$/.exec(String(path ?? '')); return m ? m[1] : undefined; };
+
+// The open tasks of a list as one line for the model after SessionStart: at most OPEN_TASKS_SHOWN tasks of OPEN_TASK_CHARS characters each,
+// the rest counted as "+N more". Completed tasks are left out; '' when no task is open.
+const OPEN_TASKS_SHOWN = 10;
+const OPEN_TASK_CHARS = 120;
+const OPEN_STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
+export function openTasksLine(record) {
+  const open = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed');
+  if (!open.length) return '';
+  const parts = open.slice(0, OPEN_TASKS_SHOWN).map((x) => `[${OPEN_STATUS_LABEL[x.status] || x.status}] ${cut(String(x.content).replace(/\s+/g, ' '), OPEN_TASK_CHARS)}`);
+  if (open.length > OPEN_TASKS_SHOWN) parts.push(`+${open.length - OPEN_TASKS_SHOWN} more`);
+  return `Open tasks: ${parts.join('; ')}`;
 }
 
 // A log row is small by design: every string of it (also in a list of strings) is cut to 200 characters, so an identifier the host sends

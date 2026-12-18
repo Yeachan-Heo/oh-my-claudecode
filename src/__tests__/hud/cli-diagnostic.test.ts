@@ -73,7 +73,6 @@ describe('HUD CLI diagnostic (no stdin, no watch mode)', () => {
 
     vi.doMock('../../hud/omc-state.js', () => ({
       readRalphStateForHud: vi.fn(() => null),
-      readUltraworkStateForHud: vi.fn(() => null),
       readPrdStateForHud: vi.fn(() => null),
       readAutopilotStateForHud: vi.fn(() => null),
       readJevStateForHud: vi.fn(() => null),

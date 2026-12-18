@@ -18,6 +18,9 @@ If you're new to Oh My ClaudeCode (OMC), follow the steps below in order.
 
 - [Claude Code](https://docs.anthropic.com/claude-code) must be installed
 - Claude Max/Pro subscription or an Anthropic API key is required
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
+- `jq` (needed by `/omc-setup`)
+- `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
 ---
 
@@ -58,12 +61,7 @@ If you want `omc setup`, `omc update`, `omc team`, `omc ask`, etc. on your shell
 npm i -g oh-my-claude-sisyphus@latest
 ```
 
-> **Known npm warning:** npm may print `deprecated prebuild-install@7.1.3` during this CLI install.
-> The warning currently comes from the upstream `better-sqlite3` native-addon dependency
-> (`better-sqlite3 -> prebuild-install`); `prebuild-install@7.1.3` is still the latest
-> published version, so there is no safe repo-side dependency bump or override to remove it
-> yet. The warning is tracked in [#2913](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/2913)
-> and does not by itself mean the OMC CLI install failed.
+npm may print a `deprecated prebuild-install@7.1.3` warning during this install; it does not mean the install failed. See [REFERENCE.md](./REFERENCE.md#terminal-cli).
 
 Both can be installed at the same time. The CLI auto-detects the plugin install and will not double-register skills under `~/.claude/skills/` (if you previously hit the duplicate-skill bug, run `omc update` once on 5.3.0+ — it self-heals leftover standalone skills that the plugin now provides via `prunePluginDuplicateSkills`).
 
@@ -81,6 +79,9 @@ After installation, run this in Claude Code:
 |------|-------------|
 | Claude Code | Must be installed |
 | Authentication | Claude Max/Pro subscription or `ANTHROPIC_API_KEY` environment variable |
+| Node.js | 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`) |
+| jq | Needed by `/omc-setup` |
+| git | Run inside a git repository, or in a directory with an `.omc-workspace` marker |
 
 ### Choosing a setup scope
 
@@ -280,8 +281,7 @@ Defaults → User config (~/.config/claude-omc/config.jsonc)
   // Magic keyword customization
   "magicKeywords": {
     "search": ["search", "find", "locate"],
-    "analyze": ["analyze", "investigate", "examine"],
-    "ultrathink": ["ultrathink", "think", "reason"]
+    "analyze": ["analyze", "investigate", "examine"]
   },
 
   // Optional prompt-level company context contract
@@ -365,10 +365,7 @@ You can customize the supported search, analysis, and deep-reasoning categories 
     "search": ["search", "find", "locate", "grep"],
 
     // Triggers analysis mode
-    "analyze": ["analyze", "debug", "investigate"],
-
-    // Triggers deep reasoning mode
-    "ultrathink": ["ultrathink", "think", "reason"]
+    "analyze": ["analyze", "debug", "investigate"]
   }
 }
 ```
@@ -377,13 +374,11 @@ You can customize the supported search, analysis, and deep-reasoning categories 
 
 ### Model routing configuration
 
-OMC automatically selects a model tier based on task complexity:
+Agents run on the tier pinned in their definition, unless `agents.<name>.model` overrides it. Set `routing.forceInherit` to make every agent inherit the parent model. It is also turned on automatically for CC Switch / LiteLLM, a custom `ANTHROPIC_BASE_URL`, Bedrock, and Vertex AI (`shouldAutoForceInherit` in `src/config/models.ts`, applied in `src/config/loader.ts`):
 
 ```jsonc
 {
   "routing": {
-    "enabled": true,
-    "defaultTier": "MEDIUM",
     // Force all agents to inherit the parent model
     // (auto-activated when using CC Switch, Bedrock, or Vertex AI)
     "forceInherit": false
@@ -404,7 +399,7 @@ The model selected with `/model` applies to the main conversation loop only. Del
 
 To run delegated work on a different model, use one of the supported surfaces (all three are honored by OMC's production `PreToolUse` enforcer):
 
-- **Per-call**: pass `model` explicitly on the `Task`/`Agent` call (e.g. `model: "fable"`). An explicit model is kept by default; with Jev `model-routing` active, Jev's answer replaces an explicit `haiku`, `sonnet` or `opus`, and with `OMC_JEV_MODEL_ROUTING_NAMED_MODELS=1` also a model such as `fable` (see the section "Model routing: what Jev sees and which calls are asked" of `docs/HOOKS.md`). With `OMC_JEV_MODEL_ROUTING_MARKER=1`, a first line `use fable` pins the model of one call in either case.
+- **Per-call**: pass `model` explicitly on the `Task`/`Agent` call (e.g. `model: "fable"`). An explicit model is kept by default; with Jev `model-routing` active, Jev's answer replaces an explicit `haiku`, `sonnet` or `opus`, and with `OMC_JEV_MODEL_ROUTING_NAMED_MODELS=1` also a model such as `fable` (see the section "Model routing: what Jev sees and which calls are asked" of `docs/JEV.md`). With `OMC_JEV_MODEL_ROUTING_MARKER=1`, a first line `use fable` pins the model of one call in either case.
 - **Per-agent override**: `"agents": { "planner": { "model": "fable" } }` — precise, applies to a single agent; the resolved tier alias is injected into the Task call automatically.
 - **Everything inherits**: `"routing": { "forceInherit": true }` — drops per-agent routing entirely (the "nuclear option"; auto-enabled on Bedrock/Vertex/proxy for provider compatibility).
 

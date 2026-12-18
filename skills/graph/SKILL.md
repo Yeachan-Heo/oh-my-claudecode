@@ -89,10 +89,13 @@ for what built-in executors actually execute today.
 
 - **Edge support**: built-in command/agent executors cover `fixed` edges and
   `fan_out`/`join` pairs. `conditional` and `back_edge` routes are fully
-  supported by the runtime and scheduler contracts but require a custom
-  NodeExecutor that emits `route` on its results — built-in executors never
-  produce routes, so graphs relying on them fail fast with
-  `route_required` rather than guessing.
+  supported by the runtime and scheduler contracts but require a route on the
+  node result: a custom NodeExecutor emits `route`, or with
+  `OMC_GRAPH_OUTPUT_ROUTE=on` the built-in executors take it from a
+  `ROUTE:`/`SCORE:` line of their output (command nodes: stdout only; see the
+  `OMC_GRAPH_OUTPUT_ROUTE` row in docs/HOOKS.md, Graph Run Switches). Without
+  the switch built-in executors never produce routes, so graphs relying on them
+  fail fast with `route_required` rather than guessing.
 - **Crash-recovery guarantee is at-least-once** for command nodes: a crash
   between an external side effect and its journal append re-executes that node
   on resume. For `idempotent` commands, the resolved key is available to the

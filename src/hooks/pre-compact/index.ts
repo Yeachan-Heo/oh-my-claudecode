@@ -21,12 +21,13 @@ import { createHash } from "crypto";
 import { join } from "path";
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
-import { initJobDb, getActiveJobs, getRecentJobs, getJobStats } from '../../lib/job-state-db.js';
 import type { AutopilotState } from '../autopilot/types.js';
 import type { RalphLoopState } from '../ralph/loop.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
 import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
+import { readAgentList } from '../../lib/task-list-read.js';
+import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
 
 // ============================================================================
 // Types
@@ -219,13 +220,34 @@ export async function saveModeSummary(
 }
 
 /**
- * Read TODO counts from todos.json
+ * Read TODO counts. The main list of the task list (items without a task id, OMC_TASK_LIST=1) and the native task store of the
+ * session count first: a native task is completed, or pending or in progress while it is incomplete. Without any task, the
+ * todos.json files count.
  */
-function readTodoSummary(directory: string): {
+async function readTodoSummary(directory: string, sessionId?: string): Promise<{
   pending: number;
   in_progress: number;
   completed: number;
-} {
+}> {
+  const summary = { pending: 0, in_progress: 0, completed: 0 };
+  if (sessionId) {
+    const record = await readAgentList(directory, sessionId);
+    for (const item of record?.items ?? []) {
+      if (item.id !== undefined) continue; // a mirror of a native task: counted from the store below
+      if (item.status === 'pending') summary.pending++;
+      else if (item.status === 'in_progress') summary.in_progress++;
+      else if (item.status === 'completed') summary.completed++;
+    }
+    for (const task of readTaskFiles(sessionId)) {
+      if (task.status === 'completed') summary.completed++;
+      else if (isTaskIncomplete(task)) {
+        if (task.status === 'pending') summary.pending++;
+        else summary.in_progress++;
+      }
+    }
+    if (summary.pending + summary.in_progress + summary.completed > 0) return summary;
+  }
+
   const todoPaths = [
     join(directory, ".claude", "todos.json"),
     join(getOmcRoot(directory), "state", "todos.json"),
@@ -253,52 +275,6 @@ function readTodoSummary(directory: string): {
   }
 
   return { pending: 0, in_progress: 0, completed: 0 };
-}
-
-/**
- * Get summary of active and recent background jobs from SQLite DB
- * Queries .omc/state/jobs.db for Codex/Gemini job statuses
- */
-async function getActiveJobsSummary(directory: string): Promise<{
-  activeJobs: Array<{ jobId: string; provider: string; model: string; agentRole: string; spawnedAt: string }>;
-  recentJobs: Array<{ jobId: string; provider: string; status: string; agentRole: string; completedAt?: string }>;
-  stats: { total: number; active: number; completed: number; failed: number } | null;
-}> {
-  try {
-    const dbReady = await initJobDb(directory);
-    if (!dbReady) {
-      return { activeJobs: [], recentJobs: [], stats: null };
-    }
-
-    const active = getActiveJobs(undefined, directory);
-    const recent = getRecentJobs(undefined, 5 * 60 * 1000, directory); // Last 5 minutes
-
-    // Filter recent to only completed/failed (not active ones which are already listed)
-    const recentCompleted = recent.filter(j => j.status === 'completed' || j.status === 'failed');
-
-    const stats = getJobStats(directory);
-
-    return {
-      activeJobs: active.map(j => ({
-        jobId: j.jobId,
-        provider: j.provider,
-        model: j.model,
-        agentRole: j.agentRole,
-        spawnedAt: j.spawnedAt,
-      })),
-      recentJobs: recentCompleted.slice(0, 10).map(j => ({
-        jobId: j.jobId,
-        provider: j.provider,
-        status: j.status,
-        agentRole: j.agentRole,
-        completedAt: j.completedAt,
-      })),
-      stats,
-    };
-  } catch (error) {
-    console.error('[PreCompact] Error reading job state DB:', error);
-    return { activeJobs: [], recentJobs: [], stats: null };
-  }
 }
 
 /**
@@ -370,8 +346,7 @@ export async function createCompactCheckpoint(
   sessionId?: string,
 ): Promise<CompactCheckpoint> {
   const activeModes = await saveModeSummary(directory, sessionId);
-  const todoSummary = readTodoSummary(directory);
-  const jobsSummary = await getActiveJobsSummary(directory);
+  const todoSummary = await readTodoSummary(directory, sessionId);
   const planRefs = collectPlanRefs(directory, sessionId);
 
   return {
@@ -381,11 +356,6 @@ export async function createCompactCheckpoint(
     active_modes: activeModes as CompactCheckpoint["active_modes"],
     todo_summary: todoSummary,
     wisdom_exported: false,
-    background_jobs: {
-      active: jobsSummary.activeJobs,
-      recent: jobsSummary.recentJobs,
-      stats: jobsSummary.stats,
-    },
     plan_refs: planRefs,
   };
 }

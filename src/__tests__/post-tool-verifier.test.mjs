@@ -12,6 +12,7 @@ import process from 'process';
 import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure, isBackgroundToolInvocation, isClaudeCodeWriteSuccess, isNonZeroExitWithOutput, summarizeAgentResult } from '../../scripts/post-tool-verifier.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
+cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
 cpSync(join(process.cwd(), 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
 execFileSync('npx', ['tsx', '-e', `import { provisionStandaloneStateLockBridge } from './src/installer/index.ts'; provisionStandaloneStateLockBridge(${JSON.stringify(process.cwd())}, ${JSON.stringify(join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'))});`], { cwd: process.cwd(), stdio: 'inherit' });
 process.on('exit', () => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
@@ -1436,6 +1437,8 @@ describe('background operation detection (issue #3578)', () => {
       });
 
       expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+      // TaskOutput was removed in CC 2.1.277; the advice must not name it.
+      expect(out.hookSpecificOutput.additionalContext).not.toContain('TaskOutput');
     });
 
     it('fires for a Task output leading with the launch announcement', () => {
@@ -1518,5 +1521,171 @@ describe('headings inside <remember> notes in the template hook', () => {
 
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
+  });
+});
+
+describe('Agent is handled like Task', () => {
+  it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['Task', 'Agent'])('%s output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: '<remember priority>keep this rule</remember><remember>second note</remember>',
+        session_id: `agent-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
+      expect(priority).toContain('## Priority Context');
+      expect(priority).toContain('keep this rule');
+      expect(working).toContain('second note');
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s near the context threshold gets the preemptive warning', (toolName) => {
+    withTempDir((tempDir) => {
+      const transcriptPath = join(tempDir, 'transcript.jsonl');
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({ message: { usage: { input_tokens: 72, context_window: 100 } } })}\n`,
+      );
+
+      const out = runPostToolVerifier(
+        {
+          cwd: tempDir,
+          transcript_path: transcriptPath,
+          tool_name: toolName,
+          tool_input: {},
+          tool_response: 'ok',
+          session_id: `agent-preemptive-${toolName}`,
+        },
+        {
+          OMC_QUIET: '2',
+          OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+          OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+        },
+      );
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('[OMC WARNING] Context at 72%');
+    });
+  });
+
+  it.each(['task', 'agent'])('%s lowercase is handled for background launches', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-lower-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['task', 'agent'])('%s lowercase output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-lower-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['task', 'agent'])('%s lowercase output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `<remember>lower-${toolName}</remember>`,
+        session_id: `agent-lower-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      expect(readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8')).toContain(`lower-${toolName}`);
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s reports a background launch announced in the tool response', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore' },
+      tool_response: 'Async agent launched successfully\nagentId: a8de3dd',
+      session_id: `agent-announce-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s structured background response with run_in_background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: { status: 'async_launched', content: [{ type: 'text', text: 'ok' }] },
+      session_id: `agent-structured-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s error output reports delegation failure', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore' },
+      tool_response: 'error: delegation refused',
+      session_id: `agent-fail-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Task delegation failed');
+  });
+
+  it('handles camelCase payload fields and distinct tool_use_id payloads', () => {
+    for (const toolUseId of ['toolu_agent_a', 'toolu_agent_b']) {
+      const out = runPostToolVerifier({
+        toolName: 'Agent',
+        toolInput: { description: 'explore', run_in_background: true },
+        toolOutput: 'ok',
+        sessionId: 'agent-concurrent-ids',
+        tool_use_id: toolUseId,
+      });
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+    }
   });
 });

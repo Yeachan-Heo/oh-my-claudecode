@@ -1,30 +1,26 @@
-# oh-my-claudecode v5.8.4: Hooks improvements, Jev enhancements, Teleport fix
+# oh-my-claudecode v5.15.0: checkpoint stage replaces, read the agent
 
 ## Release Notes
 
-v5.8.4 is a patch release that adds opt-in shell command checks, improves Jev model routing, fixes worktree teleport for projects without package.json, and hardens Windows plugin hook spawning.
+Release with **2 new features**, **1 other change** across **3 merged PRs**.
 
 ### Highlights
 
-- **feat(hooks): opt-in shell command checks for Bash and PowerShell** (#4925) — enable with `OMC_SHELL_CHECKS=1`
-- **feat(jev): let a use marker pin the model and effort of a model-routing call** (#4924)
-- **fix(teleport): skip the dependency step when the new worktree has no package.json** (#4919)
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
 
-### Features
+### New Features
 
-- **feat(hooks): opt-in shell command checks for Bash and PowerShell** (#4925)
-- **feat(jev): let a use marker pin the model and effort of a model-routing call** (#4924)
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
 
-### Bug Fixes
+### Other Changes
 
-- **fix(jev): Stop completion output, Noul probabilities, loop-continuation excerpt, parent-message notices** (#4923)
-- **fix(teleport): skip the dependency step when the new worktree has no package.json** (#4919)
-- **fix(types): add TypeScript declarations for hook-command-normalizer module**
-- **fix(hooks): spawn plugin hooks without a shell on Windows**
+- **Read team task claim lease length from OMC_TEAM_TASK_LEASE_MS** (#5609)
 
 ### Stats
 
-- **5 PRs merged** | **2 new features** | **4 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **3 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **1 other change**
 
 ### Install / Update
 
@@ -33,7 +29,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.8.4
+npm install -g oh-my-claude-sisyphus@5.15.0
 ```
 
 **Claude Code plugin:**
@@ -42,4 +38,10 @@ npm install -g oh-my-claude-sisyphus@5.8.4
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.8.3...v5.8.4
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.14.0...v5.15.0
+
+## Contributors
+
+Thank you to all contributors who made this release possible!
+
+@maciejdrazkowski

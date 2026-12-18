@@ -94,4 +94,3 @@ export declare function writeApprovalDecision(runsRoot: string, runId: string, a
  */
 export declare function prunePendingApprovals(runsRoot: string, runId: string): void;
 export {};
-//# sourceMappingURL=remote-approval.d.ts.map

@@ -16,7 +16,8 @@ import { TRACKED_TOOLS as RULES_TRACKED_TOOLS } from '../hooks/rules-injector/co
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const SCRIPT_NAME = 'post-tool-directory-context-injector.mjs';
-const SCRIPT_PATH = join(REPO_ROOT, 'scripts', SCRIPT_NAME);
+const DIRECTORY_MODULE_PATH = join(REPO_ROOT, 'scripts', SCRIPT_NAME);
+const RULES_HANDLER_PATH = join(REPO_ROOT, 'scripts', 'post-tool-rules-injector.mjs');
 const DIST_HOOK = join(REPO_ROOT, 'dist', 'hooks', 'directory-readme-injector', 'index.js');
 
 interface HookCommand { type: string; command: string; args?: string[]; timeout?: number }
@@ -34,7 +35,7 @@ function postToolUseCommands(): string[] {
 }
 
 function runInjector(payload: unknown, env: Record<string, string> = {}): Record<string, unknown> {
-  const stdout = execFileSync(process.execPath, [SCRIPT_PATH], {
+  const stdout = execFileSync(process.execPath, [RULES_HANDLER_PATH], {
     input: JSON.stringify(payload),
     encoding: 'utf-8',
     env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...env },
@@ -43,13 +44,10 @@ function runInjector(payload: unknown, env: Record<string, string> = {}): Record
 }
 
 describe('PostToolUse directory-context injector registration (issue #4006)', () => {
-  it('ships the wrapper script', () => {
-    expect(existsSync(SCRIPT_PATH)).toBe(true);
-  });
-
-  it('registers the wrapper on PostToolUse so nested AGENTS.md is actually delivered', () => {
+  it('delivers nested AGENTS.md through the registered PostToolUse rules handler', () => {
     const commands = postToolUseCommands();
-    expect(commands.some((command) => command.includes(SCRIPT_NAME))).toBe(true);
+    expect(commands.some((command) => command.includes('post-tool-rules-injector.mjs'))).toBe(true);
+    expect(commands.some((command) => command.includes(SCRIPT_NAME))).toBe(false);
   });
 
   it('scopes the file injectors to the tools they track so other tool calls skip the launch', () => {
@@ -64,15 +62,15 @@ describe('PostToolUse directory-context injector registration (issue #4006)', ()
     const claudeToolNames: Record<string, string> = { read: 'Read', write: 'Write', edit: 'Edit', multiedit: 'MultiEdit' };
     const expectedTools = (tracked: readonly string[]) => tracked.map((tool) => claudeToolNames[tool]).sort();
 
-    // A wildcard matcher would launch the hook for tools whose processToolExecution() is a guaranteed no-op.
-    expect(groups(SCRIPT_NAME).map((group) => group.matcher)).not.toContain('*');
+    // A wildcard matcher would launch the handler for tools whose processToolExecution() is a guaranteed no-op.
     expect(groups('post-tool-rules-injector.mjs').map((group) => group.matcher)).not.toContain('*');
-    expect(matcherTools(SCRIPT_NAME)).toEqual(expectedTools(DIRECTORY_TRACKED_TOOLS));
+    // The handler runs the directory context in-process, so its matcher must cover the directory tools too.
+    expect(matcherTools('post-tool-rules-injector.mjs')).toEqual(expect.arrayContaining(expectedTools(DIRECTORY_TRACKED_TOOLS)));
     expect(matcherTools('post-tool-rules-injector.mjs')).toEqual(expectedTools(RULES_TRACKED_TOOLS));
   });
 
   it('loads the hook from the built dist path the build emits', () => {
-    const source = readFileSync(SCRIPT_PATH, 'utf-8');
+    const source = readFileSync(DIRECTORY_MODULE_PATH, 'utf-8');
     expect(source).toContain("'dist', 'hooks', 'directory-readme-injector', 'index.js'");
     expect(source).toContain('createDirectoryReadmeInjectorHook');
   });
@@ -111,6 +109,41 @@ describe('PostToolUse directory-context injector registration (issue #4006)', ()
       expect(output.hookEventName).toBe('PostToolUse');
       expect(output.additionalContext).toContain('NESTED-AGENTS-TOKEN');
       expect(output.additionalContext).toContain('[Project AGENTS:');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!existsSync(DIST_HOOK))('leaves a context file that does not fit the output limit out, names its path, and does not mark it', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'omc-injector-cap-'));
+    try {
+      mkdirSync(join(projectRoot, 'src', 'nested'), { recursive: true });
+      const agentsPath = join(projectRoot, 'src', 'nested', 'AGENTS.md');
+      writeFileSync(agentsPath, `# nested\n\n${'LONG-AGENTS-LINE\n'.repeat(1500)}`);
+      writeFileSync(join(projectRoot, 'src', 'nested', 'code.ts'), 'export {};\n');
+
+      const payload = {
+        tool_name: 'Read',
+        tool_input: { file_path: join(projectRoot, 'src', 'nested', 'code.ts') },
+        session_id: `cap-${Date.now()}`,
+        cwd: projectRoot,
+      };
+      const additionalContextOf = (): string => {
+        const result = execFileSync(process.execPath, [RULES_HANDLER_PATH], {
+          input: JSON.stringify(payload),
+          encoding: 'utf-8',
+          env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT },
+        });
+        const output = JSON.parse(result.trim()) as { hookSpecificOutput?: { additionalContext: string } };
+        return output.hookSpecificOutput?.additionalContext ?? '';
+      };
+
+      // The second call still names the file: a file that did not fit was not marked as injected.
+      for (const context of [additionalContextOf(), additionalContextOf()]) {
+        expect(context).not.toContain('LONG-AGENTS-LINE');
+        expect(context).toContain(agentsPath);
+        expect(context.length).toBeLessThanOrEqual(10_000);
+      }
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }

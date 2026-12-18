@@ -53,4 +53,3 @@ export declare class ContextCollector {
 }
 /** Global singleton context collector instance */
 export declare const contextCollector: ContextCollector;
-//# sourceMappingURL=collector.d.ts.map

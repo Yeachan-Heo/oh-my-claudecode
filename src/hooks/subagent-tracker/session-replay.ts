@@ -7,7 +7,7 @@
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
 
-import { existsSync, appendFileSync, readFileSync, mkdirSync, readdirSync, unlinkSync, statSync } from 'fs';
+import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
@@ -54,6 +54,10 @@ export interface ReplayEvent {
     worktree_root: string;
     truncated: boolean;
   };
+  /** Token usage of a stopped agent, from its transcript. */
+  tokens?: ReplayTokens;
+  /** Set when the token total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+  token_limit_exceeded?: boolean;
   /** Hook name (e.g., "keyword-detector") */
   hook?: string;
   /** Claude Code event (e.g., "UserPromptSubmit") */
@@ -92,6 +96,14 @@ export interface ReplaySummary {
   agents_untracked_stops?: number;
   /** Number of agent stops that left a dirty worktree behind (#3663). */
   dirty_worktrees?: number;
+  /** Token total of each agent stop that has a transcript total. */
+  agent_tokens?: Array<{
+    agent: string;
+    agent_type: string;
+    total_tokens: number;
+    partial?: boolean;
+    token_limit_exceeded?: boolean;
+  }>;
   tool_summary: Record<string, { count: number; total_ms: number; avg_ms: number; max_ms: number }>;
   bottlenecks: Array<{ tool: string; agent: string; avg_ms: number }>;
   timeline_range: { start: number; end: number };
@@ -111,7 +123,6 @@ export interface ReplaySummary {
 // ============================================================================
 
 const REPLAY_PREFIX = 'agent-replay-';
-const MAX_REPLAY_FILES = 10;
 const MAX_REPLAY_SIZE_BYTES = 5 * 1024 * 1024; // 5MB per session
 
 // Session start time cache (per session)
@@ -212,6 +223,17 @@ export function recordAgentStart(
   });
 }
 
+export interface ReplayTokens {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  /** Sum of the four buckets. */
+  total_tokens: number;
+  /** The total is a lower bound. */
+  partial?: boolean;
+}
+
 export interface AgentStopReplayMetadata {
   synthetic?: boolean;
   telemetry_status?: "unmatched_stop";
@@ -224,6 +246,8 @@ export interface AgentStopReplayMetadata {
     worktree_root: string;
     truncated: boolean;
   };
+  tokens?: ReplayTokens;
+  token_limit_exceeded?: boolean;
 }
 
 /**
@@ -248,6 +272,8 @@ export function recordAgentStop(
     telemetry_status: metadata?.telemetry_status,
     reason: metadata?.reason,
     dirty_worktree: metadata?.dirty_worktree,
+    tokens: metadata?.tokens,
+    token_limit_exceeded: metadata?.token_limit_exceeded,
   });
 }
 
@@ -416,6 +442,15 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
         if (event.dirty_worktree) {
           summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
         }
+        if (event.tokens) {
+          (summary.agent_tokens ??= []).push({
+            agent: event.agent,
+            agent_type: event.agent_type || "unknown",
+            total_tokens: event.tokens.total_tokens,
+            ...(event.tokens.partial ? { partial: true } : {}),
+            ...(event.token_limit_exceeded ? { token_limit_exceeded: true } : {}),
+          });
+        }
         if (event.synthetic || event.telemetry_status === 'unmatched_stop') {
           summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
           break;
@@ -530,41 +565,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   summary.bottlenecks.sort((a, b) => b.avg_ms - a.avg_ms);
 
   return summary;
-}
-
-// ============================================================================
-// Cleanup Functions
-// ============================================================================
-
-/**
- * Clean up old replay files, keeping only the most recent ones
- */
-export function cleanupReplayFiles(directory: string): number {
-  const stateDir = join(getOmcRoot(directory), 'state');
-  if (!existsSync(stateDir)) return 0;
-
-  try {
-    const files = readdirSync(stateDir)
-      .filter(f => f.startsWith(REPLAY_PREFIX) && f.endsWith('.jsonl'))
-      .map(f => ({
-        name: f,
-        path: join(stateDir, f),
-        mtime: statSync(join(stateDir, f)).mtimeMs,
-      }))
-      .sort((a, b) => b.mtime - a.mtime);
-
-    let removed = 0;
-    for (let i = MAX_REPLAY_FILES; i < files.length; i++) {
-      try {
-        unlinkSync(files[i].path);
-        removed++;
-      } catch { /* ignore */ }
-    }
-
-    return removed;
-  } catch {
-    return 0;
-  }
 }
 
 /**

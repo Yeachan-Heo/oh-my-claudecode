@@ -1,12 +1,12 @@
 import { execFileSync } from 'child_process';
 import { createReadStream } from 'fs';
-import { basename, dirname, join, normalize, resolve } from 'path';
+import { basename, dirname, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { getSessionFile, uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
 import type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
 
@@ -109,7 +109,7 @@ function buildTargets(projectRoot: string, projectRoots: string[], scopeMode: 'c
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
-  if (scopeMode === 'all') {
+  if (scopeMode === 'all' || scopeMode === 'project') {
     for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
       targets.push({ filePath, sourceType: 'project-transcript' });
     }
@@ -342,10 +342,25 @@ function recordSession(
   return { stats, timestamp };
 }
 
+function isIncidentalTranscript(target: SessionFile, projectFilter?: string): boolean {
+  if (!projectFilter) return false;
+  if (target.sourceType === 'legacy-transcript') return true;
+  if (target.sourceType !== 'project-transcript') return false;
+
+  // Before open, the encoded project directory is the only available identity.
+  const projects = join(getClaudeConfigDir(), 'projects');
+  const [directory] = relative(projects, target.filePath).split(sep);
+  // The requested name may be in the omitted suffix.
+  if (isTruncatedProjectDirectory(directory)) return false;
+  return !matchesProjectFilter(directory, encodeProjectPath(projectFilter));
+}
+
 async function scanJsonlTarget(target: SessionFile, sessions: Map<string, MutableSessionStats>, filters: ScanFilters): Promise<void> {
   const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
-  const reader = createInterface({ input: createReadStream(target.filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
+  const input = createReadStream(target.filePath, { encoding: 'utf-8' });
+  const reader = createInterface({ input, crlfDelay: Infinity });
   const lastTimestamps = new Map<string, string>();
+  let matched = false;
 
   try {
     for await (const rawLine of reader) {
@@ -359,6 +374,7 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
 
       const session = recordSession(target, record, sessions, filters, target.mtimeMs);
       if (!session) continue;
+      matched = true;
       const { stats, timestamp } = session;
       updateIdleGap(stats, lastTimestamps.get(stats.sessionId), timestamp);
       if (timestamp) lastTimestamps.set(stats.sessionId, timestamp);
@@ -391,6 +407,9 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
         if (record.event === 'hook_fire') stats.replayHooksFired += 1;
       }
     }
+  } catch (error) {
+    // Never return partial results for a known match or mask processing errors.
+    if (error !== input.errored || matched || !isIncidentalTranscript(target, filters.projectFilter)) throw error;
   } finally {
     reader.close();
   }

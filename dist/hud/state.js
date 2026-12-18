@@ -7,7 +7,7 @@
 import { existsSync, readFileSync, mkdirSync, unlinkSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
-import { validateWorkingDirectory, getOmcRoot, ensureSessionStateDir, resolveSessionStatePath, } from "../lib/worktree-paths.js";
+import { validateWorkingDirectory, getOmcRoot, ensureSessionStateDir, resolveSessionStatePaths, } from "../lib/worktree-paths.js";
 import { atomicWriteFileSync, atomicWriteJsonSync, } from "../lib/atomic-write.js";
 import { DEFAULT_HUD_CONFIG, PRESET_CONFIGS, isHudLocale, resolveHudLabels, sanitizeHudLabels, } from "./types.js";
 import { DEFAULT_MISSION_BOARD_CONFIG } from "./mission-board.js";
@@ -30,7 +30,7 @@ function getLegacyRootStateFilePath(directory) {
 function getStateFilePath(directory, sessionId) {
     const baseDir = validateWorkingDirectory(directory);
     if (sessionId) {
-        return resolveSessionStatePath("hud", sessionId, baseDir);
+        return resolveSessionStatePaths("hud", sessionId, baseDir).sessionScoped;
     }
     return getLocalStateFilePath(baseDir);
 }
@@ -234,14 +234,24 @@ export function getBackgroundTaskCount(state) {
  * Priority: settings.json > hud-config.json (legacy) > defaults
  */
 export function readHudConfig() {
+    return readHudConfigWithSettings().config;
+}
+/**
+ * Read the HUD configuration and the settings.json object it comes from, in one read. The settings object is null
+ * when the file is missing or unreadable. It is returned beside the config, never inside it, so it is never written back.
+ */
+export function readHudConfigWithSettings() {
     const settingsFile = getSettingsFilePath();
     const legacyConfig = getLegacyHudConfig();
+    let settingsObject = null;
+    let config = null;
     if (existsSync(settingsFile)) {
         try {
             const content = readFileSync(settingsFile, "utf-8");
             const settings = JSON.parse(content);
+            settingsObject = settings;
             if (settings.omcHud) {
-                return mergeWithDefaults({
+                config = mergeWithDefaults({
                     ...legacyConfig,
                     ...settings.omcHud,
                     elements: mergeElements(legacyConfig?.elements, settings.omcHud.elements),
@@ -262,10 +272,11 @@ export function readHudConfig() {
             console.error("[HUD] Failed to read settings.json:", error instanceof Error ? error.message : error);
         }
     }
-    if (legacyConfig) {
-        return mergeWithDefaults(legacyConfig);
-    }
-    return mergeWithDefaults({});
+    if (config)
+        return { config, settings: settingsObject };
+    if (legacyConfig)
+        return { config: mergeWithDefaults(legacyConfig), settings: settingsObject };
+    return { config: mergeWithDefaults({}), settings: settingsObject };
 }
 /**
  * Merge partial config with defaults
@@ -382,4 +393,3 @@ export async function initializeHUDState(directory, sessionId) {
         console.error(`HUD cleanup: removed ${removedStale} stale tasks, marked ${markedOrphaned} orphaned tasks`);
     }
 }
-//# sourceMappingURL=state.js.map

@@ -7,7 +7,7 @@
  * 3. getAgentDefinitions() for agent registry
  * 4. omcSystemPrompt for the main orchestrator
  */
-import { loadAgentPrompt, parseDisallowedTools, getExtraDisallowedTools, mergeDisallowedTools } from './utils.js';
+import { loadAgentPrompt, parseDisallowedTools, parseTools, getExtraDisallowedTools, mergeDisallowedTools } from './utils.js';
 import { loadConfig } from '../config/loader.js';
 import { resolveInheritedModelFromEnv } from '../config/models.js';
 import { appendSkininthegamebrosGuidance } from './skininthegamebros-guidance.js';
@@ -226,7 +226,7 @@ export function getAgentDefinitions(options) {
         result[name] = {
             description: override?.description ?? agentConfig.description,
             prompt: appendSkininthegamebrosGuidance(override?.prompt ?? agentConfig.prompt, 'agent'),
-            tools: override?.tools ?? agentConfig.tools,
+            tools: override?.tools ?? parseTools(name) ?? agentConfig.tools,
             disallowedTools,
             model: resolvedModel,
             defaultModel: resolvedDefaultModel,
@@ -328,7 +328,7 @@ This is the recommended workflow for any bug that requires running actual servic
 - Static code analysis -> use architect
 
 ## Workflow
-1. Analyze the user's request and break it into tasks using TodoWrite
+1. Analyze the user's request and break it into tasks using the task list (the task_list tool when it is available, otherwise TaskCreate/TaskUpdate or TodoWrite)
 2. Mark the first task in_progress and BEGIN WORKING
 3. Delegate to appropriate subagents based on task type
 4. Coordinate results and handle any issues WITHOUT STOPPING
@@ -356,4 +356,3 @@ Before concluding, you MUST verify:
 - [ ] The user's original request is FULLY satisfied
 
 If ANY checkbox is unchecked, YOU ARE NOT DONE. Continue working.`;
-//# sourceMappingURL=definitions.js.map

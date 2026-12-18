@@ -14,9 +14,8 @@ export interface DetectedKeyword {
     position: number;
 }
 /**
- * Priority order for keyword detection. Exported so the shadow judgment
- * points (jev-shadow.ts) can derive their criteria from the same constants
- * the detector emits.
+ * Priority order for keyword detection. The skill-trigger criteria list in the
+ * judgment-point registry is checked against it (points-registry-parity test).
  */
 export declare const KEYWORD_PRIORITY: KeywordType[];
 export declare function isRetiredWorkflowSlashInvocation(text: string): boolean;
@@ -143,4 +142,3 @@ export declare function applyRalplanGate(keywords: KeywordType[], text: string):
     gatedKeywords: KeywordType[];
 };
 export {};
-//# sourceMappingURL=index.d.ts.map

@@ -1,5 +1,7 @@
+/** @deprecated no replacement; removal in the next major */
 export const HOOK_NAME = "non-interactive-env"
 
+/** @deprecated no replacement; removal in the next major */
 export const NON_INTERACTIVE_ENV: Record<string, string> = {
   CI: "true",
   DEBIAN_FRONTEND: "noninteractive",
@@ -26,6 +28,7 @@ export const NON_INTERACTIVE_ENV: Record<string, string> = {
 /**
  * Shell command guidance for non-interactive environments.
  * These patterns should be followed to avoid hanging on user input.
+ * @deprecated no replacement; removal in the next major
  */
 export const SHELL_COMMAND_PATTERNS = {
   // Package managers - always use non-interactive flags

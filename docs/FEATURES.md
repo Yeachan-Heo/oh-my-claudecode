@@ -4,15 +4,12 @@
 
 ## Table of Contents
 1. [Notepad Wisdom System](#notepad-wisdom-system)
-2. [Delegation Categories](#delegation-categories)
-3. [Directory Diagnostics](#directory-diagnostics)
-4. [Dynamic Prompt Generation](#dynamic-prompt-generation)
-5. [Agent Templates](#agent-templates)
-6. [Autopilot](#autopilot)
-7. [lookout](#lookout)
-8. [Task List](#task-list)
-9. [Team Task Escalation Marker](#team-task-escalation-marker)
-10. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+2. [Directory Diagnostics](#directory-diagnostics)
+3. [Autopilot](#autopilot)
+4. [lookout](#lookout)
+5. [Task List](#task-list)
+6. [Team Task Escalation Marker](#team-task-escalation-marker)
+7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -24,145 +21,6 @@ Plan-scoped knowledge capture for agents executing tasks. Each plan gets its own
 - **decisions.md**: Architectural choices and rationales
 - **issues.md**: Problems and blockers
 - **problems.md**: Technical debt and gotchas
-
-All entries are timestamped automatically.
-
-### Core Functions
-
-```typescript
-// Initialize notepad directory
-initPlanNotepad(planName: string, directory?: string): boolean
-
-// Add entries
-addLearning(planName: string, content: string, directory?: string): boolean
-addDecision(planName: string, content: string, directory?: string): boolean
-addIssue(planName: string, content: string, directory?: string): boolean
-addProblem(planName: string, content: string, directory?: string): boolean
-
-// Read wisdom
-readPlanWisdom(planName: string, directory?: string): PlanWisdom
-getWisdomSummary(planName: string, directory?: string): string
-```
-
-### Types
-
-```typescript
-export interface WisdomEntry {
-  timestamp: string;  // ISO 8601: "YYYY-MM-DD HH:MM:SS"
-  content: string;
-}
-
-export type WisdomCategory = 'learnings' | 'decisions' | 'issues' | 'problems';
-
-export interface PlanWisdom {
-  planName: string;
-  learnings: WisdomEntry[];
-  decisions: WisdomEntry[];
-  issues: WisdomEntry[];
-  problems: WisdomEntry[];
-}
-```
-
-### Usage Example
-
-```typescript
-import { initPlanNotepad, addLearning, readPlanWisdom } from '@/features/notepad-wisdom';
-
-// Initialize and record
-initPlanNotepad('api-v2-migration');
-addLearning('api-v2-migration', 'API routes use Express Router pattern in src/routes/');
-
-// Read back
-const wisdom = readPlanWisdom('api-v2-migration');
-console.log(wisdom.learnings[0].content);
-```
-
----
-
-## Delegation Categories
-
-Semantic task classification that automatically determines model tier, temperature, and thinking budget.
-
-### Available Categories
-
-| Category | Tier | Temp | Thinking | Use For |
-|----------|------|------|----------|---------|
-| `visual-engineering` | HIGH | 0.7 | high | UI/UX, frontend, design systems |
-| `ultrabrain` | HIGH | 0.3 | max | Complex reasoning, architecture, debugging |
-| `artistry` | MEDIUM | 0.9 | medium | Creative solutions, brainstorming |
-| `quick` | LOW | 0.1 | low | Simple lookups, basic operations |
-| `writing` | MEDIUM | 0.5 | medium | Documentation, technical writing |
-| `unspecified-low` | LOW | 0.1 | low | Default for simple tasks |
-| `unspecified-high` | HIGH | 0.5 | high | Default for complex tasks |
-
-### Core Functions
-
-```typescript
-// Resolve category configuration
-resolveCategory(category: DelegationCategory): ResolvedCategory
-
-// Auto-detect from prompt
-detectCategoryFromPrompt(taskPrompt: string): DelegationCategory | null
-
-// Get category with context
-getCategoryForTask(context: CategoryContext): ResolvedCategory
-
-// Enhance prompt with category guidance
-enhancePromptWithCategory(taskPrompt: string, category: DelegationCategory): string
-
-// Individual accessors
-getCategoryTier(category: DelegationCategory): ComplexityTier
-getCategoryTemperature(category: DelegationCategory): number
-getCategoryThinkingBudget(category: DelegationCategory): ThinkingBudget
-getCategoryThinkingBudgetTokens(category: DelegationCategory): number
-getCategoryPromptAppend(category: DelegationCategory): string
-```
-
-### Types
-
-```typescript
-export type DelegationCategory =
-  | 'visual-engineering'
-  | 'ultrabrain'
-  | 'artistry'
-  | 'quick'
-  | 'writing'
-  | 'unspecified-low'
-  | 'unspecified-high';
-
-export type ThinkingBudget = 'low' | 'medium' | 'high' | 'max';
-
-export interface ResolvedCategory {
-  category: DelegationCategory;
-  tier: ComplexityTier;
-  temperature: number;
-  thinkingBudget: ThinkingBudget;
-  description: string;
-  promptAppend?: string;
-}
-
-export interface CategoryContext {
-  taskPrompt: string;
-  agentType?: string;
-  explicitCategory?: DelegationCategory;
-  explicitTier?: ComplexityTier;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getCategoryForTask, enhancePromptWithCategory } from '@/features/delegation-categories';
-
-const userRequest = 'Debug the race condition in payment processor';
-
-const resolved = getCategoryForTask({ taskPrompt: userRequest });
-// resolved.category === 'ultrabrain'
-// resolved.temperature === 0.3
-
-const enhancedPrompt = enhancePromptWithCategory(userRequest, resolved.category);
-// Adds: "Think deeply and systematically. Consider all edge cases..."
-```
 
 ---
 
@@ -212,96 +70,6 @@ if (!result.success) {
 
 console.log('Build quality check passed!');
 ```
-
----
-
-## Dynamic Prompt Generation
-
-Generate orchestrator prompts dynamically from agent metadata. Adding a new agent to `definitions.ts` automatically includes it in generated prompts.
-
-### Core Functions
-
-```typescript
-// Generate full orchestrator prompt
-generateOrchestratorPrompt(agents: AgentConfig[], options?: GeneratorOptions): string
-
-// Convert definitions to configs
-convertDefinitionsToConfigs(definitions: Record<string, {...}>): AgentConfig[]
-
-// Individual section builders
-buildHeader(): string
-buildAgentRegistry(agents: AgentConfig[]): string
-buildTriggerTable(agents: AgentConfig[]): string
-buildToolSelectionSection(agents: AgentConfig[]): string
-buildDelegationMatrix(agents: AgentConfig[]): string
-buildOrchestrationPrinciples(): string
-buildWorkflow(): string
-buildCriticalRules(): string
-buildCompletionChecklist(): string
-```
-
-### Types
-
-```typescript
-export interface GeneratorOptions {
-  includeAgents?: boolean;
-  includeTriggers?: boolean;
-  includeTools?: boolean;
-  includeDelegationTable?: boolean;
-  includePrinciples?: boolean;
-  includeWorkflow?: boolean;
-  includeRules?: boolean;
-  includeChecklist?: boolean;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getAgentDefinitions } from '@/agents/definitions';
-import { generateOrchestratorPrompt, convertDefinitionsToConfigs } from '@/agents/prompt-generator';
-
-const definitions = getAgentDefinitions();
-const agents = convertDefinitionsToConfigs(definitions);
-const prompt = generateOrchestratorPrompt(agents);
-```
-
----
-
-## Agent Templates
-
-Standardized prompt structures for common task types.
-
-### Exploration Template
-
-For exploration, research, or search tasks.
-
-**Sections:**
-- **TASK**: What needs to be explored
-- **EXPECTED OUTCOME**: What the orchestrator expects back
-- **CONTEXT**: Background information
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-
-**Location:** `src/agents/templates/exploration-template.md`
-
-### Implementation Template
-
-For code implementation, refactoring, or modification tasks.
-
-**Sections:**
-- **TASK**: Implementation goal
-- **EXPECTED OUTCOME**: Deliverable
-- **CONTEXT**: Project background
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-- **VERIFICATION CHECKLIST**: Pre-completion checks
-
-**Location:** `src/agents/templates/implementation-template.md`
 
 ---
 
@@ -577,7 +345,7 @@ class LookoutError extends Error { exitCode: number } // exit 2 = scan error (fa
 ### Usage Example
 
 ```typescript
-import { scanLookout } from './features/index.js';
+import { scanLookout } from './features/lookout/index.js';
 
 const report = scanLookout({ repo: process.cwd(), brief: taskBriefText });
 if (report.summary.verdict === 'review-recommended') {
@@ -668,7 +436,7 @@ Optional environment variables to customize heavy-mode suppression in active tas
 
 - Script: `scripts/keyword-detector.mjs`
 - Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](HOOKS.md#task-size-heavy-mode-suppression) for full behavior documentation
+- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
 
 ## Jev Model Routing: Named Models
 
@@ -683,19 +451,19 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 ### Implementation
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
-- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](HOOKS.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
+- See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
 ---
 
 ## Task List
 
-Opt-in task lists of agents: an MCP tool the agent sends its list to, and a `PostToolUse` hook that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
+Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
 
 ### API
 
 - Tool: `taskListTool` (`task_list`, `src/tools/task-list-tools.ts`). Arguments: `items` (the whole list: `content`, `status` of `pending`, `in_progress` or `completed`, optional `note`), or `advance`, `done` (1-based numbers) or `start` (a 1-based number), as in `update_plan`. The tool checks the shape of the call and confirms it; it stores nothing itself.
 - Registered, when `OMC_TASK_LIST=1` is set as the module or the server loads, in the standalone MCP server, in the in-process server (`omcToolsServer`, `createOmcSession()`) and in the `allCustomTools` aggregate that `omc capabilities` reports. `OMC_DISABLE_TOOLS=task-list` hides it again in the two MCP servers.
-- Storage and hook: `scripts/lib/jev-task-list.mjs` (`recordListCall`, `readList`, `syncList`, `sweep`, `nextList`, `updateShape`, `listPath`), entry point `scripts/jev-task-list-state.mjs` (and `scripts/jev-task-list-batch.mjs`, which logs one row per batch). The hooks are not registered in `hooks/hooks.json`; register them yourself (see HOOKS.md).
+- Storage and hook: `scripts/lib/jev-task-list.mjs` (`recordListCall`, `readList`, `syncList`, `sweep`, `nextList`, `updateShape`, `listPath`), the list is saved by `scripts/post-tool-verifier.mjs` (registered in `hooks/hooks.json`) while `OMC_TASK_LIST=1`. `scripts/jev-task-list-state.mjs` is a second entry point that is not registered (see HOOKS.md), and `scripts/jev-task-list-batch.mjs` logs one row per batch and is not registered either.
 
 ### Storage model
 
@@ -707,6 +475,7 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and a `Pos
 ### Rules
 
 - The list is what the agent itself sent to a list tool; nothing here judges the work.
+- The HUD reads the main thread's list (read only, `src/lib/task-list-read.ts`) when the transcript has no todos. It is off unless `OMC_TASK_LIST=1` is set in the process environment or the env block of `settings.json`.
 - Details, the event journal, retention and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs). Tool and enablement: [REFERENCE.md](./REFERENCE.md).
 
 ---
@@ -729,6 +498,16 @@ A worker that cannot go on with a team task can say so in the first line of its 
 
 - A transition to `completed` reads the marker from `result`; a transition to `failed` reads it from `error`. Each terminal transition replaces the field: a transition whose text has no valid marker clears an `escalation` an earlier transition recorded. Transitions to other statuses leave it unchanged.
 - The marker changes nothing else: the task still ends `completed` or `failed` and the claim is released as before.
+---
+
+## Team Task Claim Lease Length
+
+The claim lease of a team task (granted by claim, by renewal and by recovery adoption, `src/team/state/tasks.ts`, `taskLeaseMs`) defaults to 15 minutes. `OMC_TEAM_TASK_LEASE_MS` sets another length in milliseconds. It is off unless set: without it the lease stays 15 minutes.
+
+- A value that is not a positive number (empty, non-numeric, zero, negative, `Infinity`) falls back to 15 minutes.
+- A larger value is capped at 4 hours (14400000 ms).
+- Read at each claim, renewal and adoption; a lease already written keeps its end time.
+- A lease longer than the renewal interval the worker instructions give (10 minutes) still works: renewal extends it. A lease shorter than that interval is not protected by the instructions, so dead-worker recovery can requeue a live worker before its first renewal.
 ---
 
 ## Provider Session Slots and the Pool Hold

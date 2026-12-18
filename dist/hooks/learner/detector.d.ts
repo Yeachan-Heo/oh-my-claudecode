@@ -27,4 +27,3 @@ export declare function shouldPromptExtraction(detection: DetectionResult, thres
  * Generate a prompt for skill extraction confirmation.
  */
 export declare function generateExtractionPrompt(detection: DetectionResult): string;
-//# sourceMappingURL=detector.d.ts.map

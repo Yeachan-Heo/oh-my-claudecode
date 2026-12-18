@@ -71,4 +71,3 @@ export interface Verdict {
     torn: boolean;
 }
 export declare function judgeRun(reader: TreeReader, id: string, newestMs: number, cutoffMs: number, epochCeiling?: number): Verdict;
-//# sourceMappingURL=run-gc-read.d.ts.map
