@@ -573,6 +573,20 @@ The denial text names the plans directory and asks for a Markdown file there. Th
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
 
+#### Plan Phase Write Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the main session while it plans. With `OMC_PLAN_PHASE_WRITE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call without an `agent_type` is denied while a `ralplan` state, or a `deep-interview` state in its `deep-interview` phase, is live for the session. A state is live when it is `active`, the newest of its `last_checked_at`, `updated_at` and `started_at` is at most 2 hours old, and it is not awaiting confirmation. The guard stays silent while a live state of any other mode in the mode-state list, or of `autoresearch`, runs in the same session.
+
+While the guard applies, the call may write only inside these roots: the OMC state root (`OMC_STATE_DIR`, or `<project>/.omc`), the plan directories (`<cwd>/.omc/plans/`, the `plansDirectory` setting when it is set, and the shared `~/.claude/plans`; any file type), and the `memory` directory of each existing project entry under the Claude config directory. Links are followed the way the kernel follows them, and both the raw and the normalized path must end inside a root. Subagent calls are not checked here; the planner guard above covers the planner.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_PHASE_WRITE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
+
+Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
@@ -726,6 +740,24 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
+
+### Tool result masking (`post-tool-verifier.mjs`)
+
+Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential patterns in the result the model sees. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. Without the variable the hook answers as before.
+
+- The masking uses the narrow profile `maskHighConfidenceSecrets` (`scripts/lib/jev-mask.mjs`): private key blocks, credentials in URLs, `Authorization` and `Cookie` headers, bearer tokens, password flags in commands, token prefixes (`sk-`, `ghp_` and related), AWS access key ids, JWTs and environment assignments whose upper case name holds `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL`. Ordinary text, a commit hash, a UUID and a line such as `const maxTokens = 4096` are not changed.
+- The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
+- The data of an image (`type: "image"`) and every string of an object flagged `isImage: true` are not masked.
+- The masking of one result has a time budget of 3 seconds. A part that is not scanned in time is replaced by `[output withheld: not scanned]`, and the hook writes a row to `state/tool-output-redact/redact.jsonl` in the OMC state directory (tool name, size, reason `budget`). The log holds names, sizes and reasons, never the text. There is no size limit: a result is scanned until the budget is spent. A tool whose replacement the host rejects is listed in `NO_REPLACE` (`scripts/lib/tool-output-redact.mjs`); its result is never replaced, and a credential found in it gives the message the notice `[REDACT] <tool> output contains a credential pattern and could not be masked`.
+- The message the hook writes is masked with the same profile. If masking fails, the result is kept as it is and the message gets `[REDACT] masking failed`.
+- The hook reads the original result for its own checks (for example the write failure detection), never the masked one.
+- Known effect on editing: after a `Read` of a file that holds a secret, the model sees the masked text. An `Edit` whose `old_string` copies that text with the mask does not match the file. The host's telemetry still records the original input and output; the plugin does not change that.
+- When the host stores a large result (over 30 000 characters) in a file and gives the model a reference to it, the hook masks the text it receives, not that file. This is the expected behaviour; the probe (`OMC_PROBE_TOOL_RESPONSE`) is the way to confirm it on a live session.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
+| `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
 ## Magic Keywords
 

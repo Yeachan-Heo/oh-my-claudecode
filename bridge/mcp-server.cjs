@@ -2996,7 +2996,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve18.call(this, root, ref);
+      let _sch = resolve19.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -3023,7 +3023,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve18(root, ref) {
+    function resolve19(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -3887,7 +3887,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve18(baseURI, relativeURI, options) {
+    function resolve19(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -3923,50 +3923,50 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative12, options, skipNormalization) {
+    function resolveComponent(base, relative13, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse10(serialize(base, options), options);
-        relative12 = parse10(serialize(relative12, options), options);
+        relative13 = parse10(serialize(relative13, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative12.scheme) {
-        target.scheme = relative12.scheme;
-        target.userinfo = relative12.userinfo;
-        target.host = relative12.host;
-        target.port = relative12.port;
-        target.path = removeDotSegments(relative12.path || "");
-        target.query = relative12.query;
+      if (!options.tolerant && relative13.scheme) {
+        target.scheme = relative13.scheme;
+        target.userinfo = relative13.userinfo;
+        target.host = relative13.host;
+        target.port = relative13.port;
+        target.path = removeDotSegments(relative13.path || "");
+        target.query = relative13.query;
       } else {
-        if (relative12.userinfo !== void 0 || relative12.host !== void 0 || relative12.port !== void 0) {
-          target.userinfo = relative12.userinfo;
-          target.host = relative12.host;
-          target.port = relative12.port;
-          target.path = removeDotSegments(relative12.path || "");
-          target.query = relative12.query;
+        if (relative13.userinfo !== void 0 || relative13.host !== void 0 || relative13.port !== void 0) {
+          target.userinfo = relative13.userinfo;
+          target.host = relative13.host;
+          target.port = relative13.port;
+          target.path = removeDotSegments(relative13.path || "");
+          target.query = relative13.query;
         } else {
-          if (!relative12.path) {
+          if (!relative13.path) {
             target.path = base.path;
-            if (relative12.query !== void 0) {
-              target.query = relative12.query;
+            if (relative13.query !== void 0) {
+              target.query = relative13.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative12.path[0] === "/") {
-              target.path = removeDotSegments(relative12.path);
+            if (relative13.path[0] === "/") {
+              target.path = removeDotSegments(relative13.path);
             } else {
               const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
               if (baseHasAuthority && !base.path) {
-                target.path = "/" + relative12.path;
+                target.path = "/" + relative13.path;
               } else if (!base.path) {
-                target.path = relative12.path;
+                target.path = relative13.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative12.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative13.path;
               }
               target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
-            target.query = relative12.query;
+            target.query = relative13.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -3974,7 +3974,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative12.fragment;
+      target.fragment = relative13.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -4278,7 +4278,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize: normalize8,
-      resolve: resolve18,
+      resolve: resolve19,
       resolveComponent,
       equal,
       serialize,
@@ -17183,7 +17183,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve18) => setTimeout(resolve18, pollInterval));
+        await new Promise((resolve19) => setTimeout(resolve19, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error2) {
@@ -17200,7 +17200,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       const earlyReject = (error2) => {
         reject(error2);
       };
@@ -17278,7 +17278,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve18(parseResult.data);
+            resolve19(parseResult.data);
           }
         } catch (error2) {
           reject(error2);
@@ -17540,12 +17540,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve18, interval);
+      const timeoutId = setTimeout(resolve19, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -18421,12 +18421,12 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve18) => {
+    return new Promise((resolve19) => {
       const json = serializeMessage(message);
       if (this._stdout.write(json)) {
-        resolve18();
+        resolve19();
       } else {
-        this._stdout.once("drain", resolve18);
+        this._stdout.once("drain", resolve19);
       }
     });
   }
@@ -18991,7 +18991,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error2;
       if (attempt < maxAttempts - 1) {
-        await new Promise((resolve18) => setTimeout(resolve18, delayMs));
+        await new Promise((resolve19) => setTimeout(resolve19, delayMs));
       }
     }
   }
@@ -19980,7 +19980,7 @@ async function removeFileIfExists(filePath) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve18) => setTimeout(resolve18, ms));
+  return new Promise((resolve19) => setTimeout(resolve19, ms));
 }
 
 // src/tools/lsp/client.ts
@@ -20640,7 +20640,7 @@ var LspClient = class _LspClient {
 Install with: ${this.serverConfig.installHint}`
       );
     }
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       const command = this.devContainerContext ? "docker" : this.serverConfig.command;
       const args = this.devContainerContext ? ["exec", "-i", "-w", this.devContainerContext.containerWorkspaceRoot, this.devContainerContext.containerId, this.serverConfig.command, ...this.serverConfig.args] : this.serverConfig.args;
       this.process = (0, import_child_process6.spawn)(command, args, {
@@ -20689,7 +20689,7 @@ Install with: ${this.serverConfig.installHint}`
           return;
         }
         this.initialized = true;
-        resolve18();
+        resolve19();
       }).catch((error2) => {
         if (this.process === child && this.connectionGeneration === connectionGeneration) {
           this.forceKill();
@@ -20948,13 +20948,13 @@ ${content}`;
     const message = `Content-Length: ${Buffer.byteLength(content)}\r
 \r
 ${content}`;
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       const timeoutHandle = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new Error(`LSP request '${method}' timed out after ${effectiveTimeout}ms`));
       }, effectiveTimeout);
       this.pendingRequests.set(id, {
-        resolve: resolve18,
+        resolve: resolve19,
         reject,
         timeout: timeoutHandle
       });
@@ -21134,7 +21134,7 @@ ${content}`;
     });
     this.assertCurrentConnection(child, connectionGeneration);
     this.openDocuments.add(hostUri);
-    await new Promise((resolve18) => setTimeout(resolve18, 100));
+    await new Promise((resolve19) => setTimeout(resolve19, 100));
     this.assertCurrentConnection(child, connectionGeneration);
     this.throwIfTerminal();
   }
@@ -21366,7 +21366,7 @@ ${content}`;
     if (this.diagnostics.has(key)) {
       return Promise.resolve();
     }
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       let resolved = false;
       const removeWaiter = (waiter2) => {
         const waiters = this.diagnosticWaiters.get(key);
@@ -21385,7 +21385,7 @@ ${content}`;
           if (error2) {
             reject(error2);
           } else {
-            resolve18();
+            resolve19();
           }
         }
       };
@@ -21393,7 +21393,7 @@ ${content}`;
         if (!resolved) {
           resolved = true;
           removeWaiter(waiter);
-          resolve18();
+          resolve19();
         }
       }, timeoutMs);
       const existing = this.diagnosticWaiters.get(key) || [];
@@ -21890,14 +21890,32 @@ function formatRange(range) {
   const end = formatPosition(range.end.line, range.end.character);
   return start === end ? start : `${start}-${end}`;
 }
-function formatLocation(location) {
+function locationPath(location) {
   const uri = location.uri || location.targetUri;
-  if (!uri) return "Unknown location";
-  const path13 = uriToPath(uri);
-  const locationRange = location.range || location.targetRange || location.targetSelectionRange;
-  if (!locationRange) return path13;
-  const range = formatRange(locationRange);
-  return `${path13}:${range}`;
+  return uri ? uriToPath(uri) : void 0;
+}
+function locationRange(location) {
+  return location.range || location.targetRange || location.targetSelectionRange;
+}
+function formatLocation(location) {
+  const path13 = locationPath(location);
+  if (!path13) return "Unknown location";
+  const range = locationRange(location);
+  if (!range) return path13;
+  return `${path13}:${formatRange(range)}`;
+}
+function groupByFile(items, fileOf, lineOf) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const item of items) {
+    const file = fileOf(item) ?? "Unknown location";
+    const lines = groups.get(file);
+    if (lines) {
+      lines.push(lineOf(item));
+    } else {
+      groups.set(file, [lineOf(item)]);
+    }
+  }
+  return [...groups].map(([file, lines]) => [`## ${file}`, ...lines].join("\n")).join("\n\n");
 }
 function formatHover(hover) {
   if (!hover) return "No hover information available";
@@ -21919,10 +21937,20 @@ Range: ${formatRange(hover.range)}`;
   }
   return text || "No hover information available";
 }
-function formatLocations(locations) {
+function formatLocations(locations, options = {}) {
   if (!locations) return "No locations found";
   const locs = Array.isArray(locations) ? locations : [locations];
   if (locs.length === 0) return "No locations found";
+  if (options.grouped) {
+    return groupByFile(
+      locs,
+      (loc) => locationPath(loc),
+      (loc) => {
+        const range = locationRange(loc);
+        return `  ${range ? formatRange(range) : "Unknown range"}`;
+      }
+    );
+  }
   return locs.map((loc) => formatLocation(loc)).join("\n");
 }
 function formatDocumentSymbols(symbols, indent = 0) {
@@ -21945,8 +21973,20 @@ function formatDocumentSymbols(symbols, indent = 0) {
   }
   return lines.join("\n");
 }
-function formatWorkspaceSymbols(symbols) {
+function formatWorkspaceSymbols(symbols, options = {}) {
   if (!symbols || symbols.length === 0) return "No symbols found";
+  if (options.grouped) {
+    return groupByFile(
+      symbols,
+      (symbol) => locationPath(symbol.location),
+      (symbol) => {
+        const kind = SYMBOL_KINDS[symbol.kind] || "Unknown";
+        const range = locationRange(symbol.location);
+        const container = symbol.containerName ? ` (in ${symbol.containerName})` : "";
+        return `  ${range ? formatRange(range) : "Unknown range"} ${kind}: ${symbol.name}${container}`;
+      }
+    );
+  }
   const lines = symbols.map((symbol) => {
     const kind = SYMBOL_KINDS[symbol.kind] || "Unknown";
     const loc = formatLocation(symbol.location);
@@ -22021,8 +22061,8 @@ function countEdits(edit) {
 }
 
 // src/tools/diagnostics/index.ts
-var import_fs12 = require("fs");
-var import_path12 = require("path");
+var import_fs13 = require("fs");
+var import_path13 = require("path");
 
 // src/tools/diagnostics/tsc-runner.ts
 var import_child_process7 = require("child_process");
@@ -22231,11 +22271,1416 @@ async function runLspAggregatedDiagnostics(directory, extensions = [".ts", ".tsx
   };
 }
 
+// src/tools/grouped-file-output.ts
+var import_node_path = require("node:path");
+
+// src/lib/worktree-paths.ts
+var import_crypto2 = require("crypto");
+var import_node_async_hooks = require("node:async_hooks");
+var import_child_process8 = require("child_process");
+var import_fs12 = require("fs");
+var import_os4 = require("os");
+var import_path12 = require("path");
+var import_url4 = require("url");
+
+// scripts/lib/regular-file.mjs
+var import_node_fs = require("node:fs");
+function readFlags() {
+  return import_node_fs.constants.O_RDONLY | (import_node_fs.constants.O_NONBLOCK ?? 0) | (import_node_fs.constants.O_NOCTTY ?? 0);
+}
+function notRegular(path13) {
+  const error2 = new Error(`${path13} is not a regular file`);
+  error2.code = "ENOTREG";
+  return error2;
+}
+function openRegularFile(path13) {
+  let fd;
+  try {
+    fd = (0, import_node_fs.openSync)(path13, readFlags());
+  } catch (error2) {
+    if (error2?.code !== "ENOENT" && namesOtherThanRegularFile(path13)) throw notRegular(path13);
+    throw error2;
+  }
+  try {
+    if (!(0, import_node_fs.fstatSync)(fd).isFile()) throw notRegular(path13);
+    return fd;
+  } catch (error2) {
+    (0, import_node_fs.closeSync)(fd);
+    throw error2;
+  }
+}
+function namesOtherThanRegularFile(path13) {
+  try {
+    return !(0, import_node_fs.statSync)(path13).isFile();
+  } catch {
+    return false;
+  }
+}
+function readRegularFile(path13) {
+  const fd = openRegularFile(path13);
+  try {
+    return (0, import_node_fs.readFileSync)(fd, "utf8");
+  } finally {
+    (0, import_node_fs.closeSync)(fd);
+  }
+}
+
+// src/utils/encode-project-path.ts
+var MAX_ENCODED_LENGTH = 200;
+function stringHash(value) {
+  let hash = 0;
+  for (let i = 0; i < value.length; i++) {
+    hash = (hash << 5) - hash + value.charCodeAt(i) | 0;
+  }
+  return hash;
+}
+function encodeProjectPath(projectPath) {
+  const sanitized = projectPath.replace(/[^a-zA-Z0-9]/g, "-");
+  if (sanitized.length <= MAX_ENCODED_LENGTH) {
+    return sanitized;
+  }
+  const suffix = Math.abs(stringHash(projectPath)).toString(36);
+  return `${sanitized.slice(0, MAX_ENCODED_LENGTH)}-${suffix}`;
+}
+
+// src/lib/worktree-paths.ts
+var WORKSPACE_MARKER = ".omc-workspace";
+var OmcPaths = {
+  ROOT: ".omc",
+  STATE: ".omc/state",
+  PLANS: ".omc/plans",
+  LOGS: ".omc/logs",
+  SKILLS: ".omc/skills"
+};
+var MAX_WORKTREE_CACHE_SIZE = 8;
+var worktreeCacheMap = /* @__PURE__ */ new Map();
+var gitTopLevelCacheMap = /* @__PURE__ */ new Map();
+var superprojectCacheMap = /* @__PURE__ */ new Map();
+var canonicalWorkingDirectoryRoots = /* @__PURE__ */ new WeakMap();
+var GIT_PROBE_ENVIRONMENT_KEYS = [
+  "PATH",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_EXEC_PATH",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_INDEX_FILE",
+  "HOME",
+  "XDG_CONFIG_HOME"
+];
+var MAX_GIT_MARKER_BYTES = 4096;
+function gitProbeEnvironmentSignature() {
+  const fixedEntries = GIT_PROBE_ENVIRONMENT_KEYS.map((key) => JSON.stringify([key, process.env[key] !== void 0, process.env[key] ?? ""]));
+  const dynamicEntries = Object.keys(process.env).filter((key) => /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)).sort().map((key) => JSON.stringify([key, process.env[key] !== void 0, process.env[key] ?? ""]));
+  return [...fixedEntries, ...dynamicEntries].join("\0");
+}
+var workspaceCacheMap = /* @__PURE__ */ new Map();
+function findWorkspaceRoot(startDir, env = process.env) {
+  if (env.OMC_DISABLE_MULTIREPO === "1") return null;
+  const effectiveStart = startDir || process.cwd();
+  let current;
+  try {
+    current = (0, import_path12.resolve)(effectiveStart);
+  } catch {
+    return null;
+  }
+  if (workspaceCacheMap.has(current)) {
+    const cached2 = workspaceCacheMap.get(current) ?? null;
+    workspaceCacheMap.delete(current);
+    workspaceCacheMap.set(current, cached2);
+    return cached2;
+  }
+  const home = (() => {
+    try {
+      return (0, import_path12.resolve)((0, import_os4.homedir)());
+    } catch {
+      return null;
+    }
+  })();
+  let cursor = current;
+  let result = null;
+  while (true) {
+    if (home && cursor === home) break;
+    if ((0, import_fs12.existsSync)((0, import_path12.join)(cursor, WORKSPACE_MARKER))) {
+      result = cursor;
+      break;
+    }
+    const parent = (0, import_path12.dirname)(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (workspaceCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
+    const oldest = workspaceCacheMap.keys().next().value;
+    if (oldest !== void 0) workspaceCacheMap.delete(oldest);
+  }
+  workspaceCacheMap.set(current, result);
+  return result;
+}
+function readWorkspaceMarkerConfig(workspaceRoot) {
+  try {
+    const raw = readRegularFile((0, import_path12.join)(workspaceRoot, WORKSPACE_MARKER)).trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+function isDefinitiveNonGitError(error2) {
+  if (!error2 || typeof error2 !== "object") return false;
+  const { status, stderr } = error2;
+  if (status !== 128) return false;
+  const output = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString() : "";
+  return /not a git repository/i.test(output);
+}
+function resolveSuperprojectRoot(cwd) {
+  const cacheKey = (0, import_path12.resolve)(cwd);
+  if (superprojectCacheMap.has(cacheKey)) {
+    const cached2 = superprojectCacheMap.get(cacheKey);
+    if (isStateRootCacheEntryValid(cacheKey, cached2)) {
+      superprojectCacheMap.delete(cacheKey);
+      superprojectCacheMap.set(cacheKey, cached2);
+      return cached2.root;
+    }
+    superprojectCacheMap.delete(cacheKey);
+  }
+  let anchor = null;
+  let probeCwd = cacheKey;
+  let completed = false;
+  for (let depth = 0; depth < 32; depth++) {
+    let superRoot;
+    try {
+      superRoot = (0, import_child_process8.execFileSync)("git", ["rev-parse", "--show-superproject-working-tree"], {
+        cwd: probeCwd,
+        encoding: "utf-8",
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        timeout: 5e3,
+        // Force English error text so isDefinitiveNonGitError's stderr match is
+        // locale-independent (localized git output otherwise fails to match
+        // and mis-classifies a plain "not a repository" as a generic failure).
+        env: { ...process.env, LC_ALL: "C" }
+      }).trim();
+    } catch (error2) {
+      completed = depth === 0 && isDefinitiveNonGitError(error2);
+      break;
+    }
+    if (!superRoot) {
+      completed = true;
+      break;
+    }
+    anchor = superRoot;
+    probeCwd = superRoot;
+  }
+  if (completed) {
+    if (superprojectCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
+      const oldest = superprojectCacheMap.keys().next().value;
+      if (oldest !== void 0) superprojectCacheMap.delete(oldest);
+    }
+    superprojectCacheMap.set(cacheKey, createStateRootCacheEntry(cacheKey, anchor));
+  }
+  return anchor;
+}
+var SENSITIVE_DIR_BASENAMES = /* @__PURE__ */ new Set([
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".azure",
+  ".gcloud",
+  ".kube",
+  "ssh",
+  ".pki",
+  ".config",
+  ".claude",
+  ".claude.json",
+  ".codex",
+  ".gemini",
+  ".cursor",
+  ".vscode",
+  ".ollama",
+  ".docker",
+  ".npm",
+  ".cache",
+  ".local",
+  "desktop",
+  "documents",
+  "downloads",
+  "pictures",
+  "photos",
+  "music",
+  "movies",
+  "videos",
+  "public",
+  "library"
+]);
+function sensitiveAbsoluteRoots() {
+  const roots = [];
+  const temp = (() => {
+    try {
+      return (0, import_path12.resolve)((0, import_os4.tmpdir)());
+    } catch {
+      return null;
+    }
+  })();
+  if (temp) roots.push(temp);
+  if (process.platform === "win32") {
+    const home = (() => {
+      try {
+        return (0, import_path12.resolve)((0, import_os4.homedir)());
+      } catch {
+        return null;
+      }
+    })();
+    roots.push("C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData");
+    const drive = (home && /^[a-zA-Z]:/.exec(home))?.[0];
+    if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
+  } else {
+    roots.push("/var", "/usr", "/etc", "/opt", "/private/var");
+  }
+  return roots;
+}
+function isFilesystemRoot(dir) {
+  return (0, import_path12.dirname)(dir) === dir;
+}
+function isWithinPath(ancestor, candidate) {
+  const rel = (0, import_path12.relative)(ancestor, candidate);
+  return rel === "" || !rel.startsWith(`..${import_path12.sep}`) && rel !== ".." && !(0, import_path12.isAbsolute)(rel);
+}
+function isSensitiveStateLocation(dir) {
+  let candidate;
+  try {
+    candidate = (0, import_path12.resolve)(dir);
+    try {
+      candidate = (0, import_fs12.realpathSync)(candidate);
+    } catch {
+    }
+  } catch {
+    return true;
+  }
+  const home = (() => {
+    try {
+      const path13 = (0, import_path12.resolve)((0, import_os4.homedir)());
+      try {
+        return (0, import_fs12.realpathSync)(path13);
+      } catch {
+        return path13;
+      }
+    } catch {
+      return null;
+    }
+  })();
+  let cursor = candidate;
+  for (; ; ) {
+    const name = (0, import_path12.basename)(cursor);
+    const lowerName = name.toLowerCase();
+    if (home && cursor === candidate && (cursor === home || process.platform === "win32" && cursor.toLowerCase() === home.toLowerCase())) return true;
+    if (name.startsWith(".") && name !== OmcPaths.ROOT) return true;
+    if (SENSITIVE_DIR_BASENAMES.has(lowerName)) return true;
+    if (isFilesystemRoot(cursor)) break;
+    cursor = (0, import_path12.dirname)(cursor);
+  }
+  if (candidate === "/tmp" || candidate === "/private/tmp") return true;
+  if (isFilesystemRoot(candidate)) return true;
+  return sensitiveAbsoluteRoots().some((root) => {
+    const normalizedCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+    let canonicalRoot = root;
+    try {
+      canonicalRoot = (0, import_fs12.realpathSync)(root);
+    } catch {
+    }
+    const normalizedRoot = process.platform === "win32" ? canonicalRoot.toLowerCase() : canonicalRoot;
+    return normalizedCandidate === normalizedRoot || isWithinPath(normalizedRoot, normalizedCandidate);
+  });
+}
+function resolveNonGitFallbackRoot() {
+  const home = (0, import_path12.resolve)((0, import_os4.homedir)());
+  if (isFilesystemRoot(home)) {
+    throw new Error("Cannot resolve a safe non-git OMC state root: home resolves to the filesystem root.");
+  }
+  return home;
+}
+function resolveNonGitStateAnchor(startDir, env = process.env) {
+  try {
+    const current = (0, import_path12.resolve)(startDir || process.cwd());
+    const workspaceRoot = findWorkspaceRoot(current, env);
+    if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return workspaceRoot;
+    if (isSensitiveStateLocation(current)) return resolveNonGitFallbackRoot();
+    return resolveNonGitFallbackRoot();
+  } catch {
+    return resolveNonGitFallbackRoot();
+  }
+}
+function resolveStateAnchorRoot(worktreeRoot, env = process.env) {
+  if (worktreeRoot) return resolveSuperprojectRoot(worktreeRoot) || worktreeRoot;
+  return getWorktreeRoot() || resolveNonGitStateAnchor(void 0, env);
+}
+var worktreePathRenderScope = new import_node_async_hooks.AsyncLocalStorage();
+var projectIdentifierOperationScope = new import_node_async_hooks.AsyncLocalStorage();
+function withWorktreePathRenderScope(fn) {
+  return worktreePathRenderScope.run(
+    { gitTopLevelProbes: /* @__PURE__ */ new Map(), projectIdentifiers: /* @__PURE__ */ new Map() },
+    fn
+  );
+}
+var gitShowToplevelProbeForTests;
+function gitErrorStderr(error2) {
+  if (!error2 || typeof error2 !== "object") {
+    return "";
+  }
+  const err = error2;
+  if (Buffer.isBuffer(err.stderr)) {
+    return err.stderr.toString("utf8");
+  }
+  if (typeof err.stderr === "string") {
+    return err.stderr;
+  }
+  return typeof err.message === "string" ? err.message : "";
+}
+function isGitCommandPath(path13) {
+  if (typeof path13 !== "string" || path13.length === 0) {
+    return false;
+  }
+  const base = (0, import_path12.basename)(path13);
+  return base === "git" || base === "git.exe" || base === "git.cmd" || base === "git.bat";
+}
+function isConfirmedGitExecutableNotFound(error2) {
+  if (!error2 || typeof error2 !== "object") {
+    return false;
+  }
+  const err = error2;
+  if (err.code !== "ENOENT") {
+    return false;
+  }
+  if (err.killed === true) {
+    return false;
+  }
+  if (typeof err.status === "number") {
+    return false;
+  }
+  if (typeof err.signal === "string" && err.signal.length > 0) {
+    return false;
+  }
+  const syscall = typeof err.syscall === "string" ? err.syscall.toLowerCase() : "";
+  if (!syscall.includes("spawn")) {
+    return false;
+  }
+  return syscall.includes("git") || isGitCommandPath(err.path);
+}
+function isNotAGitRepositoryError(error2) {
+  if (!error2 || typeof error2 !== "object") {
+    return false;
+  }
+  const err = error2;
+  if (err.code === "ENOENT" || err.code === "ETIMEDOUT" || err.code === "EACCES") {
+    return false;
+  }
+  if (typeof err.signal === "string" && err.signal.length > 0) {
+    return false;
+  }
+  const stderr = gitErrorStderr(error2);
+  return err.status === 128 && /(?:not a git repository|must be run in a work tree)/i.test(stderr);
+}
+function isBareRepository(cwd) {
+  try {
+    return (0, import_child_process8.execFileSync)("git", ["rev-parse", "--is-bare-repository"], {
+      cwd,
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 5e3,
+      env: { ...process.env, LC_ALL: "C" }
+    }).trim() === "true";
+  } catch {
+    return false;
+  }
+}
+function formatGitProbeDetail(error2) {
+  if (!error2 || typeof error2 !== "object") {
+    return String(error2);
+  }
+  const err = error2;
+  if (err.code === "ENOENT") {
+    return "git executable not found";
+  }
+  if (err.code === "EACCES") {
+    return "git executable not accessible";
+  }
+  if (err.code === "ETIMEDOUT" || err.killed === true) {
+    return "git probe timed out";
+  }
+  if (typeof err.signal === "string" && err.signal.length > 0) {
+    return `git killed by ${err.signal}`;
+  }
+  const stderr = gitErrorStderr(error2).trim();
+  if (stderr.length > 0) {
+    return stderr.split("\n")[0] ?? stderr;
+  }
+  if (typeof err.message === "string" && err.message.length > 0) {
+    return err.message;
+  }
+  if (typeof err.status === "number") {
+    return `git exited ${err.status}`;
+  }
+  return "unknown git probe failure";
+}
+function findGitMetadataDir(start) {
+  let current = start;
+  for (; ; ) {
+    if ((0, import_fs12.existsSync)((0, import_path12.join)(current, ".git"))) {
+      return current;
+    }
+    const parent = (0, import_path12.dirname)(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+function expandPathForCompare(path13) {
+  const normalized = (0, import_path12.resolve)(path13);
+  try {
+    return import_fs12.realpathSync.native(normalized);
+  } catch {
+    try {
+      return (0, import_fs12.realpathSync)(normalized);
+    } catch {
+      return null;
+    }
+  }
+}
+function canonicalizeExistingPath(path13) {
+  try {
+    return (0, import_fs12.realpathSync)((0, import_path12.resolve)(path13));
+  } catch {
+    return null;
+  }
+}
+function sameCanonicalPath(left, right) {
+  const a = expandPathForCompare(left);
+  const b = expandPathForCompare(right);
+  if (!a || !b) {
+    return false;
+  }
+  if (a === b) {
+    return true;
+  }
+  if (process.platform !== "win32") {
+    return false;
+  }
+  const fold = (value) => value.replaceAll("/", "\\").toLowerCase();
+  return fold(a) === fold(b);
+}
+function isCredibleGitWorktreeRoot(root) {
+  try {
+    if (!(0, import_fs12.statSync)(root).isDirectory()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const rootReal = canonicalizeExistingPath(root);
+  if (!rootReal) {
+    return false;
+  }
+  const metadataDir = findGitMetadataDir(rootReal);
+  return metadataDir !== null && sameCanonicalPath(metadataDir, rootReal);
+}
+function classifyGitShowToplevelStdout(stdout, cwd) {
+  const root = stdout.trim();
+  if (root.length === 0 || !(0, import_path12.isAbsolute)(root) || !isCredibleGitWorktreeRoot(root)) {
+    return { status: "probe_failed", detail: "malformed git toplevel output" };
+  }
+  const cwdReal = canonicalizeExistingPath(cwd);
+  if (!cwdReal) {
+    return { status: "probe_failed", detail: "malformed git toplevel output" };
+  }
+  const metadataDir = findGitMetadataDir(cwdReal);
+  if (!metadataDir || !sameCanonicalPath(metadataDir, root)) {
+    return { status: "probe_failed", detail: "malformed git toplevel output" };
+  }
+  return { status: "ok", root: canonicalizeExistingPath(metadataDir) ?? metadataDir };
+}
+function classifyGitShowToplevelError(error2) {
+  if (isNotAGitRepositoryError(error2)) {
+    return { status: "not_a_repository" };
+  }
+  if (isConfirmedGitExecutableNotFound(error2)) {
+    return { status: "git_missing" };
+  }
+  return { status: "probe_failed", detail: formatGitProbeDetail(error2) };
+}
+function runGitShowToplevel(cwd) {
+  if (gitShowToplevelProbeForTests) {
+    const result = gitShowToplevelProbeForTests(cwd);
+    return Buffer.isBuffer(result) ? result.toString("utf8") : result;
+  }
+  return (0, import_child_process8.execFileSync)("git", ["rev-parse", "--show-toplevel"], {
+    cwd,
+    encoding: "utf-8",
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    timeout: 5e3,
+    // Force English error text so isNotAGitRepositoryError's stderr match is
+    // locale-independent (localized git output otherwise fails to match and
+    // mis-classifies a plain "not a repository" as probe_failed, which then
+    // fails closed and breaks callers such as the HUD statusline).
+    env: { ...process.env, LC_ALL: "C" }
+  });
+}
+function probeGitTopLevel(cwd) {
+  const scope = worktreePathRenderScope.getStore();
+  const scopeKey = scope ? canonicalizeExistingPath(cwd) ?? (0, import_path12.resolve)(cwd) : null;
+  if (scope && scopeKey) {
+    const cached2 = scope.gitTopLevelProbes.get(scopeKey);
+    if (cached2) return cached2;
+  }
+  let result;
+  try {
+    result = classifyGitShowToplevelStdout(runGitShowToplevel(cwd), cwd);
+  } catch (error2) {
+    result = classifyGitShowToplevelError(error2);
+  }
+  if (scope && scopeKey) {
+    scope.gitTopLevelProbes.set(scopeKey, result);
+  }
+  return result;
+}
+function gitMetadataFileSignature(path13) {
+  try {
+    const metadata = (0, import_fs12.statSync)(path13);
+    return [
+      path13,
+      metadata.dev,
+      metadata.ino,
+      metadata.mode,
+      metadata.size,
+      metadata.mtimeMs,
+      metadata.ctimeMs
+    ].join(":");
+  } catch {
+    return `${path13}:missing`;
+  }
+}
+function readGitMarker(path13) {
+  let descriptor;
+  try {
+    if (!(0, import_fs12.lstatSync)(path13).isFile()) return null;
+    descriptor = openRegularFile(path13);
+    const buffer = Buffer.alloc(MAX_GIT_MARKER_BYTES);
+    const bytesRead = (0, import_fs12.readSync)(descriptor, buffer, 0, buffer.length, 0);
+    return buffer.toString("utf8", 0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    if (descriptor !== void 0) (0, import_fs12.closeSync)(descriptor);
+  }
+}
+function commonGitDirectorySignature(linkedGitDir) {
+  const commondirPath = (0, import_path12.join)(linkedGitDir, "commondir");
+  try {
+    if (!(0, import_fs12.existsSync)(commondirPath)) return `${commondirPath}:absent`;
+    const marker = readGitMarker(commondirPath);
+    if (marker === null) return `${commondirPath}:unreadable`;
+    const commonDir = canonicalizeExistingPath((0, import_path12.resolve)(linkedGitDir, marker.trim()));
+    if (!commonDir || !(0, import_fs12.statSync)(commonDir).isDirectory()) {
+      return `${commondirPath}:invalid:${marker}`;
+    }
+    return [
+      commonDir,
+      gitMetadataFileSignature(commonDir),
+      gitMetadataFileSignature((0, import_path12.join)(commonDir, "HEAD")),
+      gitMetadataFileSignature((0, import_path12.join)(commonDir, "index")),
+      gitMetadataFileSignature((0, import_path12.join)(commonDir, "config"))
+    ].join(":");
+  } catch {
+    return `${commondirPath}:invalid`;
+  }
+}
+function getGitMetadataSnapshot(cwd) {
+  const metadataDir = findGitMetadataDir(canonicalizeExistingPath(cwd) ?? (0, import_path12.resolve)(cwd));
+  if (!metadataDir) return null;
+  const canonicalDirectory = canonicalizeExistingPath(metadataDir);
+  if (!canonicalDirectory) return null;
+  const gitPath = (0, import_path12.join)(canonicalDirectory, ".git");
+  try {
+    const metadata = (0, import_fs12.statSync)(gitPath);
+    const marker = metadata.isFile() ? readGitMarker(gitPath) : "";
+    if (marker === null) return null;
+    let metadataPath = gitPath;
+    let linkedGitDirSignature = "";
+    if (metadata.isFile()) {
+      const gitDirMatch = /^\s*gitdir:\s*(.+?)\s*$/im.exec(marker);
+      if (!gitDirMatch?.[1]) return null;
+      const linkedGitDir = (0, import_path12.resolve)(canonicalDirectory, gitDirMatch[1].trim());
+      const linkedGitDirReal = canonicalizeExistingPath(linkedGitDir);
+      if (!linkedGitDirReal || !(0, import_fs12.statSync)(linkedGitDirReal).isDirectory()) return null;
+      metadataPath = linkedGitDirReal;
+      linkedGitDirSignature = [
+        linkedGitDirReal,
+        gitMetadataFileSignature(linkedGitDirReal),
+        gitMetadataFileSignature((0, import_path12.join)(linkedGitDirReal, "HEAD")),
+        gitMetadataFileSignature((0, import_path12.join)(linkedGitDirReal, "index")),
+        gitMetadataFileSignature((0, import_path12.join)(linkedGitDirReal, "config")),
+        gitMetadataFileSignature((0, import_path12.join)(linkedGitDirReal, "config.worktree")),
+        gitMetadataFileSignature((0, import_path12.join)(linkedGitDirReal, "commondir")),
+        gitMetadataFileSignature((0, import_path12.join)(linkedGitDirReal, "gitdir")),
+        commonGitDirectorySignature(linkedGitDirReal)
+      ].join(":");
+    }
+    const gitPathReal = canonicalizeExistingPath(gitPath) ?? (0, import_path12.resolve)(gitPath);
+    const metadataPathReal = canonicalizeExistingPath(metadataPath) ?? (0, import_path12.resolve)(metadataPath);
+    const signature = [
+      gitPathReal,
+      gitMetadataFileSignature(gitPath),
+      marker,
+      linkedGitDirSignature,
+      metadataPathReal,
+      gitMetadataFileSignature((0, import_path12.join)(metadataPathReal, "HEAD")),
+      gitMetadataFileSignature((0, import_path12.join)(metadataPathReal, "index")),
+      gitMetadataFileSignature((0, import_path12.join)(metadataPathReal, "config")),
+      gitMetadataFileSignature((0, import_path12.join)(metadataPathReal, "config.worktree"))
+    ].join(":");
+    return { directory: canonicalDirectory, signature };
+  } catch {
+    return null;
+  }
+}
+function getGitTopologySignature(cwd) {
+  const start = canonicalizeExistingPath(cwd) ?? (0, import_path12.resolve)(cwd);
+  const signatures = [];
+  let cursor = start;
+  for (; ; ) {
+    const gitPath = (0, import_path12.join)(cursor, ".git");
+    if ((0, import_fs12.existsSync)(gitPath)) {
+      let metadataPath = gitPath;
+      let marker = "";
+      try {
+        if ((0, import_fs12.statSync)(gitPath).isFile()) {
+          marker = readGitMarker(gitPath) ?? "<unreadable>";
+          const gitDirMatch = /^\s*gitdir:\s*(.+?)\s*$/im.exec(marker);
+          if (gitDirMatch?.[1]) metadataPath = (0, import_path12.resolve)(cursor, gitDirMatch[1].trim());
+        }
+      } catch {
+      }
+      const metadataReal = canonicalizeExistingPath(metadataPath) ?? (0, import_path12.resolve)(metadataPath);
+      signatures.push([
+        cursor,
+        gitMetadataFileSignature(gitPath),
+        marker,
+        gitMetadataFileSignature((0, import_path12.join)(metadataReal, "HEAD")),
+        gitMetadataFileSignature((0, import_path12.join)(metadataReal, "index")),
+        gitMetadataFileSignature((0, import_path12.join)(metadataReal, "config")),
+        gitMetadataFileSignature((0, import_path12.join)(metadataReal, "config.worktree")),
+        commonGitDirectorySignature(metadataReal)
+      ].join(":"));
+    }
+    const parent = (0, import_path12.dirname)(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return signatures.join("|");
+}
+function createStateRootCacheEntry(cwd, root) {
+  return {
+    root,
+    metadataSignature: getGitMetadataSnapshot(cwd)?.signature ?? null,
+    topologySignature: getGitTopologySignature(cwd),
+    environmentSignature: gitProbeEnvironmentSignature()
+  };
+}
+function isStateRootCacheEntryValid(cwd, entry) {
+  return entry.metadataSignature === (getGitMetadataSnapshot(cwd)?.signature ?? null) && entry.topologySignature === getGitTopologySignature(cwd) && entry.environmentSignature === gitProbeEnvironmentSignature();
+}
+function isGitTopLevelCacheEntryValid(cwd, cached2) {
+  const current = getGitMetadataSnapshot(cwd);
+  if (!current || current.signature !== cached2.metadataSignature) return false;
+  if (cached2.topologySignature !== getGitTopologySignature(cwd)) return false;
+  if (cached2.environmentSignature !== gitProbeEnvironmentSignature()) return false;
+  if (!sameCanonicalPath(current.directory, cached2.metadataDir)) return false;
+  if (!sameCanonicalPath(current.directory, cached2.root)) return false;
+  return isCredibleGitWorktreeRoot(cached2.root);
+}
+function cacheGitTopLevel(key, root, cwd) {
+  const metadata = getGitMetadataSnapshot(cwd);
+  if (!metadata || !sameCanonicalPath(metadata.directory, root)) return;
+  if (gitTopLevelCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
+    const oldest = gitTopLevelCacheMap.keys().next().value;
+    if (oldest !== void 0) gitTopLevelCacheMap.delete(oldest);
+  }
+  gitTopLevelCacheMap.set(key, {
+    root,
+    metadataDir: metadata.directory,
+    metadataSignature: metadata.signature,
+    topologySignature: getGitTopologySignature(cwd),
+    environmentSignature: gitProbeEnvironmentSignature()
+  });
+}
+function getGitTopLevel(cwd) {
+  const effectiveCwd = cwd || process.cwd();
+  const key = canonicalizeExistingPath(effectiveCwd) ?? (0, import_path12.resolve)(effectiveCwd);
+  const cached2 = gitTopLevelCacheMap.get(key);
+  if (cached2) {
+    if (isGitTopLevelCacheEntryValid(effectiveCwd, cached2)) {
+      gitTopLevelCacheMap.delete(key);
+      gitTopLevelCacheMap.set(key, cached2);
+      return cached2.root;
+    }
+    gitTopLevelCacheMap.delete(key);
+  }
+  const probe = probeGitTopLevel(effectiveCwd);
+  if (probe.status !== "ok") return null;
+  cacheGitTopLevel(key, probe.root, effectiveCwd);
+  return probe.root;
+}
+function formatGitProbeFailedMessage(workingDirectory) {
+  return `workingDirectory '${workingDirectory}' git probe failed and was not used. Cross-repository access is not permitted; pass a path inside the current repository or start the session there.`;
+}
+function getWorktreeRoot(cwd) {
+  const effectiveCwd = cwd || process.cwd();
+  if (worktreeCacheMap.has(effectiveCwd)) {
+    const cached2 = worktreeCacheMap.get(effectiveCwd);
+    if (isStateRootCacheEntryValid(effectiveCwd, cached2) && cached2.root !== null && isCredibleGitWorktreeRoot(cached2.root)) {
+      worktreeCacheMap.delete(effectiveCwd);
+      worktreeCacheMap.set(effectiveCwd, cached2);
+      return cached2.root;
+    }
+    worktreeCacheMap.delete(effectiveCwd);
+  }
+  const root = resolveSuperprojectRoot(effectiveCwd) || getGitTopLevel(effectiveCwd);
+  if (!root) {
+    return null;
+  }
+  if (worktreeCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
+    const oldest = worktreeCacheMap.keys().next().value;
+    if (oldest !== void 0) {
+      worktreeCacheMap.delete(oldest);
+    }
+  }
+  worktreeCacheMap.set(effectiveCwd, createStateRootCacheEntry(effectiveCwd, root));
+  return root;
+}
+function validatePath(inputPath) {
+  if (inputPath.includes("..")) {
+    throw new Error(`Invalid path: path traversal not allowed (${inputPath})`);
+  }
+  if (inputPath.startsWith("~") || (0, import_path12.isAbsolute)(inputPath)) {
+    throw new Error(`Invalid path: absolute paths not allowed (${inputPath})`);
+  }
+}
+var dualDirWarnings = /* @__PURE__ */ new Set();
+function discoverCentralizedDirFromSettings() {
+  const candidates = [];
+  try {
+    candidates.push((0, import_path12.join)(getClaudeConfigDir(), "settings.json"));
+  } catch {
+  }
+  try {
+    const cw = process.cwd();
+    candidates.push((0, import_path12.join)(cw, ".claude", "settings.json"));
+    candidates.push((0, import_path12.join)(cw, ".claude", "settings.local.json"));
+  } catch {
+  }
+  for (const p of candidates) {
+    try {
+      const raw = readRegularFile(p);
+      const parsed = JSON.parse(raw);
+      const env = parsed?.env;
+      const val = env?.OMC_STATE_DIR;
+      if (typeof val === "string" && val.trim()) return val.trim();
+    } catch {
+    }
+  }
+  return null;
+}
+function getProjectIdentifier(worktreeRoot, env = process.env) {
+  const root = worktreeRoot || getGitTopLevel() || process.cwd();
+  const operationScope = projectIdentifierOperationScope.getStore();
+  const operationScopeKey = operationScope ? canonicalizeExistingPath(root) ?? (0, import_path12.resolve)(root) : null;
+  if (operationScope && operationScopeKey) {
+    const cached2 = operationScope.get(operationScopeKey);
+    if (cached2 !== void 0) return cached2;
+  }
+  const scope = worktreePathRenderScope.getStore();
+  const scopeKey = scope ? canonicalizeExistingPath(root) ?? (0, import_path12.resolve)(root) : null;
+  if (scope && scopeKey) {
+    const cached2 = scope.projectIdentifiers.get(scopeKey);
+    if (cached2 !== void 0) return cached2;
+  }
+  const workspaceRoot = findWorkspaceRoot(root, env);
+  if (workspaceRoot) {
+    const cfg = readWorkspaceMarkerConfig(workspaceRoot);
+    if (cfg.id && typeof cfg.id === "string" && cfg.id.trim()) {
+      const safeId = cfg.id.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+      const hash3 = (0, import_crypto2.createHash)("sha256").update(safeId).digest("hex").slice(0, 16);
+      const identifier3 = `${safeId}-${hash3}`;
+      if (operationScope && operationScopeKey) operationScope.set(operationScopeKey, identifier3);
+      if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier3);
+      return identifier3;
+    }
+    const hash2 = (0, import_crypto2.createHash)("sha256").update(workspaceRoot).digest("hex").slice(0, 16);
+    const dirName2 = (0, import_path12.basename)(workspaceRoot).replace(/[^a-zA-Z0-9_-]/g, "_");
+    const identifier2 = `${dirName2}-${hash2}`;
+    if (operationScope && operationScopeKey) operationScope.set(operationScopeKey, identifier2);
+    if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier2);
+    return identifier2;
+  }
+  let remoteUrl = "";
+  try {
+    remoteUrl = (0, import_child_process8.execFileSync)("git", ["remote", "get-url", "origin"], {
+      cwd: root,
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 5e3
+    }).trim();
+  } catch {
+  }
+  let primaryRoot = root;
+  try {
+    const commonDir = (0, import_child_process8.execFileSync)("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd: root,
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 5e3
+    }).trim();
+    const isGitDir = (0, import_path12.basename)(commonDir) === ".git";
+    const isSubmodule = commonDir.includes(`${import_path12.sep}.git${import_path12.sep}modules`);
+    if (isGitDir && !isSubmodule) {
+      const resolved = (0, import_path12.dirname)(commonDir);
+      if (resolved && resolved !== root) {
+        primaryRoot = resolved;
+      }
+    }
+  } catch {
+  }
+  const source = remoteUrl || primaryRoot;
+  const hash = (0, import_crypto2.createHash)("sha256").update(source).digest("hex").slice(0, 16);
+  const dirName = (0, import_path12.basename)(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const identifier = `${dirName}-${hash}`;
+  if (operationScope && operationScopeKey) operationScope.set(operationScopeKey, identifier);
+  if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier);
+  return identifier;
+}
+function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn) {
+  const customDir = env.OMC_STATE_DIR;
+  if (customDir) {
+    const root2 = worktreeRoot || getGitTopLevel() || process.cwd();
+    const workspaceRoot = findWorkspaceRoot(root2, env);
+    const gitTopLevel = getGitTopLevel(root2);
+    const projectId = !gitTopLevel && !workspaceRoot ? "non-git" : getProjectIdentifier(root2, env);
+    const centralizedPath = (0, import_path12.join)(customDir, projectId);
+    const legacyPath = (0, import_path12.join)(root2, OmcPaths.ROOT);
+    const warningKey = `${legacyPath}:${centralizedPath}`;
+    if (!dualDirWarnings.has(warningKey) && (0, import_fs12.existsSync)(legacyPath) && (0, import_fs12.existsSync)(centralizedPath)) {
+      dualDirWarnings.add(warningKey);
+      warn(
+        `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. Using centralized dir. Consider migrating data from the legacy dir and removing it.`
+      );
+    }
+    return centralizedPath;
+  }
+  const workspaceAnchor = findWorkspaceRoot(worktreeRoot, env);
+  if (workspaceAnchor && !isSensitiveStateLocation(workspaceAnchor)) {
+    try {
+      const legacyPathW = (0, import_path12.join)(workspaceAnchor, OmcPaths.ROOT);
+      const discoveredCentral = discoverCentralizedDirFromSettings();
+      if (discoveredCentral) {
+        const wsCfg = readWorkspaceMarkerConfig(workspaceAnchor);
+        let projectIdW;
+        if (wsCfg.id && typeof wsCfg.id === "string" && wsCfg.id.trim()) {
+          const safeId = wsCfg.id.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+          projectIdW = `${safeId}-${(0, import_crypto2.createHash)("sha256").update(safeId).digest("hex").slice(0, 16)}`;
+        } else {
+          projectIdW = `${(0, import_path12.basename)(workspaceAnchor).replace(/[^a-zA-Z0-9_-]/g, "_")}-${(0, import_crypto2.createHash)("sha256").update(workspaceAnchor).digest("hex").slice(0, 16)}`;
+        }
+        const centralizedPathW = (0, import_path12.join)(discoveredCentral, projectIdW);
+        const warningKeyW = `${legacyPathW}:${centralizedPathW}`;
+        if (!dualDirWarnings.has(warningKeyW) && (0, import_fs12.existsSync)(legacyPathW) && (0, import_fs12.existsSync)(centralizedPathW)) {
+          dualDirWarnings.add(warningKeyW);
+          warn(
+            `[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
+          );
+        }
+      }
+    } catch {
+    }
+    return (0, import_path12.join)(workspaceAnchor, OmcPaths.ROOT);
+  }
+  const root = resolveStateAnchorRoot(worktreeRoot, env);
+  if (!getGitTopLevel(root)) {
+    return (0, import_path12.join)(resolveNonGitStateAnchor(root, env), OmcPaths.ROOT);
+  }
+  try {
+    const legacyPath = (0, import_path12.join)(root, OmcPaths.ROOT);
+    const discoveredCentral = discoverCentralizedDirFromSettings();
+    if (discoveredCentral) {
+      const projectId = getProjectIdentifier(root, env);
+      const centralizedPath = (0, import_path12.join)(discoveredCentral, projectId);
+      const warningKey = `${legacyPath}:${centralizedPath}`;
+      if (!dualDirWarnings.has(warningKey) && (0, import_fs12.existsSync)(legacyPath) && (0, import_fs12.existsSync)(centralizedPath)) {
+        dualDirWarnings.add(warningKey);
+        warn(
+          `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
+        );
+      }
+    }
+  } catch {
+  }
+  return (0, import_path12.join)(root, OmcPaths.ROOT);
+}
+function resolveOmcPath(relativePath, worktreeRoot) {
+  validatePath(relativePath);
+  const omcDir = getOmcRoot(worktreeRoot);
+  const fullPath = (0, import_path12.normalize)((0, import_path12.resolve)(omcDir, relativePath));
+  const relativeToOmc = (0, import_path12.relative)(omcDir, fullPath);
+  if (relativeToOmc.startsWith("..") || relativeToOmc.startsWith(import_path12.sep + "..")) {
+    throw new Error(`Path escapes omc boundary: ${relativePath}`);
+  }
+  return fullPath;
+}
+function resolveStatePath(stateName, worktreeRoot) {
+  const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
+  return resolveOmcPath(`state/${normalizedName}.json`, worktreeRoot);
+}
+function ensureOmcDir(relativePath, worktreeRoot) {
+  const fullPath = resolveOmcPath(relativePath, worktreeRoot);
+  if (!(0, import_fs12.existsSync)(fullPath)) {
+    try {
+      (0, import_fs12.mkdirSync)(fullPath, { recursive: true });
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+  }
+  return fullPath;
+}
+function getWorktreeNotepadPath(worktreeRoot) {
+  return (0, import_path12.join)(getOmcRoot(worktreeRoot), "notepad.md");
+}
+function getWorktreeProjectMemoryPath(worktreeRoot) {
+  if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
+    const realRoot = canonicalizeExistingPath(worktreeRoot) ?? (0, import_path12.resolve)(worktreeRoot);
+    const hash = (0, import_crypto2.createHash)("sha256").update(realRoot).digest("hex").slice(0, 16);
+    const name = (0, import_path12.basename)(realRoot).replace(/[^a-zA-Z0-9_-]/g, "_") || "root";
+    return (0, import_path12.join)(getOmcRoot(worktreeRoot), "project-memory", `${name}-${hash}.json`);
+  }
+  return (0, import_path12.join)(getOmcRoot(worktreeRoot), "project-memory.json");
+}
+var SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+function validateSessionId(sessionId) {
+  if (!sessionId) {
+    throw new Error("Session ID cannot be empty");
+  }
+  if (sessionId.includes("..") || sessionId.includes("/") || sessionId.includes("\\")) {
+    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
+  }
+  if (!SESSION_ID_REGEX.test(sessionId)) {
+    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
+  }
+}
+function resolveSessionStatePaths(stateName, sessionId, worktreeRoot, opts) {
+  const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
+  const fileName = opts?.fileName ?? `${normalizedName}.json`;
+  if (opts?.fileName !== void 0 && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))) {
+    throw new Error(`Invalid session state filename: ${fileName}`);
+  }
+  const legacy = opts?.fileName ? resolveOmcPath(`state/${fileName}`, worktreeRoot) : resolveStatePath(stateName, worktreeRoot);
+  if (!sessionId) {
+    return {
+      sessionScoped: "",
+      legacy,
+      effectiveRead: legacy,
+      effectiveWrite: legacy
+    };
+  }
+  validateSessionId(sessionId);
+  const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
+  const effectiveRead = (0, import_fs12.existsSync)(sessionScoped) ? sessionScoped : legacy;
+  return {
+    sessionScoped,
+    legacy,
+    effectiveRead,
+    effectiveWrite: sessionScoped
+  };
+}
+function getSessionStateDir(sessionId, worktreeRoot) {
+  validateSessionId(sessionId);
+  return (0, import_path12.join)(getOmcRoot(worktreeRoot), "state", "sessions", sessionId);
+}
+function listSessionIds(worktreeRoot) {
+  const sessionsDir = (0, import_path12.join)(getOmcRoot(worktreeRoot), "state", "sessions");
+  if (!(0, import_fs12.existsSync)(sessionsDir)) {
+    return [];
+  }
+  try {
+    const entries = (0, import_fs12.readdirSync)(sessionsDir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isDirectory() && SESSION_ID_REGEX.test(entry.name)).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+function ensureSessionStateDir(sessionId, worktreeRoot) {
+  const sessionDir = getSessionStateDir(sessionId, worktreeRoot);
+  if (!(0, import_fs12.existsSync)(sessionDir)) {
+    try {
+      (0, import_fs12.mkdirSync)(sessionDir, { recursive: true });
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+  }
+  return sessionDir;
+}
+function resolveToWorktreeRoot(directory) {
+  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  if (directory) {
+    const resolved = (0, import_path12.resolve)(directory);
+    const root = resolveRoot(resolved);
+    if (root) return root;
+    console.error("[worktree] non-git directory provided, falling back to process root", {
+      directory: resolved
+    });
+  }
+  return resolveRoot(process.cwd()) || process.cwd();
+}
+function callerVisibleTrustedRootLabel(trustedRoot) {
+  const label = (0, import_path12.basename)(trustedRoot);
+  return label.length > 0 ? label : "current repository";
+}
+function formatOutsideTrustedRootMessage(workingDirectory, trustedRoot) {
+  return `workingDirectory '${workingDirectory}' is outside the trusted worktree root '${callerVisibleTrustedRootLabel(trustedRoot)}'.`;
+}
+function attachCanonicalWorkingDirectoryRoots(target, providedRoot, trustedRoot) {
+  canonicalWorkingDirectoryRoots.set(target, { providedRoot, trustedRoot });
+}
+function getCanonicalWorkingDirectoryRoots(target) {
+  const roots = canonicalWorkingDirectoryRoots.get(target);
+  if (!roots) {
+    throw new Error("canonical working directory roots are not attached");
+  }
+  return roots;
+}
+function canonicalRootAliases(root) {
+  if (root.length === 0) {
+    return [];
+  }
+  const aliases = /* @__PURE__ */ new Set([root]);
+  try {
+    aliases.add((0, import_url4.pathToFileURL)(root).href);
+  } catch {
+  }
+  try {
+    const real = (0, import_fs12.realpathSync)(root);
+    aliases.add(real);
+    aliases.add((0, import_url4.pathToFileURL)(real).href);
+  } catch {
+  }
+  if (import_path12.sep === "\\") {
+    aliases.add(root.replaceAll("\\", "/"));
+  }
+  return [...aliases].sort((a, b) => b.length - a.length);
+}
+function redactCanonicalRoots(text, providedRoot, trustedRoot) {
+  let redacted = text;
+  const roots = [...canonicalRootAliases(providedRoot), ...canonicalRootAliases(trustedRoot)].sort((a, b) => b.length - a.length);
+  for (const root of roots) {
+    redacted = redacted.split(root).join("<redacted>");
+  }
+  return redacted;
+}
+function redactErrorStack(stack, providedRoot, trustedRoot) {
+  const newline = stack.includes("\r\n") ? "\r\n" : "\n";
+  const lines = stack.split(/\r?\n/);
+  if (lines.length <= 1) {
+    return stack;
+  }
+  const [header, ...frames] = lines;
+  return [header, ...frames.map((frame) => redactCanonicalRoots(frame, providedRoot, trustedRoot))].join(newline);
+}
+function foreignRepositoryResolution(providedRoot, trustedRoot, callerLabel) {
+  const resolution = {
+    status: "foreign_repository",
+    callerLabel
+  };
+  attachCanonicalWorkingDirectoryRoots(resolution, providedRoot, trustedRoot);
+  Object.defineProperty(resolution, "toJSON", {
+    enumerable: false,
+    writable: false,
+    configurable: false,
+    value: () => ({
+      status: "foreign_repository",
+      callerLabel
+    })
+  });
+  return resolution;
+}
+function validateWorkingDirectory(workingDirectory) {
+  const trustedProbe = probeGitTopLevel(process.cwd());
+  if (trustedProbe.status === "probe_failed" || trustedProbe.status === "git_missing") {
+    throw new Error(formatGitProbeFailedMessage(process.cwd()));
+  }
+  const trustedRoot = trustedProbe.status === "ok" ? trustedProbe.root : process.cwd();
+  if (!workingDirectory) {
+    return trustedRoot;
+  }
+  const resolved = (0, import_path12.resolve)(workingDirectory);
+  let trustedRootReal;
+  try {
+    trustedRootReal = (0, import_fs12.realpathSync)(trustedRoot);
+  } catch {
+    trustedRootReal = trustedRoot;
+  }
+  const providedProbe = probeGitTopLevel(resolved);
+  if (providedProbe.status === "ok") {
+    const providedRoot = providedProbe.root;
+    let providedRootReal;
+    try {
+      providedRootReal = (0, import_fs12.realpathSync)(providedRoot);
+    } catch {
+      throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
+    }
+    if (!sameCanonicalPath(providedRootReal, trustedRootReal)) {
+      console.error("[worktree] workingDirectory resolved to different git worktree root, using trusted root", {
+        workingDirectory: resolved,
+        providedRoot: providedRootReal,
+        trustedRoot: trustedRootReal
+      });
+      return trustedRoot;
+    }
+    return providedRoot;
+  }
+  if (providedProbe.status === "probe_failed" || providedProbe.status === "git_missing") {
+    throw new Error(formatGitProbeFailedMessage(workingDirectory));
+  }
+  let resolvedReal;
+  try {
+    resolvedReal = (0, import_fs12.realpathSync)(resolved);
+  } catch {
+    throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
+  }
+  const rel = (0, import_path12.relative)(trustedRootReal, resolvedReal);
+  if (rel.startsWith("..") || (0, import_path12.isAbsolute)(rel)) {
+    throw new Error(formatOutsideTrustedRootMessage(workingDirectory, trustedRoot));
+  }
+  if (trustedRootReal === resolvedReal) {
+    return trustedRoot;
+  }
+  if (trustedProbe.status === "ok") {
+    return trustedRoot;
+  }
+  return resolvedReal;
+}
+function resolveStateWorkingDirectory(workingDirectory) {
+  const currentProbe = probeGitTopLevel(process.cwd());
+  if (currentProbe.status === "probe_failed" || currentProbe.status === "git_missing") {
+    throw new Error(formatGitProbeFailedMessage(process.cwd()));
+  }
+  if (currentProbe.status === "ok") {
+    if (!workingDirectory) return validateWorkingDirectoryOrLinkedWorktree();
+    return validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
+  }
+  if (!workingDirectory) return process.cwd();
+  validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
+  const validated = validateWorkingDirectory(workingDirectory);
+  return validated;
+}
+function getGitCommonDir(cwd) {
+  try {
+    const commonDir = (0, import_child_process8.execFileSync)("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd,
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 5e3
+    }).trim();
+    return (0, import_fs12.realpathSync)(commonDir);
+  } catch {
+    return null;
+  }
+}
+var ForeignWorkingDirectoryError = class extends Error {
+  callerLabel;
+  constructor(providedRoot, trustedRoot, callerLabel) {
+    super(
+      `workingDirectory '${callerLabel}' belongs to a different repository than '${callerVisibleTrustedRootLabel(trustedRoot)}' and was not used. Cross-repository access is not permitted; pass a path inside the current repository or start the session there.`
+    );
+    this.name = "ForeignWorkingDirectoryError";
+    this.callerLabel = callerLabel;
+    attachCanonicalWorkingDirectoryRoots(this, providedRoot, trustedRoot);
+    Object.defineProperty(this, "stack", {
+      value: redactErrorStack(this.stack ?? `${this.name}: ${this.message}`, providedRoot, trustedRoot),
+      enumerable: false,
+      configurable: true,
+      writable: true
+    });
+  }
+  toJSON() {
+    return {
+      name: this.name,
+      message: this.message,
+      callerLabel: this.callerLabel
+    };
+  }
+  [/* @__PURE__ */ Symbol.for("nodejs.util.inspect.custom")]() {
+    return this.stack ?? `${this.name}: ${this.message}`;
+  }
+};
+function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory) {
+  const callerLabel = workingDirectory && workingDirectory.length > 0 ? workingDirectory : "session cwd";
+  const trustedProbe = probeGitTopLevel(process.cwd());
+  if (trustedProbe.status === "probe_failed" || trustedProbe.status === "git_missing") {
+    throw new Error(formatGitProbeFailedMessage(callerLabel));
+  }
+  let trustedRoot = process.cwd();
+  if (trustedProbe.status === "ok") {
+    trustedRoot = trustedProbe.root;
+  } else if (trustedProbe.status === "not_a_repository") {
+    let cwdReal = process.cwd();
+    try {
+      cwdReal = (0, import_fs12.realpathSync)(cwdReal);
+    } catch {
+      cwdReal = process.cwd();
+    }
+    if ((0, import_fs12.existsSync)((0, import_path12.join)(cwdReal, ".git")) && !isBareRepository(cwdReal)) {
+      throw new Error(formatGitProbeFailedMessage(callerLabel));
+    }
+    trustedRoot = process.cwd();
+  }
+  if (!workingDirectory) {
+    return { status: "ok", root: trustedRoot };
+  }
+  const resolved = (0, import_path12.resolve)(workingDirectory);
+  let trustedRootReal;
+  try {
+    trustedRootReal = (0, import_fs12.realpathSync)(trustedRoot);
+  } catch {
+    trustedRootReal = trustedRoot;
+  }
+  const providedProbe = probeGitTopLevel(resolved);
+  if (providedProbe.status === "ok") {
+    const providedRoot = providedProbe.root;
+    let providedRootReal;
+    try {
+      providedRootReal = (0, import_fs12.realpathSync)(providedRoot);
+    } catch {
+      throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
+    }
+    if (sameCanonicalPath(providedRootReal, trustedRootReal)) {
+      return { status: "ok", root: providedRoot };
+    }
+    const trustedCommonDir = getGitCommonDir(trustedRoot);
+    const providedCommonDir = getGitCommonDir(providedRoot);
+    if (trustedCommonDir && providedCommonDir && sameCanonicalPath(providedCommonDir, trustedCommonDir)) {
+      return { status: "ok", root: providedRoot };
+    }
+    return foreignRepositoryResolution(providedRootReal, trustedRootReal, workingDirectory);
+  }
+  if (providedProbe.status === "probe_failed" || providedProbe.status === "git_missing") {
+    throw new Error(formatGitProbeFailedMessage(workingDirectory));
+  }
+  let resolvedReal;
+  try {
+    resolvedReal = (0, import_fs12.realpathSync)(resolved);
+  } catch {
+    throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
+  }
+  if (providedProbe.status === "not_a_repository" && (0, import_fs12.existsSync)((0, import_path12.join)(resolvedReal, ".git")) && !isBareRepository(resolvedReal)) {
+    throw new Error(formatGitProbeFailedMessage(workingDirectory));
+  }
+  const gitMetadataDir = findGitMetadataDir(resolvedReal);
+  if (gitMetadataDir) {
+    let gitMetadataReal = gitMetadataDir;
+    try {
+      gitMetadataReal = (0, import_fs12.realpathSync)(gitMetadataDir);
+    } catch {
+      gitMetadataReal = gitMetadataDir;
+    }
+    if (!sameCanonicalPath(gitMetadataReal, trustedRootReal)) {
+      throw new Error(formatGitProbeFailedMessage(workingDirectory));
+    }
+  }
+  const rel = (0, import_path12.relative)(trustedRootReal, resolvedReal);
+  if (rel.startsWith("..") || (0, import_path12.isAbsolute)(rel)) {
+    throw new Error(formatOutsideTrustedRootMessage(workingDirectory, trustedRoot));
+  }
+  return { status: "ok", root: trustedRoot };
+}
+function validateWorkingDirectoryOrLinkedWorktree(workingDirectory) {
+  const resolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);
+  if (resolution.status === "foreign_repository") {
+    const roots = getCanonicalWorkingDirectoryRoots(resolution);
+    throw new ForeignWorkingDirectoryError(
+      roots.providedRoot,
+      roots.trustedRoot,
+      resolution.callerLabel
+    );
+  }
+  return resolution.root;
+}
+
+// src/tools/grouped-file-output.ts
+function isGroupedOutputEnabled() {
+  return process.env.OMC_GROUPED_OUTPUT === "1";
+}
+function groupedOutputRoot() {
+  const probe = probeGitTopLevel(process.cwd());
+  return probe.status === "ok" ? probe.root : process.cwd();
+}
+function formatGroupedFiles(entries, options) {
+  const sections = /* @__PURE__ */ new Map();
+  for (const { file, body } of entries) {
+    const absolute = (0, import_node_path.resolve)(file);
+    const rel = (0, import_node_path.relative)(options.root, absolute);
+    let sectionKey;
+    let heading;
+    let name;
+    if (rel === ".." || rel.startsWith(`..${import_node_path.sep}`) || (0, import_node_path.isAbsolute)(rel)) {
+      sectionKey = `file:${absolute}`;
+      heading = void 0;
+      name = absolute;
+    } else {
+      const parts = rel.split(import_node_path.sep);
+      name = parts.pop() ?? rel;
+      const dir = parts.length > 0 ? parts.join("/") : ".";
+      sectionKey = `dir:${dir}`;
+      heading = `# ${dir}/`;
+    }
+    let section = sections.get(sectionKey);
+    if (!section) {
+      section = { heading, files: /* @__PURE__ */ new Map() };
+      sections.set(sectionKey, section);
+    }
+    const bodies = section.files.get(name);
+    if (bodies) {
+      bodies.push(body);
+    } else {
+      section.files.set(name, [body]);
+    }
+  }
+  const blocks = [`Root: ${options.root}`];
+  for (const section of sections.values()) {
+    if (section.heading !== void 0) blocks.push(section.heading);
+    for (const [name, bodies] of section.files) {
+      blocks.push(`## ${name}
+${bodies.join("\n\n")}`);
+    }
+  }
+  return blocks.join("\n\n");
+}
+
 // src/tools/diagnostics/index.ts
 var LSP_DIAGNOSTICS_WAIT_MS = 300;
 async function runDirectoryDiagnostics(directory, strategy = "auto") {
-  const tsconfigPath = (0, import_path12.join)(directory, "tsconfig.json");
-  const hasTsconfig = (0, import_fs12.existsSync)(tsconfigPath);
+  const tsconfigPath = (0, import_path13.join)(directory, "tsconfig.json");
+  const hasTsconfig = (0, import_fs13.existsSync)(tsconfigPath);
   let useStrategy;
   if (strategy === "auto") {
     useStrategy = hasTsconfig ? "tsc" : "lsp";
@@ -22245,7 +23690,9 @@ async function runDirectoryDiagnostics(directory, strategy = "auto") {
   if (useStrategy === "tsc" && hasTsconfig) {
     return formatTscResult(runTscDiagnostics(directory));
   } else {
-    return formatLspResult(await runLspAggregatedDiagnostics(directory));
+    return formatLspResult(await runLspAggregatedDiagnostics(directory), {
+      grouped: isGroupedOutputEnabled()
+    });
   }
 }
 function formatTscResult(result) {
@@ -22284,7 +23731,7 @@ function formatTscResult(result) {
     summary
   };
 }
-function formatLspResult(result) {
+function formatLspResult(result, options = {}) {
   let diagnostics = "";
   let summary = "";
   if (result.diagnostics.length === 0 && result.installHints.length === 0 && result.skippedFiles.length === 0) {
@@ -22312,8 +23759,11 @@ Install the language server(s) above and re-run, or these files cannot be checke
       const fileOutputs = [];
       for (const [file, items] of byFile) {
         const diags = items.map((i) => i.diagnostic);
-        fileOutputs.push(`${file}:
-${formatDiagnostics(diags, file)}`);
+        fileOutputs.push(
+          options.grouped ? `## ${file}
+${formatDiagnostics(diags)}` : `${file}:
+${formatDiagnostics(diags, file)}`
+        );
       }
       parts.push(fileOutputs.join("\n\n"));
     }
@@ -22405,7 +23855,7 @@ var lspGotoDefinitionTool = {
     const { file, line, character } = args;
     return withLspClient(file, "goto definition", async (client) => {
       const locations = await client.definition(file, line - 1, character);
-      return formatLocations(locations);
+      return formatLocations(locations, { grouped: isGroupedOutputEnabled() });
     });
   }
 };
@@ -22427,7 +23877,7 @@ var lspFindReferencesTool = {
       }
       return `Found ${locations.length} reference(s):
 
-${formatLocations(locations)}`;
+${formatLocations(locations, { grouped: isGroupedOutputEnabled() })}`;
     });
   }
 };
@@ -22461,7 +23911,7 @@ var lspWorkspaceSymbolsTool = {
       }
       return `Found ${symbols.length} symbol(s) matching "${query}":
 
-${formatWorkspaceSymbols(symbols)}`;
+${formatWorkspaceSymbols(symbols, { grouped: isGroupedOutputEnabled() })}`;
     });
   }
 };
@@ -22714,1358 +24164,6 @@ var import_fs15 = require("fs");
 var import_path15 = require("path");
 var import_module = require("module");
 
-// src/lib/worktree-paths.ts
-var import_crypto2 = require("crypto");
-var import_node_async_hooks = require("node:async_hooks");
-var import_child_process8 = require("child_process");
-var import_fs13 = require("fs");
-var import_os4 = require("os");
-var import_path13 = require("path");
-var import_url4 = require("url");
-
-// scripts/lib/regular-file.mjs
-var import_node_fs = require("node:fs");
-function readFlags() {
-  return import_node_fs.constants.O_RDONLY | (import_node_fs.constants.O_NONBLOCK ?? 0) | (import_node_fs.constants.O_NOCTTY ?? 0);
-}
-function notRegular(path13) {
-  const error2 = new Error(`${path13} is not a regular file`);
-  error2.code = "ENOTREG";
-  return error2;
-}
-function openRegularFile(path13) {
-  let fd;
-  try {
-    fd = (0, import_node_fs.openSync)(path13, readFlags());
-  } catch (error2) {
-    if (error2?.code !== "ENOENT" && namesOtherThanRegularFile(path13)) throw notRegular(path13);
-    throw error2;
-  }
-  try {
-    if (!(0, import_node_fs.fstatSync)(fd).isFile()) throw notRegular(path13);
-    return fd;
-  } catch (error2) {
-    (0, import_node_fs.closeSync)(fd);
-    throw error2;
-  }
-}
-function namesOtherThanRegularFile(path13) {
-  try {
-    return !(0, import_node_fs.statSync)(path13).isFile();
-  } catch {
-    return false;
-  }
-}
-function readRegularFile(path13) {
-  const fd = openRegularFile(path13);
-  try {
-    return (0, import_node_fs.readFileSync)(fd, "utf8");
-  } finally {
-    (0, import_node_fs.closeSync)(fd);
-  }
-}
-
-// src/utils/encode-project-path.ts
-var MAX_ENCODED_LENGTH = 200;
-function stringHash(value) {
-  let hash = 0;
-  for (let i = 0; i < value.length; i++) {
-    hash = (hash << 5) - hash + value.charCodeAt(i) | 0;
-  }
-  return hash;
-}
-function encodeProjectPath(projectPath) {
-  const sanitized = projectPath.replace(/[^a-zA-Z0-9]/g, "-");
-  if (sanitized.length <= MAX_ENCODED_LENGTH) {
-    return sanitized;
-  }
-  const suffix = Math.abs(stringHash(projectPath)).toString(36);
-  return `${sanitized.slice(0, MAX_ENCODED_LENGTH)}-${suffix}`;
-}
-
-// src/lib/worktree-paths.ts
-var WORKSPACE_MARKER = ".omc-workspace";
-var OmcPaths = {
-  ROOT: ".omc",
-  STATE: ".omc/state",
-  PLANS: ".omc/plans",
-  LOGS: ".omc/logs",
-  SKILLS: ".omc/skills"
-};
-var MAX_WORKTREE_CACHE_SIZE = 8;
-var worktreeCacheMap = /* @__PURE__ */ new Map();
-var gitTopLevelCacheMap = /* @__PURE__ */ new Map();
-var superprojectCacheMap = /* @__PURE__ */ new Map();
-var canonicalWorkingDirectoryRoots = /* @__PURE__ */ new WeakMap();
-var GIT_PROBE_ENVIRONMENT_KEYS = [
-  "PATH",
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_EXEC_PATH",
-  "GIT_CEILING_DIRECTORIES",
-  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_NOSYSTEM",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_INDEX_FILE",
-  "HOME",
-  "XDG_CONFIG_HOME"
-];
-var MAX_GIT_MARKER_BYTES = 4096;
-function gitProbeEnvironmentSignature() {
-  const fixedEntries = GIT_PROBE_ENVIRONMENT_KEYS.map((key) => JSON.stringify([key, process.env[key] !== void 0, process.env[key] ?? ""]));
-  const dynamicEntries = Object.keys(process.env).filter((key) => /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)).sort().map((key) => JSON.stringify([key, process.env[key] !== void 0, process.env[key] ?? ""]));
-  return [...fixedEntries, ...dynamicEntries].join("\0");
-}
-var workspaceCacheMap = /* @__PURE__ */ new Map();
-function findWorkspaceRoot(startDir, env = process.env) {
-  if (env.OMC_DISABLE_MULTIREPO === "1") return null;
-  const effectiveStart = startDir || process.cwd();
-  let current;
-  try {
-    current = (0, import_path13.resolve)(effectiveStart);
-  } catch {
-    return null;
-  }
-  if (workspaceCacheMap.has(current)) {
-    const cached2 = workspaceCacheMap.get(current) ?? null;
-    workspaceCacheMap.delete(current);
-    workspaceCacheMap.set(current, cached2);
-    return cached2;
-  }
-  const home = (() => {
-    try {
-      return (0, import_path13.resolve)((0, import_os4.homedir)());
-    } catch {
-      return null;
-    }
-  })();
-  let cursor = current;
-  let result = null;
-  while (true) {
-    if (home && cursor === home) break;
-    if ((0, import_fs13.existsSync)((0, import_path13.join)(cursor, WORKSPACE_MARKER))) {
-      result = cursor;
-      break;
-    }
-    const parent = (0, import_path13.dirname)(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-  if (workspaceCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
-    const oldest = workspaceCacheMap.keys().next().value;
-    if (oldest !== void 0) workspaceCacheMap.delete(oldest);
-  }
-  workspaceCacheMap.set(current, result);
-  return result;
-}
-function readWorkspaceMarkerConfig(workspaceRoot) {
-  try {
-    const raw = readRegularFile((0, import_path13.join)(workspaceRoot, WORKSPACE_MARKER)).trim();
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
-function isDefinitiveNonGitError(error2) {
-  if (!error2 || typeof error2 !== "object") return false;
-  const { status, stderr } = error2;
-  if (status !== 128) return false;
-  const output = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString() : "";
-  return /not a git repository/i.test(output);
-}
-function resolveSuperprojectRoot(cwd) {
-  const cacheKey = (0, import_path13.resolve)(cwd);
-  if (superprojectCacheMap.has(cacheKey)) {
-    const cached2 = superprojectCacheMap.get(cacheKey);
-    if (isStateRootCacheEntryValid(cacheKey, cached2)) {
-      superprojectCacheMap.delete(cacheKey);
-      superprojectCacheMap.set(cacheKey, cached2);
-      return cached2.root;
-    }
-    superprojectCacheMap.delete(cacheKey);
-  }
-  let anchor = null;
-  let probeCwd = cacheKey;
-  let completed = false;
-  for (let depth = 0; depth < 32; depth++) {
-    let superRoot;
-    try {
-      superRoot = (0, import_child_process8.execFileSync)("git", ["rev-parse", "--show-superproject-working-tree"], {
-        cwd: probeCwd,
-        encoding: "utf-8",
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        timeout: 5e3,
-        // Force English error text so isDefinitiveNonGitError's stderr match is
-        // locale-independent (localized git output otherwise fails to match
-        // and mis-classifies a plain "not a repository" as a generic failure).
-        env: { ...process.env, LC_ALL: "C" }
-      }).trim();
-    } catch (error2) {
-      completed = depth === 0 && isDefinitiveNonGitError(error2);
-      break;
-    }
-    if (!superRoot) {
-      completed = true;
-      break;
-    }
-    anchor = superRoot;
-    probeCwd = superRoot;
-  }
-  if (completed) {
-    if (superprojectCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
-      const oldest = superprojectCacheMap.keys().next().value;
-      if (oldest !== void 0) superprojectCacheMap.delete(oldest);
-    }
-    superprojectCacheMap.set(cacheKey, createStateRootCacheEntry(cacheKey, anchor));
-  }
-  return anchor;
-}
-var SENSITIVE_DIR_BASENAMES = /* @__PURE__ */ new Set([
-  ".ssh",
-  ".gnupg",
-  ".aws",
-  ".azure",
-  ".gcloud",
-  ".kube",
-  "ssh",
-  ".pki",
-  ".config",
-  ".claude",
-  ".claude.json",
-  ".codex",
-  ".gemini",
-  ".cursor",
-  ".vscode",
-  ".ollama",
-  ".docker",
-  ".npm",
-  ".cache",
-  ".local",
-  "desktop",
-  "documents",
-  "downloads",
-  "pictures",
-  "photos",
-  "music",
-  "movies",
-  "videos",
-  "public",
-  "library"
-]);
-function sensitiveAbsoluteRoots() {
-  const roots = [];
-  const temp = (() => {
-    try {
-      return (0, import_path13.resolve)((0, import_os4.tmpdir)());
-    } catch {
-      return null;
-    }
-  })();
-  if (temp) roots.push(temp);
-  if (process.platform === "win32") {
-    const home = (() => {
-      try {
-        return (0, import_path13.resolve)((0, import_os4.homedir)());
-      } catch {
-        return null;
-      }
-    })();
-    roots.push("C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData");
-    const drive = (home && /^[a-zA-Z]:/.exec(home))?.[0];
-    if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
-  } else {
-    roots.push("/var", "/usr", "/etc", "/opt", "/private/var");
-  }
-  return roots;
-}
-function isFilesystemRoot(dir) {
-  return (0, import_path13.dirname)(dir) === dir;
-}
-function isWithinPath(ancestor, candidate) {
-  const rel = (0, import_path13.relative)(ancestor, candidate);
-  return rel === "" || !rel.startsWith(`..${import_path13.sep}`) && rel !== ".." && !(0, import_path13.isAbsolute)(rel);
-}
-function isSensitiveStateLocation(dir) {
-  let candidate;
-  try {
-    candidate = (0, import_path13.resolve)(dir);
-    try {
-      candidate = (0, import_fs13.realpathSync)(candidate);
-    } catch {
-    }
-  } catch {
-    return true;
-  }
-  const home = (() => {
-    try {
-      const path13 = (0, import_path13.resolve)((0, import_os4.homedir)());
-      try {
-        return (0, import_fs13.realpathSync)(path13);
-      } catch {
-        return path13;
-      }
-    } catch {
-      return null;
-    }
-  })();
-  let cursor = candidate;
-  for (; ; ) {
-    const name = (0, import_path13.basename)(cursor);
-    const lowerName = name.toLowerCase();
-    if (home && cursor === candidate && (cursor === home || process.platform === "win32" && cursor.toLowerCase() === home.toLowerCase())) return true;
-    if (name.startsWith(".") && name !== OmcPaths.ROOT) return true;
-    if (SENSITIVE_DIR_BASENAMES.has(lowerName)) return true;
-    if (isFilesystemRoot(cursor)) break;
-    cursor = (0, import_path13.dirname)(cursor);
-  }
-  if (candidate === "/tmp" || candidate === "/private/tmp") return true;
-  if (isFilesystemRoot(candidate)) return true;
-  return sensitiveAbsoluteRoots().some((root) => {
-    const normalizedCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
-    let canonicalRoot = root;
-    try {
-      canonicalRoot = (0, import_fs13.realpathSync)(root);
-    } catch {
-    }
-    const normalizedRoot = process.platform === "win32" ? canonicalRoot.toLowerCase() : canonicalRoot;
-    return normalizedCandidate === normalizedRoot || isWithinPath(normalizedRoot, normalizedCandidate);
-  });
-}
-function resolveNonGitFallbackRoot() {
-  const home = (0, import_path13.resolve)((0, import_os4.homedir)());
-  if (isFilesystemRoot(home)) {
-    throw new Error("Cannot resolve a safe non-git OMC state root: home resolves to the filesystem root.");
-  }
-  return home;
-}
-function resolveNonGitStateAnchor(startDir, env = process.env) {
-  try {
-    const current = (0, import_path13.resolve)(startDir || process.cwd());
-    const workspaceRoot = findWorkspaceRoot(current, env);
-    if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return workspaceRoot;
-    if (isSensitiveStateLocation(current)) return resolveNonGitFallbackRoot();
-    return resolveNonGitFallbackRoot();
-  } catch {
-    return resolveNonGitFallbackRoot();
-  }
-}
-function resolveStateAnchorRoot(worktreeRoot, env = process.env) {
-  if (worktreeRoot) return resolveSuperprojectRoot(worktreeRoot) || worktreeRoot;
-  return getWorktreeRoot() || resolveNonGitStateAnchor(void 0, env);
-}
-var worktreePathRenderScope = new import_node_async_hooks.AsyncLocalStorage();
-var projectIdentifierOperationScope = new import_node_async_hooks.AsyncLocalStorage();
-function withWorktreePathRenderScope(fn) {
-  return worktreePathRenderScope.run(
-    { gitTopLevelProbes: /* @__PURE__ */ new Map(), projectIdentifiers: /* @__PURE__ */ new Map() },
-    fn
-  );
-}
-var gitShowToplevelProbeForTests;
-function gitErrorStderr(error2) {
-  if (!error2 || typeof error2 !== "object") {
-    return "";
-  }
-  const err = error2;
-  if (Buffer.isBuffer(err.stderr)) {
-    return err.stderr.toString("utf8");
-  }
-  if (typeof err.stderr === "string") {
-    return err.stderr;
-  }
-  return typeof err.message === "string" ? err.message : "";
-}
-function isGitCommandPath(path13) {
-  if (typeof path13 !== "string" || path13.length === 0) {
-    return false;
-  }
-  const base = (0, import_path13.basename)(path13);
-  return base === "git" || base === "git.exe" || base === "git.cmd" || base === "git.bat";
-}
-function isConfirmedGitExecutableNotFound(error2) {
-  if (!error2 || typeof error2 !== "object") {
-    return false;
-  }
-  const err = error2;
-  if (err.code !== "ENOENT") {
-    return false;
-  }
-  if (err.killed === true) {
-    return false;
-  }
-  if (typeof err.status === "number") {
-    return false;
-  }
-  if (typeof err.signal === "string" && err.signal.length > 0) {
-    return false;
-  }
-  const syscall = typeof err.syscall === "string" ? err.syscall.toLowerCase() : "";
-  if (!syscall.includes("spawn")) {
-    return false;
-  }
-  return syscall.includes("git") || isGitCommandPath(err.path);
-}
-function isNotAGitRepositoryError(error2) {
-  if (!error2 || typeof error2 !== "object") {
-    return false;
-  }
-  const err = error2;
-  if (err.code === "ENOENT" || err.code === "ETIMEDOUT" || err.code === "EACCES") {
-    return false;
-  }
-  if (typeof err.signal === "string" && err.signal.length > 0) {
-    return false;
-  }
-  const stderr = gitErrorStderr(error2);
-  return err.status === 128 && /(?:not a git repository|must be run in a work tree)/i.test(stderr);
-}
-function isBareRepository(cwd) {
-  try {
-    return (0, import_child_process8.execFileSync)("git", ["rev-parse", "--is-bare-repository"], {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      timeout: 5e3,
-      env: { ...process.env, LC_ALL: "C" }
-    }).trim() === "true";
-  } catch {
-    return false;
-  }
-}
-function formatGitProbeDetail(error2) {
-  if (!error2 || typeof error2 !== "object") {
-    return String(error2);
-  }
-  const err = error2;
-  if (err.code === "ENOENT") {
-    return "git executable not found";
-  }
-  if (err.code === "EACCES") {
-    return "git executable not accessible";
-  }
-  if (err.code === "ETIMEDOUT" || err.killed === true) {
-    return "git probe timed out";
-  }
-  if (typeof err.signal === "string" && err.signal.length > 0) {
-    return `git killed by ${err.signal}`;
-  }
-  const stderr = gitErrorStderr(error2).trim();
-  if (stderr.length > 0) {
-    return stderr.split("\n")[0] ?? stderr;
-  }
-  if (typeof err.message === "string" && err.message.length > 0) {
-    return err.message;
-  }
-  if (typeof err.status === "number") {
-    return `git exited ${err.status}`;
-  }
-  return "unknown git probe failure";
-}
-function findGitMetadataDir(start) {
-  let current = start;
-  for (; ; ) {
-    if ((0, import_fs13.existsSync)((0, import_path13.join)(current, ".git"))) {
-      return current;
-    }
-    const parent = (0, import_path13.dirname)(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
-}
-function expandPathForCompare(path13) {
-  const normalized = (0, import_path13.resolve)(path13);
-  try {
-    return import_fs13.realpathSync.native(normalized);
-  } catch {
-    try {
-      return (0, import_fs13.realpathSync)(normalized);
-    } catch {
-      return null;
-    }
-  }
-}
-function canonicalizeExistingPath(path13) {
-  try {
-    return (0, import_fs13.realpathSync)((0, import_path13.resolve)(path13));
-  } catch {
-    return null;
-  }
-}
-function sameCanonicalPath(left, right) {
-  const a = expandPathForCompare(left);
-  const b = expandPathForCompare(right);
-  if (!a || !b) {
-    return false;
-  }
-  if (a === b) {
-    return true;
-  }
-  if (process.platform !== "win32") {
-    return false;
-  }
-  const fold = (value) => value.replaceAll("/", "\\").toLowerCase();
-  return fold(a) === fold(b);
-}
-function isCredibleGitWorktreeRoot(root) {
-  try {
-    if (!(0, import_fs13.statSync)(root).isDirectory()) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  const rootReal = canonicalizeExistingPath(root);
-  if (!rootReal) {
-    return false;
-  }
-  const metadataDir = findGitMetadataDir(rootReal);
-  return metadataDir !== null && sameCanonicalPath(metadataDir, rootReal);
-}
-function classifyGitShowToplevelStdout(stdout, cwd) {
-  const root = stdout.trim();
-  if (root.length === 0 || !(0, import_path13.isAbsolute)(root) || !isCredibleGitWorktreeRoot(root)) {
-    return { status: "probe_failed", detail: "malformed git toplevel output" };
-  }
-  const cwdReal = canonicalizeExistingPath(cwd);
-  if (!cwdReal) {
-    return { status: "probe_failed", detail: "malformed git toplevel output" };
-  }
-  const metadataDir = findGitMetadataDir(cwdReal);
-  if (!metadataDir || !sameCanonicalPath(metadataDir, root)) {
-    return { status: "probe_failed", detail: "malformed git toplevel output" };
-  }
-  return { status: "ok", root: canonicalizeExistingPath(metadataDir) ?? metadataDir };
-}
-function classifyGitShowToplevelError(error2) {
-  if (isNotAGitRepositoryError(error2)) {
-    return { status: "not_a_repository" };
-  }
-  if (isConfirmedGitExecutableNotFound(error2)) {
-    return { status: "git_missing" };
-  }
-  return { status: "probe_failed", detail: formatGitProbeDetail(error2) };
-}
-function runGitShowToplevel(cwd) {
-  if (gitShowToplevelProbeForTests) {
-    const result = gitShowToplevelProbeForTests(cwd);
-    return Buffer.isBuffer(result) ? result.toString("utf8") : result;
-  }
-  return (0, import_child_process8.execFileSync)("git", ["rev-parse", "--show-toplevel"], {
-    cwd,
-    encoding: "utf-8",
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-    timeout: 5e3,
-    // Force English error text so isNotAGitRepositoryError's stderr match is
-    // locale-independent (localized git output otherwise fails to match and
-    // mis-classifies a plain "not a repository" as probe_failed, which then
-    // fails closed and breaks callers such as the HUD statusline).
-    env: { ...process.env, LC_ALL: "C" }
-  });
-}
-function probeGitTopLevel(cwd) {
-  const scope = worktreePathRenderScope.getStore();
-  const scopeKey = scope ? canonicalizeExistingPath(cwd) ?? (0, import_path13.resolve)(cwd) : null;
-  if (scope && scopeKey) {
-    const cached2 = scope.gitTopLevelProbes.get(scopeKey);
-    if (cached2) return cached2;
-  }
-  let result;
-  try {
-    result = classifyGitShowToplevelStdout(runGitShowToplevel(cwd), cwd);
-  } catch (error2) {
-    result = classifyGitShowToplevelError(error2);
-  }
-  if (scope && scopeKey) {
-    scope.gitTopLevelProbes.set(scopeKey, result);
-  }
-  return result;
-}
-function gitMetadataFileSignature(path13) {
-  try {
-    const metadata = (0, import_fs13.statSync)(path13);
-    return [
-      path13,
-      metadata.dev,
-      metadata.ino,
-      metadata.mode,
-      metadata.size,
-      metadata.mtimeMs,
-      metadata.ctimeMs
-    ].join(":");
-  } catch {
-    return `${path13}:missing`;
-  }
-}
-function readGitMarker(path13) {
-  let descriptor;
-  try {
-    if (!(0, import_fs13.lstatSync)(path13).isFile()) return null;
-    descriptor = openRegularFile(path13);
-    const buffer = Buffer.alloc(MAX_GIT_MARKER_BYTES);
-    const bytesRead = (0, import_fs13.readSync)(descriptor, buffer, 0, buffer.length, 0);
-    return buffer.toString("utf8", 0, bytesRead);
-  } catch {
-    return null;
-  } finally {
-    if (descriptor !== void 0) (0, import_fs13.closeSync)(descriptor);
-  }
-}
-function commonGitDirectorySignature(linkedGitDir) {
-  const commondirPath = (0, import_path13.join)(linkedGitDir, "commondir");
-  try {
-    if (!(0, import_fs13.existsSync)(commondirPath)) return `${commondirPath}:absent`;
-    const marker = readGitMarker(commondirPath);
-    if (marker === null) return `${commondirPath}:unreadable`;
-    const commonDir = canonicalizeExistingPath((0, import_path13.resolve)(linkedGitDir, marker.trim()));
-    if (!commonDir || !(0, import_fs13.statSync)(commonDir).isDirectory()) {
-      return `${commondirPath}:invalid:${marker}`;
-    }
-    return [
-      commonDir,
-      gitMetadataFileSignature(commonDir),
-      gitMetadataFileSignature((0, import_path13.join)(commonDir, "HEAD")),
-      gitMetadataFileSignature((0, import_path13.join)(commonDir, "index")),
-      gitMetadataFileSignature((0, import_path13.join)(commonDir, "config"))
-    ].join(":");
-  } catch {
-    return `${commondirPath}:invalid`;
-  }
-}
-function getGitMetadataSnapshot(cwd) {
-  const metadataDir = findGitMetadataDir(canonicalizeExistingPath(cwd) ?? (0, import_path13.resolve)(cwd));
-  if (!metadataDir) return null;
-  const canonicalDirectory = canonicalizeExistingPath(metadataDir);
-  if (!canonicalDirectory) return null;
-  const gitPath = (0, import_path13.join)(canonicalDirectory, ".git");
-  try {
-    const metadata = (0, import_fs13.statSync)(gitPath);
-    const marker = metadata.isFile() ? readGitMarker(gitPath) : "";
-    if (marker === null) return null;
-    let metadataPath = gitPath;
-    let linkedGitDirSignature = "";
-    if (metadata.isFile()) {
-      const gitDirMatch = /^\s*gitdir:\s*(.+?)\s*$/im.exec(marker);
-      if (!gitDirMatch?.[1]) return null;
-      const linkedGitDir = (0, import_path13.resolve)(canonicalDirectory, gitDirMatch[1].trim());
-      const linkedGitDirReal = canonicalizeExistingPath(linkedGitDir);
-      if (!linkedGitDirReal || !(0, import_fs13.statSync)(linkedGitDirReal).isDirectory()) return null;
-      metadataPath = linkedGitDirReal;
-      linkedGitDirSignature = [
-        linkedGitDirReal,
-        gitMetadataFileSignature(linkedGitDirReal),
-        gitMetadataFileSignature((0, import_path13.join)(linkedGitDirReal, "HEAD")),
-        gitMetadataFileSignature((0, import_path13.join)(linkedGitDirReal, "index")),
-        gitMetadataFileSignature((0, import_path13.join)(linkedGitDirReal, "config")),
-        gitMetadataFileSignature((0, import_path13.join)(linkedGitDirReal, "config.worktree")),
-        gitMetadataFileSignature((0, import_path13.join)(linkedGitDirReal, "commondir")),
-        gitMetadataFileSignature((0, import_path13.join)(linkedGitDirReal, "gitdir")),
-        commonGitDirectorySignature(linkedGitDirReal)
-      ].join(":");
-    }
-    const gitPathReal = canonicalizeExistingPath(gitPath) ?? (0, import_path13.resolve)(gitPath);
-    const metadataPathReal = canonicalizeExistingPath(metadataPath) ?? (0, import_path13.resolve)(metadataPath);
-    const signature = [
-      gitPathReal,
-      gitMetadataFileSignature(gitPath),
-      marker,
-      linkedGitDirSignature,
-      metadataPathReal,
-      gitMetadataFileSignature((0, import_path13.join)(metadataPathReal, "HEAD")),
-      gitMetadataFileSignature((0, import_path13.join)(metadataPathReal, "index")),
-      gitMetadataFileSignature((0, import_path13.join)(metadataPathReal, "config")),
-      gitMetadataFileSignature((0, import_path13.join)(metadataPathReal, "config.worktree"))
-    ].join(":");
-    return { directory: canonicalDirectory, signature };
-  } catch {
-    return null;
-  }
-}
-function getGitTopologySignature(cwd) {
-  const start = canonicalizeExistingPath(cwd) ?? (0, import_path13.resolve)(cwd);
-  const signatures = [];
-  let cursor = start;
-  for (; ; ) {
-    const gitPath = (0, import_path13.join)(cursor, ".git");
-    if ((0, import_fs13.existsSync)(gitPath)) {
-      let metadataPath = gitPath;
-      let marker = "";
-      try {
-        if ((0, import_fs13.statSync)(gitPath).isFile()) {
-          marker = readGitMarker(gitPath) ?? "<unreadable>";
-          const gitDirMatch = /^\s*gitdir:\s*(.+?)\s*$/im.exec(marker);
-          if (gitDirMatch?.[1]) metadataPath = (0, import_path13.resolve)(cursor, gitDirMatch[1].trim());
-        }
-      } catch {
-      }
-      const metadataReal = canonicalizeExistingPath(metadataPath) ?? (0, import_path13.resolve)(metadataPath);
-      signatures.push([
-        cursor,
-        gitMetadataFileSignature(gitPath),
-        marker,
-        gitMetadataFileSignature((0, import_path13.join)(metadataReal, "HEAD")),
-        gitMetadataFileSignature((0, import_path13.join)(metadataReal, "index")),
-        gitMetadataFileSignature((0, import_path13.join)(metadataReal, "config")),
-        gitMetadataFileSignature((0, import_path13.join)(metadataReal, "config.worktree")),
-        commonGitDirectorySignature(metadataReal)
-      ].join(":"));
-    }
-    const parent = (0, import_path13.dirname)(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-  return signatures.join("|");
-}
-function createStateRootCacheEntry(cwd, root) {
-  return {
-    root,
-    metadataSignature: getGitMetadataSnapshot(cwd)?.signature ?? null,
-    topologySignature: getGitTopologySignature(cwd),
-    environmentSignature: gitProbeEnvironmentSignature()
-  };
-}
-function isStateRootCacheEntryValid(cwd, entry) {
-  return entry.metadataSignature === (getGitMetadataSnapshot(cwd)?.signature ?? null) && entry.topologySignature === getGitTopologySignature(cwd) && entry.environmentSignature === gitProbeEnvironmentSignature();
-}
-function isGitTopLevelCacheEntryValid(cwd, cached2) {
-  const current = getGitMetadataSnapshot(cwd);
-  if (!current || current.signature !== cached2.metadataSignature) return false;
-  if (cached2.topologySignature !== getGitTopologySignature(cwd)) return false;
-  if (cached2.environmentSignature !== gitProbeEnvironmentSignature()) return false;
-  if (!sameCanonicalPath(current.directory, cached2.metadataDir)) return false;
-  if (!sameCanonicalPath(current.directory, cached2.root)) return false;
-  return isCredibleGitWorktreeRoot(cached2.root);
-}
-function cacheGitTopLevel(key, root, cwd) {
-  const metadata = getGitMetadataSnapshot(cwd);
-  if (!metadata || !sameCanonicalPath(metadata.directory, root)) return;
-  if (gitTopLevelCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
-    const oldest = gitTopLevelCacheMap.keys().next().value;
-    if (oldest !== void 0) gitTopLevelCacheMap.delete(oldest);
-  }
-  gitTopLevelCacheMap.set(key, {
-    root,
-    metadataDir: metadata.directory,
-    metadataSignature: metadata.signature,
-    topologySignature: getGitTopologySignature(cwd),
-    environmentSignature: gitProbeEnvironmentSignature()
-  });
-}
-function getGitTopLevel(cwd) {
-  const effectiveCwd = cwd || process.cwd();
-  const key = canonicalizeExistingPath(effectiveCwd) ?? (0, import_path13.resolve)(effectiveCwd);
-  const cached2 = gitTopLevelCacheMap.get(key);
-  if (cached2) {
-    if (isGitTopLevelCacheEntryValid(effectiveCwd, cached2)) {
-      gitTopLevelCacheMap.delete(key);
-      gitTopLevelCacheMap.set(key, cached2);
-      return cached2.root;
-    }
-    gitTopLevelCacheMap.delete(key);
-  }
-  const probe = probeGitTopLevel(effectiveCwd);
-  if (probe.status !== "ok") return null;
-  cacheGitTopLevel(key, probe.root, effectiveCwd);
-  return probe.root;
-}
-function formatGitProbeFailedMessage(workingDirectory) {
-  return `workingDirectory '${workingDirectory}' git probe failed and was not used. Cross-repository access is not permitted; pass a path inside the current repository or start the session there.`;
-}
-function getWorktreeRoot(cwd) {
-  const effectiveCwd = cwd || process.cwd();
-  if (worktreeCacheMap.has(effectiveCwd)) {
-    const cached2 = worktreeCacheMap.get(effectiveCwd);
-    if (isStateRootCacheEntryValid(effectiveCwd, cached2) && cached2.root !== null && isCredibleGitWorktreeRoot(cached2.root)) {
-      worktreeCacheMap.delete(effectiveCwd);
-      worktreeCacheMap.set(effectiveCwd, cached2);
-      return cached2.root;
-    }
-    worktreeCacheMap.delete(effectiveCwd);
-  }
-  const root = resolveSuperprojectRoot(effectiveCwd) || getGitTopLevel(effectiveCwd);
-  if (!root) {
-    return null;
-  }
-  if (worktreeCacheMap.size >= MAX_WORKTREE_CACHE_SIZE) {
-    const oldest = worktreeCacheMap.keys().next().value;
-    if (oldest !== void 0) {
-      worktreeCacheMap.delete(oldest);
-    }
-  }
-  worktreeCacheMap.set(effectiveCwd, createStateRootCacheEntry(effectiveCwd, root));
-  return root;
-}
-function validatePath(inputPath) {
-  if (inputPath.includes("..")) {
-    throw new Error(`Invalid path: path traversal not allowed (${inputPath})`);
-  }
-  if (inputPath.startsWith("~") || (0, import_path13.isAbsolute)(inputPath)) {
-    throw new Error(`Invalid path: absolute paths not allowed (${inputPath})`);
-  }
-}
-var dualDirWarnings = /* @__PURE__ */ new Set();
-function discoverCentralizedDirFromSettings() {
-  const candidates = [];
-  try {
-    candidates.push((0, import_path13.join)(getClaudeConfigDir(), "settings.json"));
-  } catch {
-  }
-  try {
-    const cw = process.cwd();
-    candidates.push((0, import_path13.join)(cw, ".claude", "settings.json"));
-    candidates.push((0, import_path13.join)(cw, ".claude", "settings.local.json"));
-  } catch {
-  }
-  for (const p of candidates) {
-    try {
-      const raw = readRegularFile(p);
-      const parsed = JSON.parse(raw);
-      const env = parsed?.env;
-      const val = env?.OMC_STATE_DIR;
-      if (typeof val === "string" && val.trim()) return val.trim();
-    } catch {
-    }
-  }
-  return null;
-}
-function getProjectIdentifier(worktreeRoot, env = process.env) {
-  const root = worktreeRoot || getGitTopLevel() || process.cwd();
-  const operationScope = projectIdentifierOperationScope.getStore();
-  const operationScopeKey = operationScope ? canonicalizeExistingPath(root) ?? (0, import_path13.resolve)(root) : null;
-  if (operationScope && operationScopeKey) {
-    const cached2 = operationScope.get(operationScopeKey);
-    if (cached2 !== void 0) return cached2;
-  }
-  const scope = worktreePathRenderScope.getStore();
-  const scopeKey = scope ? canonicalizeExistingPath(root) ?? (0, import_path13.resolve)(root) : null;
-  if (scope && scopeKey) {
-    const cached2 = scope.projectIdentifiers.get(scopeKey);
-    if (cached2 !== void 0) return cached2;
-  }
-  const workspaceRoot = findWorkspaceRoot(root, env);
-  if (workspaceRoot) {
-    const cfg = readWorkspaceMarkerConfig(workspaceRoot);
-    if (cfg.id && typeof cfg.id === "string" && cfg.id.trim()) {
-      const safeId = cfg.id.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-      const hash3 = (0, import_crypto2.createHash)("sha256").update(safeId).digest("hex").slice(0, 16);
-      const identifier3 = `${safeId}-${hash3}`;
-      if (operationScope && operationScopeKey) operationScope.set(operationScopeKey, identifier3);
-      if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier3);
-      return identifier3;
-    }
-    const hash2 = (0, import_crypto2.createHash)("sha256").update(workspaceRoot).digest("hex").slice(0, 16);
-    const dirName2 = (0, import_path13.basename)(workspaceRoot).replace(/[^a-zA-Z0-9_-]/g, "_");
-    const identifier2 = `${dirName2}-${hash2}`;
-    if (operationScope && operationScopeKey) operationScope.set(operationScopeKey, identifier2);
-    if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier2);
-    return identifier2;
-  }
-  let remoteUrl = "";
-  try {
-    remoteUrl = (0, import_child_process8.execFileSync)("git", ["remote", "get-url", "origin"], {
-      cwd: root,
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      timeout: 5e3
-    }).trim();
-  } catch {
-  }
-  let primaryRoot = root;
-  try {
-    const commonDir = (0, import_child_process8.execFileSync)("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-      cwd: root,
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      timeout: 5e3
-    }).trim();
-    const isGitDir = (0, import_path13.basename)(commonDir) === ".git";
-    const isSubmodule = commonDir.includes(`${import_path13.sep}.git${import_path13.sep}modules`);
-    if (isGitDir && !isSubmodule) {
-      const resolved = (0, import_path13.dirname)(commonDir);
-      if (resolved && resolved !== root) {
-        primaryRoot = resolved;
-      }
-    }
-  } catch {
-  }
-  const source = remoteUrl || primaryRoot;
-  const hash = (0, import_crypto2.createHash)("sha256").update(source).digest("hex").slice(0, 16);
-  const dirName = (0, import_path13.basename)(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, "_");
-  const identifier = `${dirName}-${hash}`;
-  if (operationScope && operationScopeKey) operationScope.set(operationScopeKey, identifier);
-  if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier);
-  return identifier;
-}
-function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn) {
-  const customDir = env.OMC_STATE_DIR;
-  if (customDir) {
-    const root2 = worktreeRoot || getGitTopLevel() || process.cwd();
-    const workspaceRoot = findWorkspaceRoot(root2, env);
-    const gitTopLevel = getGitTopLevel(root2);
-    const projectId = !gitTopLevel && !workspaceRoot ? "non-git" : getProjectIdentifier(root2, env);
-    const centralizedPath = (0, import_path13.join)(customDir, projectId);
-    const legacyPath = (0, import_path13.join)(root2, OmcPaths.ROOT);
-    const warningKey = `${legacyPath}:${centralizedPath}`;
-    if (!dualDirWarnings.has(warningKey) && (0, import_fs13.existsSync)(legacyPath) && (0, import_fs13.existsSync)(centralizedPath)) {
-      dualDirWarnings.add(warningKey);
-      warn(
-        `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. Using centralized dir. Consider migrating data from the legacy dir and removing it.`
-      );
-    }
-    return centralizedPath;
-  }
-  const workspaceAnchor = findWorkspaceRoot(worktreeRoot, env);
-  if (workspaceAnchor && !isSensitiveStateLocation(workspaceAnchor)) {
-    try {
-      const legacyPathW = (0, import_path13.join)(workspaceAnchor, OmcPaths.ROOT);
-      const discoveredCentral = discoverCentralizedDirFromSettings();
-      if (discoveredCentral) {
-        const wsCfg = readWorkspaceMarkerConfig(workspaceAnchor);
-        let projectIdW;
-        if (wsCfg.id && typeof wsCfg.id === "string" && wsCfg.id.trim()) {
-          const safeId = wsCfg.id.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-          projectIdW = `${safeId}-${(0, import_crypto2.createHash)("sha256").update(safeId).digest("hex").slice(0, 16)}`;
-        } else {
-          projectIdW = `${(0, import_path13.basename)(workspaceAnchor).replace(/[^a-zA-Z0-9_-]/g, "_")}-${(0, import_crypto2.createHash)("sha256").update(workspaceAnchor).digest("hex").slice(0, 16)}`;
-        }
-        const centralizedPathW = (0, import_path13.join)(discoveredCentral, projectIdW);
-        const warningKeyW = `${legacyPathW}:${centralizedPathW}`;
-        if (!dualDirWarnings.has(warningKeyW) && (0, import_fs13.existsSync)(legacyPathW) && (0, import_fs13.existsSync)(centralizedPathW)) {
-          dualDirWarnings.add(warningKeyW);
-          warn(
-            `[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
-          );
-        }
-      }
-    } catch {
-    }
-    return (0, import_path13.join)(workspaceAnchor, OmcPaths.ROOT);
-  }
-  const root = resolveStateAnchorRoot(worktreeRoot, env);
-  if (!getGitTopLevel(root)) {
-    return (0, import_path13.join)(resolveNonGitStateAnchor(root, env), OmcPaths.ROOT);
-  }
-  try {
-    const legacyPath = (0, import_path13.join)(root, OmcPaths.ROOT);
-    const discoveredCentral = discoverCentralizedDirFromSettings();
-    if (discoveredCentral) {
-      const projectId = getProjectIdentifier(root, env);
-      const centralizedPath = (0, import_path13.join)(discoveredCentral, projectId);
-      const warningKey = `${legacyPath}:${centralizedPath}`;
-      if (!dualDirWarnings.has(warningKey) && (0, import_fs13.existsSync)(legacyPath) && (0, import_fs13.existsSync)(centralizedPath)) {
-        dualDirWarnings.add(warningKey);
-        warn(
-          `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
-        );
-      }
-    }
-  } catch {
-  }
-  return (0, import_path13.join)(root, OmcPaths.ROOT);
-}
-function resolveOmcPath(relativePath, worktreeRoot) {
-  validatePath(relativePath);
-  const omcDir = getOmcRoot(worktreeRoot);
-  const fullPath = (0, import_path13.normalize)((0, import_path13.resolve)(omcDir, relativePath));
-  const relativeToOmc = (0, import_path13.relative)(omcDir, fullPath);
-  if (relativeToOmc.startsWith("..") || relativeToOmc.startsWith(import_path13.sep + "..")) {
-    throw new Error(`Path escapes omc boundary: ${relativePath}`);
-  }
-  return fullPath;
-}
-function resolveStatePath(stateName, worktreeRoot) {
-  const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
-  return resolveOmcPath(`state/${normalizedName}.json`, worktreeRoot);
-}
-function ensureOmcDir(relativePath, worktreeRoot) {
-  const fullPath = resolveOmcPath(relativePath, worktreeRoot);
-  if (!(0, import_fs13.existsSync)(fullPath)) {
-    try {
-      (0, import_fs13.mkdirSync)(fullPath, { recursive: true });
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-    }
-  }
-  return fullPath;
-}
-function getWorktreeNotepadPath(worktreeRoot) {
-  return (0, import_path13.join)(getOmcRoot(worktreeRoot), "notepad.md");
-}
-function getWorktreeProjectMemoryPath(worktreeRoot) {
-  if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
-    const realRoot = canonicalizeExistingPath(worktreeRoot) ?? (0, import_path13.resolve)(worktreeRoot);
-    const hash = (0, import_crypto2.createHash)("sha256").update(realRoot).digest("hex").slice(0, 16);
-    const name = (0, import_path13.basename)(realRoot).replace(/[^a-zA-Z0-9_-]/g, "_") || "root";
-    return (0, import_path13.join)(getOmcRoot(worktreeRoot), "project-memory", `${name}-${hash}.json`);
-  }
-  return (0, import_path13.join)(getOmcRoot(worktreeRoot), "project-memory.json");
-}
-var SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
-function validateSessionId(sessionId) {
-  if (!sessionId) {
-    throw new Error("Session ID cannot be empty");
-  }
-  if (sessionId.includes("..") || sessionId.includes("/") || sessionId.includes("\\")) {
-    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
-  }
-  if (!SESSION_ID_REGEX.test(sessionId)) {
-    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
-  }
-}
-function resolveSessionStatePaths(stateName, sessionId, worktreeRoot, opts) {
-  const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
-  const fileName = opts?.fileName ?? `${normalizedName}.json`;
-  if (opts?.fileName !== void 0 && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))) {
-    throw new Error(`Invalid session state filename: ${fileName}`);
-  }
-  const legacy = opts?.fileName ? resolveOmcPath(`state/${fileName}`, worktreeRoot) : resolveStatePath(stateName, worktreeRoot);
-  if (!sessionId) {
-    return {
-      sessionScoped: "",
-      legacy,
-      effectiveRead: legacy,
-      effectiveWrite: legacy
-    };
-  }
-  validateSessionId(sessionId);
-  const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
-  const effectiveRead = (0, import_fs13.existsSync)(sessionScoped) ? sessionScoped : legacy;
-  return {
-    sessionScoped,
-    legacy,
-    effectiveRead,
-    effectiveWrite: sessionScoped
-  };
-}
-function getSessionStateDir(sessionId, worktreeRoot) {
-  validateSessionId(sessionId);
-  return (0, import_path13.join)(getOmcRoot(worktreeRoot), "state", "sessions", sessionId);
-}
-function listSessionIds(worktreeRoot) {
-  const sessionsDir = (0, import_path13.join)(getOmcRoot(worktreeRoot), "state", "sessions");
-  if (!(0, import_fs13.existsSync)(sessionsDir)) {
-    return [];
-  }
-  try {
-    const entries = (0, import_fs13.readdirSync)(sessionsDir, { withFileTypes: true });
-    return entries.filter((entry) => entry.isDirectory() && SESSION_ID_REGEX.test(entry.name)).map((entry) => entry.name);
-  } catch {
-    return [];
-  }
-}
-function ensureSessionStateDir(sessionId, worktreeRoot) {
-  const sessionDir = getSessionStateDir(sessionId, worktreeRoot);
-  if (!(0, import_fs13.existsSync)(sessionDir)) {
-    try {
-      (0, import_fs13.mkdirSync)(sessionDir, { recursive: true });
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-    }
-  }
-  return sessionDir;
-}
-function resolveToWorktreeRoot(directory) {
-  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
-  if (directory) {
-    const resolved = (0, import_path13.resolve)(directory);
-    const root = resolveRoot(resolved);
-    if (root) return root;
-    console.error("[worktree] non-git directory provided, falling back to process root", {
-      directory: resolved
-    });
-  }
-  return resolveRoot(process.cwd()) || process.cwd();
-}
-function callerVisibleTrustedRootLabel(trustedRoot) {
-  const label = (0, import_path13.basename)(trustedRoot);
-  return label.length > 0 ? label : "current repository";
-}
-function formatOutsideTrustedRootMessage(workingDirectory, trustedRoot) {
-  return `workingDirectory '${workingDirectory}' is outside the trusted worktree root '${callerVisibleTrustedRootLabel(trustedRoot)}'.`;
-}
-function attachCanonicalWorkingDirectoryRoots(target, providedRoot, trustedRoot) {
-  canonicalWorkingDirectoryRoots.set(target, { providedRoot, trustedRoot });
-}
-function getCanonicalWorkingDirectoryRoots(target) {
-  const roots = canonicalWorkingDirectoryRoots.get(target);
-  if (!roots) {
-    throw new Error("canonical working directory roots are not attached");
-  }
-  return roots;
-}
-function canonicalRootAliases(root) {
-  if (root.length === 0) {
-    return [];
-  }
-  const aliases = /* @__PURE__ */ new Set([root]);
-  try {
-    aliases.add((0, import_url4.pathToFileURL)(root).href);
-  } catch {
-  }
-  try {
-    const real = (0, import_fs13.realpathSync)(root);
-    aliases.add(real);
-    aliases.add((0, import_url4.pathToFileURL)(real).href);
-  } catch {
-  }
-  if (import_path13.sep === "\\") {
-    aliases.add(root.replaceAll("\\", "/"));
-  }
-  return [...aliases].sort((a, b) => b.length - a.length);
-}
-function redactCanonicalRoots(text, providedRoot, trustedRoot) {
-  let redacted = text;
-  const roots = [...canonicalRootAliases(providedRoot), ...canonicalRootAliases(trustedRoot)].sort((a, b) => b.length - a.length);
-  for (const root of roots) {
-    redacted = redacted.split(root).join("<redacted>");
-  }
-  return redacted;
-}
-function redactErrorStack(stack, providedRoot, trustedRoot) {
-  const newline = stack.includes("\r\n") ? "\r\n" : "\n";
-  const lines = stack.split(/\r?\n/);
-  if (lines.length <= 1) {
-    return stack;
-  }
-  const [header, ...frames] = lines;
-  return [header, ...frames.map((frame) => redactCanonicalRoots(frame, providedRoot, trustedRoot))].join(newline);
-}
-function foreignRepositoryResolution(providedRoot, trustedRoot, callerLabel) {
-  const resolution = {
-    status: "foreign_repository",
-    callerLabel
-  };
-  attachCanonicalWorkingDirectoryRoots(resolution, providedRoot, trustedRoot);
-  Object.defineProperty(resolution, "toJSON", {
-    enumerable: false,
-    writable: false,
-    configurable: false,
-    value: () => ({
-      status: "foreign_repository",
-      callerLabel
-    })
-  });
-  return resolution;
-}
-function validateWorkingDirectory(workingDirectory) {
-  const trustedProbe = probeGitTopLevel(process.cwd());
-  if (trustedProbe.status === "probe_failed" || trustedProbe.status === "git_missing") {
-    throw new Error(formatGitProbeFailedMessage(process.cwd()));
-  }
-  const trustedRoot = trustedProbe.status === "ok" ? trustedProbe.root : process.cwd();
-  if (!workingDirectory) {
-    return trustedRoot;
-  }
-  const resolved = (0, import_path13.resolve)(workingDirectory);
-  let trustedRootReal;
-  try {
-    trustedRootReal = (0, import_fs13.realpathSync)(trustedRoot);
-  } catch {
-    trustedRootReal = trustedRoot;
-  }
-  const providedProbe = probeGitTopLevel(resolved);
-  if (providedProbe.status === "ok") {
-    const providedRoot = providedProbe.root;
-    let providedRootReal;
-    try {
-      providedRootReal = (0, import_fs13.realpathSync)(providedRoot);
-    } catch {
-      throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
-    }
-    if (!sameCanonicalPath(providedRootReal, trustedRootReal)) {
-      console.error("[worktree] workingDirectory resolved to different git worktree root, using trusted root", {
-        workingDirectory: resolved,
-        providedRoot: providedRootReal,
-        trustedRoot: trustedRootReal
-      });
-      return trustedRoot;
-    }
-    return providedRoot;
-  }
-  if (providedProbe.status === "probe_failed" || providedProbe.status === "git_missing") {
-    throw new Error(formatGitProbeFailedMessage(workingDirectory));
-  }
-  let resolvedReal;
-  try {
-    resolvedReal = (0, import_fs13.realpathSync)(resolved);
-  } catch {
-    throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
-  }
-  const rel = (0, import_path13.relative)(trustedRootReal, resolvedReal);
-  if (rel.startsWith("..") || (0, import_path13.isAbsolute)(rel)) {
-    throw new Error(formatOutsideTrustedRootMessage(workingDirectory, trustedRoot));
-  }
-  if (trustedRootReal === resolvedReal) {
-    return trustedRoot;
-  }
-  if (trustedProbe.status === "ok") {
-    return trustedRoot;
-  }
-  return resolvedReal;
-}
-function resolveStateWorkingDirectory(workingDirectory) {
-  const currentProbe = probeGitTopLevel(process.cwd());
-  if (currentProbe.status === "probe_failed" || currentProbe.status === "git_missing") {
-    throw new Error(formatGitProbeFailedMessage(process.cwd()));
-  }
-  if (currentProbe.status === "ok") {
-    if (!workingDirectory) return validateWorkingDirectoryOrLinkedWorktree();
-    return validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
-  }
-  if (!workingDirectory) return process.cwd();
-  validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
-  const validated = validateWorkingDirectory(workingDirectory);
-  return validated;
-}
-function getGitCommonDir(cwd) {
-  try {
-    const commonDir = (0, import_child_process8.execFileSync)("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      timeout: 5e3
-    }).trim();
-    return (0, import_fs13.realpathSync)(commonDir);
-  } catch {
-    return null;
-  }
-}
-var ForeignWorkingDirectoryError = class extends Error {
-  callerLabel;
-  constructor(providedRoot, trustedRoot, callerLabel) {
-    super(
-      `workingDirectory '${callerLabel}' belongs to a different repository than '${callerVisibleTrustedRootLabel(trustedRoot)}' and was not used. Cross-repository access is not permitted; pass a path inside the current repository or start the session there.`
-    );
-    this.name = "ForeignWorkingDirectoryError";
-    this.callerLabel = callerLabel;
-    attachCanonicalWorkingDirectoryRoots(this, providedRoot, trustedRoot);
-    Object.defineProperty(this, "stack", {
-      value: redactErrorStack(this.stack ?? `${this.name}: ${this.message}`, providedRoot, trustedRoot),
-      enumerable: false,
-      configurable: true,
-      writable: true
-    });
-  }
-  toJSON() {
-    return {
-      name: this.name,
-      message: this.message,
-      callerLabel: this.callerLabel
-    };
-  }
-  [/* @__PURE__ */ Symbol.for("nodejs.util.inspect.custom")]() {
-    return this.stack ?? `${this.name}: ${this.message}`;
-  }
-};
-function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory) {
-  const callerLabel = workingDirectory && workingDirectory.length > 0 ? workingDirectory : "session cwd";
-  const trustedProbe = probeGitTopLevel(process.cwd());
-  if (trustedProbe.status === "probe_failed" || trustedProbe.status === "git_missing") {
-    throw new Error(formatGitProbeFailedMessage(callerLabel));
-  }
-  let trustedRoot = process.cwd();
-  if (trustedProbe.status === "ok") {
-    trustedRoot = trustedProbe.root;
-  } else if (trustedProbe.status === "not_a_repository") {
-    let cwdReal = process.cwd();
-    try {
-      cwdReal = (0, import_fs13.realpathSync)(cwdReal);
-    } catch {
-      cwdReal = process.cwd();
-    }
-    if ((0, import_fs13.existsSync)((0, import_path13.join)(cwdReal, ".git")) && !isBareRepository(cwdReal)) {
-      throw new Error(formatGitProbeFailedMessage(callerLabel));
-    }
-    trustedRoot = process.cwd();
-  }
-  if (!workingDirectory) {
-    return { status: "ok", root: trustedRoot };
-  }
-  const resolved = (0, import_path13.resolve)(workingDirectory);
-  let trustedRootReal;
-  try {
-    trustedRootReal = (0, import_fs13.realpathSync)(trustedRoot);
-  } catch {
-    trustedRootReal = trustedRoot;
-  }
-  const providedProbe = probeGitTopLevel(resolved);
-  if (providedProbe.status === "ok") {
-    const providedRoot = providedProbe.root;
-    let providedRootReal;
-    try {
-      providedRootReal = (0, import_fs13.realpathSync)(providedRoot);
-    } catch {
-      throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
-    }
-    if (sameCanonicalPath(providedRootReal, trustedRootReal)) {
-      return { status: "ok", root: providedRoot };
-    }
-    const trustedCommonDir = getGitCommonDir(trustedRoot);
-    const providedCommonDir = getGitCommonDir(providedRoot);
-    if (trustedCommonDir && providedCommonDir && sameCanonicalPath(providedCommonDir, trustedCommonDir)) {
-      return { status: "ok", root: providedRoot };
-    }
-    return foreignRepositoryResolution(providedRootReal, trustedRootReal, workingDirectory);
-  }
-  if (providedProbe.status === "probe_failed" || providedProbe.status === "git_missing") {
-    throw new Error(formatGitProbeFailedMessage(workingDirectory));
-  }
-  let resolvedReal;
-  try {
-    resolvedReal = (0, import_fs13.realpathSync)(resolved);
-  } catch {
-    throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
-  }
-  if (providedProbe.status === "not_a_repository" && (0, import_fs13.existsSync)((0, import_path13.join)(resolvedReal, ".git")) && !isBareRepository(resolvedReal)) {
-    throw new Error(formatGitProbeFailedMessage(workingDirectory));
-  }
-  const gitMetadataDir = findGitMetadataDir(resolvedReal);
-  if (gitMetadataDir) {
-    let gitMetadataReal = gitMetadataDir;
-    try {
-      gitMetadataReal = (0, import_fs13.realpathSync)(gitMetadataDir);
-    } catch {
-      gitMetadataReal = gitMetadataDir;
-    }
-    if (!sameCanonicalPath(gitMetadataReal, trustedRootReal)) {
-      throw new Error(formatGitProbeFailedMessage(workingDirectory));
-    }
-  }
-  const rel = (0, import_path13.relative)(trustedRootReal, resolvedReal);
-  if (rel.startsWith("..") || (0, import_path13.isAbsolute)(rel)) {
-    throw new Error(formatOutsideTrustedRootMessage(workingDirectory, trustedRoot));
-  }
-  return { status: "ok", root: trustedRoot };
-}
-function validateWorkingDirectoryOrLinkedWorktree(workingDirectory) {
-  const resolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);
-  if (resolution.status === "foreign_repository") {
-    const roots = getCanonicalWorkingDirectoryRoots(resolution);
-    throw new ForeignWorkingDirectoryError(
-      roots.providedRoot,
-      roots.trustedRoot,
-      resolution.callerLabel
-    );
-  }
-  return resolution.root;
-}
-
 // src/lib/safe-realpath.ts
 var import_fs14 = require("fs");
 var import_path14 = require("path");
@@ -24297,7 +24395,7 @@ function getFilesForLanguage(dirPath, language, maxFiles = 1e3) {
   walk(resolvedPath);
   return files;
 }
-function formatMatch(filePath, matchText, startLine, endLine, context, fileContent) {
+function formatMatchLines(startLine, endLine, context, fileContent) {
   const lines = fileContent.split("\n");
   const contextStart = Math.max(0, startLine - context - 1);
   const contextEnd = Math.min(lines.length, endLine + context);
@@ -24308,8 +24406,7 @@ function formatMatch(filePath, matchText, startLine, endLine, context, fileConte
     const prefix = isMatch ? ">" : " ";
     return `${prefix} ${lineNum.toString().padStart(4)}: ${line}`;
   });
-  return `${filePath}:${startLine}
-${numberedLines.join("\n")}`;
+  return numberedLines.join("\n");
 }
 var astGrepSearchTool = {
   name: "ast_grep_search",
@@ -24369,35 +24466,28 @@ Error: ${sgLoadError}`
         };
       }
       const lang = toLangEnum(sg, language);
-      const results = [];
-      let totalMatches = 0;
+      const hits = [];
       for (const filePath of files) {
-        if (totalMatches >= maxResults) break;
+        if (hits.length >= maxResults) break;
         try {
           const content = (0, import_fs15.readFileSync)(filePath, "utf-8");
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
           for (const match of matches) {
-            if (totalMatches >= maxResults) break;
+            if (hits.length >= maxResults) break;
             const range = match.range();
             const startLine = range.start.line + 1;
             const endLine = range.end.line + 1;
-            results.push(
-              formatMatch(
-                filePath,
-                match.text(),
-                startLine,
-                endLine,
-                context,
-                content
-              )
-            );
-            totalMatches++;
+            hits.push({
+              file: filePath,
+              startLine,
+              body: formatMatchLines(startLine, endLine, context, content)
+            });
           }
         } catch {
         }
       }
-      if (results.length === 0) {
+      if (hits.length === 0) {
         return {
           content: [
             {
@@ -24413,15 +24503,17 @@ Tip: Ensure the pattern is a valid AST node. For example:
           ]
         };
       }
-      const header = `Found ${totalMatches} match(es) in ${files.length} file(s)
+      const header = `Found ${hits.length} match(es) in ${files.length} file(s)
 Pattern: ${pattern}
 
 `;
+      const body = isGroupedOutputEnabled() ? formatGroupedFiles(hits, { root: groupedOutputRoot() }) : hits.map((hit) => `${hit.file}:${hit.startLine}
+${hit.body}`).join("\n\n---\n\n");
       return {
         content: [
           {
             type: "text",
-            text: header + results.join("\n\n---\n\n")
+            text: header + body
           }
         ]
       };
@@ -24607,7 +24699,16 @@ Pattern: ${pattern}
 Replacement: ${replacement}
 
 `;
-      const changeList = changes.slice(0, 50).map((c) => `${c.file}:${c.line}
+      const shownChanges = changes.slice(0, 50);
+      const changeList = isGroupedOutputEnabled() ? formatGroupedFiles(
+        shownChanges.map((c) => ({
+          file: c.file,
+          body: `${c.line}:
+  - ${c.before}
+  + ${c.after}`
+        })),
+        { root: groupedOutputRoot() }
+      ) : shownChanges.map((c) => `${c.file}:${c.line}
   - ${c.before}
   + ${c.after}`).join("\n\n");
       const footer = changes.length > 50 ? `
@@ -24955,7 +25056,7 @@ var SessionLock = class {
   }
 };
 function sleep2(ms) {
-  return new Promise((resolve18) => setTimeout(resolve18, ms));
+  return new Promise((resolve19) => setTimeout(resolve19, ms));
 }
 
 // src/tools/python-repl/socket-client.ts
@@ -24985,7 +25086,7 @@ var JsonRpcError = class extends Error {
   }
 };
 async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
-  return new Promise((resolve18, reject) => {
+  return new Promise((resolve19, reject) => {
     const id = (0, import_crypto3.randomUUID)();
     const request = {
       jsonrpc: "2.0",
@@ -25075,7 +25176,7 @@ async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
           }
           if (!settled) {
             settled = true;
-            resolve18(response.result);
+            resolve19(response.result);
           }
         } catch (e) {
           if (!settled) {
@@ -28095,7 +28196,7 @@ function validateNamedWorkflowStateStructure(state, sessionId) {
 
 // src/team/process-identity-lock.ts
 var import_node_fs3 = require("node:fs");
-var import_node_path2 = require("node:path");
+var import_node_path3 = require("node:path");
 var import_node_crypto = require("node:crypto");
 
 // src/team/team-owner-epoch.ts
@@ -28107,18 +28208,18 @@ var import_node_child_process = require("node:child_process");
 // src/graph/runtime/native-contained-fs.ts
 var import_node_fs2 = require("node:fs");
 var import_node_module = require("node:module");
-var import_node_path = require("node:path");
+var import_node_path2 = require("node:path");
 var import_node_url2 = require("node:url");
 var loaded;
 function getNativeContainedFs() {
   if (loaded) return loaded;
-  let directory = (0, import_node_path.dirname)((0, import_node_url2.fileURLToPath)(importMetaUrl));
+  let directory = (0, import_node_path2.dirname)((0, import_node_url2.fileURLToPath)(importMetaUrl));
   for (; ; ) {
-    const manifest = (0, import_node_path.join)(directory, "package.json");
+    const manifest = (0, import_node_path2.join)(directory, "package.json");
     if ((0, import_node_fs2.existsSync)(manifest)) {
       const metadata = JSON.parse((0, import_node_fs2.readFileSync)(manifest, "utf8"));
       if (metadata.name === "oh-my-claude-sisyphus") {
-        const binary = (0, import_node_path.join)(directory, "native", `contained-fs-${process.platform}-${process.arch}.node`);
+        const binary = (0, import_node_path2.join)(directory, "native", `contained-fs-${process.platform}-${process.arch}.node`);
         try {
           loaded = (0, import_node_module.createRequire)(importMetaUrl)(binary);
           return loaded;
@@ -28127,7 +28228,7 @@ function getNativeContainedFs() {
         }
       }
     }
-    const parent = (0, import_node_path.dirname)(directory);
+    const parent = (0, import_node_path2.dirname)(directory);
     if (parent === directory) throw new Error("Cannot locate the OMC package for the contained filesystem backend");
     directory = parent;
   }
@@ -28255,7 +28356,7 @@ function readLock(path13) {
 }
 async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
   const reclaimPath = `${lockPath}.reclaim`;
-  (0, import_node_fs3.mkdirSync)((0, import_node_path2.dirname)(lockPath), { recursive: true, mode: 448 });
+  (0, import_node_fs3.mkdirSync)((0, import_node_path3.dirname)(lockPath), { recursive: true, mode: 448 });
   const processStartedAt = currentProcessStartIdentity();
   if (!processStartedAt) throw new Error("process_start_identity_unavailable");
   const owner = {
@@ -28281,7 +28382,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve18) => setTimeout(resolve18, 25));
+        await new Promise((resolve19) => setTimeout(resolve19, 25));
         continue;
       }
       try {
@@ -28302,7 +28403,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve18) => setTimeout(resolve18, 25));
+        await new Promise((resolve19) => setTimeout(resolve19, 25));
       }
     }
     return await fn();
@@ -28327,7 +28428,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
 }
 function withProcessIdentityFileLockSync(lockPath, fn) {
   const reclaimPath = `${lockPath}.reclaim`;
-  (0, import_node_fs3.mkdirSync)((0, import_node_path2.dirname)(lockPath), { recursive: true, mode: 448 });
+  (0, import_node_fs3.mkdirSync)((0, import_node_path3.dirname)(lockPath), { recursive: true, mode: 448 });
   const processStartedAt = currentProcessStartIdentity();
   if (!processStartedAt) throw new Error("process_start_identity_unavailable");
   const owner = {
@@ -30440,7 +30541,7 @@ function withFileLockSync(lockPath, fn, opts) {
   }
 }
 function sleep3(ms) {
-  return new Promise((resolve18) => setTimeout(resolve18, ms));
+  return new Promise((resolve19) => setTimeout(resolve19, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -31385,7 +31486,7 @@ function mergeArrays(fieldName, base, incoming) {
       return mergeScalarArray(base, incoming);
   }
 }
-function mergeByKey(base, incoming, keyFn, resolve18) {
+function mergeByKey(base, incoming, keyFn, resolve19) {
   const seen = /* @__PURE__ */ new Map();
   for (const item of base) {
     seen.set(keyFn(item), item);
@@ -31394,7 +31495,7 @@ function mergeByKey(base, incoming, keyFn, resolve18) {
     const key = keyFn(item);
     const existing = seen.get(key);
     if (existing) {
-      seen.set(key, resolve18(existing, item));
+      seen.set(key, resolve19(existing, item));
     } else {
       seen.set(key, item);
     }
@@ -33306,7 +33407,7 @@ var sharedMemoryTools = [
 
 // src/tools/deepinit-manifest.ts
 var import_node_fs4 = require("node:fs");
-var import_node_path3 = require("node:path");
+var import_node_path4 = require("node:path");
 
 // src/constants/names.ts
 var TOOL_CATEGORIES = {
@@ -33322,7 +33423,18 @@ var TOOL_CATEGORIES = {
   SHARED_MEMORY: "shared-memory",
   DEEPINIT: "deepinit",
   WIKI: "wiki",
-  TASK_LIST: "task-list"
+  TASK_LIST: "task-list",
+  SQLITE: "sqlite",
+  MERMAID: "mermaid",
+  ARCHIVE: "archive",
+  CONFLICT: "conflict",
+  GITHUB: "github",
+  TELEGRAM: "telegram",
+  CODEGRAPH: "codegraph",
+  HINDSIGHT: "hindsight",
+  RESEARCH: "research",
+  SSH: "ssh",
+  IMAGE: "image"
 };
 
 // src/tools/deepinit-manifest.ts
@@ -33369,7 +33481,7 @@ function scanDirectories(projectRoot) {
     if (depth > MAX_DEPTH || dirCount > MAX_DIRECTORIES) return;
     try {
       const realDir = (0, import_node_fs4.realpathSync)(absDir);
-      if (realDir !== realProjectRoot && !realDir.startsWith(realProjectRoot + import_node_path3.sep)) {
+      if (realDir !== realProjectRoot && !realDir.startsWith(realProjectRoot + import_node_path4.sep)) {
         return;
       }
     } catch {
@@ -33401,11 +33513,11 @@ function scanDirectories(projectRoot) {
       }
     }
     if (files.length > 0) {
-      const relPath = (0, import_node_path3.relative)(projectRoot, absDir).split(import_node_path3.sep).join("/") || ".";
+      const relPath = (0, import_node_path4.relative)(projectRoot, absDir).split(import_node_path4.sep).join("/") || ".";
       result[relPath] = { files: [...files].sort() };
     }
     for (const sub of subdirs) {
-      walk((0, import_node_path3.join)(absDir, sub), depth + 1);
+      walk((0, import_node_path4.join)(absDir, sub), depth + 1);
     }
   }
   walk(projectRoot, 0);
@@ -33493,7 +33605,7 @@ function computeDiff(previous, current) {
   return { entries: sorted, summary };
 }
 function resolveManifestPath(root) {
-  return (0, import_node_path3.join)(getOmcRoot(root), "deepinit-manifest.json");
+  return (0, import_node_path4.join)(getOmcRoot(root), "deepinit-manifest.json");
 }
 function handleDiff(root, mode) {
   const current = scanDirectories(root);
@@ -34245,7 +34357,7 @@ function detectStructuralContradictions(pages, issues) {
 }
 
 // src/tools/wiki-tools.ts
-var import_node_path4 = require("node:path");
+var import_node_path5 = require("node:path");
 var WIKI_CATEGORIES = [
   "architecture",
   "decision",
@@ -34272,7 +34384,7 @@ function resolveWikiRoot(workingDirectory) {
   return { ok: true, root: resolution.root };
 }
 function searchedSuffix(root, pages) {
-  return ` (searched ${pages} page${pages === 1 ? "" : "s"} in ${(0, import_node_path4.basename)(root)}/.omc/wiki)`;
+  return ` (searched ${pages} page${pages === 1 ? "" : "s"} in ${(0, import_node_path5.basename)(root)}/.omc/wiki)`;
 }
 var wikiIngestTool = {
   name: "wiki_ingest",
@@ -35153,7 +35265,7 @@ var taskListSchema = {
 var taskListItemOk = (x) => !!x && typeof x.content === "string" && x.content.length <= TASK_LIST_TEXT_MAX && x.content.trim() !== "" && TASK_LIST_STATUSES.includes(x.status) && (x.note === void 0 || typeof x.note === "string" && x.note.length <= TASK_LIST_TEXT_MAX);
 var taskListTool = {
   name: "task_list",
-  description: "Task list of this agent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; the task in progress gets a note: what you are doing and why.",
+  description: "Task list of this agent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.",
   schema: taskListSchema,
   handler: async (args) => {
     const input = args ?? {};
@@ -35167,52 +35279,123 @@ var taskListTool = {
     if (input.start !== void 0 && !taskListPositive(input.start)) return fail("start: a task number from 1 to 50.");
     if (input.advance !== void 0 && typeof input.advance !== "boolean") return fail("advance: true or false.");
     if (!items && !done && input.start === void 0 && input.advance !== true) return fail("Send items, or advance, done or start.");
-    const current = items ? items.filter((x) => x.status === "in_progress").map((x) => String(x.content).trim()) : [];
-    const text = items ? `List accepted: ${items.length} task(s), in progress: ${current.length ? current.join("; ") : "none"}.` : "Change accepted.";
+    const active = items ? items.find((x) => x.status === "in_progress") ?? items.find((x) => x.status === "pending") : void 0;
+    const text = items ? `List accepted: ${items.length} task(s), in progress: ${active ? String(active.content).trim() : "none"}.` : "Change accepted.";
     return { content: [{ type: "text", text: text.length > 400 ? `${text.slice(0, 399)}\u2026` : text }] };
   }
 };
 
-// src/mcp/disable-tools.ts
+// scripts/lib/tool-groups.mjs
 var DISABLE_TOOLS_GROUP_MAP = {
-  "lsp": TOOL_CATEGORIES.LSP,
-  "ast": TOOL_CATEGORIES.AST,
-  "python": TOOL_CATEGORIES.PYTHON,
-  "python-repl": TOOL_CATEGORIES.PYTHON,
-  "trace": TOOL_CATEGORIES.TRACE,
-  "state": TOOL_CATEGORIES.STATE,
-  "notepad": TOOL_CATEGORIES.NOTEPAD,
-  "memory": TOOL_CATEGORIES.MEMORY,
-  "project-memory": TOOL_CATEGORIES.MEMORY,
-  "skills": TOOL_CATEGORIES.SKILLS,
-  "interop": TOOL_CATEGORIES.INTEROP,
-  "shared-memory": TOOL_CATEGORIES.SHARED_MEMORY,
-  "deepinit": TOOL_CATEGORIES.DEEPINIT,
-  "deepinit-manifest": TOOL_CATEGORIES.DEEPINIT,
-  "wiki": TOOL_CATEGORIES.WIKI,
-  "task-list": TOOL_CATEGORIES.TASK_LIST
+  "lsp": "lsp",
+  "ast": "ast",
+  "python": "python",
+  "python-repl": "python",
+  "trace": "trace",
+  "state": "state",
+  "notepad": "notepad",
+  "memory": "memory",
+  "project-memory": "memory",
+  "skills": "skills",
+  "interop": "interop",
+  "shared-memory": "shared-memory",
+  "deepinit": "deepinit",
+  "deepinit-manifest": "deepinit",
+  "wiki": "wiki",
+  "task-list": "task-list",
+  "sqlite": "sqlite",
+  "mermaid": "mermaid",
+  "archive": "archive",
+  "conflict": "conflict",
+  "github": "github",
+  "telegram": "telegram",
+  "codegraph": "codegraph",
+  "hindsight": "hindsight",
+  "research": "research",
+  "ssh": "ssh",
+  "image": "image"
 };
-function parseDisabledGroups(envValue) {
-  const disabled = /* @__PURE__ */ new Set();
-  const value = envValue ?? process.env.OMC_DISABLE_TOOLS;
-  if (!value || !value.trim()) return disabled;
+var OPT_IN_GROUPS = [
+  "sqlite",
+  "mermaid",
+  "archive",
+  "conflict",
+  "github",
+  "telegram",
+  "codegraph",
+  "hindsight",
+  "research",
+  "ssh",
+  "image"
+];
+function parseGroupList(value) {
+  const groups = /* @__PURE__ */ new Set();
+  const unknown2 = [];
+  if (!value || !value.trim()) return { groups, unknown: unknown2 };
   for (const name of value.split(",")) {
     const trimmed = name.trim().toLowerCase();
     if (!trimmed) continue;
     const category = DISABLE_TOOLS_GROUP_MAP[trimmed];
-    if (category !== void 0) {
-      disabled.add(category);
-    }
+    if (category === void 0) unknown2.push(trimmed);
+    else groups.add(category);
   }
-  return disabled;
+  return { groups, unknown: unknown2 };
+}
+function parseDisabledGroups(envValue) {
+  return parseGroupList(envValue ?? process.env.OMC_DISABLE_TOOLS).groups;
+}
+function parseEnabledGroups(envValue) {
+  const groups = /* @__PURE__ */ new Set();
+  const unknown2 = [];
+  if (!envValue || !envValue.trim()) return { groups, unknown: unknown2 };
+  for (const name of envValue.split(",")) {
+    const trimmed = name.trim().toLowerCase();
+    if (!trimmed) continue;
+    if (OPT_IN_GROUPS.includes(trimmed)) groups.add(trimmed);
+    else unknown2.push(trimmed);
+  }
+  return { groups, unknown: unknown2 };
+}
+function isToolGroupEnabled(category, enableEnv, disableEnv) {
+  if (!parseEnabledGroups(enableEnv).groups.has(category)) return false;
+  return !parseGroupList(disableEnv).groups.has(category);
+}
+
+// src/mcp/disable-tools.ts
+function parseDisabledGroups2(envValue) {
+  return parseDisabledGroups(envValue);
 }
 function tagCategory(tools, category) {
   return tools.map((t) => ({ ...t, category }));
 }
 function filterDisabledTools(tools, envValue) {
-  const disabledGroups = parseDisabledGroups(envValue);
+  const disabledGroups = parseDisabledGroups2(envValue);
   if (disabledGroups.size === 0) return tools;
   return tools.filter((tool) => !tool.category || !disabledGroups.has(tool.category));
+}
+
+// src/tools/opt-in-tools.ts
+var GROUP_INSTRUCTIONS = {
+  [TOOL_CATEGORIES.SQLITE]: "sqlite: sqlite_read reads SQLite databases, read-only.",
+  [TOOL_CATEGORIES.MERMAID]: "mermaid: render_mermaid renders Mermaid diagrams to text.",
+  [TOOL_CATEGORIES.ARCHIVE]: "archive: archive_read lists and reads zip, tar and tar.gz files.",
+  [TOOL_CATEGORIES.CONFLICT]: "conflict: conflict_list and conflict_resolve handle merge conflicts.",
+  [TOOL_CATEGORIES.GITHUB]: "github: github_view shows issues, pull requests and diffs.",
+  [TOOL_CATEGORIES.TELEGRAM]: "telegram: telegram_send_file sends a project file to a chat.",
+  [TOOL_CATEGORIES.CODEGRAPH]: "codegraph: codegraph answers questions about the code index.",
+  [TOOL_CATEGORIES.HINDSIGHT]: "hindsight: hindsight_recall, _retain and _reflect use a memory server.",
+  [TOOL_CATEGORIES.RESEARCH]: "research: research_start, research_ledger, research_exec, research_complete.",
+  [TOOL_CATEGORIES.SSH]: "ssh: ssh_exec runs a command on a registered host.",
+  [TOOL_CATEGORIES.IMAGE]: "image: generate_image creates and edits images."
+};
+function buildOptInTools(env = process.env) {
+  return [];
+}
+function optInInstructions(env = process.env) {
+  const lines = OPT_IN_GROUPS.filter(
+    (group) => isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+  ).map((group) => GROUP_INSTRUCTIONS[group]);
+  return lines.length > 0 ? lines.join("\n") : void 0;
 }
 
 // src/tools/zod-json-schema.ts
@@ -35279,28 +35462,33 @@ function zodToJsonSchema2(schema) {
 }
 
 // src/mcp/tool-registry.ts
-var allTools = [
-  ...tagCategory(lspTools, TOOL_CATEGORIES.LSP),
-  ...tagCategory(astTools, TOOL_CATEGORIES.AST),
-  { ...pythonReplTool, category: TOOL_CATEGORIES.PYTHON },
-  ...tagCategory(stateTools, TOOL_CATEGORIES.STATE),
-  ...tagCategory(notepadTools, TOOL_CATEGORIES.NOTEPAD),
-  ...tagCategory(memoryTools, TOOL_CATEGORIES.MEMORY),
-  ...tagCategory(traceTools, TOOL_CATEGORIES.TRACE),
-  // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
-  ...isSharedMemoryEnabled() ? tagCategory(sharedMemoryTools, TOOL_CATEGORIES.SHARED_MEMORY) : [],
-  { ...deepinitManifestTool, category: TOOL_CATEGORIES.DEEPINIT },
-  ...tagCategory(wikiTools, TOOL_CATEGORIES.WIKI),
-  ...tagCategory(skillsTools, TOOL_CATEGORIES.SKILLS),
-  // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
-  ...process.env.OMC_TASK_LIST === "1" ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }] : []
-];
-function getEnabledTools(envValue) {
-  return filterDisabledTools(allTools, envValue);
+function buildAllTools(env = process.env) {
+  return [
+    ...tagCategory(lspTools, TOOL_CATEGORIES.LSP),
+    ...tagCategory(astTools, TOOL_CATEGORIES.AST),
+    { ...pythonReplTool, category: TOOL_CATEGORIES.PYTHON },
+    ...tagCategory(stateTools, TOOL_CATEGORIES.STATE),
+    ...tagCategory(notepadTools, TOOL_CATEGORIES.NOTEPAD),
+    ...tagCategory(memoryTools, TOOL_CATEGORIES.MEMORY),
+    ...tagCategory(traceTools, TOOL_CATEGORIES.TRACE),
+    // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
+    ...isSharedMemoryEnabled() ? tagCategory(sharedMemoryTools, TOOL_CATEGORIES.SHARED_MEMORY) : [],
+    { ...deepinitManifestTool, category: TOOL_CATEGORIES.DEEPINIT },
+    ...tagCategory(wikiTools, TOOL_CATEGORIES.WIKI),
+    ...tagCategory(skillsTools, TOOL_CATEGORIES.SKILLS),
+    // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
+    ...env.OMC_TASK_LIST === "1" ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }] : [],
+    // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
+    ...buildOptInTools(env)
+  ];
 }
-function buildListToolsResponse(envValue) {
+var allTools = buildAllTools();
+function getEnabledTools(envValue, tools = allTools) {
+  return filterDisabledTools(tools, envValue);
+}
+function buildListToolsResponse(envValue, tools = allTools) {
   return {
-    tools: getEnabledTools(envValue).map((tool) => ({
+    tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: zodToJsonSchema2(tool.schema),
@@ -35311,6 +35499,7 @@ function buildListToolsResponse(envValue) {
 
 // src/mcp/standalone-server.ts
 hardenWindowsExeSearch();
+var instructions = optInInstructions(process.env);
 var server = new Server(
   {
     name: "t",
@@ -35319,7 +35508,8 @@ var server = new Server(
   {
     capabilities: {
       tools: {}
-    }
+    },
+    ...instructions ? { instructions } : {}
   }
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
@@ -35370,6 +35560,10 @@ registerStandaloneShutdownHandlers({
   onShutdown: gracefulShutdown
 });
 async function main() {
+  const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
+  if (unknownGroups.length > 0) {
+    console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(", ")}`);
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("OMC Tools MCP Server running on stdio");
