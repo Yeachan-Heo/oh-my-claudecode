@@ -1,17 +1,28 @@
 /**
- * Loads the custom tools of OMC_ENABLE_TOOLS=custom. A tool is a module (.mjs) whose default export is a factory:
- * `(api) => tool | tool[]`, with `api = { cwd, exec, logger, z }`. Schemas must be built from `api.z`, so that the
- * server's converter recognises them. A file that does not load, or a tool that fails a check, is skipped and logged.
+ * Loads the custom tools of OMC_ENABLE_TOOLS=custom, from two kinds of file:
+ * - a module (.mjs) whose default export is a factory `(api) => tool | tool[]`, with `api = { cwd, exec, logger, z }`.
+ *   Schemas must be built from `api.z`, so that the server's converter recognises them;
+ * - a command file (.json), see command-tool.ts.
+ * A file that does not load, and a tool that fails a check, is skipped and logged.
  */
 
 import { execFile } from 'child_process';
-import { existsSync, readdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync } from 'fs';
 import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
-import { capToolText, frameUntrusted } from '../tool-output.js';
+import { commandTool } from './command-tool.js';
+import {
+  CUSTOM_CALL_LIMIT_MS,
+  CUSTOM_RESULT_LIMIT_BYTES,
+  DESCRIPTION_LIMIT,
+  NAME_PATTERN,
+  errorResult,
+  frameCustomResult,
+  withCallLimit,
+} from './shared.js';
 
 /** The environment the loader reads: passed in, so tests do not change process.env. */
 export type CustomToolsEnv = Record<string, string | undefined>;
@@ -25,13 +36,6 @@ export interface CustomToolsSource {
   /** Changes on every reload, so a changed module file is imported again (ESM caches by URL). */
   version: number;
 }
-
-/** A custom tool result, in bytes (UTF-8). */
-export const CUSTOM_RESULT_LIMIT_BYTES = 64 * 1024;
-/** A custom tool call that runs longer than this is answered with an error. */
-export const CUSTOM_CALL_LIMIT_MS = 60_000;
-const DESCRIPTION_LIMIT = 4096;
-const NAME_PATTERN = /^[a-z][a-z0-9_]{2,40}$/;
 
 /**
  * The directories read for custom tools: the global OMC tools directory, the directories named in
@@ -68,7 +72,7 @@ function execProgram(
   });
 }
 
-type ToolSpec = {
+type ModuleSpec = {
   name: string;
   description: string;
   schema: z.ZodRawShape;
@@ -77,11 +81,11 @@ type ToolSpec = {
 };
 
 /** The reason a module tool is refused, or the checked spec. */
-function checkSpec(
+function checkModuleSpec(
   raw: unknown,
   taken: ReadonlySet<string>,
   reserved: ReadonlySet<string>,
-): { ok: true; spec: ToolSpec } | { ok: false; reason: string } {
+): { ok: true; spec: ModuleSpec } | { ok: false; reason: string } {
   if (!raw || typeof raw !== 'object') return { ok: false, reason: 'the factory returned no tool object' };
   const tool = raw as Record<string, unknown>;
   if (typeof tool.name !== 'string' || !NAME_PATTERN.test(tool.name)) {
@@ -111,35 +115,7 @@ function checkSpec(
   };
 }
 
-function errorResult(text: string): Awaited<ReturnType<ToolDef['handler']>> {
-  return { content: [{ type: 'text', text }], isError: true };
-}
-
-/** Caps and frames a result: the frame's own bytes count against the limit. */
-export function frameCustomResult(text: string, tool: string): string {
-  const meta = { tool, source: 'custom' };
-  const overhead = Buffer.byteLength(frameUntrusted('', meta));
-  return frameUntrusted(capToolText(text, CUSTOM_RESULT_LIMIT_BYTES - overhead), meta);
-}
-
-/** Rejects a call that runs past the call limit. The handler's own work is not stopped. */
-export async function withCallLimit<T>(name: string, run: () => Promise<T>): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${name} timed out after ${CUSTOM_CALL_LIMIT_MS} ms`)),
-      CUSTOM_CALL_LIMIT_MS,
-    );
-    timer.unref();
-  });
-  try {
-    return await Promise.race([run(), limit]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function moduleTool(spec: ToolSpec): ToolDef {
+function moduleTool(spec: ModuleSpec): ToolDef {
   const object = z.object(spec.schema);
   return {
     name: spec.name,
@@ -178,7 +154,7 @@ async function loadModuleFile(file: string, source: CustomToolsSource, taken: Se
   });
   const tools: ToolDef[] = [];
   for (const raw of Array.isArray(made) ? made : [made]) {
-    const checked = checkSpec(raw, taken, source.reserved);
+    const checked = checkModuleSpec(raw, taken, source.reserved);
     if (!checked.ok) {
       source.log(`${file}: rejected: ${checked.reason}`);
       continue;
@@ -187,6 +163,24 @@ async function loadModuleFile(file: string, source: CustomToolsSource, taken: Se
     tools.push(moduleTool(checked.spec));
   }
   return tools;
+}
+
+function loadCommandFile(file: string, source: CustomToolsSource, taken: Set<string>): ToolDef[] {
+  const checked = commandTool(JSON.parse(readFileSync(file, 'utf8')) as unknown, source.env);
+  if (!checked.ok) {
+    source.log(`${file}: rejected: ${checked.reason}`);
+    return [];
+  }
+  if (source.reserved.has(checked.tool.name)) {
+    source.log(`${file}: rejected: name collides with built-in`);
+    return [];
+  }
+  if (taken.has(checked.tool.name)) {
+    source.log(`${file}: rejected: name is already taken by another custom tool`);
+    return [];
+  }
+  taken.add(checked.tool.name);
+  return [checked.tool];
 }
 
 /**
@@ -200,9 +194,9 @@ export async function loadCustomTools(source: CustomToolsSource): Promise<ToolDe
     if (!existsSync(dir)) continue;
     for (const entry of readdirSync(dir).sort()) {
       const file = join(dir, entry);
-      if (!entry.endsWith('.mjs')) continue;
       try {
-        tools.push(...(await loadModuleFile(file, source, taken)));
+        if (entry.endsWith('.mjs')) tools.push(...(await loadModuleFile(file, source, taken)));
+        else if (entry.endsWith('.json')) tools.push(...loadCommandFile(file, source, taken));
       } catch (error) {
         source.log(`${file}: failed to load: ${error instanceof Error ? error.message : String(error)}`);
       }
