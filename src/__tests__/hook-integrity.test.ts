@@ -287,5 +287,56 @@ describe('hook integrity baseline and verification', () => {
     expect(await hookIntegrityVerifyCommand({ root: plugin, cwd: plugin })).toBe(0);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN scripts/a.mjs');
   });
+});
 
+describe('hook integrity baseline of a standalone hooks directory', () => {
+  // A standalone install (~/.claude/hooks) has no hooks.json: its baseline carries the file list it was stored from.
+  let root: string;
+  let hooks: string;
+  let savedStateDir: string | undefined;
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-hook-integrity-standalone-')));
+    hooks = join(root, 'hooks');
+    mkdirSync(join(hooks, 'lib'), { recursive: true });
+    writeFileSync(join(hooks, 'keyword-detector.mjs'), 'export {};\n');
+    writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export {};\n');
+    savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+  });
+
+  afterEach(() => {
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('verifies the files named by the baseline when the directory has no hooks.json', async () => {
+    const sr = await resolveOmcStateRoot(root);
+    expect(verifyHookIntegrity(hooks, sr)).toEqual([]);
+    storeBaseline(hooks, sr, ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(readBaseline(sr, hooks)?.version).toBe('2.0.0');
+    expect(verifyHookIntegrity(hooks, sr).map((e) => [e.rel, e.state])).toEqual([
+      ['keyword-detector.mjs', 'Verified'],
+      ['lib/atomic-write.mjs', 'Verified'],
+    ]);
+    writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export const changed = 1;\n');
+    unlinkSync(join(hooks, 'keyword-detector.mjs'));
+    expect(verifyHookIntegrity(hooks, sr).map((e) => [e.rel, e.state])).toEqual([
+      ['keyword-detector.mjs', 'NotInstalled'],
+      ['lib/atomic-write.mjs', 'Tampered'],
+    ]);
+  });
+
+  it('omc hook-integrity verify --root checks the standalone files and exits 1 on a tampered one', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    storeBaseline(hooks, await resolveOmcStateRoot(root), ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(await hookIntegrityVerifyCommand({ root: hooks, cwd: root })).toBe(0);
+    expect(log.mock.calls.map((c) => String(c[0]))).toEqual(['PASS keyword-detector.mjs', 'PASS lib/atomic-write.mjs']);
+    log.mockClear();
+    writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export const changed = 1;\n');
+    expect(await hookIntegrityVerifyCommand({ root: hooks, cwd: root })).toBe(1);
+    expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL lib/atomic-write.mjs');
+  });
 });
