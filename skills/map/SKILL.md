@@ -58,6 +58,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The codebase is getting harder to change | `architecture-survey` |
 | The repo has accumulated debt and needs a ranked, cited audit | `tech-debt-audit`; run `/oh-my-claudecode:tech-debt-audit` manually |
 | Code or exports nothing consumes is piling up | `find-simplifications`; run `/oh-my-claudecode:find-simplifications` manually |
+| The repo needs a sweep for defects provable from its own code | `repo-hygiene`; run `/oh-my-claudecode:repo-hygiene scan` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |

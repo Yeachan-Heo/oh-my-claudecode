@@ -1,0 +1,61 @@
+# Example for repositories that use oh-my-claudecode. It is not run by this repository.
+# Copy it to .github/workflows/ in your own repository, set ANTHROPIC_API_KEY as a
+# repository secret, and install the oh-my-claudecode plugin on the runner.
+name: repo-hygiene
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Scan phase (read-only, no GitHub credentials)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          mkdir -p .hygiene
+          claude -p "/oh-my-claudecode:repo-hygiene scan. Work dir: .hygiene" --allowedTools "Read" "Grep" "Glob" "Write"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hygiene-findings
+          path: .hygiene/
+          if-no-files-found: ignore
+
+  fix:
+    needs: scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: hygiene-findings
+          path: .hygiene/
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Fix phase and push the branch
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          branch="repo-hygiene/${GITHUB_RUN_ID}"
+          git checkout -b "$branch"
+          base=$(git rev-parse HEAD)
+          claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: .hygiene" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git:*)" "Bash(npx:*)"
+          if [ "$(git rev-parse HEAD)" != "$base" ]; then
+            git push origin "HEAD:refs/heads/$branch"
+          fi
