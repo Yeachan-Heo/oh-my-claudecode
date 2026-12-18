@@ -1,0 +1,63 @@
+/**
+ * Directive lifecycle: stable ids, optional expiry and the active filter.
+ */
+
+import { createHash } from 'node:crypto';
+import type { UserDirective } from './types.js';
+
+const TTL_PATTERN = /^(\d+)([smhd])$/;
+const UNIT_MS: Record<string, number> = {
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+/**
+ * Return the id of a directive. Entries written before ids existed get a
+ * derived id from their timestamp and text, so the same entry keeps the same id.
+ */
+export function directiveId(directive: UserDirective): string {
+  if (directive.id) return directive.id;
+  const hash = createHash('sha1')
+    .update(`${directive.timestamp}\n${directive.directive}`)
+    .digest('hex');
+  return `dir-${hash.slice(0, 8)}`;
+}
+
+/**
+ * Resolve the expiry of a new directive. `ttl` is a positive integer followed
+ * by `s`, `m`, `h` or `d` and is counted from `now`. `expiresAt` is an absolute
+ * epoch millisecond value. Giving both is an error.
+ */
+export function resolveExpiry(
+  expiresAt: number | undefined,
+  ttl: string | undefined,
+  now: number = Date.now(),
+): number | undefined {
+  if (expiresAt !== undefined && ttl !== undefined) {
+    throw new Error('ttl and expiresAt cannot be used together');
+  }
+  if (ttl === undefined) return expiresAt;
+
+  const match = TTL_PATTERN.exec(ttl);
+  if (!match) throw new Error('invalid ttl');
+  const amount = Number(match[1]);
+  const expiry = now + amount * UNIT_MS[match[2]];
+  if (amount === 0 || !Number.isSafeInteger(expiry)) throw new Error('invalid ttl');
+  return expiry;
+}
+
+/**
+ * A directive is active until its expiry. Entries without an expiry never expire.
+ */
+export function isDirectiveActive(directive: UserDirective, now: number): boolean {
+  return directive.expiresAt === undefined || now < directive.expiresAt;
+}
+
+/**
+ * Keep the directives that are still active at `now`, in their original order.
+ */
+export function activeDirectives(directives: UserDirective[], now: number): UserDirective[] {
+  return directives.filter((directive) => isDirectiveActive(directive, now));
+}
