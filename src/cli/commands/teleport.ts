@@ -14,6 +14,11 @@ import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
 import type { ProviderName, GitProvider } from '../../providers/types.js';
 import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
+import {
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  preserveModeFromEnv,
+} from '../../../scripts/lib/preserve-worktree.mjs';
 
 export interface TeleportOptions {
   worktree?: boolean;
@@ -841,6 +846,23 @@ export async function teleportRemoveCommand(
       mainRepoRoots: [mainRepo],
     });
 
+    // A forced removal discards the changes of the worktree. With OMC_PRESERVE_DIRTY set, they are first copied into the main repository
+    // (a snapshot outside the worktree), and require refuses the removal when that copy is incomplete.
+    const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+    let preserved: string | null = null;
+    if (options.force && preserveMode !== 'off') {
+      const snapshot = preserveDirtyWorktree(worktreePath, {
+        commonDirOf: mainRepo,
+        maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+      });
+      if (preserveMode === 'require' && !snapshot.snapshotComplete) {
+        throw new Error(
+          `Refusing to remove ${worktreePath}: its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`,
+        );
+      }
+      preserved = snapshot.path;
+    }
+
     const args = options.force
       ? ['worktree', 'remove', '--force', worktreePath]
       : ['worktree', 'remove', worktreePath];
@@ -851,9 +873,16 @@ export async function teleportRemoveCommand(
     });
 
     if (options.json) {
-      console.log(JSON.stringify({ success: true, removed: worktreePath }));
+      console.log(
+        JSON.stringify(
+          preserveMode === 'off'
+            ? { success: true, removed: worktreePath }
+            : { success: true, removed: worktreePath, preserved },
+        ),
+      );
     } else {
       console.log(chalk.green(`Removed worktree: ${worktreePath}`));
+      if (preserved !== null) console.log(chalk.green(`Preserved changes at: ${preserved}`));
     }
     return 0;
   } catch (err) {
