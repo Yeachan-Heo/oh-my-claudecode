@@ -62,6 +62,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CRON",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
     },

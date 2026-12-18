@@ -187,6 +187,7 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      cronOutput: data.cronOutput,
     };
 
     // Capture tmux tail for events that benefit from it
