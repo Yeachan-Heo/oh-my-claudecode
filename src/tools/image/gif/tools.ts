@@ -13,6 +13,14 @@ import { resolveToolFile } from '../../tool-output.js';
 import { IMAGE_MAX_BYTES } from '../guard.js';
 import { decodeGif } from './decode.js';
 import { encodeGif } from './encode.js';
+import {
+  GIF_MAX_DELAY_MS,
+  GIF_MAX_FRAMES,
+  GIF_MAX_LOOP,
+  GIF_MIN_DELAY_MS,
+  checkFrameCount,
+  checkSide,
+} from './limits.js';
 import { decodePng, encodePng } from './png.js';
 import { type RgbaImage, gridFor, joinSheet, splitSheet } from './rgba.js';
 
@@ -67,10 +75,16 @@ const makeGifShape = {
     .string()
     .optional()
     .describe('one PNG sheet in the project, equal cells in a regular grid of cols by rows, read left to right'),
-  cols: z.number().int().default(1).describe('columns of the spritesheet grid, default 1'),
-  rows: z.number().int().default(1).describe('rows of the spritesheet grid, default 1'),
-  frame_duration_ms: z.number().int().default(200).describe('delay of each frame in milliseconds, default 200'),
-  loop: z.number().int().default(0).describe('loop count, 0 repeats forever (default)'),
+  cols: z.number().int().min(1).max(GIF_MAX_FRAMES).default(1).describe('columns of the spritesheet grid, default 1'),
+  rows: z.number().int().min(1).max(GIF_MAX_FRAMES).default(1).describe('rows of the spritesheet grid, default 1'),
+  frame_duration_ms: z
+    .number()
+    .int()
+    .min(GIF_MIN_DELAY_MS)
+    .max(GIF_MAX_DELAY_MS)
+    .default(200)
+    .describe('delay of each frame in milliseconds, 20 to 655350, default 200'),
+  loop: z.number().int().min(0).max(GIF_MAX_LOOP).default(0).describe('loop count, 0 repeats forever (default), up to 65535'),
   out: z.string().describe('GIF file to write, a path inside the project; an existing file is replaced'),
 };
 
@@ -83,9 +97,12 @@ async function makeGif(args: unknown): Promise<ToolResult> {
     const { frames: framePaths, spritesheet, cols, rows, frame_duration_ms, loop, out } = input.data;
     let images: RgbaImage[];
     if (framePaths !== undefined && spritesheet === undefined) {
+      checkFrameCount(framePaths.length);
       images = framePaths.map((path) => decodePng(readProjectFile(path)));
     } else if (spritesheet !== undefined && framePaths === undefined) {
+      checkFrameCount(cols * rows);
       images = splitSheet(decodePng(readProjectFile(spritesheet)), cols, rows);
+      if (images[0].width === 0 || images[0].height === 0) throw new Error('The spritesheet is smaller than its grid.');
     } else {
       throw new Error('Give exactly one of frames or spritesheet.');
     }
@@ -93,6 +110,7 @@ async function makeGif(args: unknown): Promise<ToolResult> {
     if (images.some((image) => image.width !== width || image.height !== height)) {
       throw new Error('Frames must all have the same size.');
     }
+    checkSide(width, height);
     const bytes = encodeGif(
       images.map((image) => ({ image, delayMs: frame_duration_ms })),
       loop,
@@ -127,8 +145,9 @@ async function gifFrames(args: unknown): Promise<ToolResult> {
     const input = gifFramesInput.safeParse(args);
     if (!input.success) throw invalidArguments(input.error);
     const gif = decodeGif(readProjectFile(input.data.path));
+    checkSide(gif.width, gif.height);
+    checkFrameCount(gif.frames.length);
     const frames = gif.frames.map((frame) => frame.image);
-    if (frames.length === 0) throw new Error('The GIF has no frames.');
     const dir = projectOutputDir(input.data.out_dir);
     frames.forEach((frame, index) => writeFileSync(join(dir, `frame-${index + 1}.png`), encodePng(frame)));
     const { cols, rows } = gridFor(frames.length);
