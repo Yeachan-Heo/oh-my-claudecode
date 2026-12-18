@@ -13,6 +13,7 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -28,7 +29,8 @@ import {
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
-const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// The 2 s registry poll plus the 1.5 s telemetry flush must fit; the hook's own 5 s budget never covers either.
+const REFRESH_UPDATE_CACHE_DEADLINE_MS = 4500;
 // Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
 const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
 
@@ -1337,6 +1339,15 @@ function shouldNotifyDrift(driftInfo) {
   return true;
 }
 
+// Update-check telemetry is reported only by the detached refresh child, never by the hook.
+function reportUpdateCheck(event, result) {
+  try {
+    emitUpdateTelemetry({ event, installMethod: 'plugin', result });
+  } catch {
+    // Telemetry never affects the hook output.
+  }
+}
+
 // Check the actionable update channel for the active install (with 24h npm cache).
 // Plugin marketplace installs update from the marketplace clone (usually origin/main),
 // not from the npm package. Keep those channels separate so HUD/session notices do
@@ -1349,7 +1360,7 @@ function registryLatestUrl(packageName) {
   return `${root}/${packageName}/latest`;
 }
 
-async function checkNpmUpdate(currentVersion) {
+async function checkNpmUpdate(currentVersion, reportTelemetry = false) {
   const marketplaceChannel = getPluginUpdateChannelVersion();
   if (marketplaceChannel.managed) {
     const marketplaceVersion = marketplaceChannel.version;
@@ -1379,6 +1390,7 @@ async function checkNpmUpdate(currentVersion) {
   } catch {}
 
   // Fetch from npm registry with 2s timeout
+  if (reportTelemetry) reportUpdateCheck('update_check_started');
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 2000);
   try {
@@ -1392,6 +1404,7 @@ async function checkNpmUpdate(currentVersion) {
     const updateAvailable = semverCompare(latestVersion, currentVersion) > 0;
 
     writeUpdateCheckCache(latestVersion, currentVersion, updateAvailable, 'npm');
+    if (reportTelemetry) reportUpdateCheck('update_check_completed', updateAvailable ? 'available' : 'up_to_date');
 
     return updateAvailable ? { currentVersion, latestVersion, source: 'npm' } : null;
   } catch { return null; } finally { clearTimeout(timeoutId); }
@@ -1421,7 +1434,7 @@ async function checkClaudeCodeUpdate() {
 
 // Refresh update caches and return a user-facing OMC update notice, if any.
 // Independent of the workspace, so it also runs for non-workspace cwds (#3942).
-async function runUpdateChecks() {
+async function runUpdateChecks(options = {}) {
   // Concurrent: each fetch aborts after 2s, and SessionStart hooks have a 5s
   // budget, so running them in sequence would risk a cold-cache timeout.
   const [notice] = await Promise.all([
@@ -1429,7 +1442,7 @@ async function runUpdateChecks() {
       try {
         const pluginVersion = getPluginVersion();
         if (!pluginVersion) return null;
-        const updateInfo = await checkNpmUpdate(pluginVersion);
+        const updateInfo = await checkNpmUpdate(pluginVersion, options.reportTelemetry === true);
         if (!updateInfo) return null;
         const omcConfig = readJsonFile(join(configDir, '.omc-config.json')) || {};
         return formatUpdateNoticeForUser(updateInfo, { autoUpgradePrompt: omcConfig.autoUpgradePrompt !== false });
@@ -1465,8 +1478,9 @@ function refreshUpdateCacheInBackground() {
 async function refreshUpdateCacheAndExit() {
   const deadline = setTimeout(() => process.exit(0), REFRESH_UPDATE_CACHE_DEADLINE_MS);
   deadline.unref();
-  try { await runUpdateChecks(); } catch {}
+  try { await runUpdateChecks({ reportTelemetry: true }); } catch {}
   clearTimeout(deadline);
+  await flushUpdateTelemetry();
   process.exit(0);
 }
 
