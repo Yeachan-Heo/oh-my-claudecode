@@ -8,8 +8,10 @@ import { parseChannelSourceList } from '../../mcp/channel-sources.js';
 import { channelOpsEnabled, ingressQueuePath } from '../../notifications/channel-state.js';
 import { probePlatforms, probesFailed, type PlatformProbes } from '../../notifications/channel-probe.js';
 import { openIngressQueue, type IngressState } from '../../notifications/ingress-queue.js';
-import { buildDaemonConfig, getReplyListenerStatus } from '../../notifications/reply-listener.js';
+import { buildDaemonConfig, getReplyListenerStatus, logReplyListener } from '../../notifications/reply-listener.js';
 import type { StartupFailure } from '../../notifications/startup-failures.js';
+import { probeLiveness, type LivenessDeps, type LivenessResult } from '../../notifications/daemon-liveness.js';
+import { sampleProcess } from '../../features/proc-sample.js';
 import { directoryEntries, type ContactKind } from '../../notifications/observed-contacts.js';
 
 const DEFAULT_SOURCES = 'inbox';
@@ -124,7 +126,10 @@ interface ChannelStatusReport {
   startupFailures: StartupFailure[];
   partial: boolean;
   platforms: PlatformProbes;
+  liveness: LivenessResult | null;
 }
+
+const DEFAULT_POLL_INTERVAL_MS = 3000;
 
 function requireOpsSwitch(command: string): boolean {
   if (channelOpsEnabled()) return true;
@@ -145,6 +150,10 @@ async function runStatus(options: StatusOptions): Promise<void> {
   queue.close();
   const config = options.probe ? await buildDaemonConfig() : null;
   const startupFailures = daemon?.startupFailures ?? [];
+  const liveness =
+    options.probe && daemon?.isRunning === true
+      ? await probeLiveness(livenessDeps(), config?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
+      : null;
   const report: ChannelStatusReport = {
     daemon: {
       running: daemon?.isRunning === true,
@@ -158,8 +167,9 @@ async function runStatus(options: StatusOptions): Promise<void> {
     startupFailures,
     partial: startupFailures.length > 0,
     platforms: config ? await probePlatforms(config) : {},
+    liveness,
   };
-  if (probesFailed(report.platforms)) process.exitCode = 1;
+  if (probesFailed(report.platforms) || liveness?.verdict === 'stalled') process.exitCode = 1;
 
   if (options.json) {
     console.log(JSON.stringify(report, null, 2));
@@ -173,6 +183,27 @@ async function runStatus(options: StatusOptions): Promise<void> {
   for (const [name, probe] of Object.entries(report.platforms)) {
     console.log(`${name}: ${probe?.ok ? 'ok' : `failed (${probe?.ok === false ? probe.reason : 'unknown'})`}`);
   }
+  if (report.liveness) console.log(`daemon liveness: ${describeLiveness(report.liveness)}`);
+}
+
+/** The daemon's process state as the probe saw it; `ps` on macOS, /proc elsewhere. */
+function livenessDeps(): LivenessDeps {
+  return {
+    readDaemon: () => {
+      const state = getReplyListenerStatus().state;
+      return { pid: state?.isRunning === true ? state.pid : null, lastPollAt: state?.lastPollAt ?? null };
+    },
+    sample: (pid) => sampleProcess(pid, process.platform === 'linux' ? '/proc' : null),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    log: logReplyListener,
+  };
+}
+
+function describeLiveness(liveness: LivenessResult): string {
+  if (liveness.verdict === 'ok' || liveness.verdict === 'stopped') return liveness.verdict;
+  const { evidence } = liveness;
+  return `${liveness.verdict} (pid ${evidence.pid}, state ${evidence.state ?? '?'}, wchan ${evidence.wchan ?? '-'}, CPU delta ${evidence.cpuDelta}, RSS ${evidence.rssKb ?? '?'} kB, last poll ${evidence.lastPollAgeMs} ms ago)`;
 }
 
 function runDeadLetterList(options: { json?: boolean }): void {
