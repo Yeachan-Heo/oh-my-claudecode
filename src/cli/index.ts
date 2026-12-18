@@ -1647,9 +1647,9 @@ program
   .helpOption(false)
   .allowUnknownOption(true)
   .allowExcessArguments(true)
-  .action(async (subcommand: string | undefined) => {
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
-    process.exitCode = await sessionCoordinatorCommand(subcommand);
+    process.exitCode = await sessionCoordinatorCommand(subcommand, args ?? []);
   });
 
 /**

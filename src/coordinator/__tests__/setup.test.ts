@@ -12,7 +12,7 @@ else if (process.argv[2] === 'agents') { process.stdout.write('[]'); }
 else { process.exit(2); }
 `;
 const FAKE_NO_AGENTS = `#!/usr/bin/env node
-if (process.argv[2] === '--version') { process.stdout.write('2.0.1 (Claude Code)\\n'); }
+if (process.argv[2] === '--version') { process.stdout.write('2.1.300 (Claude Code)\\n'); }
 else { process.exit(2); }
 `;
 
