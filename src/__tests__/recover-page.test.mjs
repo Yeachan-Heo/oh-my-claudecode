@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { discoverFeeds, recoverPage } from '../../scripts/recover-page.mjs';
+import { pivotCandidates, recoverPage } from '../../scripts/recover-page.mjs';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'recover-page.mjs');
 const ARTICLE_URL = 'https://ex.com/a';
@@ -158,25 +158,35 @@ describe('recoverPage', () => {
   });
 });
 
-describe('discoverFeeds', () => {
-  it('returns the RSS alternate link resolved against the page URL', () => {
-    const feeds = discoverFeeds('<link rel="alternate" type="application/rss+xml" href="/feed">', 'https://ex.com/a');
-
-    expect(feeds).toContain('https://ex.com/feed');
-  });
-
-  it('returns Atom alternates and the same-host feed, RSS and sitemap candidates', () => {
-    const feeds = discoverFeeds(
-      '<link href="https://other.example/atom.xml" rel="alternate" type="application/atom+xml">',
-      'https://ex.com/a',
+describe('pivotCandidates', () => {
+  it('lists same-host API, .json, GraphQL, alternate feeds, feed, RSS and sitemap in order', () => {
+    const candidates = pivotCandidates(
+      'https://ex.com/a/b',
+      '<link rel="alternate" type="application/rss+xml" href="/feed.xml">',
     );
 
-    expect(feeds).toEqual([
-      'https://other.example/atom.xml',
+    expect(candidates).toEqual([
+      'https://ex.com/api/a/b',
+      'https://ex.com/a/b.json',
+      'https://ex.com/graphql',
+      'https://ex.com/feed.xml',
       'https://ex.com/feed',
       'https://ex.com/rss',
       'https://ex.com/sitemap.xml',
     ]);
+  });
+
+  it('drops alternate links to other hosts and plain http, and duplicates', () => {
+    const candidates = pivotCandidates(
+      'https://ex.com/a',
+      '<link rel="alternate" type="application/atom+xml" href="https://other.example/atom.xml">' +
+        '<link rel="alternate" type="application/atom+xml" href="http://ex.com/atom.xml">' +
+        '<link rel="alternate" type="application/rss+xml" href="/feed">',
+    );
+
+    expect(candidates.filter((url) => !url.startsWith('https://ex.com/'))).toEqual([]);
+    expect(new Set(candidates).size).toBe(candidates.length);
+    expect(candidates.filter((url) => url === 'https://ex.com/feed')).toHaveLength(1);
   });
 });
 
