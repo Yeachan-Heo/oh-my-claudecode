@@ -747,12 +747,85 @@ function assertInputsUnchanged(repo: string, planPath: string, plan: Integration
   }
 }
 
+interface WorktreeEntry {
+  path: string;
+  branch: string | null;
+}
+
+/** The worktrees of the repository, from the NUL-framed porcelain listing (Git 2.36+). */
+function listWorktrees(repo: string): WorktreeEntry[] {
+  const run = runGit(repo, ['worktree', 'list', '--porcelain', '-z']);
+  if (run.status !== 0) {
+    throw new IntegrationBranchError(run.stderr.trim() || 'git worktree list failed');
+  }
+  const entries: WorktreeEntry[] = [];
+  let current: WorktreeEntry | null = null;
+  for (const field of run.stdout.split('\0')) {
+    if (field === '') {
+      if (current !== null) {
+        entries.push(current);
+      }
+      current = null;
+    } else if (field.startsWith('worktree ')) {
+      current = { path: field.slice('worktree '.length), branch: null };
+    } else if (field.startsWith('branch ') && current !== null) {
+      current.branch = field.slice('branch '.length);
+    }
+  }
+  if (current !== null) {
+    entries.push(current);
+  }
+  return entries;
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Refuse to reset a checkout unless Git confirms it is this branch's own top-level worktree. */
+function confirmCheckoutOwnership(repo: string, checkout: string, ref: string): void {
+  const top = runGit(checkout, ['rev-parse', '--show-toplevel']);
+  const checkoutCommon = runGit(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const repoCommon = runGit(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const head = runGit(checkout, ['symbolic-ref', '--quiet', 'HEAD']);
+  if (top.status !== 0 || checkoutCommon.status !== 0 || repoCommon.status !== 0) {
+    throw new IntegrationBranchError(`cannot verify that ${checkout} is the checkout for ${ref}`);
+  }
+  if (canonicalPath(top.stdout.trim()) !== canonicalPath(checkout)) {
+    throw new IntegrationBranchError(`worktree path ${checkout} is not the top of a checkout`);
+  }
+  if (canonicalPath(checkoutCommon.stdout.trim()) !== canonicalPath(repoCommon.stdout.trim())) {
+    throw new IntegrationBranchError(`worktree ${checkout} belongs to a different repository`);
+  }
+  if (head.status !== 0 || head.stdout.trim() !== ref) {
+    throw new IntegrationBranchError(`worktree ${checkout} is not checked out on ${ref}`);
+  }
+}
+
+/**
+ * Move the integration branch to the candidate. An unchecked-out branch is moved with a
+ * compare-and-swap update-ref. A branch checked out in a clean worktree that Git confirms
+ * as its own is reset to the candidate; a dirty or foreign checkout is refused.
+ */
 function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: string | null, candidateSha: string): void {
   const ref = `refs/heads/${branch}`;
   if (resolveOptionalCommit(repo, ref) !== expectedOldSha) {
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
-  git(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
+  const checkout = listWorktrees(repo).find((entry) => entry.branch === ref);
+  if (checkout === undefined) {
+    git(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
+    return;
+  }
+  confirmCheckoutOwnership(repo, checkout.path, ref);
+  if (git(checkout.path, ['status', '--porcelain', '--untracked-files=all']) !== '') {
+    throw new IntegrationBranchError(`integration branch worktree is dirty: ${checkout.path}`);
+  }
+  git(checkout.path, ['reset', '--hard', candidateSha]);
 }
 
 /**
