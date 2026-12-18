@@ -119,6 +119,6 @@ describe('hook-probe: the event, the timeout and usage errors', () => {
   it('refuses a call without --event or with input that is not JSON', () => {
     const cmd = hook('ok.mjs', 'process.exitCode = 0;\n');
     expect(runProbe(['--', ...cmd]).status).toBe(2);
-    expect(runProbe(['--event', 'PreToolUse', '--input', '{not json', '--', ...cmd]).status).toBe(2);
+    expect(runProbe(['--event', 'PreToolUse', '--tool', 'Bash', '--input', '{not json', '--', ...cmd]).status).toBe(2);
   });
 });
