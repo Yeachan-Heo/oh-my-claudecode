@@ -19,6 +19,7 @@ import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.m
 import { isModelOverlayEnabled, prepareOverlay, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 
@@ -1683,11 +1684,23 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
-  return [wikiMessage, summary, ...(await runs)].filter(Boolean);
+  return [wikiMessage, summary, ...(await runs), referencesMessage(directory)].filter(Boolean);
 }
 
 function settledStep(step) {
   return step.catch(() => null);
+}
+
+// The project references section (OMC_REFERENCES=1). It has no priorityOrder pattern, so it is cut first under the budget;
+// the clones it points at are fetched detached and never awaited here.
+function referencesMessage(directory) {
+  try {
+    startReferenceSyncInBackground(directory);
+    return referenceContextBlock(directory) || null;
+  } catch {
+    // References are additive only; never break session start.
+    return null;
+  }
 }
 
 async function projectMemorySummaryMessage(directory, projectMemoryModules) {
