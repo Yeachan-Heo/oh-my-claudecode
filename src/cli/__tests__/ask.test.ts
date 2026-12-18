@@ -1858,7 +1858,8 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
         preludePath,
         ['--read-only', 'claude', 'review this'],
         wd,
-        { SPAWN_CAPTURE_PATH: capturePath, OMC_RESTRICTED_SURFACE: '1' },
+        // The fake win32 platform makes os.tmpdir() read TEMP, so the private temp directory needs it set.
+        { SPAWN_CAPTURE_PATH: capturePath, OMC_RESTRICTED_SURFACE: '1', TMPDIR: wd, TEMP: wd, TMP: wd },
       );
       expect(result.status).toBe(0);
 
