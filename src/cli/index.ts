@@ -57,6 +57,7 @@ import { sessionFrictionReportCommand } from './commands/session-friction-report
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
+import { sessionCompareCommand } from './commands/session-compare.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1281,6 +1282,22 @@ sessionCmd
     const code = await sessionUsageCommand({
       session: options.session,
       since: options.since,
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('compare <idA> <idB>')
+  .description('Compare two sessions: turns, tool calls per tool, tokens and duration')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output the comparison as JSON')
+  .action(async (idA: string, idB: string, options) => {
+    const code = await sessionCompareCommand(idA, idB, {
       project: options.project,
       subagents: options.subagents,
       json: options.json,
