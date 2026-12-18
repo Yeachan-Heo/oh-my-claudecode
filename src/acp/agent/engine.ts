@@ -8,6 +8,7 @@ import {
   type McpServerConfig,
   type Options,
   type PermissionMode,
+  type PermissionResult,
   type Query,
   query,
   type SDKUserMessage,
@@ -195,7 +196,7 @@ export class AgentSession {
   }
 
   /** Tool permission: the running turn decides; with no turn running the tool is denied. */
-  private async permit(toolName: string, input: Block, toolUseId: string): Promise<Block> {
+  private async permit(toolName: string, input: Block, toolUseId: string): Promise<PermissionResult> {
     const turn = this.turn;
     if (!turn) return { behavior: 'deny', message: 'no prompt is running' };
     const allowed = await turn.handlers.onPermission({ toolUseId, toolName, input }).catch(() => false);
