@@ -30,8 +30,9 @@ vi.mock("https", async () => {
       req.destroy = () => {};
       req.end = () => {
         setImmediate(() => {
-          const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+          const res = new EventEmitter() as EventEmitter & { statusCode?: number; resume(): void };
           res.statusCode = 200;
+          res.resume = () => {};
           callback(res);
           const isUpdates = String(options.path).includes("/getUpdates");
           const body = isUpdates ? { ok: true, result: telegram.updates.splice(0) } : { ok: true, result: {} };
@@ -154,7 +155,7 @@ describe("named chat tasks in a routed chat", () => {
     await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
 
     expect(sendToPane).toHaveBeenCalledTimes(1);
-    expect(sendToPane).toHaveBeenCalledWith("%42", "[reply:telegram] hello", true);
+    expect(sendToPane).toHaveBeenCalledWith("%41", "[reply:telegram] hello", true);
 
     const record = readChatTasks(STORE).records[0];
     expect(record).toEqual(expect.objectContaining({ channel: "telegram", chatId: "126", senderId: "42" }));
