@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { resolveOmcPath } from '../../../lib/worktree-paths.js';
@@ -82,8 +82,9 @@ describe('config migration apply and rollback', () => {
     expect(result.written.map(item => item.name)).toEqual(['alpha', 'gamma']);
     expect(result.skipped.map(item => [item.name, item.action])).toEqual([['beta', 'conflict']]);
 
-    const projectFiles = listFiles(projectDir);
-    for (const file of projectFiles) {
+    // .mcp.json carries the imported env because the server needs it to start.
+    // Everything OMC writes next to the manifest stays value-free.
+    for (const file of listFiles(dirname(result.manifestPath))) {
       expect(readFileSync(file, 'utf-8')).not.toContain(SECRET);
     }
   });

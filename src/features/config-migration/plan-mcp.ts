@@ -11,6 +11,7 @@ import {
   type UnifiedMcpRegistry,
 } from '../../installer/mcp-registry.js';
 import { canonicalJson } from './hash.js';
+import { readJsonObjectStrict } from './files.js';
 import type { MigrationItem, MigrationPlanOptions, MigrationScope, MigrationSource } from './types.js';
 
 interface SourceServers {
@@ -18,19 +19,6 @@ interface SourceServers {
   exists: boolean;
   entries: UnifiedMcpRegistry;
   unreadableEnv: Set<string>;
-}
-
-function readJsonObjectStrict(path: string): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf-8'));
-  } catch (error) {
-    throw new Error(`Cannot parse ${path}: ${(error as Error).message}`);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`Expected a JSON object in ${path}`);
-  }
-  return parsed as Record<string, unknown>;
 }
 
 function readSourceServers(from: MigrationSource, projectRoot: string): SourceServers {
@@ -56,7 +44,8 @@ function readSourceServers(from: MigrationSource, projectRoot: string): SourceSe
   };
 }
 
-function readTargetServers(scope: MigrationScope, projectRoot: string): { path: string; entries: UnifiedMcpRegistry } {
+/** Servers the target scope holds now: the user registry, or the project's .mcp.json. */
+export function readTargetServers(scope: MigrationScope, projectRoot: string): { path: string; entries: UnifiedMcpRegistry } {
   if (scope === 'user') {
     return { path: getUnifiedMcpRegistryPath(), entries: readUnifiedMcpRegistry() };
   }
