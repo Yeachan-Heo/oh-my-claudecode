@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { escalationStartContext } from './lib/escalation-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1663,15 +1664,23 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
-  // Opt-in (OMC_ESCALATION=1): the open escalations of the project, and the stale re-escalation they start.
-  const escalation = process.env.OMC_ESCALATION === '1' ? settledStep(runAbsorbedStep('escalation', { directory })) : null;
+  // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
+  const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
-  const [wiki, summary, open] = await Promise.all([
+  const [wiki, summary] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemory ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
-    escalation,
   ]);
-  return [wiki, summary, open, ...(await runs)].filter(Boolean);
+  return [wiki, summary, escalation, ...(await runs)].filter(Boolean);
+}
+
+// The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
+function openEscalationsMessage(omcRoot) {
+  try {
+    return escalationStartContext({ stateRoot: omcRoot });
+  } catch {
+    return null;
+  }
 }
 
 function settledStep(step) {
