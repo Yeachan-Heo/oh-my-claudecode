@@ -8,7 +8,7 @@ import { join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs } from './lib/provider-args.mjs';
-import { readOnlyRestrictArgs } from './lib/restricted-surface.mjs';
+import { CLAUDE_EMPTY_MCP_CONFIG, readOnlyRestriction, restrictedSurfaceEnabled } from './lib/restricted-surface.mjs';
 
 hardenWindowsExeSearch();
 
@@ -298,6 +298,8 @@ async function main() {
   // shell preprocessing (agy is a real executable, not a shell function or alias).
   const useShell = provider === 'antigravity' ? false : SHOULD_USE_WINDOWS_SHELL;
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
+  // A shell spawn joins argv unquoted, so the Claude read-only configuration travels as a quoted file path there.
+  const mcpDir = readOnly && provider === 'claude' && useShell && restrictedSurfaceEnabled() ? mkdtempSync(join(tmpdir(), 'omc-ask-mcp-')) : null;
   let run;
   try {
     let promptFile;
@@ -310,11 +312,21 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
+    let mcpConfigFile;
+    if (mcpDir) {
+      mcpConfigFile = join(mcpDir, 'mcp-config.json');
+      writeFileSync(mcpConfigFile, CLAUDE_EMPTY_MCP_CONFIG, { encoding: 'utf8', mode: 0o600 });
+      mcpConfigFile = `"${mcpConfigFile}"`;
+    }
+    const restriction = readOnly ? readOnlyRestriction(provider, { mcpConfigFile }) : { args: [], skipped: [] };
+    for (const note of restriction.skipped) {
+      console.error(`[ask-${provider}] restricted surface: ${note}`);
+    }
     const providerArgs = buildProviderArgs(provider, prompt, {
       pipePromptViaStdin,
       promptFile,
       readOnly,
-      restrictArgs: readOnly ? readOnlyRestrictArgs(provider) : [],
+      restrictArgs: restriction.args,
     });
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',
@@ -333,6 +345,9 @@ async function main() {
   } finally {
     if (promptDir) {
       rmSync(promptDir, { recursive: true, force: true });
+    }
+    if (mcpDir) {
+      rmSync(mcpDir, { recursive: true, force: true });
     }
   }
 

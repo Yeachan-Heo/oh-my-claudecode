@@ -14,7 +14,7 @@ import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
-import { claudeRestrictArgs, codexHomeDir, codexRestrictArgs, restrictedSurfaceEnabled } from '../../scripts/lib/restricted-surface.mjs';
+import { claudeRestrictArgs, codexRestrictArgs, restrictedSurfaceEnabled } from '../../scripts/lib/restricted-surface.mjs';
 import { CONTRACT_ROLES } from './cli-worker-contract.js';
 import type { CliAgentType } from './model-contract.js';
 
@@ -111,9 +111,7 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   const readOnly = request.role !== undefined && readOnlyAgentRoles().has(request.role);
   if (request.agentType === 'codex') {
     // A read role keeps its MCP servers, web search and native subagents out (the restricted surface).
-    const restrict = readOnly && restrictedSurfaceEnabled(env)
-      ? codexRestrictArgs({ codexHome: codexHomeDir(env), cwd: request.cwd })
-      : [];
+    const restrict = readOnly && restrictedSurfaceEnabled(env, true) ? codexRestrictArgs({ env, cwd: request.cwd }).args : [];
     return {
       mode: 'profile',
       flags: ['-s', 'workspace-write', '-a', 'never', ...addDir, ...restrict],
@@ -147,7 +145,7 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[
   if (request.outputFile && (CONTRACT_ROLES as ReadonlySet<string>).has(request.role ?? '')) {
     allowed.push(`Edit(/${resolve(request.outputFile)})`);
   }
-  const restrict = restrictedSurfaceEnabled(env) ? claudeRestrictArgs() : [];
+  const restrict = restrictedSurfaceEnabled(env, true) ? claudeRestrictArgs() : [];
   return {
     mode: 'profile',
     flags: ['--permission-mode', 'dontAsk', ...restrict, '--allowedTools', ...allowed, ...addDir],

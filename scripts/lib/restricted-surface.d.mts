@@ -2,19 +2,25 @@
  * Types for scripts/lib/restricted-surface.mjs.
  */
 
-export type CodexRestrictOptions = { codexHome?: string; cwd?: string };
+export type RestrictionEnv = Readonly<Record<string, string | undefined>>;
 
-export function restrictedSurfaceEnabled(env?: Readonly<Record<string, string | undefined>>): boolean;
+export interface Restriction {
+  args: string[];
+  /** Notes of the Codex servers and configs that the restriction cannot switch off. */
+  skipped: string[];
+}
 
-export function codexHomeDir(env?: Readonly<Record<string, string | undefined>>): string;
+export const CLAUDE_EMPTY_MCP_CONFIG: string;
 
-export function codexMcpServerNames(options?: CodexRestrictOptions): string[];
+export function restrictedSurfaceEnabled(env?: RestrictionEnv, defaultOn?: boolean): boolean;
 
-export function codexRestrictArgs(options?: CodexRestrictOptions): string[];
+export function codexMcpServers(options?: { env?: RestrictionEnv; cwd?: string }): { names: string[]; skipped: string[] };
 
-export function claudeRestrictArgs(): string[];
+export function codexRestrictArgs(options?: { env?: RestrictionEnv; cwd?: string }): Restriction;
 
-export function readOnlyRestrictArgs(
+export function claudeRestrictArgs(mcpConfig?: string): string[];
+
+export function readOnlyRestriction(
   provider: string,
-  options?: { env?: Readonly<Record<string, string | undefined>>; cwd?: string },
-): string[];
+  options?: { env?: RestrictionEnv; cwd?: string; defaultOn?: boolean; mcpConfigFile?: string },
+): Restriction;

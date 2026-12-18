@@ -113,7 +113,7 @@ describe('restricted surface arguments', () => {
     mkdirSync(join(cwd, '.codex'), { recursive: true });
     writeFileSync(join(cwd, '.codex', 'config.toml'), '[mcp_servers.linear]\ncommand = "b"\n');
 
-    expect(codexRestrictArgs({ env, cwd })).toEqual({
+    expect(codexRestrictArgs({ env: { CODEX_HOME: codexHome }, cwd })).toEqual({
       args: ['-c', 'mcp_servers.linear.enabled=false', ...CODEX_TAIL],
       skipped: ['codex home config unreadable (EISDIR)'],
     });

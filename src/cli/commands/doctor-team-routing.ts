@@ -5,7 +5,7 @@ import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
 import { parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
-import { codexHomeDir, codexMcpServerNames, restrictedSurfaceEnabled } from '../../../scripts/lib/restricted-surface.mjs';
+import { codexMcpServers, restrictedSurfaceEnabled } from '../../../scripts/lib/restricted-surface.mjs';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
@@ -39,14 +39,15 @@ export function permissionPostureLines(
 }
 
 /**
- * Restricted surface of the read roles: one line with the Codex MCP servers that a read-only run switches off. Empty
- * when OMC_RESTRICTED_SURFACE=0. An unreadable Codex config is reported, not thrown.
+ * Restricted surface of the read roles: one line with the Codex MCP servers that a read-only run switches off, then one
+ * line per server or config the restriction skips. Empty when OMC_RESTRICTED_SURFACE=0. An unreadable Codex config is
+ * reported in the skipped lines; only an explicit OMC_RESTRICTED_SURFACE=1 makes it an error line.
  */
 export function readRoleLines(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string[] {
-  if (!restrictedSurfaceEnabled(env)) return [];
+  if (!restrictedSurfaceEnabled(env, true)) return [];
   try {
-    const count = codexMcpServerNames({ codexHome: codexHomeDir(env), cwd }).length;
-    return [`read roles: mcp off (${count} codex servers)`];
+    const { names, skipped } = codexMcpServers({ env, cwd });
+    return [`read roles: mcp off (${names.length} codex servers)`, ...skipped.map((note) => `read roles: ${note}`)];
   } catch (err) {
     return [`read roles: codex config unreadable (${err instanceof Error ? err.message : String(err)})`];
   }

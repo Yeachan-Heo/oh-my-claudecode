@@ -14,4 +14,6 @@ export function parseTomlKey(value: string): string | undefined;
 
 export function parseTomlTableHeader(line: string): string[] | undefined;
 
+export function scanCodexMcpServers(content: string): { names: Set<string>; skipped: string[] };
+
 export function parseCodexMcpServerNames(content: string): Set<string>;

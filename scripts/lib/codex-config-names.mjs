@@ -235,24 +235,42 @@ export function parseTomlTableHeader(line) {
   return parseTomlDottedKey(trimmed.slice(1, closingBracket));
 }
 
-export function parseCodexMcpServerNames(content) {
+/**
+ * Server names of the `[mcp_servers.<name>]` tables, plus a note for each table that names no server this module can
+ * switch off (a name outside the simple form) and each `mcp_servers` header it cannot parse. The notes never carry
+ * the text of a header: a bad header is named by its line number.
+ */
+export function scanCodexMcpServers(content) {
   const names = new Set();
+  const skipped = [];
 
-  for (const rawLine of content.split(/\r?\n/)) {
+  content.split(/\r?\n/).forEach((rawLine, index) => {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) {
-      continue;
+      return;
     }
 
     const tableKeys = parseTomlTableHeader(line);
-    if (tableKeys?.[0] === 'mcp_servers' && tableKeys.length >= 2) {
+    if (tableKeys === undefined) {
+      if (/^\[\s*mcp_servers\s*[.\]]/.test(line)) {
+        skipped.push(`line ${index + 1} is an mcp_servers header that cannot be parsed`);
+      }
+      return;
+    }
+    if (tableKeys[0] === 'mcp_servers' && tableKeys.length >= 2) {
       const name = tableKeys[1];
       if (CODEX_MCP_SERVER_NAME_PATTERN.test(name)) {
         names.add(name);
+      } else {
+        skipped.push(`server "${name}" is not switched off (name outside letters, digits, _ and -)`);
       }
     }
-  }
+  });
 
-  return names;
+  return { names, skipped };
+}
+
+export function parseCodexMcpServerNames(content) {
+  return scanCodexMcpServers(content).names;
 }
 
