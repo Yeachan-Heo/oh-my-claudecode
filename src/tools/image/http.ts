@@ -1,24 +1,10 @@
 /**
- * Shared guards for the provider replies: a size cap on the body and the redaction of text that comes from a provider.
+ * Reads provider replies: the bounded body and the short, redacted message of an error reply.
  */
 
-import { redactTokens } from '../../notifications/redact.js';
-
-/** A provider reply larger than this is refused (64 MiB). */
-export const PROVIDER_BODY_MAX_BYTES = 64 * 1024 * 1024;
+import { PROVIDER_BODY_MAX_BYTES, PROVIDER_OVERSIZED_MESSAGE, redactProviderText } from './guard.js';
 
 const ERROR_EXCERPT_CHARS = 300;
-
-export const PROVIDER_OVERSIZED_MESSAGE = 'Provider image response exceeded the supported size.';
-
-/**
- * Masks the key shapes in `text` and the literal key. Every error text from a provider goes through this, so a key the
- * provider echoes back does not reach the model.
- */
-export function redactProviderText(text: string, apiKey: string | undefined): string {
-  const masked = redactTokens(text, { keyShapes: true });
-  return apiKey ? masked.split(apiKey).join('[redacted]') : masked;
-}
 
 /** The message of a provider error reply, redacted and cut to a short excerpt. */
 export function providerErrorMessage(rawText: string, apiKey: string): string {

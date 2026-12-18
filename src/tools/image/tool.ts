@@ -12,7 +12,7 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { resolveOmcPath, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { loadImageConfig, type ImageProviderName } from './config.js';
 import { extensionForMime } from './bytes.js';
-import { redactProviderText } from './http.js';
+import { redactProviderText } from './guard.js';
 import { resolveImageOptions } from './options.js';
 import { buildPrompt } from './prompt.js';
 import { imageInput, imageShape } from './schema.js';
