@@ -54,6 +54,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1232,6 +1233,22 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+sessionCmd
+  .command('timeline <id>')
+  .description('List a session\'s prompts, tool calls, compactions and subagent calls in time order')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output events as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTimelineCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
   });
 
 /**
