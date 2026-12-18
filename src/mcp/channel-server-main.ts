@@ -3,21 +3,21 @@ import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { createChannelServer, deliverChannelInbox } from './channel-server.js';
+import { planChannelSources, startChannelSources, type ChannelRuntime } from './channel-runtime.js';
+import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
 
 const POLL_INTERVAL_MS = 1000;
 
 hardenWindowsExeSearch();
 
-async function main(): Promise<void> {
-  const server = createChannelServer();
-  const inbox = channelInboxDir(getOmcRoot(getGitTopLevel() ?? process.cwd()));
-  const transport = new StdioServerTransport();
-
+// The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
+registerChannelSource('inbox', (ctx) => {
+  const inbox = channelInboxDir(ctx.omcRoot);
   let running = false;
   const timer = setInterval(() => {
     if (running) return;
     running = true;
-    deliverChannelInbox(server, inbox)
+    deliverChannelInbox(ctx.server, inbox)
       .catch((error: unknown) => {
         console.error(`[omc-channel] ${error instanceof Error ? error.message : String(error)}`);
       })
@@ -25,12 +25,26 @@ async function main(): Promise<void> {
         running = false;
       });
   }, POLL_INTERVAL_MS);
+  ctx.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+});
 
+async function main(): Promise<void> {
+  const plan = planChannelSources(parseChannelSourceList(process.env.OMC_CHANNEL_SOURCES), {
+    omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()),
+  });
+  for (const name of plan.unknown) {
+    console.error(`[omc-channel] unknown channel source: ${name}`);
+  }
+
+  const server = createChannelServer();
+  const transport = new StdioServerTransport();
+  let runtime: ChannelRuntime | undefined;
   transport.onclose = () => {
-    clearInterval(timer);
+    runtime?.close();
     process.exit(0);
   };
   await server.connect(transport);
+  runtime = startChannelSources(server, plan);
 }
 
 main().catch((error: unknown) => {

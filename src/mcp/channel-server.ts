@@ -1,7 +1,12 @@
-import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type ServerNotification,
+} from '@modelcontextprotocol/sdk/types.js';
 import { mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ChannelToolDefinition } from './channel-sources.js';
 
 export const CHANNEL_CONTENT_MAX_BYTES = 2000;
 
@@ -16,18 +21,55 @@ const INSTRUCTIONS = [
 
 interface InboxEntry {
   content: string;
-  meta: Record<string, string | number>;
+  meta: Record<string, unknown>;
 }
 
-/** MCP server that pushes AI comments from the inbox into a Claude Code session. */
-export function createChannelServer(): Server {
-  return new Server(
+const toolsByServer = new WeakMap<Server, Map<string, ChannelToolDefinition>>();
+
+/**
+ * MCP server that pushes channel events into a Claude Code session. `extraInstructions`
+ * adds lines that describe the sources this process runs.
+ */
+export function createChannelServer(extraInstructions: readonly string[] = []): Server {
+  const server = new Server(
     { name: 'omc-channel', version: '1.0.0' },
     {
-      capabilities: { experimental: { 'claude/channel': {} } },
-      instructions: INSTRUCTIONS,
+      capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
+      instructions: [INSTRUCTIONS, ...extraInstructions].join(' '),
     },
   );
+  const tools = new Map<string, ChannelToolDefinition>();
+  toolsByServer.set(server, tools);
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [...tools.values()].map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+  }));
+  server.setRequestHandler(CallToolRequestSchema, async (request) =>
+    callChannelTool(tools, request.params.name, request.params.arguments ?? {}),
+  );
+  return server;
+}
+
+/** Adds a tool that the connected session can call. The name must be unique on the server. */
+export function registerChannelTool(server: Server, tool: ChannelToolDefinition): void {
+  const tools = toolsByServer.get(server);
+  if (!tools) throw new Error('registerChannelTool needs a server made by createChannelServer');
+  if (tools.has(tool.name)) throw new Error(`channel tool already registered: ${tool.name}`);
+  tools.set(tool.name, tool);
+}
+
+/** Sends one channel notification. Meta keys that do not match the key rule are dropped with a warning. */
+export async function sendChannelEvent(
+  server: Server,
+  event: { content: string; meta: Record<string, unknown> },
+): Promise<void> {
+  const notification = {
+    method: CHANNEL_NOTIFICATION,
+    params: {
+      content: truncateUtf8(event.content, CHANNEL_CONTENT_MAX_BYTES),
+      meta: channelMeta(event.meta),
+    },
+  } as unknown as ServerNotification;
+  await server.notification(notification);
 }
 
 /**
@@ -52,17 +94,39 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
     const path = join(inboxDir, name);
     const entry = parseInboxEntry(readFileSync(path, 'utf8'));
     if (entry) {
-      const notification = {
-        method: CHANNEL_NOTIFICATION,
-        params: { content: truncateUtf8(entry.content, CHANNEL_CONTENT_MAX_BYTES), meta: entry.meta },
-      } as unknown as ServerNotification;
-      await server.notification(notification);
+      await sendChannelEvent(server, entry);
       sent += 1;
     }
     mkdirSync(doneDir, { recursive: true, mode: 0o700 });
     renameSync(path, join(doneDir, name));
   }
   return sent;
+}
+
+async function callChannelTool(
+  tools: Map<string, ChannelToolDefinition>,
+  name: string,
+  args: Record<string, unknown>,
+) {
+  const tool = tools.get(name);
+  if (!tool) return { content: [{ type: 'text' as const, text: `unknown tool: ${name}` }], isError: true };
+  try {
+    return { content: [{ type: 'text' as const, text: await tool.handler(args) }] };
+  } catch (error) {
+    return { content: [{ type: 'text' as const, text: errorMessage(error) }], isError: true };
+  }
+}
+
+function channelMeta(meta: Record<string, unknown>): Record<string, string | number> {
+  const out: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(meta)) {
+    if (!META_KEY.test(key)) {
+      console.error(`[omc-channel] dropped meta key "${key}": keys may contain only letters, digits and underscore`);
+      continue;
+    }
+    if (typeof value === 'string' || typeof value === 'number') out[key] = value;
+  }
+  return out;
 }
 
 function parseInboxEntry(text: string): InboxEntry | null {
@@ -73,18 +137,15 @@ function parseInboxEntry(text: string): InboxEntry | null {
     return null;
   }
   if (!isRecord(raw) || typeof raw.content !== 'string' || !isRecord(raw.meta)) return null;
-
-  const meta: Record<string, string | number> = {};
-  for (const [key, value] of Object.entries(raw.meta)) {
-    if (META_KEY.test(key) && (typeof value === 'string' || typeof value === 'number')) {
-      meta[key] = value;
-    }
-  }
-  return { content: raw.content, meta };
+  return { content: raw.content, meta: raw.meta };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** Cuts text to at most maxBytes of UTF-8 without splitting a character. */
