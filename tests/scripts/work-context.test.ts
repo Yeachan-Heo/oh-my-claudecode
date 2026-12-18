@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { detectWorkContext } from '../../scripts/lib/work-context.mjs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+import { detectWorkContext, writeWorkContextMode } from '../../scripts/lib/work-context.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
@@ -84,5 +89,85 @@ describe('detectWorkContext', () => {
         code_files: 0,
       },
     });
+  });
+});
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const KEYWORD_DETECTOR = join(ROOT, 'scripts', 'keyword-detector.mjs');
+const NOTE_START = '[OMC WORK CONTEXT: knowledge]';
+const cwds: string[] = [];
+
+afterAll(() => {
+  for (const cwd of cwds) rmSync(cwd, { recursive: true, force: true });
+});
+
+/** A git project for the hook: its state root is <project>/.omc, as in the other keyword detector tests. */
+function fixtureProject(): string {
+  const cwd = mkdtempSync(join(tmpdir(), 'work-context-project-'));
+  cwds.push(cwd);
+  execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+  return cwd;
+}
+
+function runKeywordHook(cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
+  const home = mkdtempSync(join(tmpdir(), 'work-context-home-'));
+  try {
+    const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+      cwd,
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt }),
+      encoding: 'utf-8',
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_TEAM_WORKER: '',
+        OMC_STATE_DIR: '',
+        OMC_KNOWLEDGE_MODE: '',
+        CLAUDE_PLUGIN_ROOT: '',
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        ...env,
+      },
+      timeout: 15000,
+    }).trim();
+    const output = JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } };
+    return output.hookSpecificOutput?.additionalContext ?? '';
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
+  const ON = { OMC_KNOWLEDGE_MODE: '1' };
+
+  it('gives the note once per session, as a block of at most 520 bytes', () => {
+    const cwd = fixtureProject();
+    const first = runKeywordHook(cwd, 'summarize the interviews', 'session-knowledge', ON);
+    expect(first).toContain(NOTE_START);
+    const block = first.slice(first.indexOf(NOTE_START), first.indexOf('\n\n', first.indexOf(NOTE_START)));
+    expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(520);
+
+    const second = runKeywordHook(cwd, 'summarize the interviews', 'session-knowledge', ON);
+    expect(second).not.toContain(NOTE_START);
+  });
+
+  it('gives no note without the switch', () => {
+    const cwd = fixtureProject();
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-off')).not.toContain(NOTE_START);
+  });
+
+  it('gives the note again after a dev reading in the same session', () => {
+    const cwd = fixtureProject();
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-flip', ON)).toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'fix the failing test in the api endpoint', 'session-flip', ON)).not.toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-flip', ON)).toContain(NOTE_START);
+  });
+
+  it('takes a knowledge mode stored in the state file over the prompt', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, 'hello there', 'session-stored', ON)).toContain(NOTE_START);
   });
 });
