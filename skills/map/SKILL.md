@@ -56,6 +56,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Roles should run on chosen models | `models` |
 | Tests should drive the implementation | `tdd` |
 | The codebase is getting harder to change | `architecture-survey` |
+| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
