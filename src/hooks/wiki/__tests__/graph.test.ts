@@ -15,6 +15,7 @@ import { lintWiki } from '../lint.js';
 import { runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
+import { runWikiMerge } from '../merge.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -799,5 +800,95 @@ describe('wiki_relation_audit (sub-step f)', () => {
     verdicts[0] = { id: 'not-a-sample', correct: true };
 
     expect(() => runWikiRelationAudit(tempDir, { verdicts })).toThrow(/not in the sample/);
+  });
+});
+
+describe('wiki_merge propose and approval gate (sub-step g)', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+  let previousHistory: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-merge-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    previousHistory = process.env.OMC_WIKI_HISTORY;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    delete process.env.OMC_WIKI_HISTORY;
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), [
+      '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| AFFILIATED_WITH | org | org | |', '',
+    ].join('\n'));
+
+    // seu and southeast-university share neighbours ana and ben; acme-a and acme-b share a name but no neighbours.
+    const page = (filename: string, title: string, tags: string[], links: string[], aliases?: string[]) =>
+      writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title, tags, created: '2026-01-01T00:00:00.000Z', updated: '2026-01-01T00:00:00.000Z',
+          sources: [], links, category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+          ...(aliases ? { aliases } : {}),
+        },
+        content: `\n# ${title}\n`,
+      });
+    page('ana.md', 'Ana', ['person'], []);
+    page('ben.md', 'Ben', ['person'], []);
+    page('seu.md', 'seu', ['org'], ['ana.md', 'ben.md'], ['SEU']);
+    page('southeast-university.md', 'southeast-university', ['org'], ['ana.md', 'ben.md']);
+    page('acme-a.md', 'Acme', ['org'], ['ana.md']);
+    page('acme-b.md', 'Acme', ['org'], ['ben.md']);
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+    else process.env.OMC_WIKI_HISTORY = previousHistory;
+  });
+
+  it('proposes the SEU pair with its evidence and a confidence', () => {
+    const text = runWikiMerge(tempDir, { op: 'propose' });
+
+    expect(text).toContain('seu.md');
+    expect(text).toContain('southeast-university.md');
+    expect(text).toContain('alias SEU is a subsequence');
+    expect(text).toContain('shared neighbours: ana.md, ben.md');
+    expect(text).toContain('confidence: medium');
+  });
+
+  it('drops a same-name pair whose neighbours are disjoint', () => {
+    const text = runWikiMerge(tempDir, { op: 'propose' });
+
+    expect(text).not.toContain('acme-a.md');
+  });
+
+  it('refuses apply without an explicit approval', () => {
+    expect(() => runWikiMerge(tempDir, { op: 'apply', approved: [] })).toThrow(/not approved/);
+  });
+
+  it('refuses apply of an approved pair without OMC_WIKI_HISTORY', () => {
+    expect(() => runWikiMerge(tempDir, {
+      op: 'apply',
+      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+    })).toThrow(/requires OMC_WIKI_HISTORY/);
+  });
+
+  it('reports that apply needs the wiki_lifecycle merge when OMC_WIKI_HISTORY is set', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+
+    expect(() => runWikiMerge(tempDir, {
+      op: 'apply',
+      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+    })).toThrow(/wiki_lifecycle merge/);
   });
 });
