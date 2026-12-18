@@ -191,6 +191,14 @@ describe('report_findings', () => {
     expect(prompt).toContain('CRITICAL and HIGH issues at LOW confidence go under "Open Questions" and do not gate the verdict');
   });
 
+  it('tells the reviewer prompt and the review skill to report the findings with the tool', () => {
+    const sentence =
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review.';
+    for (const file of ['agents/code-reviewer.md', 'skills/review/SKILL.md']) {
+      expect(readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8'), file).toContain(sentence);
+    }
+  });
+
   it('is registered only when OMC_ENABLE_TOOLS names the review group', () => {
     expect(buildOptInTools({})).toEqual([]);
     const tools = buildOptInTools({ OMC_ENABLE_TOOLS: 'review' });

@@ -147,6 +147,8 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
 
     ### Recommendation
     APPROVE / REQUEST CHANGES / COMMENT
+
+    If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review.
   </Output_Format>
 
   <Final_Response_Contract>
