@@ -156,14 +156,14 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'research', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional research lane absorbing deep-dive/sciomc/autoresearch.' }),
 
   // Retired in 5.0.0 under the major-version carve-out (policy.isMajorBoundaryRemoval).
-  // The following skills were removed outright rather than kept as aliases:
-  //   ultrawork, ultraqa, ultrapilot, swarm, pipeline,
-  //   merge-readiness, deep-dive, sciomc, setup, mcp-setup, omc-reference,
-  //   omc-teams, learner, writer-memory, ccg, local-build-reminder.
-  // Their behavior lives in execute / verify / review / research / omc-setup /
-  // wiki / remember / team. The eleven names that were skills in 4.x ship as
-  // manual retired-name stubs: each SKILL.md only points to its successor and
-  // keeps no state. Their entries are `keep`, so they are not aliases.
+  // The following names were removed outright rather than kept as aliases:
+  //   ultrapilot, swarm, pipeline, setup, local-build-reminder.
+  // Eleven more names were retired too, but ship as manual retired-name stubs
+  // (entries below): ultrawork, ultraqa, merge-readiness, deep-dive, sciomc,
+  // mcp-setup, omc-reference, omc-teams, learner, writer-memory, ccg. Each stub
+  // SKILL.md only points to its successor and keeps no state; its entry is
+  // `keep`, so it is not an alias. Their behavior lives in execute / verify /
+  // review / research / omc-setup / wiki / remember / team.
   // Owner direction: `autopilot`, `autoresearch`,
   // `ultragoal`, and `ralph` survive as directly-invocable workflows, so they
   // are `keep`.
