@@ -21,6 +21,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'deepinit-manifest': 'deepinit',
   'wiki': 'wiki',
   'task-list': 'task-list',
+  'wish': 'wish',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',

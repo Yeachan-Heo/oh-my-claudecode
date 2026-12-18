@@ -10,6 +10,7 @@ import { lspTools } from './lsp-tools.js';
 import { astTools } from './ast-tools.js';
 import { pythonReplTool } from './python-repl/index.js';
 import { taskListTool } from './task-list-tools.js';
+import { wishCaptureTool } from './wish-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
 
@@ -37,6 +38,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   // Opt-in, as in the MCP registries (src/mcp/tool-registry.ts, src/mcp/omc-tools-server.ts): the task-list tool is part of this
   // aggregate only when OMC_TASK_LIST=1 is set when the module loads. Without it the array is what it was.
   ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool as unknown as GenericToolDefinition] : []),
+  // Opt-in with OMC_WISHLIST=1, as in the MCP registries: the wish tool is part of this aggregate only when set at load.
+  ...(process.env.OMC_WISHLIST === '1' ? [wishCaptureTool as unknown as GenericToolDefinition] : []),
   // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
 ];

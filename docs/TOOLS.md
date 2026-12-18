@@ -19,6 +19,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
+- [Wish List](#wish-list) — Notes for a person, recorded with `OMC_WISHLIST=1`
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -803,6 +804,24 @@ task_list(done=[1], advance=true)
 
 ---
 
+## Wish List
+
+Notes for a person, kept per project in `.omc/state/wishes.jsonl`. Registered only when `OMC_WISHLIST=1` is set when the MCP server starts. A wish never blocks work and never sends a notification.
+
+### Tool
+
+#### `wish_capture`
+
+Records one wish: `wish_key` (a stable slug, `[a-z0-9:_-]`, up to 80 characters), `kind` (`question`, `decision`, `review` or `idea`), `text` (up to 300 characters) and `evidence` (a commit, `file:line` or PR, required). At most one new wish is accepted per user turn; a repeated `wish_key` updates that wish. The reply status is `accepted`, `duplicate`, `wish_limit_turn` or `wish_list_full` (20 open wishes).
+
+```
+wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", evidence="src/menu.ts:3")
+```
+
+`omc wish list [--json]` shows the open wishes, `omc wish done <wish_key>` and `omc wish drop <wish_key>` close them. With `OMC_ATTENTION=1`, `omc attention` shows them in a `wishes` section that does not change the queue.
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -913,6 +932,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.

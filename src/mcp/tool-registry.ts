@@ -28,6 +28,7 @@ import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
 import { wikiTools } from '../tools/wiki-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
+import { wishCaptureTool } from '../tools/wish-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -75,6 +76,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
     ...(env.OMC_TASK_LIST === '1'
       ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
+      : []),
+    // Opt-in: the wish tool is registered only when OMC_WISHLIST=1 is set when the server starts.
+    ...(env.OMC_WISHLIST === '1'
+      ? [{ ...(wishCaptureTool as unknown as ToolDef), category: TOOL_CATEGORIES.WISH }]
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
