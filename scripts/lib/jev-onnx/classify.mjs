@@ -1,4 +1,4 @@
-/* global BigInt, BigInt64Array, process */
+/* global process */
 /**
  * The ONNX classifier of the local decision server. It runs on CPU through onnxruntime-node and reads model tokenizers
  * with @huggingface/tokenizers. Both packages are installed by `omc jev-onnx install-runtime` into <onnx root>/runtime/,
