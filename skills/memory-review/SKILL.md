@@ -1,0 +1,18 @@
+---
+name: memory-review
+description: Review the memory candidates captured from your messages. List the inbox, then accept each candidate as a note, directive or wiki page, or reject it.
+argument-hint: "[list | accept <id> [--as note|directive|wiki] | reject <id>]"
+disable-model-invocation: true
+allowed-tools: Bash(omc memory inbox *)
+---
+
+# Memory review
+
+Candidates are lines of your own messages that matched a trigger word, such as "remember" or "always". They wait in the inbox until you decide. Nothing is stored in project memory or the wiki until you accept a candidate. Capture runs only with OMC_MEMORY_CAPTURE=1.
+
+1. Run `omc memory inbox list --json` and show each candidate with its id and text.
+2. Ask which candidates to keep and where: `--as note` (a project memory note, the default), `--as directive` (an instruction every session follows) or `--as wiki` (a wiki page).
+3. For each decision run `omc memory inbox accept <id> --as <kind>`, or `omc memory inbox reject <id>` to drop it.
+4. Accept only the candidates the user chose, and never edit a candidate text before accepting it.
+
+Accepted writes pass the memory write guard. When the guard reports a conflict, the write is kept and flagged for review.
