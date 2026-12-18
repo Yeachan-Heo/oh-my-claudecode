@@ -118,6 +118,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_TOOLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
@@ -163,6 +167,10 @@
     },
     {
       "name": "OMC_GRAPH_GC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_OUTPUT_ROUTE",
       "class": "public"
     },
     {
@@ -243,6 +251,10 @@
     },
     {
       "name": "OMC_JEV_BREAKER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_CHECKPOINT",
       "class": "public"
     },
     {
@@ -464,6 +476,14 @@
     {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
+    },
+    {
+      "name": "OMC_PRESERVE_DIRTY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
     },
     {
       "name": "OMC_PROJECT_MEMORY_FRAME",
