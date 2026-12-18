@@ -150,6 +150,7 @@ describe('Builtin Skills', () => {
         'drydock',
         'execute',
         'external-context',
+        'figma',
         'figure-it-out',
         'fix-ci',
         'fix-merge-conflicts',
