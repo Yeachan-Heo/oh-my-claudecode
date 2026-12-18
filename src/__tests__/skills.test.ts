@@ -137,6 +137,7 @@ describe('Builtin Skills', () => {
         'benchmark-checklist',
         'blast-radius',
         'bro',
+        'browser',
         'cancel',
         'cancel-ralph',
         'configure-notifications',
