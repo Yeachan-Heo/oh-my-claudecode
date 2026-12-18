@@ -292,6 +292,14 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(profile.advisorModel(p, { OMC_PROVIDER_ADVISOR_MODEL: 'gpt-fixture' })).toBeNull();
   });
 
+  it('the local example loads: a keyless Ollama profile on loopback with the chat-completions wire format', () => {
+    const example = fileURLToPath(new URL('../../../examples/provider/local-openai.providers.jsonc', import.meta.url));
+    const loaded = profile.loadProfile({ OMC_PROVIDER_PROFILES_FILE: example }, { onWarning: () => {} });
+    expect(profile.isKeyless(loaded.profile)).toBe(true);
+    expect(loaded.profile.baseUrl).toBe('http://127.0.0.1:11434/v1');
+    for (const tier of ['opus', 'sonnet', 'haiku']) expect(loaded.profile.models[tier].wireApi, tier).toBe('chat-completions');
+  });
+
   it('the example preset loads with its own values and the neutral defaults for everything else', () => {
     const preset = fileURLToPath(new URL('../../../examples/provider/zai.providers.jsonc', import.meta.url));
     const loaded = profile.loadProfile({ OMC_PROVIDER_PROFILES_FILE: preset }, { onWarning: () => {} });
