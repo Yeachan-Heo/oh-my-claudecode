@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand, type ConsentIo } from '../consent.js';
-import { consentsLogPath, listConsents } from '../../../lib/standing-consents.js';
+import { consentSubject, consentsLogPath, listConsents } from '../../../lib/standing-consents.js';
 
 const NOW = new Date('2026-12-18T10:00:00.000Z');
 const COMMAND = 'git push origin dev';
@@ -100,6 +100,37 @@ describe('omc consent grant', () => {
 
     expect(code).toBe(2);
     expect(err.length).toBeGreaterThan(0);
+    expect(existsSync(consentsLogPath())).toBe(false);
+  });
+});
+
+describe('omc consent grant for edits and WebFetch', () => {
+  it('grants an edit of one path inside the project', async () => {
+    const { io } = makeIo();
+
+    expect(await consentGrantCommand({ edit: 'src/a.ts' }, io)).toBe(0);
+    const [entry] = listConsents(NOW);
+    expect(entry.grant.kind).toBe('edit');
+    expect(consentSubject(entry.grant)).toBe(join(project, 'src', 'a.ts'));
+  });
+
+  it('grants a WebFetch host, lower-cased', async () => {
+    const { io } = makeIo();
+
+    expect(await consentGrantCommand({ webfetch: 'Example.com' }, io)).toBe(0);
+    const [entry] = listConsents(NOW);
+    expect(entry.grant.kind).toBe('webfetch');
+    expect(consentSubject(entry.grant)).toBe('example.com');
+  });
+
+  it.each([
+    ['two subjects', { bash: COMMAND, edit: 'a.ts' }],
+    ['a host with a path', { webfetch: 'example.com/docs' }],
+    ['an empty host', { webfetch: '' }],
+  ])('rejects %s with exit code 2', async (_label, options) => {
+    const { io } = makeIo();
+
+    expect(await consentGrantCommand(options, io)).toBe(2);
     expect(existsSync(consentsLogPath())).toBe(false);
   });
 });

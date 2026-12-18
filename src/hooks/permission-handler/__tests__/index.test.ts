@@ -859,6 +859,33 @@ describe('permission-handler', () => {
         expect(usesRecorded()).toBe(0);
       });
 
+      it('applies an edit consent to the exact path of an Edit, Write, MultiEdit or NotebookEdit', () => {
+        const file = path.join(testDir, 'src', 'notes.md');
+        grantConsent({ kind: 'edit', subject: file, granularity: 'project', projectRoot: projectRootOf(testDir), maxUses: 4, now: new Date() });
+
+        const calls: [string, Record<string, string>][] = [
+          ['proxy_Edit', { file_path: file }],
+          ['Write', { file_path: file }],
+          ['MultiEdit', { file_path: file }],
+          ['NotebookEdit', { notebook_path: file }],
+        ];
+        for (const [tool_name, tool_input] of calls) {
+          const input = { ...createInput(''), tool_name, tool_input };
+          expect(processPermissionRequest(input).hookSpecificOutput?.decision, tool_name).toEqual({ behavior: 'allow' });
+        }
+        const other = { ...createInput(''), tool_name: 'Edit', tool_input: { file_path: path.join(testDir, 'src', 'other.md') } };
+        expect(processPermissionRequest(other)).toEqual({ continue: true });
+      });
+
+      it('applies a WebFetch consent to the granted host only', () => {
+        grantConsent({ kind: 'webfetch', subject: 'example.com', granularity: 'global', projectRoot: projectRootOf(testDir), maxUses: 2, now: new Date() });
+
+        const fetch = (url: string) => ({ ...createInput(''), tool_name: 'proxy_WebFetch', tool_input: { url } });
+        expect(processPermissionRequest(fetch('https://Example.com/docs')).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(processPermissionRequest(fetch('https://evil.example.org/')).hookSpecificOutput).toBeUndefined();
+        expect(processPermissionRequest(fetch('not a url')).hookSpecificOutput).toBeUndefined();
+      });
+
       it('gives no decision and does not throw while the consent log is locked', () => {
         grantHere({ maxUses: 1 });
         const held = acquireFileLockSync(lockPathFor(consentLog()));
