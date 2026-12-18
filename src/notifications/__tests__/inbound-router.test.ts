@@ -2,7 +2,13 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { parseReplyRoutes, resolveRoute, type InboundMessage } from "../inbound-router.js";
+import {
+  debounceMsFromEnv,
+  InboundBatcher,
+  parseReplyRoutes,
+  resolveRoute,
+  type InboundMessage,
+} from "../inbound-router.js";
 import { registerMessage, lookupBySessionId } from "../session-registry.js";
 
 const TELEGRAM_ROUTE = {
@@ -118,5 +124,85 @@ describe("resolveRoute", () => {
 
     expect(resolveRoute(message({ thread: "5" }), [route], () => undefined)?.key).toBe("telegram:123:thread:5");
     expect(resolveRoute(message({ thread: "6" }), [route], () => undefined)).toBeNull();
+  });
+});
+
+describe("InboundBatcher", () => {
+  const ROUTE_MATCH = { route: parseReplyRoutes([TELEGRAM_ROUTE])[0], key: "telegram:123", paneId: "%7" };
+
+  function batcherAt(clock: { now: number }): InboundBatcher {
+    return new InboundBatcher({ debounceMs: 1000, now: () => clock.now });
+  }
+
+  it("holds one sender's texts until the debounce passes, then joins them with ' / '", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    clock.now = 300;
+    batcher.push(message({ messageId: "2", text: "b" }), ROUTE_MATCH);
+    clock.now = 600;
+    batcher.push(message({ messageId: "3", text: "c" }), ROUTE_MATCH);
+
+    clock.now = 900;
+    expect(batcher.flush()).toEqual([]);
+    clock.now = 1700;
+    const batches = batcher.flush();
+    expect(batches).toHaveLength(1);
+    expect(batches[0].text).toBe("a / b / c");
+    expect(batches[0].match.paneId).toBe("%7");
+  });
+
+  it("sends a slash command at once and leaves the sender's pending texts in their debounce", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    clock.now = 100;
+    batcher.push(message({ messageId: "2", text: "/status" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/status"]);
+    clock.now = 1100;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
+  });
+
+  it("drops a repeated message id within 20 minutes and accepts it again after 21", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+    const repeated = message({ messageId: "77", text: "hi" });
+
+    expect(batcher.push(repeated, ROUTE_MATCH)).toBe(true);
+    clock.now = 20 * 60 * 1000 - 1;
+    expect(batcher.push(repeated, ROUTE_MATCH)).toBe(false);
+    clock.now = 21 * 60 * 1000;
+    expect(batcher.push(repeated, ROUTE_MATCH)).toBe(true);
+  });
+
+  it("keeps at most 5000 dedup keys", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+
+    for (let index = 0; index < 5001; index++) {
+      batcher.push(message({ messageId: String(index), text: "x" }), ROUTE_MATCH);
+    }
+
+    expect(batcher.dedupSize).toBe(5000);
+  });
+});
+
+describe("debounceMsFromEnv", () => {
+  const original = process.env.OMC_REPLY_DEBOUNCE_MS;
+  afterEach(() => {
+    if (original === undefined) delete process.env.OMC_REPLY_DEBOUNCE_MS;
+    else process.env.OMC_REPLY_DEBOUNCE_MS = original;
+  });
+
+  it("defaults to 1500 ms and takes a non-negative integer from OMC_REPLY_DEBOUNCE_MS", () => {
+    delete process.env.OMC_REPLY_DEBOUNCE_MS;
+    expect(debounceMsFromEnv()).toBe(1500);
+    process.env.OMC_REPLY_DEBOUNCE_MS = "250";
+    expect(debounceMsFromEnv()).toBe(250);
+    process.env.OMC_REPLY_DEBOUNCE_MS = "soon";
+    expect(debounceMsFromEnv()).toBe(1500);
   });
 });
