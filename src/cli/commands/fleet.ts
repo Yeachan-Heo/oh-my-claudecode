@@ -10,12 +10,15 @@ import { join } from 'path';
 import { defaultGhRunner } from '../../factory/map-ingest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
+  FLEET_TAKEOVER_LABEL,
   FLEET_VERDICTS,
   FleetError,
   fleetEnabled,
+  listFleetPrs,
   readFleetSettings,
   rearmFleetPr,
   recordFleetRound,
+  resolveFleetRepo,
   type FleetContext,
   type FleetVerdict,
 } from '../../features/pr-fleet/index.js';
@@ -88,6 +91,21 @@ export function fleetCommand(): Command {
         const pr = positiveInteger(options.pr, '--pr');
         rearmFleetPr(ctx, options.repo, pr);
         return `re-armed ${options.repo}#${pr}: omc:needs-human removed, omc:takeover restored, rounds reset to 0`;
+      });
+    });
+
+  cmd
+    .command('list')
+    .description('List open PRs under omc:takeover with their state: working, conflicting, ci-red, idle, needs-human')
+    .option('--repo <owner/repo>', 'repository (defaults to the current one)')
+    .option('--json', 'print the rows as JSON', false)
+    .action((options: { repo?: string; json?: boolean }) => {
+      runFleet((ctx) => {
+        const repo = resolveFleetRepo(ctx, options.repo);
+        const rows = listFleetPrs(ctx, repo);
+        if (options.json) return JSON.stringify(rows, null, 2);
+        if (rows.length === 0) return `no open PR under ${FLEET_TAKEOVER_LABEL} in ${repo}`;
+        return rows.map((row) => `${row.repo}#${row.pr}\t${row.state}\t${row.title}`).join('\n');
       });
     });
 

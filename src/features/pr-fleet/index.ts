@@ -224,6 +224,66 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   return entry;
 }
 
+export type FleetPrState = 'working' | 'conflicting' | 'ci-red' | 'idle' | 'needs-human';
+
+export interface FleetListRow {
+  repo: string;
+  pr: number;
+  title: string;
+  state: FleetPrState;
+}
+
+interface GhFleetPr {
+  number: number;
+  title: string;
+  labels: Array<{ name: string }>;
+  mergeable?: string;
+  mergeStateStatus?: string;
+  statusCheckRollup?: Array<{ conclusion?: string; state?: string }>;
+}
+
+const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
+const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
+
+/**
+ * One state per PR, first match wins: needs-human (escalated), conflicting
+ * (CONFLICTING or DIRTY), ci-red (a failed check), idle (no record, or the last
+ * round was a wait), working (otherwise).
+ */
+function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined): FleetPrState {
+  if (pr.labels.some((label) => label.name === FLEET_NEEDS_HUMAN_LABEL)) return 'needs-human';
+  if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
+  const red = (pr.statusCheckRollup ?? []).some(
+    (check) => FAILED_CHECK_CONCLUSIONS.has(check.conclusion ?? '') || FAILED_CHECK_STATES.has(check.state ?? ''),
+  );
+  if (red) return 'ci-red';
+  if (!entry || entry.lastVerdict === 'waiting') return 'idle';
+  return 'working';
+}
+
+/** Repository for a command without --repo: the one gh resolves in the working directory. */
+export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
+  if (repo) return repo;
+  const view = parseJson<{ nameWithOwner?: string }>(run(ctx, ['repo', 'view', '--json', 'nameWithOwner']), 'repo view');
+  if (!view.nameWithOwner) throw new FleetError('cannot resolve the current repository; pass --repo');
+  return view.nameWithOwner;
+}
+
+/** Every open PR that carries omc:takeover, with its state. */
+export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
+  const state = readFleetState(ctx.stateDir);
+  const prs = parseJson<GhFleetPr[]>(
+    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,mergeable,mergeStateStatus,statusCheckRollup']),
+    `pr list ${repo}`,
+  );
+  return prs.map((pr) => ({
+    repo,
+    pr: pr.number,
+    title: pr.title,
+    state: classifyFleetPr(pr, state.prs[prKey(repo, pr.number)]),
+  }));
+}
+
 /**
  * Clears an escalation after a person has looked at the PR: removes
  * omc:needs-human (a 404 is fine, the label is already gone), restores

@@ -8,8 +8,10 @@ import {
   FLEET_TAKEOVER_LABEL,
   FleetError,
   fleetEnabled,
+  listFleetPrs,
   NEEDS_HUMAN_MARKER,
   readFleetSettings,
+  resolveFleetRepo,
   readFleetState,
   rearmFleetPr,
   recordFleetRound,
@@ -235,6 +237,98 @@ describe('PR fleet rearm', () => {
 
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
+  });
+});
+
+describe('PR fleet list', () => {
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-list-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function ctxWith(gh: GhRunner): FleetContext {
+    return { stateDir, gh, settings: SETTINGS, now: Date.now() };
+  }
+
+  function writeRegistry(prs: Record<string, { lastVerdict: string }>): void {
+    mkdirSync(stateDir, { recursive: true });
+    const entries = Object.fromEntries(
+      Object.entries(prs).map(([key, value]) => [
+        key,
+        {
+          repo: 'o/r',
+          pr: Number(key.split('#')[1]),
+          rounds: 2,
+          lastRound: 2,
+          consecutiveFailures: 0,
+          takeover: true,
+          armedAt: new Date(0).toISOString(),
+          needsHumanAt: null,
+          releasedAt: null,
+          ...value,
+        },
+      ]),
+    );
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: entries }));
+  }
+
+  const pr = (number: number, extra: Record<string, unknown> = {}) => ({
+    number,
+    title: `PR ${number}`,
+    labels: [{ name: FLEET_TAKEOVER_LABEL }],
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    statusCheckRollup: [{ conclusion: 'SUCCESS', state: '' }],
+    ...extra,
+  });
+
+  function listRunner(prs: unknown[], seen: string[][] = []): GhRunner {
+    return (args) => {
+      seen.push(args);
+      if (args[0] === 'pr' && args[1] === 'list') return { status: 0, stdout: JSON.stringify(prs), stderr: '' };
+      if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: JSON.stringify({ nameWithOwner: 'o/r' }), stderr: '' };
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+  }
+
+  it('gives one row per PR under takeover with its state', () => {
+    writeRegistry({ 'o/r#1': { lastVerdict: 'progress' }, 'o/r#2': { lastVerdict: 'progress' }, 'o/r#3': { lastVerdict: 'progress' }, 'o/r#4': { lastVerdict: 'progress' } });
+    const rows = listFleetPrs(ctxWith(listRunner([
+      pr(1),
+      pr(2, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+      pr(3, { statusCheckRollup: [{ conclusion: 'FAILURE', state: '' }] }),
+      pr(4, { labels: [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }] }),
+    ])), 'o/r');
+    expect(rows.map((r) => [r.pr, r.state])).toEqual([
+      [1, 'working'],
+      [2, 'conflicting'],
+      [3, 'ci-red'],
+      [4, 'needs-human'],
+    ]);
+    expect(rows[0]).toMatchObject({ repo: 'o/r', title: 'PR 1' });
+  });
+
+  it('marks a PR idle when babysit has no record of it or its last round waited', () => {
+    writeRegistry({ 'o/r#6': { lastVerdict: 'waiting' } });
+    const rows = listFleetPrs(ctxWith(listRunner([pr(5), pr(6)])), 'o/r');
+    expect(rows.map((r) => [r.pr, r.state])).toEqual([
+      [5, 'idle'],
+      [6, 'idle'],
+    ]);
+  });
+
+  it('reads the current repository when --repo is not given', () => {
+    const seen: string[][] = [];
+    expect(resolveFleetRepo(ctxWith(listRunner([], seen)))).toBe('o/r');
+    expect(resolveFleetRepo(ctxWith(listRunner([], seen)), 'x/y')).toBe('x/y');
+    expect(seen).toHaveLength(1);
   });
 });
 
