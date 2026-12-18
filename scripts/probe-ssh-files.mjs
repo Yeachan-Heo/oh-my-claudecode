@@ -1,4 +1,4 @@
-/* global console, process */
+/* global console, process, URL */
 // Owner probe for the ssh file tools against a real registered host. It is not run by CI: it needs the host key and
 // python3 on the host. Build first (npm run build), then run:
 //   node scripts/probe-ssh-files.mjs <registry-host-name>
