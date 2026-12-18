@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync } from "fs";
+import type { EventEmitter } from "events";
 import { parseReplyRoutes } from "../inbound-router.js";
 import {
   deliverRoutedMessages,
@@ -61,7 +62,7 @@ const ROUTES = parseReplyRoutes([
   { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
 ]);
 
-const rateLimiter = { canProceed: () => true };
+const rateLimiter = { canProceed: () => true } as unknown as Parameters<typeof pollTelegram>[2];
 
 function daemonConfig(): ReplyListenerDaemonConfig {
   return {
