@@ -47,7 +47,9 @@ describe('session start points to a queued import', () => {
     project = join(root, 'app');
     home = join(root, 'home');
     stateDir = join(root, 'state');
+    // A plain directory is a no-workspace session, which SessionStart answers before this step; a repository is a workspace.
     mkdirSync(project, { recursive: true });
+    execFileSync('git', ['init', '-q', project]);
     mkdirSync(home, { recursive: true });
     previousStateDir = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = stateDir;

@@ -99,7 +99,7 @@ describe('omc session import command', () => {
     expect(code).toBe(0);
     const importsDir = resolveOmcPath('imports', root);
     const marker = JSON.parse(readFileSync(join(importsDir, 'pending.json'), 'utf8')) as { document: string };
-    expect(marker.document).toMatch(/^rollout-cli-[0-9a-f]{8}\.md$/);
+    expect(marker.document).toMatch(/^cli-import-[0-9a-f]{8}\.md$/);
     expect(existsSync(join(importsDir, marker.document))).toBe(true);
   });
 
