@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 import {
   STAR_REMINDER_MESSAGE,
   STAR_REMINDER_RECHECK_MS,
@@ -116,5 +118,94 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
 
   it('exposes a message that names the repository', () => {
     expect(STAR_REMINDER_MESSAGE).toContain('https://github.com/Yeachan-Heo/oh-my-claudecode');
+  });
+});
+
+const SESSION_START = fileURLToPath(new URL('../../../scripts/session-start.mjs', import.meta.url));
+
+function fakeGh(root: string, name: string, body: string): string {
+  const bin = join(root, name);
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\n${body}\n`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  return bin;
+}
+
+describe('star reminder background check (session-start --check-star-reminder)', () => {
+  let root: string;
+  let stateFile: string;
+  let marker: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-star-check-'));
+    stateFile = join(root, 'state', 'omc', 'star-reminder.json');
+    marker = join(root, 'gh-called');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function runCheck(path: string): void {
+    // A minimal environment: no inherited GH_TOKEN, OMC_HOME or XDG overrides.
+    execFileSync(process.execPath, [SESSION_START, '--check-star-reminder'], {
+      env: { HOME: root, XDG_STATE_HOME: join(root, 'state'), CLAUDE_CONFIG_DIR: join(root, '.claude'), PATH: path },
+      stdio: 'ignore',
+      timeout: 20_000,
+    });
+  }
+
+  function readState(): Record<string, unknown> {
+    return JSON.parse(readFileSync(stateFile, 'utf-8'));
+  }
+
+  function seedState(state: Record<string, unknown>): void {
+    mkdirSync(join(root, 'state', 'omc'), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify(state));
+  }
+
+  it('records not starred for exit 1 with HTTP 404 on stderr', () => {
+    const bin = fakeGh(root, 'bin-404', 'echo "gh: Not Found (HTTP 404)" >&2\nexit 1');
+    runCheck(bin);
+    const state = readState();
+    expect(state.starred).toBe(false);
+    expect(typeof state.checkedAt).toBe('string');
+    expect(state.shownAt).toBeNull();
+  });
+
+  it('records starred for exit 0', () => {
+    const bin = fakeGh(root, 'bin-ok', 'exit 0');
+    runCheck(bin);
+    expect(readState().starred).toBe(true);
+  });
+
+  it('records unknown for HTTP 404 on stdout only', () => {
+    const bin = fakeGh(root, 'bin-stdout', 'echo "HTTP 404"\nexit 1');
+    runCheck(bin);
+    expect(readState().starred).toBeNull();
+  });
+
+  it('records unknown when gh is missing and still stamps the check time', () => {
+    const empty = join(root, 'empty-path');
+    mkdirSync(empty, { recursive: true });
+    runCheck(empty);
+    const state = readState();
+    expect(state.starred).toBeNull();
+    expect(typeof state.checkedAt).toBe('string');
+  });
+
+  it('does not call gh once the repository is starred', () => {
+    seedState({ checkedAt: null, starred: true, shownAt: null });
+    const bin = fakeGh(root, 'bin-starred', `touch "${marker}"\nexit 0`);
+    runCheck(bin);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('does not call gh once the request was shown', () => {
+    seedState({ checkedAt: null, starred: false, shownAt: '2026-12-01T00:00:00.000Z' });
+    const bin = fakeGh(root, 'bin-shown', `touch "${marker}"\nexit 0`);
+    runCheck(bin);
+    expect(existsSync(marker)).toBe(false);
+    expect(readState().shownAt).toBe('2026-12-01T00:00:00.000Z');
   });
 });
