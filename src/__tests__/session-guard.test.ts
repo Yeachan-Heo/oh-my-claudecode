@@ -199,6 +199,8 @@ describe('standing consents: the consent log is out of the model reach', () => {
   const ON = { OMC_STANDING_CONSENTS: '1' };
 
   beforeEach(() => {
+    // The freeze tests above leave a freeze on src for this session; these calls must not be judged by it.
+    clearState(SESSION);
     mkdirSync(dirname(consentLog()), { recursive: true });
     writeFileSync(consentLog(), '');
   });

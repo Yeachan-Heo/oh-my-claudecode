@@ -6,6 +6,7 @@ import { consentGrantCommand, consentListCommand, consentRevokeCommand, type Con
 import { consentSubject, consentsLogPath, listConsents } from '../../../lib/standing-consents.js';
 
 const NOW = new Date('2026-12-18T10:00:00.000Z');
+const LATER = new Date('2026-12-18T11:00:00.000Z');
 const COMMAND = 'git push origin dev';
 
 let tmp = '';
@@ -157,8 +158,9 @@ describe('omc consent list and revoke', () => {
     await consentGrantCommand({ bash: COMMAND }, io);
     const [entry] = listConsents(NOW);
 
-    expect(await consentRevokeCommand(entry.grant.id, io)).toBe(0);
-    expect(listConsents(NOW)[0].status).toBe('revoked');
+    // A revoke at the grant's own timestamp is a conflict by design, so the revoke comes later.
+    expect(await consentRevokeCommand(entry.grant.id, makeIo({ now: LATER }).io)).toBe(0);
+    expect(listConsents(LATER)[0].status).toBe('revoked');
     expect(await consentRevokeCommand('00000000-0000-0000-0000-000000000000', io)).toBe(1);
   });
 });
