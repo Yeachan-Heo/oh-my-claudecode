@@ -27,6 +27,8 @@ export type ChannelPlatform = 'telegram' | 'discord-bot' | 'slack-bot';
 /** One chat that a stream writes to. Message ids are the platform's ids, as strings. */
 export interface ChannelDestination {
   platform: ChannelPlatform;
+  /** Longest message the platform takes, in characters; a text block is cut to it. */
+  textLimit: number;
   sendText(text: string): Promise<string>;
   editText(messageId: string, text: string): Promise<void>;
   deleteText(messageId: string): Promise<void>;
@@ -38,6 +40,11 @@ export interface ChannelDestination {
 export class ChannelApiError extends Error {}
 
 const CALL_TIMEOUT_MS = 10_000;
+
+const TELEGRAM_TEXT_LIMIT = 4096;
+const DISCORD_TEXT_LIMIT = 2000;
+/** Slack's limit is not checked against its documentation here; 4000 is a conservative cut. */
+const SLACK_TEXT_LIMIT = 4000;
 
 /** Telegram over https with the dispatcher's options; everything else over fetch. */
 export const defaultChannelHttp: HttpClient = (request) =>
@@ -106,6 +113,7 @@ export function telegramDestination(config: { botToken: string; chatId: string }
 
   return {
     platform: 'telegram',
+    textLimit: TELEGRAM_TEXT_LIMIT,
     async sendText(text) {
       const result = (await call('sendMessage', { chat_id: config.chatId, text, disable_notification: true })) as { message_id: number };
       return String(result.message_id);
@@ -143,6 +151,7 @@ export function discordDestination(config: { botToken: string; channelId: string
 
   return {
     platform: 'discord-bot',
+    textLimit: DISCORD_TEXT_LIMIT,
     async sendText(text) {
       const response = await send('POST', `${base}/messages`, { content: text, allowed_mentions: { parse: [] } });
       return String((JSON.parse(response.body) as { id: string }).id);
@@ -188,6 +197,7 @@ export function slackDestination(config: { botToken: string; channelId: string }
 
   return {
     platform: 'slack-bot',
+    textLimit: SLACK_TEXT_LIMIT,
     async sendText(text) {
       const reply = await call('chat.postMessage', { channel: config.channelId, text: slackEscape(text) });
       return String(reply.ts);

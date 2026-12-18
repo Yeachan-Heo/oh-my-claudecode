@@ -1,13 +1,14 @@
 /**
  * Channel stream, daemon side (E20-08). The hooks record each turn as rows in
  * the session's progress.jsonl and leave a pointer (scripts/lib/progress-draft.mjs).
- * This reads the pointers, follows each turn's rows and sends the progress
- * draft to every configured chat: sent after the first tool call, edited when
- * it changes, deleted when the turn ends or goes silent. Time is passed to
- * tick(), so tests drive the clock.
+ * This reads the pointers, follows each turn's rows and writes to every
+ * configured chat: the progress draft (sent after the first tool call, edited
+ * when it changes, deleted at end or after silence), the typing action, and the
+ * text blocks of the assistant. Time is passed to tick(), so tests drive the clock.
  */
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { readTranscriptEntries, textOf } from '../features/session-history-search/slim.js';
 import { getGlobalOmcStateRoot } from '../utils/paths.js';
 import {
   type ChannelDestination,
@@ -17,7 +18,7 @@ import {
   slackDestination,
   telegramDestination,
 } from './channel-transports.js';
-import { formatProgressDraft, type ProgressRow } from './progress-draft.js';
+import { chunkBlock, formatProgressDraft, type ProgressRow } from './progress-draft.js';
 import { registerMessage } from './session-registry.js';
 import { redactTokens } from './redact.js';
 
@@ -33,6 +34,13 @@ export const DRAFT_SILENCE_MS = 20000;
 export const TYPING_INTERVAL_MS = 4000;
 /** A turn's typing stops after this many failed actions in a row. */
 const TYPING_FAILURES_MAX = 5;
+/** The transcript is read at most this often while a turn runs. */
+const TRANSCRIPT_POLL_MS = 1000;
+/** Completed text blocks wait this long for the next one, then go out together. */
+const BLOCK_MERGE_MS = 1000;
+/** Completed text blocks go out once they reach this many characters, even without silence. */
+const BLOCK_MAX_CHARS = 800;
+const BLOCK_JOIN = '\n\n';
 
 const RETRY_MS = 5000;
 const TURN_ROWS_MAX = 200;
@@ -66,6 +74,7 @@ interface Pointer {
   projectPath: string;
   progressPath: string;
   tmuxPaneId: string | null;
+  transcriptPath?: string | null;
   turnStartedAt: string;
 }
 
@@ -85,12 +94,21 @@ interface Turn {
   offset: number | null;
   rows: ProgressRow[];
   ended: 'end' | 'interrupt' | 'error' | null;
+  /** Text of the end row; a long text is cut there, so the transcript gives the full block. */
+  endText: string | undefined;
+  endCut: boolean;
   firstToolAt: number | null;
   lastRowAt: number;
   drafts: Map<ChannelDestination, Draft>;
   /** When the typing action is due next; null once the turn has ended or typing failed too often. */
   typingNextAt: number | null;
   typingFailures: number;
+  transcriptPath: string | null;
+  nextTranscriptAt: number;
+  /** Completed text blocks not sent yet; the newest one waits for the end row, which may be the last block. */
+  queue: string[];
+  queuedAt: number;
+  blockIds: Set<string>;
 }
 
 /** The message of a failure, with any token masked, for the log. */
@@ -163,10 +181,18 @@ function readNewRows(turn: Turn): ProgressRow[] {
   return rows;
 }
 
-/** The typing repeat interval from OMC_CHANNEL_TYPING_INTERVAL_S (seconds); the default when unset or not positive. */
-export function typingIntervalMs(env: NodeJS.ProcessEnv): number {
-  const seconds = Number(env.OMC_CHANNEL_TYPING_INTERVAL_S);
-  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : TYPING_INTERVAL_MS;
+/** The assistant's text entries of the transcript written at or after `since`, main thread only. */
+async function readAssistantTexts(path: string, since: string): Promise<Array<{ id: string; text: string }>> {
+  const sinceMs = Date.parse(since);
+  const texts: Array<{ id: string; text: string }> = [];
+  for await (const entry of readTranscriptEntries(path)) {
+    if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true) continue;
+    if (typeof entry.timestamp !== 'string' || !(Date.parse(entry.timestamp) >= sinceMs)) continue;
+    const text = textOf(entry).trim();
+    if (!text) continue;
+    texts.push({ id: typeof entry.uuid === 'string' ? entry.uuid : `${entry.timestamp}\n${text}`, text });
+  }
+  return texts;
 }
 
 /** Parses the flags of OMC_CHANNEL_STREAM, keeping the known ones. */
@@ -177,6 +203,12 @@ export function parseChannelStreamFlags(raw: string | undefined): Set<string> {
     if (FLAGS.includes(flag)) flags.add(flag);
   }
   return flags;
+}
+
+/** The typing repeat interval from OMC_CHANNEL_TYPING_INTERVAL_S (seconds); the default when unset or not positive. */
+export function typingIntervalMs(env: NodeJS.ProcessEnv): number {
+  const seconds = Number(env.OMC_CHANNEL_TYPING_INTERVAL_S);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : TYPING_INTERVAL_MS;
 }
 
 export class ChannelStream {
@@ -192,7 +224,7 @@ export class ChannelStream {
     this.typingInterval = options.typingIntervalMs ?? TYPING_INTERVAL_MS;
   }
 
-  /** One pass at time `now` (ms): new pointers, new rows, draft sends, edits and deletes. Never rejects. */
+  /** One pass at time `now` (ms): new pointers, new rows, and the sends they are due. Never rejects. */
   async tick(now: number): Promise<void> {
     if (this.running) return;
     this.running = true;
@@ -222,11 +254,18 @@ export class ChannelStream {
         offset: null,
         rows: [],
         ended: null,
+        endText: undefined,
+        endCut: false,
         firstToolAt: null,
         lastRowAt: now,
         drafts: new Map(),
         typingNextAt: null,
         typingFailures: 0,
+        transcriptPath: pointer.transcriptPath ?? null,
+        nextTranscriptAt: now,
+        queue: [],
+        queuedAt: now,
+        blockIds: new Set(),
       });
     }
   }
@@ -242,10 +281,12 @@ export class ChannelStream {
     if (turn.ended === null) {
       await this.syncDrafts(turn, now);
       await this.syncTyping(turn, now);
+      await this.syncBlocks(turn, now);
       return;
     }
     // An error keeps the draft in the chat; a reply to it still reaches the pane.
     if (turn.ended !== 'error') await this.closeDrafts(turn);
+    await this.finishBlocks(turn, now);
     this.turns.delete(turn.sessionId);
     this.removePointer(turn);
   }
@@ -255,10 +296,15 @@ export class ChannelStream {
       case 'start':
         turn.rows = [];
         turn.ended = null;
+        turn.endText = undefined;
+        turn.endCut = false;
         turn.firstToolAt = null;
         turn.drafts.clear();
         turn.typingNextAt = now;
         turn.typingFailures = 0;
+        turn.queue = [];
+        turn.blockIds = new Set();
+        turn.nextTranscriptAt = now;
         break;
       case 'tool':
         turn.rows.push(row);
@@ -266,6 +312,11 @@ export class ChannelStream {
         turn.firstToolAt ??= now;
         break;
       case 'end':
+        turn.ended = 'end';
+        turn.endText = row.text;
+        turn.endCut = row.cut === true;
+        turn.typingNextAt = null;
+        break;
       case 'interrupt':
       case 'error':
         turn.ended = row.kind;
@@ -326,6 +377,82 @@ export class ChannelStream {
         turn.typingFailures += 1;
         this.log(`channel typing ${destination.platform}: ${reasonOf(error)}`);
         if (turn.typingFailures >= TYPING_FAILURES_MAX) turn.typingNextAt = null;
+      }
+    }
+  }
+
+  /**
+   * Sends the completed text blocks of the transcript while the turn runs. The newest block is held, since it
+   * may be the last one; the end row settles it. Completed blocks go out after a second of silence, or sooner
+   * once they reach BLOCK_MAX_CHARS.
+   */
+  private async syncBlocks(turn: Turn, now: number): Promise<void> {
+    if (!this.options.flags.has('blocks')) return;
+    if (now >= turn.nextTranscriptAt) {
+      turn.nextTranscriptAt = now + TRANSCRIPT_POLL_MS;
+      await this.readBlocks(turn, now);
+    }
+    const ready = turn.queue.slice(0, -1);
+    if (ready.length === 0) return;
+    const joined = ready.join(BLOCK_JOIN);
+    if (now - turn.queuedAt < BLOCK_MERGE_MS && joined.length < BLOCK_MAX_CHARS) return;
+    turn.queue = turn.queue.slice(-1);
+    await this.sendBlock(joined);
+  }
+
+  /**
+   * Last step of a turn: the transcript is read once more, then the blocks not sent go out, then the last block.
+   * The last block is the end row's text, except that a long text cut in the row is replaced by the newest
+   * transcript block. A block the transcript already gave is not sent twice.
+   */
+  private async finishBlocks(turn: Turn, now: number): Promise<void> {
+    if (!this.options.flags.has('blocks')) return;
+    await this.readBlocks(turn, now);
+    let finalText: string | undefined;
+    if (turn.ended === 'end') {
+      const endText = turn.endText?.trim() ?? '';
+      if (turn.endCut) {
+        finalText = turn.queue.pop() ?? (endText || undefined);
+      } else if (endText) {
+        if (turn.queue[turn.queue.length - 1] === endText) turn.queue.pop();
+        finalText = endText;
+      }
+    }
+    if (turn.queue.length > 0) {
+      const rest = turn.queue.join(BLOCK_JOIN);
+      turn.queue = [];
+      await this.sendBlock(rest);
+    }
+    if (finalText) await this.sendBlock(finalText);
+  }
+
+  /** Adds the transcript's new assistant text blocks to the queue. A missing or unreadable transcript adds none. */
+  private async readBlocks(turn: Turn, now: number): Promise<void> {
+    if (turn.transcriptPath === null || !existsSync(turn.transcriptPath)) return;
+    let texts: Array<{ id: string; text: string }>;
+    try {
+      texts = await readAssistantTexts(turn.transcriptPath, turn.pointer.turnStartedAt);
+    } catch {
+      return;
+    }
+    for (const entry of texts) {
+      if (turn.blockIds.has(entry.id)) continue;
+      turn.blockIds.add(entry.id);
+      turn.queue.push(entry.text);
+      turn.queuedAt = now;
+    }
+  }
+
+  /** Sends one text block to each destination, cut to the platform's limit. */
+  private async sendBlock(text: string): Promise<void> {
+    for (const destination of this.options.destinations) {
+      for (const chunk of chunkBlock(text, destination.textLimit)) {
+        try {
+          await destination.sendText(chunk);
+        } catch (error) {
+          this.log(`channel block ${destination.platform}: ${reasonOf(error)}`);
+          break;
+        }
       }
     }
   }

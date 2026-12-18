@@ -64,21 +64,20 @@ function fieldsFor(kind, data) {
   return {};
 }
 
-/** Cuts a string to `max` characters, keeping whole code points. */
-function firstChars(text, max) {
-  return Array.from(text).slice(0, max).join('');
-}
-
 /** A row as one JSON object: redacted, cut per field, and shortened until it fits PROGRESS_ROW_MAX_BYTES. */
 function buildRow(kind, data) {
   const row = { ts: new Date().toISOString(), kind };
   for (const [key, value] of Object.entries(fieldsFor(kind, data))) {
-    if (typeof value === 'string' && value !== '') row[key] = firstChars(redactTokens(value), FIELD_MAX[key]);
+    if (typeof value !== 'string' || value === '') continue;
+    const masked = Array.from(redactTokens(value));
+    row[key] = masked.slice(0, FIELD_MAX[key]).join('');
+    if (masked.length > FIELD_MAX[key]) row.cut = true;
   }
   while (Buffer.byteLength(JSON.stringify(row), 'utf8') > PROGRESS_ROW_MAX_BYTES && typeof row.text === 'string') {
     const chars = Array.from(row.text);
     if (chars.length === 0) break;
     row.text = chars.slice(0, Math.max(0, chars.length - 100)).join('');
+    row.cut = true;
   }
   return row;
 }

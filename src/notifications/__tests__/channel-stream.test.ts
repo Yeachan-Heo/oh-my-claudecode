@@ -394,7 +394,10 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
       flags: new Set(['blocks']),
       destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
     });
-    await feed(stream, 'UserPromptSubmit', 'fence', 0);
+    const transcript = join(base, 'fence.jsonl');
+    await feed(stream, 'UserPromptSubmit', 'fence', 0, { transcript_path: transcript });
+    // The end row keeps only the start of a long text; the full block comes from the transcript.
+    writeTranscript(transcript, [{ uuid: 'fence-a1', text: fenced }]);
     await feed(stream, 'Stop', 'fence', 1000, { last_assistant_message: fenced });
     const parts = sentMessages();
     expect(parts).toHaveLength(2);
