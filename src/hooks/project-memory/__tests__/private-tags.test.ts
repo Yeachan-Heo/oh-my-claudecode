@@ -104,7 +104,7 @@ describe('OMC_PRIVATE_TAGS in project memory learning', () => {
     process.env.OMC_PRIVATE_TAGS = '1';
     await saveProjectMemory(tempDir, createBaseMemory(tempDir));
 
-    await learnFromToolOutput('Read', { file_path: '/p/<private>x</private>.ts' }, '', tempDir);
+    await learnFromToolOutput('Read', { file_path: 'src/<private>x</private>.ts' }, '', tempDir);
 
     const memory = await loadProjectMemory(tempDir);
     expect(memory?.hotPaths).toEqual([]);
@@ -114,7 +114,7 @@ describe('OMC_PRIVATE_TAGS in project memory learning', () => {
     delete process.env.OMC_PRIVATE_TAGS;
     await saveProjectMemory(tempDir, createBaseMemory(tempDir));
 
-    await learnFromToolOutput('Read', { file_path: '/p/<private>x</private>.ts' }, '', tempDir);
+    await learnFromToolOutput('Read', { file_path: 'src/<private>x</private>.ts' }, '', tempDir);
 
     const memory = await loadProjectMemory(tempDir);
     expect(memory?.hotPaths).toHaveLength(1);
