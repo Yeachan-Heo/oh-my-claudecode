@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { execSync } from 'child_process';
-import { writeFileSync, unlinkSync } from 'fs';
+import { existsSync, writeFileSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { isPythonSandboxEnabled, clearSecurityConfigCache } from '../../../lib/security-config.js';
@@ -136,6 +136,13 @@ describe('gyoshu bridge execution builtins hardening', () => {
     expect(result.stdout).toBe('');
     expect(result.error?.type).toBe('GyoshuSecurityError');
     expect(result.error?.message).toContain('Import statements are not available');
+  });
+
+  it('refuses to write a file with open() without the strict sandbox, so the read-only role profile keeps python_repl (role-bash-guard.mjs)', () => {
+    const target = join(tmpdir(), `omc-bridge-write-${process.pid}-${Date.now()}.txt`);
+    const result = executeBridgeCode(`open(${JSON.stringify(target)}, 'w').write('1')`);
+    expect(result.success).toBe(false);
+    expect(existsSync(target)).toBe(false);
   });
 
   it.each([

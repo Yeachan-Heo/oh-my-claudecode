@@ -762,6 +762,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_TASK_LEASE_MS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_WORKER",
       "class": "public"
     },
