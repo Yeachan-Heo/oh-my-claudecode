@@ -164,14 +164,13 @@ export async function handleTwilioWebhook(
   }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
   const speech = (params.SpeechResult ?? '').trim();
+  const firstHit = record.state === 'initiated' || record.state === 'ringing';
+  // null opens the conversation; a string is the callee's words; undefined is a silent gather after the call began.
+  const heard: string | null | undefined = speech !== '' ? speech : firstHit ? null : undefined;
   let spoken = '';
   try {
-    if (speech !== '') {
-      spoken = await deps.manager.hear(callId, speech);
-    } else if (record.state === 'initiated' || record.state === 'ringing') {
-      deps.manager.setState(callId, 'answered');
-      spoken = await deps.manager.hear(callId, null);
-    }
+    if (firstHit) deps.manager.setState(callId, 'answered');
+    if (heard !== undefined) spoken = await deps.manager.hear(callId, heard);
   } catch (error) {
     deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
     return xml(hangupTwiml());

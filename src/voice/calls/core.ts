@@ -269,10 +269,14 @@ export function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A provider that places no calls. It records what it was asked, so the flow runs end to end without an account. */
+/**
+ * A provider that places no calls. It records what it was asked, so the flow runs end to end without an account. The name is
+ * the provider the call row carries; a provider's webhooks accept only the calls of that provider.
+ */
 export class MockProvider implements CallProvider {
-  readonly name = 'mock';
   readonly calls = new Map<string, { to: string; said: string[]; hungUp: boolean }>();
+
+  constructor(readonly name: string = 'mock') {}
 
   async initiate(request: { callId: string; to: string }): Promise<{ providerCallId: string }> {
     const providerCallId = `mock-${request.callId}`;

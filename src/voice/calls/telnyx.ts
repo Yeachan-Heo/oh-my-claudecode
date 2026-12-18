@@ -129,8 +129,10 @@ export async function handleTelnyxWebhook(
   if (record.provider !== 'telnyx') return { status: 404 };
   const event = parseEvent(rawBody);
   if (event === undefined) return { status: 400 };
+  // A webhook for another call control leg must not drive this call.
+  if (record.providerCallId !== event.callControlId) return { status: 404 };
   if (event.eventType === 'call.answered' && (record.state === 'initiated' || record.state === 'ringing')) {
-    deps.manager.setState(callId, 'answered', { providerCallId: event.callControlId });
+    deps.manager.setState(callId, 'answered');
     try {
       const spoken = await deps.manager.hear(callId, null);
       if (spoken !== '') await deps.manager.sayOnCall(callId, spoken);

@@ -38,7 +38,7 @@ describe('Twilio classic voice', () => {
     process.env.PATH = `${bin}:${savedPath ?? ''}`;
     process.env.FAKE_CLAUDE_REPLY = '{"spoken":"Witam"}';
     manager = new CallManager({
-      provider: new MockProvider(),
+      provider: new MockProvider('twilio'),
       store: new CallStore(join(root, 'calls.jsonl')),
       defaultPolicy: 'safe-read-only',
       staleCallReaperSeconds: 600,
@@ -103,7 +103,7 @@ describe('Twilio classic voice', () => {
 
   it('listens without speaking when the policy is none', async () => {
     const quiet = new CallManager({
-      provider: new MockProvider(),
+      provider: new MockProvider('twilio'),
       store: new CallStore(join(root, 'quiet.jsonl')),
       defaultPolicy: 'none',
       staleCallReaperSeconds: 600,

@@ -44,7 +44,7 @@ describe('Telnyx call control', () => {
   it('speaks the opening line when the call is answered, and marks it completed on hangup', async () => {
     const pair = generateKeyPairSync('ed25519');
     const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
-    const provider = new MockProvider();
+    const provider = new MockProvider('telnyx');
     const manager = new CallManager({
       provider,
       store: new CallStore(join(root, 'calls.jsonl')),
@@ -54,9 +54,10 @@ describe('Telnyx call control', () => {
       now: () => NOW,
       newId: () => 'call-1',
     });
+    // The mock names the call control ID it returns from initiate; the webhook must carry that same ID.
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
     const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
-    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'v3:abc' } } });
+    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
     const timestamp = String(NOW_SECONDS);
     const headers = {
       'telnyx-timestamp': timestamp,
@@ -69,10 +70,10 @@ describe('Telnyx call control', () => {
     const result = await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered);
     expect(result.status).toBe(200);
     expect(manager.get('call-1').state).toBe('answered');
-    expect(manager.get('call-1').providerCallId).toBe('v3:abc');
+    expect(manager.get('call-1').providerCallId).toBe('mock-call-1');
     expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
 
-    const hangup = JSON.stringify({ data: { event_type: 'call.hangup', payload: { call_control_id: 'v3:abc' } } });
+    const hangup = JSON.stringify({ data: { event_type: 'call.hangup', payload: { call_control_id: 'mock-call-1' } } });
     const hangupHeaders = {
       'telnyx-timestamp': timestamp,
       'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${hangup}`), pair.privateKey).toString('base64'),
@@ -117,7 +118,7 @@ describe('Plivo answer webhook', () => {
   });
 
   it('refuses a bad signature, then speaks the opening line and binds the call UUID', async () => {
-    const provider = new MockProvider();
+    const provider = new MockProvider('plivo');
     const manager = new CallManager({
       provider,
       store: new CallStore(join(root, 'calls.jsonl')),

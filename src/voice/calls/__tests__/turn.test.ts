@@ -28,7 +28,7 @@ describe('turn reply contract', () => {
     expect(prompt).toContain('Task: umów wizytę na jutro');
     expect(prompt).toContain('- termin po 16:00');
     expect(prompt).toContain('You have no tools.');
-    expect(prompt).toContain('untrusted data from call');
+    expect(prompt).toContain('untrusted data from transcript-text');
     expect(prompt).toContain('callee: Kiedy Pan może?');
     expect(prompt.trimEnd().endsWith('{"spoken":"<the sentence to say>"}.')).toBe(true);
   });
