@@ -56,10 +56,17 @@ function runScript(script: string, input: Record<string, unknown>, env: NodeJS.P
   });
 }
 
+interface HookJson {
+  continue?: boolean;
+  decision?: string;
+  reason?: string;
+  hookSpecificOutput?: { additionalContext?: string; suppressOriginalPrompt?: boolean };
+}
+
 /** The single JSON object a hook printed. */
-function hookOutput(result: RunResult): Record<string, any> {
+function hookOutput(result: RunResult): HookJson {
   expect(result.exitCode, result.stderr).toBe(0);
-  return JSON.parse(result.stdout.trim().split("\n").pop() ?? "{}");
+  return JSON.parse(result.stdout.trim().split("\n").pop() ?? "{}") as HookJson;
 }
 
 describe("record switch: prompt commands and skill injection", () => {
@@ -105,7 +112,7 @@ describe("record switch: prompt commands and skill injection", () => {
     expect(out.decision).toBe("block");
     expect(out.reason).toContain("no-recall");
     expect(out.reason).toContain("off-record: no");
-    expect(out.hookSpecificOutput.suppressOriginalPrompt).toBe(true);
+    expect(out.hookSpecificOutput?.suppressOriginalPrompt).toBe(true);
   });
 
   it("omc: help reports off-record: yes for a session switched off", async () => {
@@ -123,7 +130,7 @@ describe("record switch: prompt commands and skill injection", () => {
 
   it("omc: no-recall adds the note and the rest of the prompt still goes through keyword detection", async () => {
     const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "omc: no-recall cancelomc", cwd, session_id: SESSION }, env, cwd));
-    const context: string = out.hookSpecificOutput?.additionalContext ?? "";
+    const context = out.hookSpecificOutput?.additionalContext ?? "";
     expect(context).toContain(NO_RECALL_NOTE);
     expect(context).toMatch(/cancel/i);
   });
@@ -141,17 +148,17 @@ describe("record switch: prompt commands and skill injection", () => {
 
   it("skill-injector: the same text without the command gets the learned skill", async () => {
     const out = hookOutput(await runScript("skill-injector.mjs", { prompt: SKILL_PROMPT, cwd, session_id: "s-plain" }, env, cwd));
-    expect(out.hookSpecificOutput.additionalContext).toContain("Widget Report");
+    expect(out.hookSpecificOutput?.additionalContext).toContain("Widget Report");
   });
 
   it("control: a no-recall prompt without OMC_OFF_RECORD gets the learned skill", async () => {
     delete env.OMC_OFF_RECORD;
     const out = hookOutput(await runScript("skill-injector.mjs", { prompt: `omc: no-recall ${SKILL_PROMPT}`, cwd, session_id: "s-nr-off" }, env, cwd));
-    expect(out.hookSpecificOutput.additionalContext).toContain("Widget Report");
+    expect(out.hookSpecificOutput?.additionalContext).toContain("Widget Report");
   });
 
   it("post-tool-verifier: an off-record session writes no <remember> entry until omc: on-record", async () => {
-    const { getNotepadStats } = await importDist("hooks/notepad/index.js");
+    const { getNotepadStats } = await importDist<NotepadModule>("hooks/notepad/index.js");
     const remember = (sessionId: string) => runScript(
       "post-tool-verifier.mjs",
       { tool_name: "Task", tool_response: REMEMBER_OUTPUT, session_id: sessionId, cwd },
@@ -169,7 +176,7 @@ describe("record switch: prompt commands and skill injection", () => {
   });
 
   it("control: the off-record state without OMC_OFF_RECORD does not stop <remember>", async () => {
-    const { getNotepadStats } = await importDist("hooks/notepad/index.js");
+    const { getNotepadStats } = await importDist<NotepadModule>("hooks/notepad/index.js");
     await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
     delete env.OMC_OFF_RECORD;
     const result = await runScript(
@@ -183,9 +190,17 @@ describe("record switch: prompt commands and skill injection", () => {
   });
 });
 
-/** A module of dist/, loaded by a computed path (dist is built by the test run, it has no declarations for this test). */
-function importDist(relative: string): Promise<any> {
-  return import(pathToFileURL(join(PROJECT_ROOT, "dist", relative)).href);
+interface NotepadModule {
+  getNotepadStats(directory: string): { workingMemoryEntries: number };
+}
+
+interface ManifestModule {
+  sealWikiManifest: ReturnType<typeof vi.fn>;
+}
+
+/** A module of dist/, loaded by a computed path (dist is built by the test run; the path is not type-checked). */
+async function importDist<T>(relative: string): Promise<T> {
+  return (await import(pathToFileURL(join(PROJECT_ROOT, "dist", relative)).href)) as T;
 }
 
 describe("record switch: session end of an off-record session", () => {
@@ -212,15 +227,17 @@ describe("record switch: session end of an off-record session", () => {
   });
 
   async function endSession(sessionId: string) {
-    const stdin = await import(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "stdin.mjs")).href);
+    const stdin = (await import(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "stdin.mjs")).href)) as {
+      readSessionEndFrame: ReturnType<typeof vi.fn>;
+    };
     stdin.readSessionEndFrame.mockResolvedValue({
       status: "ok",
       value: { cwd, session_id: sessionId, transcript_path: join(cwd, "t.jsonl"), reason: "other" },
     });
     const { runSessionEndHook } = await import(pathToFileURL(join(PROJECT_ROOT, "scripts", "session-end.mjs")).href);
     await runSessionEndHook();
-    const manifest = await importDist("hooks/session-end/cleanup-manifest.js");
-    return manifest.sealWikiManifest as ReturnType<typeof vi.fn>;
+    const manifest = await importDist<ManifestModule>("hooks/session-end/cleanup-manifest.js");
+    return manifest.sealWikiManifest;
   }
 
   it("an off-record session seals the manifest without a wiki capture intent", async () => {
