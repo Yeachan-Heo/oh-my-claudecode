@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// Saves the owner's goals to .omc/owner-goals/ of the current directory, after checking every quote against the owner's prompts: a quote
+// is covered when the prompt of its minute (the `at` of the quote, the header of owner-prompts.md) contains it. Uncovered quotes are
+// dropped; a position left without its quotes is dropped; a write that would leave nothing is refused. An update that brings a new uncovered
+// quote is refused too, and nothing is written. Rules are suggested in rules-suggested.md and never stored elsewhere by this script.
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, copyFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { normalizeText } from './lib/owner-prompts.mjs';
+
+const KINDS = ['focus_areas', 'asks', 'rules'];
+const MAXIMUM_QUOTE_CHARACTERS = 240;
+const MINUTE_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+const RULE_ID_PATTERN = /^[0-9a-f]{12}$/;
+const PROMPT_HEADER = /^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) · .*$/gm;
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const collapse = (text) => text.replace(/\s+/g, ' ').trim();
+
+// A position's id: a hash of its kind and its normalized text, so the same statement keeps its id across saves.
+export function positionId(kind, text) {
+  return createHash('sha1').update(`${kind}\n${normalizeText(text)}`).digest('hex').slice(0, 12);
+}
+
+// The prompts of owner-prompts.md with the minute of their header, and their text up to the next header.
+export function promptBodies(markdown) {
+  const headers = [...markdown.matchAll(PROMPT_HEADER)];
+  return headers.map((header, index) => {
+    const from = header.index + header[0].length;
+    const to = index + 1 < headers.length ? headers[index + 1].index : markdown.length;
+    return { minute: header[1], body: collapse(markdown.slice(from, to)) };
+  });
+}
+
+const isCovered = (quote, bodies) => bodies.some((prompt) => prompt.minute === quote.at && prompt.body.includes(collapse(quote.text)));
+
+// Checks the shape of the goals file. Anything malformed is an error; a quote no prompt covers is not, that is checked against the prompts.
+export function readGoals(raw) {
+  if (!isPlainObject(raw)) throw new Error('goals must be a JSON object with focus_areas, asks and rules');
+  const goals = {};
+  for (const kind of KINDS) {
+    const positions = raw[kind] ?? [];
+    if (!Array.isArray(positions)) throw new Error(`${kind} must be an array`);
+    goals[kind] = positions.map((position) => {
+      if (!isPlainObject(position) || typeof position.text !== 'string' || !position.text.trim()) {
+        throw new Error(`every ${kind} entry needs a text`);
+      }
+      if (!Array.isArray(position.quotes)) throw new Error(`"${position.text}" needs a quotes array`);
+      const quotes = position.quotes.map((quote) => {
+        if (!isPlainObject(quote) || typeof quote.text !== 'string' || !quote.text.trim()) throw new Error('every quote needs a text');
+        if (quote.text.length > MAXIMUM_QUOTE_CHARACTERS) throw new Error(`a quote is longer than ${MAXIMUM_QUOTE_CHARACTERS} characters`);
+        if (typeof quote.at !== 'string' || !MINUTE_PATTERN.test(quote.at)) throw new Error('every quote needs at: YYYY-MM-DD HH:MM');
+        return { text: quote.text, at: quote.at };
+      });
+      if (kind === 'rules' && (quotes.length < 2 || quotes.length > 4)) throw new Error(`"${position.text}" needs 2 to 4 quotes`);
+      return { id: positionId(kind, position.text), text: position.text.trim(), quotes };
+    });
+  }
+  return goals;
+}
+
+// Keeps the covered quotes; reports the uncovered ones and the positions left without enough quotes (rules need 2, the others 1).
+export function checkCoverage(goals, bodies) {
+  const kept = {};
+  const uncovered = [];
+  let droppedPositions = 0;
+  for (const kind of KINDS) {
+    kept[kind] = [];
+    for (const position of goals[kind]) {
+      const quotes = [];
+      for (const quote of position.quotes) {
+        if (isCovered(quote, bodies)) quotes.push(quote);
+        else uncovered.push(quote);
+      }
+      if (quotes.length < (kind === 'rules' ? 2 : 1)) {
+        droppedPositions += 1;
+        continue;
+      }
+      kept[kind].push({ ...position, quotes });
+    }
+  }
+  return { kept, uncovered, droppedPositions };
+}
+
+// The stored store merged with this save: positions named again are active with the new quotes; positions the save no longer names are
+// dropped, unless they were active and every quote is older than the carried-before minute. Dismissed rules are removed.
+export function mergeStore(previous, kept, { carriedBefore, dismissed, generatedAt }) {
+  const store = { schema: 1, generated_at: generatedAt };
+  for (const kind of KINDS) {
+    const named = new Set(kept[kind].map((position) => position.id));
+    const positions = kept[kind].map((position) => ({ id: position.id, text: position.text, status: 'active', quotes: position.quotes }));
+    for (const old of previous?.[kind] ?? []) {
+      if (named.has(old.id)) continue;
+      const carried = Boolean(carriedBefore) && old.status === 'active' && old.quotes.every((quote) => quote.at < carriedBefore);
+      positions.push({ ...old, status: carried ? 'active' : 'dropped' });
+    }
+    store[kind] = kind === 'rules' ? positions.filter((rule) => !dismissed.has(rule.id)) : positions;
+  }
+  return store;
+}
+
+function suggestedMarkdown(rules) {
+  const lines = [
+    '# Rules suggested by the last save',
+    '',
+    'Nothing here is stored. Save each approved line with the remember skill; dismiss a rule with --dismiss-rule ID.',
+    '',
+  ];
+  for (const rule of rules.filter((item) => item.status === 'active')) {
+    lines.push(`- ${rule.id}: ${rule.text}`);
+    for (const quote of rule.quotes) lines.push(`  - "${quote.text}" (${quote.at})`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+// Writes through a temporary file, so a reader never sees half of a file.
+function writeAtomic(file, text) {
+  const temporary = `${file}.tmp`;
+  writeFileSync(temporary, text, { mode: 0o600 });
+  renameSync(temporary, file);
+}
+
+function readJsonIfExists(file, fallback) {
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf-8')) : fallback;
+}
+
+function parseOptions(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    strict: true,
+    options: {
+      goals: { type: 'string' },
+      prompts: { type: 'string' },
+      map: { type: 'string' },
+      'carried-before': { type: 'string' },
+      'dismiss-rule': { type: 'string', multiple: true },
+    },
+  });
+  if (values.goals === undefined && values['dismiss-rule'] === undefined) {
+    throw new Error('give --goals F --prompts F, or --dismiss-rule ID');
+  }
+  if (values.goals !== undefined && values.prompts === undefined) throw new Error('--goals needs --prompts F');
+  if (values['carried-before'] !== undefined && !MINUTE_PATTERN.test(values['carried-before'])) {
+    throw new Error('--carried-before takes a minute, YYYY-MM-DD HH:MM');
+  }
+  for (const id of values['dismiss-rule'] ?? []) {
+    if (!RULE_ID_PATTERN.test(id)) throw new Error(`--dismiss-rule takes a rule id of 12 hex digits, got "${id}"`);
+  }
+  return values;
+}
+
+export function main(argv, root = process.cwd()) {
+  const values = parseOptions(argv);
+  const store = resolve(root, '.omc', 'owner-goals');
+  mkdirSync(store, { recursive: true });
+  const dismissedFile = join(store, 'dismissed-rules.json');
+  const dismissed = new Set(readJsonIfExists(dismissedFile, []));
+  const newlyDismissed = values['dismiss-rule'] ?? [];
+  for (const id of newlyDismissed) dismissed.add(id);
+
+  if (values.goals === undefined) {
+    writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
+    return { dismissed: [...dismissed].sort() };
+  }
+
+  const goals = readGoals(JSON.parse(readFileSync(resolve(root, values.goals), 'utf-8')));
+  const bodies = promptBodies(readFileSync(resolve(root, values.prompts), 'utf-8'));
+  const storeFile = join(store, 'owner-goals.json');
+  const previous = readJsonIfExists(storeFile, null);
+  const { kept, uncovered, droppedPositions } = checkCoverage(goals, bodies);
+
+  if (previous) {
+    const stored = new Set(KINDS.flatMap((kind) => previous[kind].flatMap((position) => position.quotes.map((quote) => `${quote.at}\n${quote.text}`))));
+    const fresh = uncovered.find((quote) => !stored.has(`${quote.at}\n${quote.text}`));
+    if (fresh) throw new Error(`the update brings a quote no prompt covers ("${fresh.text.slice(0, 60)}"); nothing was written`);
+  }
+  if (KINDS.every((kind) => kept[kind].length === 0)) {
+    throw new Error('no position keeps a quote that a prompt covers; nothing was written');
+  }
+
+  const merged = mergeStore(previous, kept, {
+    carriedBefore: values['carried-before'],
+    dismissed,
+    generatedAt: new Date().toISOString(),
+  });
+  writeAtomic(storeFile, `${JSON.stringify(merged, null, 2)}\n`);
+  writeAtomic(join(store, 'rules-suggested.md'), suggestedMarkdown(merged.rules));
+  if (newlyDismissed.length > 0) writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
+  if (values.map !== undefined) copyFileSync(resolve(root, values.map), join(store, 'owner-map.md'));
+  return {
+    file: storeFile,
+    active: Object.fromEntries(KINDS.map((kind) => [kind, merged[kind].filter((position) => position.status === 'active').length])),
+    dropped_quotes: uncovered.length,
+    dropped_positions: droppedPositions,
+  };
+}
+
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+  try {
+    process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  }
+}
