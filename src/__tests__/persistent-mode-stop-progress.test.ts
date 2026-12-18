@@ -420,6 +420,76 @@ describe("persistent-mode Stop progress with ultragoal steering", () => {
   });
 });
 
+describe("persistent-mode Stop with a blocker classification", () => {
+  const SWITCH: Record<string, string> = { OMC_JEV_STOP_PROGRESS: "1" };
+  const journalRows = (sid: string): Record<string, unknown>[] => {
+    const file = path.join(TMP, "logs", "denials.jsonl");
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.session_id === sid);
+  };
+  // A plan with one goal in progress and the given ledger rows, in the legacy layout or under plans/<planId>.
+  async function writePlanWithLedger(rows: Array<Record<string, unknown>>, planId?: string): Promise<void> {
+    const root = await stateRoot();
+    const dir = planId ? path.join(root, "ultragoal", "plans", planId) : path.join(root, "ultragoal");
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(dir, "goals.json"), JSON.stringify({
+      version: 1, createdAt: now, updatedAt: now, briefPath: "brief.md", goalsPath: "goals.json", ledgerPath: "ledger.jsonl",
+      activeGoalId: "G001-first",
+      goals: [{ id: "G001-first", title: "First", objective: "Complete first milestone.", status: "in_progress", attempt: 1, createdAt: now, updatedAt: now }],
+    }));
+    fs.writeFileSync(path.join(dir, "ledger.jsonl"), rows.map((row) => JSON.stringify({ ts: now, ...row })).join("\n") + "\n");
+  }
+  const started = { event: "goal_started", goalId: "G001-first", status: "in_progress" };
+  const humanBlocked = { event: "blocker_classified", goalId: "G001-first", classification: "human_blocked", evidence: "the deploy key for staging is missing" };
+
+  it("releases Stop as an acknowledged exit when the last state change is a human_blocked classification", async () => {
+    const sid = "classified-human";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+    expect(journalRows(sid).some((row) => row.action === "stop-acknowledged-exit")).toBe(true);
+    expect((readState(await stateRoot(), sid).stopProgress as Record<string, unknown> | undefined)).toBeUndefined();
+  });
+
+  it("keeps blocking when the classification is resolvable", async () => {
+    const sid = "classified-resolvable";
+    await writeState(sid);
+    await writePlanWithLedger([started, { ...humanBlocked, classification: "resolvable" }]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  it("keeps blocking after a human_blocked classification that a goal_resumed row has made stale", async () => {
+    const sid = "classified-stale";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked, { event: "goal_resumed", goalId: "G001-first" }]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  it("reads the classification of a multi-plan ledger through the plan id in the state", async () => {
+    const sid = "classified-plan-id";
+    await writeState(sid, { plan_id: "p1" });
+    await writePlanWithLedger([started, humanBlocked], "p1");
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+    expect(journalRows(sid).some((row) => row.action === "stop-acknowledged-exit")).toBe(true);
+  });
+
+  it("blocks as before without the switch even with a human_blocked classification", async () => {
+    const sid = "classified-switch-off";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked]);
+    const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+    expect(journalRows(sid)).toEqual([]);
+  });
+});
+
 describe("persistent-mode Stop progress with tool errors", () => {
   it("includes tool error retry guidance in the reason when a tool error is recorded", async () => {
     const sid = "tool-error-guidance";

@@ -699,6 +699,20 @@ describe('ultragoal persistence and Claude /goal enforcement', () => {
     expect(tests.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
 
+  it('allows the single ultragoal classify-blocker command without a /goal', () => {
+    const cwd = makeTempProject('omc-ultragoal-classify-guard-');
+    writeUltragoalState(cwd);
+
+    const classify = runHook(preToolScript, {
+      cwd,
+      session_id: 'session-a',
+      tool_name: 'Bash',
+      tool_input: { command: 'omc ultragoal classify-blocker --classification human_blocked --evidence "deploy key is missing"' },
+    });
+
+    expect(classify.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
   it('does not let a checkpoint bypass smuggle a chained command (#3465 blocker 4)', () => {
     const cwd = makeTempProject('omc-ultragoal-checkpoint-chain-');
     writeUltragoalState(cwd);
