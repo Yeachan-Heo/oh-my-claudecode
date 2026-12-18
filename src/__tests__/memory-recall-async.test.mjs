@@ -1,4 +1,4 @@
-/* global Buffer, URL, clearTimeout, process, setTimeout */
+/* global process, setTimeout */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
