@@ -5,6 +5,7 @@
  * like a built-in provider: the same launch, probe and routing paths apply.
  */
 
+import { createHash } from 'crypto';
 import type { TeamCustomProviderConfig } from '../shared/types.js';
 import type { CliAgentContract } from './model-contract.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
@@ -95,6 +96,15 @@ function validateEntry(name: string, raw: unknown): TeamCustomProviderConfig {
 
 const contracts = new Map<string, CliAgentContract>();
 const effortProviders = new Set<string>();
+const fingerprints = new Map<string, string>();
+
+/** sha256 of the entry with its keys sorted, so the same entry hashes the same whatever order config lists it in. */
+function fingerprintEntry(entry: TeamCustomProviderConfig): string {
+  const sorted = Object.fromEntries(
+    Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+  return createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
+}
 
 function buildCustomProviderContract(name: string, entry: TeamCustomProviderConfig): CliAgentContract {
   const launchArgs = [...(entry.launchArgs ?? [])];
@@ -124,8 +134,10 @@ function buildCustomProviderContract(name: string, entry: TeamCustomProviderConf
 export function installCustomProviders(entries: Record<string, TeamCustomProviderConfig>): void {
   contracts.clear();
   effortProviders.clear();
+  fingerprints.clear();
   for (const [name, entry] of Object.entries(entries)) {
     contracts.set(name, buildCustomProviderContract(name, entry));
+    fingerprints.set(name, fingerprintEntry(entry));
     if (entry.effortFlag !== undefined) effortProviders.add(name);
   }
   setCustomProviderNames([...contracts.keys()]);
@@ -134,6 +146,11 @@ export function installCustomProviders(entries: Record<string, TeamCustomProvide
 /** Contract of a registered custom provider, or undefined for any other name. */
 export function getCustomProviderContract(name: string): CliAgentContract | undefined {
   return contracts.get(name);
+}
+
+/** sha256 of the registered entry of a custom provider, or undefined for any other name. */
+export function customProviderFingerprint(name: string): string | undefined {
+  return fingerprints.get(name);
 }
 
 /** True when the registered custom provider names its effort flag, so it takes a reasoning effort. */

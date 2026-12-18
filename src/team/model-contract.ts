@@ -7,7 +7,7 @@ import { isExternalLLMDisabled } from '../lib/security-config.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
-import { getCustomProviderContract } from './custom-providers.js';
+import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
@@ -463,7 +463,19 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
     throw new Error('Invalid worker launch descriptor');
   }
-  getContract(descriptor.provider as CliAgentType);
+  const provider = descriptor.provider as CliAgentType;
+  getContract(provider);
+  // A custom provider's launch is bound to the entry it was built from: resuming after the
+  // entry changed would launch a different command than the one the team recorded.
+  let providerConfigSha256: string | undefined;
+  if (!isBuiltinAgentType(provider)) {
+    if (descriptor.provider_config_sha256 !== customProviderFingerprint(provider)) {
+      throw new Error(
+        `provider_config_changed: team.customProviders.${provider} changed since this worker launched`,
+      );
+    }
+    providerConfigSha256 = descriptor.provider_config_sha256;
+  }
   const args = descriptor.provider === 'cursor'
     ? [
         '--force',
@@ -473,10 +485,11 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     : [...descriptor.args];
   return {
     schema_version: 1,
-    provider: descriptor.provider as CliAgentType,
+    provider,
     model: descriptor.model,
     binary: descriptor.binary,
     args,
+    ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
   };
 }
 
@@ -492,6 +505,7 @@ export function buildValidatedWorkerLaunchDescriptor(
     model: config.model ?? null,
     binary,
     args: [...args, ...appendedArgs],
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
 

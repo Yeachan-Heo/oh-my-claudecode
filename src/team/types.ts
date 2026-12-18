@@ -322,6 +322,8 @@ export interface WorkerLaunchDescriptor {
   model: string | null;
   binary: string;
   args: string[];
+  /** Set for a custom provider: sha256 of its `team.customProviders` entry when the launch was built. */
+  provider_config_sha256?: string;
 }
 
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
