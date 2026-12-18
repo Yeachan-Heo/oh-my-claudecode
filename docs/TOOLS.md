@@ -867,6 +867,40 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Artifacts
+
+Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
+
+A publish refuses, before anything is sent: a `.env*`, `*.pem` or `id_rsa*` file, a text file in which a credential-shaped token is found, a symbolic link, a file over 25 MiB, a folder over 100 MiB, a Markdown file, and any capability the provider does not host. Each artifact gets a receipt in `.omc/artifacts/<id>.json` that pins its provider and destination; an update or delete against another destination is refused.
+
+### Tools
+
+#### `artifact_publish`
+
+Publishes the folder `dir` with `provider`. Reuse `id` to update an artifact; without it, an ID is made from the folder name.
+
+```
+artifact_publish(dir="site", provider="s3", id="demo", confirm_public=true)
+```
+
+#### `artifact_list`
+
+Lists the artifacts published from this project.
+
+```
+artifact_list()
+```
+
+#### `artifact_delete`
+
+Deletes the objects that an artifact's receipt lists, then the receipt. Data the provider keeps apart from the publish stays.
+
+```
+artifact_delete(id="demo")
+```
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +924,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 
 ## Disabling Tool Groups
 
@@ -913,6 +948,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
