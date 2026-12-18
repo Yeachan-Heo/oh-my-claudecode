@@ -68,7 +68,8 @@ import {
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
 import { decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
-import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+import { requestPairing } from "./platforms/pairing.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -600,6 +601,14 @@ async function handleAdapterMessage(
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
+      if (decision.reason === "sender-not-allowed") {
+        const adapter = platformAdapter(message.platform);
+        if (adapter) {
+          requestPairing(adapter, message.senderId).catch((error) => {
+            log(`WARN: ${message.platform} pairing request failed: ${String(error)}`);
+          });
+        }
+      }
       return;
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
