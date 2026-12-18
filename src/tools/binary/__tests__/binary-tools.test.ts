@@ -3,7 +3,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildAllTools } from '../../../mcp/tool-registry.js';
-import { binaryStateDir, createBinaryTools, BINARY_OUTPUT_MAX } from '../tools.js';
+import { createBinaryTools, BINARY_OUTPUT_MAX } from '../tools.js';
+import { binaryStateDir } from '../project.js';
 import { GhidraWorker } from '../worker.js';
 
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-ghidra-worker.py');

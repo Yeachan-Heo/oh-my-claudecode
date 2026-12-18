@@ -7,7 +7,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createBinaryTools, binaryStateDir } from '../tools.js';
+import { createBinaryTools } from '../tools.js';
+import { binaryStateDir } from '../project.js';
 import { GhidraWorker } from '../worker.js';
 
 const ghidraDir = process.env.GHIDRA_INSTALL_DIR ?? '';
