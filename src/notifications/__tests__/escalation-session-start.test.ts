@@ -1,5 +1,5 @@
 /**
- * SessionStart view of open escalations (plan step E13-05, part d).
+ * SessionStart view of open escalations.
  *
  * Runs scripts/session-start.mjs as Claude Code does. The plugin dist is not
  * needed: the view reads the state file, and the same-start stale step is skipped
