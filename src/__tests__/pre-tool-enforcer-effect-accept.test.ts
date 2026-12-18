@@ -66,9 +66,8 @@ function runCall(toolName: string, toolInput: Record<string, unknown>, switchOn 
 }
 
 function reasonOf(result: ReturnType<typeof runCall>): string | undefined {
-  const text = result.stdout.trim();
   expect(result.status, result.stderr).toBe(0);
-  const output = JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  const output = JSON.parse(result.stdout.trim());
   return output?.hookSpecificOutput?.permissionDecision === 'deny'
     ? output.hookSpecificOutput.permissionDecisionReason
     : undefined;
