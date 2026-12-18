@@ -794,11 +794,12 @@ Task list of this agent. Registered only when `OMC_TASK_LIST=1` is set when the 
 
 #### `task_list`
 
-Sends the whole list as `items`, or changes it with `advance`, `done`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why.
+Sends the whole list as `items`, or changes it with `advance`, `done`, `drop`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why. `drop` marks the numbered tasks `abandoned`: a task that will not be done counts neither as open nor as done. A number beyond the list refuses the whole call, and the answer says why.
 
 ```
 task_list(items=[{"content": "Write tests", "status": "in_progress", "note": "Covering the parser edge cases"}])
 task_list(done=[1], advance=true)
+task_list(drop=[2])
 ```
 
 ---

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
-import { renderTodosWithCurrent } from '../hud/elements/todos.js';
+import { renderTodos, renderTodosWithCurrent } from '../hud/elements/todos.js';
 import {
   hudTodos,
   listSessionKeys,
@@ -59,6 +59,33 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+describe('abandoned tasks in the HUD', () => {
+  it('a dropped task is not counted: the HUD shows the working task of the open ones', async () => {
+    const sid = session();
+    saveList(sid, [
+      { content: 'Alpha', status: 'in_progress' },
+      { content: 'Beta', status: 'pending' },
+    ]);
+    L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { drop: [1] } }, writerEnv());
+
+    const record = await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+
+    expect(record?.items.map((item) => item.status)).toEqual(['abandoned', 'in_progress']);
+    expect(renderTodosWithCurrent(record?.items ?? [])?.replace(ANSI, '')).toBe('todos:0/1 (working: Beta)');
+    expect(renderTodos(record?.items ?? [])?.replace(ANSI, '')).toBe('todos:0/1');
+  });
+
+  it('a list of abandoned tasks alone is shown as nothing', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'abandoned' }]);
+
+    const record = await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+
+    expect(renderTodosWithCurrent(record?.items ?? [])).toBeNull();
+    expect(renderTodos(record?.items ?? [])).toBeNull();
+  });
 });
 
 describe('readAgentList', () => {
@@ -122,7 +149,8 @@ describe('hudTodos', () => {
 
     const fromTranscript = [{ content: 'From transcript', status: 'in_progress' as const }];
     expect(await hudTodos(fromTranscript, CWD, sid, null, processEnv)).toEqual(fromTranscript);
-    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'pending' }]);
+    // the list starts its first pending task when none is in progress (normalizeInProgress), so the HUD gets it in progress
+    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'in_progress' }]);
     expect(await hudTodos([], CWD, null, null, processEnv)).toEqual([]);
   });
 });
