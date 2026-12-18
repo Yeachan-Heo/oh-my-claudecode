@@ -79,6 +79,19 @@ Handle code quality, permissions, and subagent tracking.
 | code-simplifier | Auto-simplifies recently modified files on Stop (opt-in) |
 | workflow-drift-guard | Blocks only closed, local Stop-hook selection forks with two known-live alternatives and unchanged fake-completion blockers |
 
+## Hook integrity (opt-in)
+
+With `OMC_HOOK_INTEGRITY` set to `warn` or `enforce` (any other value leaves the check off, and it is off by default), OMC keeps a SHA-256 baseline of the hook scripts of the plugin. The baseline is written at the first SessionStart of each plugin version, in the OMC state directory, read-only (0444). Before a hook runs, `scripts/run.cjs` compares its script with the baseline:
+
+- `warn`: a tampered script runs, and stderr names it.
+- `enforce`: a tampered `PreToolUse` hook is refused with a permission decision (`deny`); any other tampered hook is skipped with a system message. The hook does not run in either case.
+
+The model cannot write the baseline directory while the check is on: a write tool call or a Bash command that targets it is refused.
+
+`omc hook-integrity verify [--json]` prints `PASS`, `FAIL`, `WARN` or `SKIP` for each script and exits 1 when one is tampered. `omc hook-integrity store` replaces the baseline; use it after a deliberate change of a script within the same version.
+
+Limits: the check protects a script changed after the first start of a version. It does not stop a malicious package, nor a process that also rewrites the baseline outside a session. It does not cover hooks of a standalone install (`~/.claude/hooks`), which have no `hooks.json`.
+
 ## Disabling Hooks
 
 ### Disable All Hooks
