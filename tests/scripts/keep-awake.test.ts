@@ -23,7 +23,7 @@ let configDir: string;
 let binDir: string;
 
 function leaseDir(): string {
-  return join(configDir, 'keep-awake');
+  return join(configDir, '.omc', 'keep-awake');
 }
 
 function writeLease(sessionId: string, until: number): void {
@@ -187,7 +187,9 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     expect(touchLease('s1', 900)).toBeNull();
     expect(await until(() => existsSync(fake.pidFile), 5000)).toBe(true);
     const inhibitorPid = Number(readFileSync(fake.pidFile, 'utf8'));
-    process.kill(holderPid(), 'SIGKILL');
+    const pid = holderPid();
+    expect(pid).toBeGreaterThan(0);
+    process.kill(pid, 'SIGKILL');
     expect(await until(() => !alive(inhibitorPid), 8000)).toBe(true);
   });
 
