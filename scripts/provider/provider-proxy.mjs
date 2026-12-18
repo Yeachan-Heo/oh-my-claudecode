@@ -42,7 +42,7 @@
 // Exit codes: 0 ok; 1 failure (not ready, port in use, not running for status); 2 bad
 // configuration or usage; 3 no usable key, or a start already in progress.
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync,
@@ -61,6 +61,7 @@ const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const accountsLib = require('./lib/accounts.cjs');
+const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 
@@ -119,7 +120,6 @@ const STRING_FLAGS = {
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
 const ENV_PREFIX = 'OMC_PROVIDER_PROXY_';
 
-const KEY_COMMAND_TIMEOUT_MS = 10000;
 const START_WAIT_MS = 15000;
 const START_POLL_MS = 200;
 const LOCK_WAIT_MS = 5000;
@@ -426,54 +426,6 @@ function resolveOptions(parsed, env) {
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
   return opts;
 }
-
-// --- key sources -------------------------------------------------------------------------------
-
-function cleanKey(text) {
-  const key = String(text ?? '').trim();
-  if (!key) return { error: 'is empty' };
-  if (/[\s\u0000-\u001f\u007f]/.test(key)) return { error: 'contains whitespace or control characters' };
-  return { key };
-}
-
-// First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
-function obtainKey(sources, env) {
-  const failures = [];
-  if (sources.command) {
-    const run = spawnSync(expandHome(sources.command), [], {
-      stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: KEY_COMMAND_TIMEOUT_MS, env,
-    });
-    if (run.error || run.status !== 0) {
-      failures.push(`key command ${run.error && run.error.code === 'ETIMEDOUT' ? 'timed out' : 'failed'}`);
-    } else {
-      const result = cleanKey(run.stdout);
-      if (result.key) return { key: result.key };
-      failures.push(`key command output ${result.error}`);
-    }
-  }
-  if (sources.file) {
-    let content = null;
-    try {
-      content = readFileSync(expandHome(sources.file), 'utf8');
-    } catch {
-      failures.push('key file cannot be read');
-    }
-    if (content !== null) {
-      const result = cleanKey(content);
-      if (result.key) return { key: result.key };
-      failures.push(`key file ${result.error}`);
-    }
-  }
-  if (sources.env) {
-    const result = cleanKey(env[sources.env]);
-    if (result.key) return { key: result.key };
-    failures.push(`key variable ${result.error === 'is empty' ? 'is not set or empty' : result.error}`);
-  }
-  if (failures.length === 0) failures.push('no key source is configured');
-  return { error: `no usable API key: ${failures.join('; ')}` };
-}
-
-const keySourcesOf = (key) => ({ command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
 
 // Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
 function readAccountKeys(accounts, env) {
