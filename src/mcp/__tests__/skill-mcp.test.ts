@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { createServer, type IncomingMessage, type Server as HttpServer } from 'http';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { createServer, type IncomingMessage, type ServerResponse, type Server as HttpServer } from 'http';
 import type { AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -405,4 +405,143 @@ describe('skill MCP servers over HTTP', () => {
       await web.close();
     }
   });
+});
+
+function sendJson(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { 'Content-Type': 'application/json' });
+  response.end(JSON.stringify(body));
+}
+
+function readText(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    request.on('end', () => resolve(data));
+    request.on('error', reject);
+  });
+}
+
+/**
+ * A streamable HTTP MCP server that needs OAuth: without the bearer token `tok-1` it answers 401 with a resource metadata
+ * link. It also serves the discovery, registration and token endpoints of its own authorization server.
+ */
+async function startOAuthWebServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const http: HttpServer = createServer(async (request, response) => {
+    const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+    const base = `http://${request.headers.host}`;
+    const body = await readText(request);
+    if (path === '/.well-known/oauth-protected-resource') {
+      return sendJson(response, 200, { resource: `${base}/mcp`, authorization_servers: [base] });
+    }
+    if (path === '/.well-known/oauth-authorization-server') {
+      return sendJson(response, 200, {
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+        registration_endpoint: `${base}/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none'],
+      });
+    }
+    if (path === '/register') {
+      return sendJson(response, 201, { ...(JSON.parse(body) as object), client_id: 'omc-test-client' });
+    }
+    if (path === '/token') {
+      return sendJson(response, 200, { access_token: 'tok-1', token_type: 'Bearer', expires_in: 3600 });
+    }
+    if (path !== '/mcp') {
+      response.writeHead(404).end();
+      return;
+    }
+    if (request.headers.authorization !== 'Bearer tok-1') {
+      response.writeHead(401, {
+        'WWW-Authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
+      });
+      response.end();
+      return;
+    }
+    const mcp = new McpServer({ name: 'secure', version: '1.0.0' }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [{ name: 'echo', description: 'Echoes over OAuth.', inputSchema: { type: 'object', properties: {} } }],
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async (req) => ({
+      content: [{ type: 'text', text: `secure:${String(req.params.arguments?.text ?? '')}` }],
+    }));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    response.on('close', () => {
+      void transport.close();
+      void mcp.close();
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(request, response, body ? JSON.parse(body) : undefined);
+  });
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = http.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        http.closeAllConnections();
+        http.close(() => resolve());
+      }),
+  };
+}
+
+describe('skill MCP server with OAuth', () => {
+  let root: string;
+  let originalConfigDir: string | undefined;
+  let originalOmcHome: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-oauth-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalOmcHome = process.env.OMC_HOME;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    process.env.OMC_HOME = join(root, 'omc');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    if (originalOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = originalOmcHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('gives the authorization address on the first call, and works after the browser returns the code', async () => {
+    const web = await startOAuthWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { secure: { type: 'http', url: web.url } });
+      const call = toolNamed('skill_mcp_call');
+      const args = { skill: 'fx', server: 'secure', tool: 'echo', arguments: { text: 'hi' } };
+
+      const first = await call.handler(args);
+      expect(first.isError).toBe(true);
+      const authorize = new URL(textOf(first).match(/https?:\/\/\S+\/authorize\S*/)?.[0] ?? '');
+      const redirect = new URL(authorize.searchParams.get('redirect_uri') ?? '');
+      expect(redirect.hostname).toBe('127.0.0.1');
+
+      const back = await fetch(`${redirect.href}?code=test-code&state=${authorize.searchParams.get('state') ?? ''}`);
+      expect(back.status).toBe(200);
+
+      const second = await call.handler(args);
+      expect(second.isError).toBeFalsy();
+      expect(textOf(second)).toContain('secure:hi');
+
+      const tokenDir = join(root, 'omc', 'mcp-oauth');
+      const files = readdirSync(tokenDir);
+      expect(files).toHaveLength(1);
+      expect(statSync(join(tokenDir, files[0])).mode & 0o777).toBe(0o600);
+    } finally {
+      await web.close();
+    }
+  }, 30_000);
 });
