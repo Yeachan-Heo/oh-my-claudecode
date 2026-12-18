@@ -12,8 +12,9 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse, printParseErrorCode, type ParseError } from 'jsonc-parser';
 import { TIGHTENING_FLAGS } from '../lib/security-config.js';
-import { REPLY_PLATFORMS, TEAM_PROVIDERS, WORKER_PERMISSION_PROFILES } from './vocabulary.js';
+import { weakerScopeFindings } from './scopes.js';
 import type { PolicyFinding } from './types.js';
+import { CANONICAL_TEAM_ROLES, REPLY_PLATFORMS, TEAM_PROVIDERS, WORKER_PERMISSION_PROFILES } from './vocabulary.js';
 
 export const POLICY_RELATIVE_PATH = join('.omc', 'policy.jsonc');
 export const POLICY_INVALID_CHECK = 'policy/policy-jsonc-invalid';
@@ -94,6 +95,18 @@ const INGRESS: Spec = {
   },
 };
 
+const SCOPE: Spec = {
+  kind: 'object',
+  fields: {
+    roles: { kind: 'enumList', values: CANONICAL_TEAM_ROLES },
+    channels: { kind: 'enumList', values: REPLY_PLATFORMS },
+    permissions: PERMISSIONS,
+    sandbox: SANDBOX,
+    team: TEAM,
+    ingress: INGRESS,
+  },
+};
+
 const SPEC: Record<string, Spec> = {
   permissions: PERMISSIONS,
   sandbox: SANDBOX,
@@ -104,6 +117,7 @@ const SPEC: Record<string, Spec> = {
   omc: OMC,
   team: TEAM,
   ingress: INGRESS,
+  scopes: { kind: 'map', value: SCOPE },
 };
 
 const FIX_HINT = 'Fix or remove the key in .omc/policy.jsonc; no section of the policy is applied until the file is valid.';
@@ -186,7 +200,39 @@ export function parsePolicy(text: string): { policy: PolicyDocument | null; find
   const findings: PolicyFinding[] = [];
   checkObject(value, SPEC, '', findings);
   if (findings.length > 0) return { policy: null, findings };
-  return { policy: value as PolicyDocument, findings };
+  const policy = value as PolicyDocument;
+  const scopeProblems = scopeFindings(policy);
+  if (scopeProblems.length > 0) return { policy: null, findings: scopeProblems };
+  return { policy, findings };
+}
+
+/**
+ * The problems of the scopes of a valid document: a scope names exactly one of roles and channels, a role scope has no
+ * ingress, a channel scope has no permissions, sandbox or team, and a repeated field is not weaker than the global one.
+ */
+function scopeFindings(policy: PolicyDocument): PolicyFinding[] {
+  const findings: PolicyFinding[] = [];
+  for (const [name, scope] of Object.entries(policy.scopes ?? {})) {
+    const path = `scopes.${name}`;
+    if ((scope.roles === undefined) === (scope.channels === undefined)) {
+      findings.push(invalid(path, `${path} names either roles or channels, and exactly one of them`));
+      continue;
+    }
+    if (scope.roles !== undefined && scope.ingress !== undefined) {
+      findings.push(invalid(`${path}.ingress`, `${path} names roles, so it cannot set ingress`));
+    }
+    if (scope.channels !== undefined) {
+      for (const section of ['permissions', 'sandbox', 'team'] as const) {
+        if (scope[section] !== undefined) {
+          findings.push(invalid(`${path}.${section}`, `${path} names channels, so it cannot set ${section}`));
+        }
+      }
+    }
+    for (const weaker of weakerScopeFindings(policy, scope)) {
+      findings.push(invalid(`${path}.${weaker.ocPath.replace(/^policy\.jsonc:/, '')}`, weaker.message));
+    }
+  }
+  return findings;
 }
 
 /** Reads and parses the policy file at `path`. `exists` is false when there is no file; a read error propagates. */

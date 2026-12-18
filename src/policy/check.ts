@@ -16,6 +16,7 @@ import {
 } from './evidence.js';
 import { defaultOmcState, type OmcStateSource, type ReplyState } from './omc-state.js';
 import type { PolicyDocument } from './schema.js';
+import { effectiveDocument } from './scopes.js';
 import type { PolicyFinding } from './types.js';
 import type { ReplyPlatform, WorkerProfile } from './vocabulary.js';
 
@@ -371,33 +372,37 @@ function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>[
 /** Every rule the policy names, run against the evidence. Findings are sorted by check id, then by path. */
 export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, options: CheckOptions): PolicyFinding[] {
   const ctx: CheckContext = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd), role: options.role };
+  // The global rules, with the scopes of the checked role merged in (the global rules alone without a role).
+  const doc = effectiveDocument(policy, options.role === undefined ? undefined : { role: options.role });
   const findings: PolicyFinding[] = [];
-  if (policy.permissions) findings.push(...permissionRules(ctx, policy.permissions));
-  if (policy.sandbox) findings.push(...sandboxRules(ctx, policy.sandbox));
-  if (policy.mcp) findings.push(...mcpRules(ctx, policy.mcp));
-  if (policy.hooks) findings.push(...hookRules(ctx, policy.hooks));
-  if (policy.env) findings.push(...envRules(ctx, policy.env));
-  if (policy.plugins) findings.push(...pluginRules(ctx, policy.plugins));
-  if (policy.omc?.requireSecurity && policy.omc.requireSecurity.length > 0) {
-    findings.push(...securityRules(ctx, policy.omc.requireSecurity));
+  if (doc.permissions) findings.push(...permissionRules(ctx, doc.permissions));
+  if (doc.sandbox) findings.push(...sandboxRules(ctx, doc.sandbox));
+  if (doc.mcp) findings.push(...mcpRules(ctx, doc.mcp));
+  if (doc.hooks) findings.push(...hookRules(ctx, doc.hooks));
+  if (doc.env) findings.push(...envRules(ctx, doc.env));
+  if (doc.plugins) findings.push(...pluginRules(ctx, doc.plugins));
+  if (doc.omc?.requireSecurity && doc.omc.requireSecurity.length > 0) {
+    findings.push(...securityRules(ctx, doc.omc.requireSecurity));
   }
-  const roleRouting = policy.team?.roleRouting;
+  const roleRouting = doc.team?.roleRouting;
   if (roleRouting) {
     findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) => roleRoutingRules(ctx, roleRouting, routing)));
   }
-  const allowedProfiles = policy.team?.workers?.allowPermissionProfiles;
+  const allowedProfiles = doc.team?.workers?.allowPermissionProfiles;
   const role = options.role;
   if (allowedProfiles !== undefined && role !== undefined) {
     findings.push(...withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile)));
   }
-  if (policy.ingress !== undefined) {
-    const reply = policy.ingress.reply;
-    if (reply) {
-      findings.push(...withEvidence('ingress.reply', () => ctx.omc.reply(), (state) => {
-        if (state === null) return [];
-        return state.platforms.flatMap((platform) => ingressRules(reply, platform, state));
-      }));
-    }
+  // Reply channels: a channel scope applies to its own platform, so each enabled platform gets its own effective rules.
+  const hasChannelScope = Object.values(policy.scopes ?? {}).some((scope) => scope.channels !== undefined);
+  if (policy.ingress !== undefined || hasChannelScope) {
+    findings.push(...withEvidence('ingress.reply', () => ctx.omc.reply(), (state) => {
+      if (state === null) return [];
+      return state.platforms.flatMap((platform) => {
+        const reply = effectiveDocument(policy, { channel: platform }).ingress?.reply;
+        return reply === undefined ? [] : ingressRules(reply, platform, state);
+      });
+    }));
   }
   return findings.sort((a, b) => a.checkId.localeCompare(b.checkId) || a.ocPath.localeCompare(b.ocPath));
 }
