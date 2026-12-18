@@ -67,7 +67,7 @@ const pressureCall = (session: string, stdout: string, total: number, env: Recor
     composeToolOutput(
       { tool_name: 'Bash', tool_response: bashResult(stdout), session_id: session },
       '',
-      { stateRoot, pressure: { anchor: anchor(total) } },
+      { stateRoot, pressure: anchor(total) },
     ),
   );
 
@@ -115,8 +115,7 @@ describe('pressure stage in composeToolOutput', () => {
     expect(out.isImage).toBe(false);
     const path = out.stdout.split('full output: ')[1].replace(/]$/, '');
     expect(readFileSync(path, 'utf8')).toBe(text);
-    const savings = readFileSync(join(stateRoot, 'state', 'compress', 'savings.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-    expect(savings.at(-1)).toMatchObject({ session: 'pressure-cut', tool: 'Bash', rule: 'pressure' });
+    expect(composed.savings.at(-1)).toMatchObject({ session: 'pressure-cut', tool: 'Bash', kind: 'pressure', rule: 'pressure' });
   });
 
   it('leaves the result alone without the override when the budget is above the static limit', () => {
@@ -132,7 +131,7 @@ describe('pressure stage in composeToolOutput', () => {
     );
     expect(noAnchor.updatedToolOutput).toBeUndefined();
     const switchOff = withEnv({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
-      composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(text), session_id: 'pressure-off' }, '', { stateRoot, pressure: { anchor: anchor(176000) } }),
+      composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(text), session_id: 'pressure-off' }, '', { stateRoot, pressure: anchor(176000) }),
     );
     expect(switchOff.updatedToolOutput).toBeUndefined();
   });
