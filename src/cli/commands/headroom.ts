@@ -10,7 +10,7 @@
  * HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on. No credential is read or written here.
  */
 
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'fs';
 import { delimiter, dirname, join } from 'path';
 import { Command } from 'commander';
@@ -264,6 +264,32 @@ export function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): HeadroomLaunchRes
   };
 }
 
+const MCP_ADD_ARGS = ['mcp', 'add', '--scope', 'project', 'headroom', '--', 'headroom', 'mcp', 'serve'];
+
+/**
+ * Register the Headroom MCP server in the project scope. Without --write the command is printed only;
+ * with --write it runs `claude mcp add`. MCP tools load deferred under the default tool search.
+ */
+export function headroomSetupMcpCommand(options: { write?: boolean }): number {
+  const shown = ['claude', ...MCP_ADD_ARGS].join(' ');
+  console.log(shown);
+  if (!options.write) {
+    console.log('Run with --write to register it. MCP tools load deferred under the default tool search.');
+    return 0;
+  }
+  try {
+    execFileSync('claude', MCP_ADD_ARGS, { stdio: 'inherit' });
+    return 0;
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { status?: number | null };
+    if (err.code === 'ENOENT') {
+      console.error('[omc] headroom: claude CLI not found in PATH.');
+      return 1;
+    }
+    return typeof err.status === 'number' && err.status !== 0 ? err.status : 1;
+  }
+}
+
 export function headroomCommand(): Command {
   const headroom = new Command('headroom')
     .description('Run the Headroom proxy for Claude Code sessions started with omc --headroom');
@@ -288,6 +314,14 @@ export function headroomCommand(): Command {
     .description('Show whether the Headroom proxy started by omc headroom start is running')
     .action(() => {
       process.exit(headroomStatusCommand());
+    });
+
+  headroom
+    .command('setup-mcp')
+    .description('Print the claude mcp add command for the Headroom MCP server; --write runs it')
+    .option('--write', 'run claude mcp add (project scope) instead of printing the command')
+    .action((options: { write?: boolean }) => {
+      process.exit(headroomSetupMcpCommand(options));
     });
 
   return headroom;
