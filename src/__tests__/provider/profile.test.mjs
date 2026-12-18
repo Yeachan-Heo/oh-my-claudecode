@@ -154,6 +154,25 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(load('http://llm.acme.example/anthropic').message).toMatch(/https URL/);
   });
 
+  it('apiKey none: a loopback or private network base URL loads without a key, any other host is refused with the field name apiKey', () => {
+    let index = 0;
+    const loadWith = (baseUrl, apiKey) => {
+      index += 1;
+      const { env } = writeProfile(join(tmp.dir, `none-${index}`), { baseUrl, apiKey });
+      return { env, error: codeOf(() => profile.loadProfile(env)) };
+    };
+    for (const accepted of ['http://192.168.1.5:8000/v1', 'http://10.1.2.3/v1', 'http://172.16.0.9:8000', 'http://172.31.255.1/v1', 'http://127.0.0.1:8000/v1', 'https://127.0.0.1:8443/v1']) {
+      expect(loadWith(accepted, { none: true }).error, accepted).toBeNull();
+    }
+    for (const refused of ['https://example.com/v1', 'http://172.32.0.1/v1', 'http://8.8.8.8/v1', 'http://10.evil.example/v1']) {
+      expect(loadWith(refused, { none: true }).error, refused).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('apiKey') });
+    }
+    const kept = loadWith('http://192.168.1.5:8000/v1', { none: true });
+    expect(profile.accountsOf(profile.loadProfile(kept.env).profile)[0].key).toEqual({ none: true });
+    expect(loadWith('http://192.168.1.5:8000/v1', { env: 'K' }).error).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('baseUrl') });
+    expect(loadWith('https://example.com/v1', { none: false }).error).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('apiKey') });
+  });
+
   it('rejects wrong types and ranges with exit 2 and the field name in the message', () => {
     const bad = [
       [{ limits: { maxSessions: -1 } }, 'limits.maxSessions'],
