@@ -2,15 +2,15 @@
  * `omc public-check`: private text in the content a repository publishes.
  *
  * Scans the tracked files (default), the added lines of the staged diff (--staged) or the added lines of the diff
- * against a revision (--range). The rules come from scripts/lib/public-safe-text.mjs. A tracked file under
- * .omc/state/ is reported by its path. Exit codes: 0 clean, 1 findings, 2 error.
+ * against a revision (--range). The rules and the line scan come from scripts/lib/public-boundary.mjs. A tracked file
+ * under .omc/state/ is reported by its path. Exit codes: 0 clean, 1 findings, 2 error.
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, readFileSync } from 'fs';
+import { readFileSync } from 'fs';
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { classifyPrivateText, PUBLIC_BOUNDARY_CATEGORIES } from '../../../scripts/lib/public-safe-text.mjs';
+import { addedLinesByFile, readPublicBoundarySettings, scanLines } from '../../../scripts/lib/public-boundary.mjs';
 
 const TRACKED_STATE_PREFIX = '.omc/state/';
 const BINARY_PROBE_BYTES = 8000;
@@ -31,48 +31,18 @@ export interface PublicCheckFinding {
   reason: string;
 }
 
-interface BoundaryConfig {
+interface Settings {
   orgMarkers: string[];
   allowPrivateDocUrls: string[];
+  publicRemotes: string[];
 }
 
-interface AddedLine {
+interface NumberedLine {
   number: number;
   text: string;
 }
 
 class PublicCheckError extends Error {}
-
-function readStringList(section: Record<string, unknown>, key: string): string[] {
-  const value = section[key];
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
-    throw new PublicCheckError(`publicBoundary.${key} must be a list of strings`);
-  }
-  return value as string[];
-}
-
-// The organization markers and the allowed documentation URLs come from the user configuration (`publicBoundary`).
-function readBoundaryConfig(): BoundaryConfig {
-  const path = join(getClaudeConfigDir(), '.omc-config.json');
-  if (!existsSync(path)) return { orgMarkers: [], allowPrivateDocUrls: [] };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    throw new PublicCheckError(`cannot parse ${path}`);
-  }
-  const section = (parsed as { publicBoundary?: unknown } | null)?.publicBoundary;
-  if (section === undefined) return { orgMarkers: [], allowPrivateDocUrls: [] };
-  if (section === null || typeof section !== 'object' || Array.isArray(section)) {
-    throw new PublicCheckError('publicBoundary must be an object');
-  }
-  const record = section as Record<string, unknown>;
-  return {
-    orgMarkers: readStringList(record, 'orgMarkers'),
-    allowPrivateDocUrls: readStringList(record, 'allowPrivateDocUrls'),
-  };
-}
 
 function git(cwd: string, args: string[]): string {
   try {
@@ -88,50 +58,11 @@ function git(cwd: string, args: string[]): string {
   }
 }
 
-// The added lines of a unified diff with zero context, grouped by the new path of each file.
-function parseAddedLines(diff: string): Map<string, AddedLine[]> {
-  const files = new Map<string, AddedLine[]>();
-  let file: string | null = null;
-  let newLine = 0;
-  // A `+++` line is a file header only before the first hunk of a file; inside a hunk it is an added line.
-  let inHunk = false;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      inHunk = false;
-      file = null;
-    } else if (!inHunk && line.startsWith('+++ ')) {
-      const target = line.slice(4);
-      file = target === '/dev/null' ? null : target.replace(/^b\//, '');
-      if (file !== null && !files.has(file)) files.set(file, []);
-    } else if (line.startsWith('@@ ')) {
-      inHunk = true;
-      const match = /\+(\d+)(?:,\d+)? @@/.exec(line);
-      newLine = match ? Number(match[1]) : 0;
-    } else if (inHunk && line.startsWith('+') && file !== null) {
-      files.get(file)?.push({ number: newLine, text: line.slice(1) });
-      newLine += 1;
-    }
-  }
-  return files;
-}
-
-// Classifies the text of one file as a whole (multi-line rules apply) and maps each hit back to its line.
-function scanFile(file: string, lines: AddedLine[], config: BoundaryConfig, findings: PublicCheckFinding[]): void {
-  const text = lines.map((line) => line.text).join('\n');
-  const starts: number[] = [];
-  let offset = 0;
-  for (const line of lines) {
-    starts.push(offset);
-    offset += line.text.length + 1;
-  }
-  const hits = classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES, {
-    orgMarkers: config.orgMarkers,
-    allowedUrls: config.allowPrivateDocUrls,
-  });
-  for (const hit of hits) {
-    let k = starts.length - 1;
-    while (k > 0 && starts[k] > hit.index) k -= 1;
-    findings.push({ file, line: lines[k].number, category: hit.category, reason: hit.reason });
+function settingsOrThrow(): Settings {
+  try {
+    return readPublicBoundarySettings(join(getClaudeConfigDir(), '.omc-config.json'));
+  } catch (error) {
+    throw new PublicCheckError(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -141,7 +72,13 @@ function checkPath(file: string, findings: PublicCheckFinding[]): void {
   }
 }
 
-function scanTracked(root: string, config: BoundaryConfig, findings: PublicCheckFinding[]): void {
+function addHits(file: string, lines: NumberedLine[], settings: Settings, findings: PublicCheckFinding[]): void {
+  for (const hit of scanLines(lines, settings)) {
+    findings.push({ file, line: hit.line, category: hit.category, reason: hit.reason });
+  }
+}
+
+function scanTracked(root: string, settings: Settings, findings: PublicCheckFinding[]): void {
   const files = git(root, ['ls-files', '-z']).split('\0').filter((file) => file !== '');
   for (const file of files) {
     checkPath(file, findings);
@@ -153,14 +90,15 @@ function scanTracked(root: string, config: BoundaryConfig, findings: PublicCheck
     }
     if (content.subarray(0, BINARY_PROBE_BYTES).includes(0)) continue;
     const lines = content.toString('utf8').split('\n').map((text, index) => ({ number: index + 1, text }));
-    scanFile(file, lines, config, findings);
+    addHits(file, lines, settings, findings);
   }
 }
 
-function scanDiff(root: string, args: string[], config: BoundaryConfig, findings: PublicCheckFinding[]): void {
-  for (const [file, lines] of parseAddedLines(git(root, ['diff', '--unified=0', '--no-color', '--no-ext-diff', ...args]))) {
+function scanDiff(root: string, args: string[], settings: Settings, findings: PublicCheckFinding[]): void {
+  const diff = git(root, ['diff', '--unified=0', '--no-color', '--no-ext-diff', ...args]);
+  for (const [file, lines] of addedLinesByFile(diff)) {
     checkPath(file, findings);
-    scanFile(file, lines, config, findings);
+    addHits(file, lines, settings, findings);
   }
 }
 
@@ -170,11 +108,11 @@ function collectFindings(options: PublicCheckOptions): PublicCheckFinding[] {
   if (options.range !== undefined && options.range.trim() === '') throw new PublicCheckError('--range needs a revision');
   const cwd = options.cwd ?? process.cwd();
   const root = git(cwd, ['rev-parse', '--show-toplevel']).trim();
-  const config = readBoundaryConfig();
+  const settings = settingsOrThrow();
   const findings: PublicCheckFinding[] = [];
-  if (options.staged) scanDiff(root, ['--cached'], config, findings);
-  else if (options.range !== undefined) scanDiff(root, [options.range], config, findings);
-  else scanTracked(root, config, findings);
+  if (options.staged) scanDiff(root, ['--cached'], settings, findings);
+  else if (options.range !== undefined) scanDiff(root, [options.range], settings, findings);
+  else scanTracked(root, settings, findings);
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.category.localeCompare(b.category));
   return findings.filter(
     (finding, index) =>
