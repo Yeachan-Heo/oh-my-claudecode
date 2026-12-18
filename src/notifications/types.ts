@@ -16,7 +16,8 @@ export type NotificationEvent =
   | "session-idle"
   | "ask-user-question"
   | "agent-call"
-  | "approval-request";
+  | "approval-request"
+  | "script-message";
 
 /** Supported notification platforms */
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
@@ -160,6 +161,7 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
   };
 }
 
