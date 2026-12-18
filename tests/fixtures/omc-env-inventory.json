@@ -130,6 +130,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_TOOLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
@@ -591,6 +595,10 @@
     },
     {
       "name": "OMC_ROUTING_FORCE_INHERIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
     {
