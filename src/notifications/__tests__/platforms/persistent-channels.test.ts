@@ -191,11 +191,17 @@ describe("twitch", () => {
       if (line.startsWith("JOIN ")) write(":omcbot!omcbot@omcbot.tmi.twitch.tv JOIN #chan");
     });
     servers.push(irc);
-    const env = { OMC_TWITCH_TOKEN: "oauth:tok", OMC_TWITCH_NICK: "omcbot", OMC_TWITCH_CHANNEL: "#chan" };
+    const env = {
+      OMC_TWITCH_TOKEN: "oauth:tok",
+      OMC_TWITCH_NICK: "omcbot",
+      OMC_TWITCH_CHANNEL: "#chan",
+      OMC_TWITCH_HOST: "127.0.0.1",
+      OMC_TWITCH_PORT: String(irc.port),
+    };
     const result = await sendTwitch(
       { event: "session-stop", sessionId: "s", message: "hi" } as never,
       env,
-      (host, port) => connectTcp({ host, port: irc.port }),
+      (host, port) => connectTcp({ host, port }),
     );
     expect(result).toEqual({ platform: "twitch", success: true });
     await waitFor(() => irc.lines.includes("QUIT"));
