@@ -3,11 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { baselineOf, judgeRound, recordAssessment, stopReason } from '../accept.js';
+import { baselineOf, judgeRound, recordAssessment, stopReason, type ScoredJudge } from '../accept.js';
+import type { JudgeAssessment } from '../judges.js';
 import { initRun, loadRunRubric } from '../ledger.js';
 
+type Assessment = { pairId: string; sha256: string; judges: JudgeAssessment[] };
+
 // A judge result as scored by scoreRubric: only the fields the acceptance rule reads.
-function judge(aggregate: number, extra: Record<string, unknown> = {}) {
+function judge(aggregate: number, extra: Partial<ScoredJudge> = {}): ScoredJudge {
   return {
     aggregate,
     verdict: 'fail',
@@ -102,7 +105,7 @@ describe('recording an assessment', () => {
     writeFileSync(candidate, 'candidate text\n');
     runDir = initRun({ runsRoot: join(root, '.omc', 'refine'), target: candidate, profile: 'plan' }).dir;
     // Round 0 is the original: every criterion at 3, aggregate 75, so later rounds have an incumbent.
-    const baseline = {
+    const baseline: Assessment = {
       pairId: 'p0',
       sha256: sha(candidate),
       judges: [
@@ -123,7 +126,7 @@ describe('recording an assessment', () => {
     names().map((name) => ({ id: name, score, evidence: 'e', reason: 'r' }));
 
   it('rejects an assessment with a single judge response', () => {
-    const one = {
+    const one: Assessment = {
       pairId: 'p1',
       sha256: sha(candidate),
       judges: [{ provider: 'claude', ok: true, criteria: allScores(4), blockers: [] }],
@@ -134,7 +137,7 @@ describe('recording an assessment', () => {
   });
 
   it('rejects an assessment whose sha256 does not match the candidate bytes', () => {
-    const two = {
+    const two: Assessment = {
       pairId: 'p1',
       sha256: '0'.repeat(64),
       judges: [
@@ -148,7 +151,7 @@ describe('recording an assessment', () => {
   });
 
   it('marks target_met only when the scored bytes match the delivered file', () => {
-    const two = {
+    const two: Assessment = {
       pairId: 'p1',
       sha256: sha(candidate),
       judges: [
@@ -162,7 +165,7 @@ describe('recording an assessment', () => {
   });
 
   it('treats a judge that returned no score as incomplete, not as a score', () => {
-    const incomplete = {
+    const incomplete: Assessment = {
       pairId: 'p2',
       sha256: sha(candidate),
       judges: [

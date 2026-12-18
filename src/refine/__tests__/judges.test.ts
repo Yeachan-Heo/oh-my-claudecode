@@ -95,7 +95,9 @@ describe('judge response parsing', () => {
 
 describe('judge pair', () => {
   it('sends the same blind prompt to both providers and records two calls', async () => {
-    const ask = vi.fn(async (provider: string) => validReply(provider === 'claude' ? 4 : 3));
+    const ask = vi.fn<(provider: string, prompt: string) => Promise<string>>(async (provider) =>
+      validReply(provider === 'claude' ? 4 : 3),
+    );
     const assessment = await runJudgePair({
       runDir,
       pairId: 'p1',
@@ -115,7 +117,7 @@ describe('judge pair', () => {
   });
 
   it('records a timeout as no score and does not retry it', async () => {
-    const ask = vi.fn(async (provider: string) => {
+    const ask = vi.fn<(provider: string, prompt: string) => Promise<string>>(async (provider) => {
       if (provider === 'codex') throw new Error('timeout');
       return validReply(4);
     });
