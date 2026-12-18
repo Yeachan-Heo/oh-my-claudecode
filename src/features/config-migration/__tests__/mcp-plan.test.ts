@@ -132,12 +132,12 @@ describe('config migration plan: MCP servers', () => {
     }));
 
     const plan = buildMigrationPlan({ from: 'cursor', scope: 'project', projectRoot: projectDir });
-    expect(plan.items.map(item => [item.kind, item.name ?? null, item.action])).toEqual([
+    expect(plan.items.filter(item => item.kind === 'mcp').map(item => [item.kind, item.name ?? null, item.action])).toEqual([
       ['mcp', 'cursorSrv', 'add'],
     ]);
 
     const codexPlan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
-    expect(codexPlan.items).toEqual([
+    expect(codexPlan.items.filter(item => item.kind === 'mcp')).toEqual([
       expect.objectContaining({ kind: 'mcp', action: 'source-missing' }),
     ]);
   });

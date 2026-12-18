@@ -1,4 +1,5 @@
 import type { UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import { planFileItems } from './plan-files.js';
 import { planMcpItems } from './plan-mcp.js';
 import type { MigrationItem, MigrationPlan, MigrationPlanOptions } from './types.js';
 
@@ -29,7 +30,7 @@ export function maskEntry(entry: UnifiedMcpRegistryEntry): UnifiedMcpRegistryEnt
 }
 
 export function buildMigrationPlan(options: MigrationPlanOptions): MigrationPlan {
-  const items = [...planMcpItems(options)];
+  const items = [...planMcpItems(options), ...planFileItems(options)];
 
   const sideEffects: string[] = [];
   if (options.scope === 'user') {

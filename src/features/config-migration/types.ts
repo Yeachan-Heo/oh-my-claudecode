@@ -16,7 +16,7 @@ export type MigrationAction =
 /** A file that apply writes. `content` is the full new file content. */
 export interface MigrationFileWrite {
   path: string;
-  content: string;
+  content: Uint8Array;
 }
 
 export interface MigrationItem {

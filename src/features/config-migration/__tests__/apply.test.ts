@@ -80,7 +80,7 @@ describe('config migration apply and rollback', () => {
     expect(doc.mcpServers.gamma.env).toEqual({ TOKEN: SECRET });
     expect(doc.mcpServers.beta).toEqual({ command: 'other-bin' });
     expect(result.written.map(item => item.name)).toEqual(['alpha', 'gamma']);
-    expect(result.skipped.map(item => [item.name, item.action])).toEqual([['beta', 'conflict']]);
+    expect(result.skipped.filter(item => item.kind === 'mcp').map(item => [item.name, item.action])).toEqual([['beta', 'conflict']]);
 
     // .mcp.json carries the imported env because the server needs it to start.
     // Everything OMC writes next to the manifest stays value-free.

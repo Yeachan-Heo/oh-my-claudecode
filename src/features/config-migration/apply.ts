@@ -27,6 +27,7 @@ import type {
 const MANIFEST_SCHEMA_VERSION = 1;
 const ENTRIES_BEFORE_FILE = 'entries-before.json';
 const MCP_CONFIG_FILE = '.mcp.json';
+const BACKUP_DIR = 'files';
 const ID_PATTERN = /^[A-Za-z0-9-]+$/;
 
 export interface ApplyOptions {
@@ -57,7 +58,7 @@ interface ServerRecord {
 
 interface FileRecord {
   path: string;
-  kind: 'mcp-config';
+  kind: 'mcp-config' | 'file';
   existedBefore: boolean;
   sha256Before: string | null;
   sha256After: string;
@@ -118,9 +119,8 @@ function stateDirFor(id: string): string {
 }
 
 function isWritable(item: MigrationItem, options: ApplyOptions): boolean {
-  return item.kind === 'mcp'
-    && item.entry !== undefined
-    && (item.action === 'add' || (item.action === 'conflict' && options.overwrite));
+  const hasPayload = item.kind === 'mcp' ? item.entry !== undefined : item.writes !== undefined;
+  return hasPayload && (item.action === 'add' || (item.action === 'conflict' && options.overwrite));
 }
 
 function toApplied(item: MigrationItem, reason?: string): AppliedItem {
@@ -138,9 +138,9 @@ function beforeEntryOf(entriesBefore: EntryBefore[], scope: MigrationScope, name
 }
 
 /**
- * Writes the plan's MCP servers. The order is fixed: read the before state,
- * persist entries and copies before the first target write, write the targets,
- * then write the manifest. Without a manifest there is nothing to roll back.
+ * Writes the plan's items. The order is fixed: read the before state, persist
+ * entries and copies before the first target write, write the targets, then
+ * write the manifest. Without a manifest there is nothing to roll back.
  */
 export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): ApplyResult {
   const id = newMigrationId();
@@ -148,8 +148,9 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   const manifestPath = manifestPathFor(id, plan.projectRoot);
 
   const toWrite = plan.items.filter(item => isWritable(item, options));
-  const projectItems = toWrite.filter(item => item.scope === 'project');
-  const userItems = toWrite.filter(item => item.scope === 'user');
+  const projectItems = toWrite.filter(item => item.kind === 'mcp' && item.scope === 'project');
+  const userItems = toWrite.filter(item => item.kind === 'mcp' && item.scope === 'user');
+  const fileItems = toWrite.filter(item => item.kind !== 'mcp');
 
   // Phase 1: read the before state.
   const entriesBefore: EntryBefore[] = [];
@@ -175,11 +176,28 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     entriesBefore.push({ scope: 'user', name: item.name ?? '', entry: userBefore?.[item.name ?? ''] ?? null });
   }
 
+  const fileBefore = new Map<string, Buffer | null>();
+  for (const item of fileItems) {
+    for (const write of item.writes ?? []) {
+      fileBefore.set(write.path, readBytesOrNull(write.path));
+    }
+  }
+
   // Phase 2: persist what rollback needs before any target changes.
   writeProtectedFile(join(stateDir, ENTRIES_BEFORE_FILE), JSON.stringify(entriesBefore, null, 2));
-  const projectBackup = projectTarget?.before ? 'files/0' : null;
-  if (projectTarget?.before && projectBackup) {
-    writeProtectedFile(join(stateDir, projectBackup), projectTarget.before);
+  let backupIndex = 0;
+  const nextBackup = (): string => `${BACKUP_DIR}/${backupIndex++}`;
+  const backups = new Map<string, string>();
+  const persistBackup = (path: string, before: Buffer | null): string | null => {
+    if (before === null) return null;
+    const relative = nextBackup();
+    writeProtectedFile(join(stateDir, relative), before);
+    backups.set(path, relative);
+    return relative;
+  };
+  const projectBackup = projectTarget ? persistBackup(projectTarget.path, projectTarget.before) : null;
+  for (const [path, before] of fileBefore) {
+    persistBackup(path, before);
   }
 
   // Phase 3: write the targets.
@@ -234,6 +252,22 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
       });
       written.push(toApplied(item));
     }
+  }
+
+  for (const item of fileItems) {
+    for (const write of item.writes ?? []) {
+      const before = fileBefore.get(write.path) ?? null;
+      atomicWriteFileSync(write.path, write.content);
+      files.push({
+        path: write.path,
+        kind: 'file',
+        existedBefore: before !== null,
+        sha256Before: before ? sha256Text(before) : null,
+        sha256After: sha256Text(write.content),
+        backup: backups.get(write.path) ?? null,
+      });
+    }
+    written.push(toApplied(item));
   }
 
   // Phase 4: manifest. Names, scopes, hashes and file paths only, never values.

@@ -102,12 +102,12 @@ describe('config migration: commands, skills and symlinks', () => {
     writeText(join(claudeDir, 'commands', 'review.md'), prompt);
 
     const identical = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
-    expect(identical.items.map(item => [item.name, item.action])).toEqual([['review', 'skip-identical']]);
+    expect(identical.items.filter(item => item.kind === 'command').map(item => [item.name, item.action])).toEqual([['review', 'skip-identical']]);
 
     const other = '---\nname: review\ndescription: Mine\n---\n\nMine\n';
     writeText(join(claudeDir, 'commands', 'review.md'), other);
     const conflict = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
-    expect(conflict.items.map(item => [item.name, item.action])).toEqual([['review', 'conflict']]);
+    expect(conflict.items.filter(item => item.kind === 'command').map(item => [item.name, item.action])).toEqual([['review', 'conflict']]);
 
     const { id } = applyMigrationPlan(conflict, { overwrite: true });
     expect(readFileSync(join(claudeDir, 'commands', 'review.md'), 'utf-8')).toBe(prompt);
