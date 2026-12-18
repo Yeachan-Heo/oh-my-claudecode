@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { consumeConsent, projectRootOf } from '../../lib/standing-consents.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 
 export interface PermissionRequestInput {
@@ -577,8 +578,32 @@ export function processPermissionRequest(input: PermissionRequestInput): HookOut
     };
   }
 
+  // Standing consent: the user approved this exact command in advance
+  if (standingConsentAllows('bash', command, input.cwd)) {
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: {
+          behavior: 'allow',
+        },
+      },
+    };
+  }
+
   // Default: let normal permission flow handle it
   return { continue: true };
+}
+
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1, src/lib/standing-consents.ts). A use is recorded before the decision.
+// A log that cannot be read or locked in time decides nothing, so the normal permission flow asks.
+function standingConsentAllows(kind: 'bash', subject: string, cwd: string): boolean {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return false;
+  try {
+    return consumeConsent({ kind, subject, projectRoot: projectRootOf(cwd), now: new Date() }) !== null;
+  } catch {
+    return false;
+  }
 }
 
 /**
