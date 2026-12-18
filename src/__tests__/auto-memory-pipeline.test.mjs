@@ -169,7 +169,7 @@ describe('auto memory pipeline: model call and files', () => {
     const summary = readFileSync(join(dir, 'memory_summary.md'), 'utf8');
     expect(summary.length).toBeLessThanOrEqual(1500);
     expect(summary.length).toBeGreaterThan(1000);
-    expect(summary.split('\n').every((line) => line.length === 53)).toBe(true);
+    expect(summary.trimEnd().split('\n').every((line) => line.length === 53)).toBe(true);
     const index = readFileSync(join(dir, 'MEMORY.md'), 'utf8');
     expect(index).toContain('first');
     expect(index).toContain('second');
