@@ -1,0 +1,259 @@
+/* global process, URL */
+// Account command: the listing, the session commands (pin, auto, reset, next) and the terminal-only add and remove.
+// Each case runs the command as a process with a profile file, a state directory and, for a session, CLAUDE_CODE_SESSION_ID.
+// Key files are written by the test and never printed; labels carry a mail-like text to check that it stays out of the model's output.
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { makeTmp, runNode } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
+const CLI = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
+const accounts = require(join(LIB, 'accounts.cjs'));
+const { loadProfile } = require(join(LIB, 'profile.cjs'));
+
+const HOUR = 3600_000;
+const LABEL_A = 'ana@example.com';
+
+describe.skipIf(process.platform === 'win32')('account command', () => {
+  let tmp;
+  let counter = 0;
+
+  beforeAll(() => {
+    tmp = makeTmp('provider-accounts-cli-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  // A profile file with two accounts (alpha, beta) whose key files are written here, the pool switched on, and the
+  // environment that finds the profile. Returns the paths the tests need.
+  function setup(list) {
+    counter += 1;
+    const dir = join(tmp.dir, `case-${counter}`);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const keyFile = (id) => {
+      const file = join(dir, `key-${id}`);
+      writeFileSync(file, `FAKE-KEY-${id.toUpperCase()}\n`, { mode: 0o600 });
+      return file;
+    };
+    const accountList = list ?? [
+      { id: 'alpha', label: LABEL_A, type: 'api-key', key: { file: keyFile('alpha') } },
+      { id: 'beta', label: 'beta label', type: 'api-key', key: { file: keyFile('beta') } },
+    ];
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: 'https://llm.acme.example/anthropic',
+          shimNames: [],
+          stateDir: join(dir, 'state'),
+          models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
+          accounts: accountList,
+          accountPool: { enabled: true },
+        },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file };
+    const c = {
+      dir,
+      file,
+      env,
+      stateFile: join(dir, 'state', 'accounts', 'state.json'),
+      journalFile: join(dir, 'state', 'accounts', 'journal.jsonl'),
+      keyFile,
+      // The token file that `add` expects for an account: keys/<profile>/<id>/token, next to the profiles file.
+      tokenFile: (id) => join(dir, 'keys', 'acme', id, 'token'),
+      session: (id) => ({ ...env, CLAUDE_CODE_SESSION_ID: id }),
+    };
+    return c;
+  }
+
+  const readState = (c) => JSON.parse(readFileSync(c.stateFile, 'utf8'));
+  const journal = (c) => (existsSync(c.journalFile) ? readFileSync(c.journalFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const profileText = (c) => readFileSync(c.file, 'utf8');
+  const cli = (args, env) => runNode(CLI, args, { env });
+  const out = (run) => `${run.stdout}${run.stderr}`;
+
+  it('lists the accounts without labels, mail addresses, key paths or tokens, in text and in JSON', () => {
+    const c = setup();
+    const text = cli(['list'], c.env);
+    expect(text.status).toBe(0);
+    expect(text.stdout).toMatch(/ID\s+TYPE\s+STATE\s+RESET\s+LAST/);
+    expect(text.stdout).toMatch(/alpha\s+api-key\s+free/);
+    expect(text.stdout).toMatch(/beta\s+api-key\s+free/);
+    expect(out(text)).not.toContain('@');
+    expect(out(text)).not.toContain(c.dir);
+    expect(out(text)).not.toContain('FAKE-KEY');
+
+    const json = cli(['status', '--json'], c.env);
+    expect(json.status).toBe(0);
+    const parsed = JSON.parse(json.stdout);
+    expect(parsed.accounts.map((a) => a.id)).toEqual(['alpha', 'beta']);
+    expect(parsed.accounts[0]).toEqual({ id: 'alpha', type: 'api-key', state: 'free', reset: null, last: null });
+    expect(out(json)).not.toContain('@');
+    expect(out(json)).not.toContain(c.dir);
+  });
+
+  it('prints the label with --labels in a terminal, and refuses --labels from a session', () => {
+    const c = setup();
+    const terminal = cli(['list', '--labels'], c.env);
+    expect(terminal.status).toBe(0);
+    expect(terminal.stdout).toContain(LABEL_A);
+
+    const session = cli(['list', '--labels'], c.session('sess-1'));
+    expect(session.status).toBe(2);
+    expect(out(session)).not.toContain('@');
+  });
+
+  it('pin and auto from a session write the session selector and a journal row with source session', () => {
+    const c = setup();
+    expect(cli(['pin', 'beta'], c.session('sess-1')).status).toBe(0);
+    expect(readState(c).sessions['sess-1'].pin).toEqual({ account: 'beta', strict: false });
+    expect(journal(c).at(-1)).toMatchObject({ session: 'sess-1', to: 'beta', reason: 'pin', source: 'session' });
+
+    expect(cli(['auto'], c.session('sess-1')).status).toBe(0);
+    expect(readState(c).sessions['sess-1'].pin).toBeUndefined();
+    expect(journal(c).at(-1)).toMatchObject({ session: 'sess-1', reason: 'unpin', source: 'session' });
+  });
+
+  it('needs --session for pin and auto in a terminal, and refuses --session inside a session', () => {
+    const c = setup();
+    expect(cli(['pin', 'beta'], c.env).status).toBe(2);
+    expect(cli(['auto'], c.env).status).toBe(2);
+    expect(cli(['pin', 'beta', '--session', 'term-1'], c.env).status).toBe(0);
+    expect(readState(c).sessions['term-1'].pin.account).toBe('beta');
+    expect(cli(['pin', 'alpha', '--session', 'other'], c.session('sess-1')).status).toBe(2);
+    expect(readState(c).sessions.other).toBeUndefined();
+  });
+
+  it('next prints the account the selector gets and changes no state', () => {
+    const c = setup();
+    expect(cli(['pin', 'beta', '--session', 'term-1'], c.env).status).toBe(0);
+    const before = statSync(c.stateFile, { bigint: true });
+    const picked = cli(['next', '--session', 'term-2'], c.env);
+    expect(picked.status).toBe(0);
+    expect(picked.stdout.trim()).toBe('alpha');
+    const again = cli(['next', '--session', 'term-1'], c.env);
+    expect(again.stdout.trim()).toBe('beta');
+    const after = statSync(c.stateFile, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(readState(c).sessions['term-2']).toBeUndefined();
+  });
+
+  it('reset clears the bench of an account at once: the listing shows the bench, then the account is free', () => {
+    const c = setup();
+    const profile = loadProfile(c.env).profile;
+    const resetAt = Date.now() + HOUR;
+    accounts.markFailure(profile, c.env, { session: 's1', account: 'alpha', reason: 'quota', resetAt });
+    const benched = cli(['list'], c.env);
+    expect(benched.stdout).toMatch(/alpha\s+api-key\s+benched\s+\S+\s+quota/);
+    expect(cli(['next'], c.env).stdout.trim()).toBe('beta');
+
+    expect(cli(['reset', 'alpha'], c.session('sess-1')).status).toBe(0);
+    expect(cli(['list'], c.env).stdout).toMatch(/alpha\s+api-key\s+free/);
+    expect(cli(['next'], c.env).stdout.trim()).toBe('alpha');
+    expect(journal(c).at(-1)).toMatchObject({ to: 'alpha', reason: 'bench_cleared', source: 'session' });
+  });
+
+  it('next exits 4 with the nearest reset when every account is benched', () => {
+    const c = setup();
+    const profile = loadProfile(c.env).profile;
+    const resetAt = Date.now() + HOUR;
+    accounts.markFailure(profile, c.env, { session: 's1', account: 'alpha', reason: 'quota', resetAt });
+    accounts.markFailure(profile, c.env, { session: 's1', account: 'beta', reason: 'quota', resetAt: resetAt + HOUR });
+    const run = cli(['next'], c.env);
+    expect(run.status).toBe(4);
+    expect(run.stdout).toBe(`exhausted until ${new Date(resetAt).toISOString()}\n`);
+  });
+
+  it('add and remove refuse a session with exit 2, print one command for a terminal and change nothing', () => {
+    const c = setup();
+    const before = profileText(c);
+    const added = cli(['add', 'gamma', '--type', 'api-key'], c.session('sess-1'));
+    expect(added.status).toBe(2);
+    expect(out(added)).toContain('provider-accounts.cjs');
+    expect(out(added)).not.toContain(c.dir);
+    expect(out(added)).not.toContain('@');
+    const removed = cli(['remove', 'beta'], c.session('sess-1'));
+    expect(removed.status).toBe(2);
+    expect(profileText(c)).toBe(before);
+  });
+
+  it('add in a terminal prints one command that stores the token without echo, and writes nothing until the token file exists', () => {
+    const c = setup();
+    const before = profileText(c);
+    const run = cli(['add', 'gamma', '--type', 'api-key', '--label', 'gamma label'], c.env);
+    expect(run.status).toBe(0);
+    const lines = run.stdout.split('\n').filter((line) => line.includes('read -rs'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(c.tokenFile('gamma'));
+    expect(lines[0]).toContain('umask 077');
+    expect(existsSync(c.tokenFile('gamma'))).toBe(false);
+    expect(profileText(c)).toBe(before);
+  });
+
+  it('add with the token file in place appends the account; a duplicate id and a profile file with comments are refused', () => {
+    const c = setup();
+    mkdirSync(join(c.dir, 'keys', 'acme', 'gamma'), { recursive: true, mode: 0o700 });
+    writeFileSync(c.tokenFile('gamma'), 'FAKE-KEY-GAMMA\n', { mode: 0o600 });
+    const added = cli(['add', 'gamma', '--type', 'api-key', '--label', 'gamma label', '--priority', '3'], c.env);
+    expect(added.status).toBe(0);
+    const doc = JSON.parse(profileText(c));
+    expect(doc.profiles.acme.accounts.at(-1)).toEqual({ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.tokenFile('gamma') }, priority: 3 });
+    expect(loadProfile(c.env).profile.accounts.map((a) => a.id)).toEqual(['alpha', 'beta', 'gamma']);
+
+    expect(cli(['add', 'alpha', '--type', 'api-key'], c.env).status).toBe(2);
+
+    const commented = `// keep this comment\n${profileText(c)}`;
+    writeFileSync(c.file, commented, { mode: 0o600 });
+    const refused = cli(['add', 'delta', '--type', 'api-key'], c.env);
+    expect(refused.status).toBe(2);
+    expect(out(refused)).toMatch(/comment/i);
+    expect(profileText(c)).toBe(commented);
+  });
+
+  it('add refuses a token file that others can read', () => {
+    const c = setup();
+    mkdirSync(join(c.dir, 'keys', 'acme', 'gamma'), { recursive: true, mode: 0o700 });
+    writeFileSync(c.tokenFile('gamma'), 'FAKE-KEY-GAMMA\n', { mode: 0o644 });
+    chmodSync(c.tokenFile('gamma'), 0o644);
+    const before = profileText(c);
+    const run = cli(['add', 'gamma', '--type', 'api-key'], c.env);
+    expect(run.status).toBe(2);
+    expect(out(run)).toMatch(/0600/);
+    expect(profileText(c)).toBe(before);
+  });
+
+  it('warns when the new account reads a key file that another account already reads', () => {
+    const c = setup();
+    // beta (set by hand) already reads the token file that add derives for gamma.
+    mkdirSync(join(c.dir, 'keys', 'acme', 'gamma'), { recursive: true, mode: 0o700 });
+    writeFileSync(c.tokenFile('gamma'), 'FAKE-KEY-GAMMA\n', { mode: 0o600 });
+    const doc = JSON.parse(profileText(c));
+    doc.profiles.acme.accounts[1].key = { file: c.tokenFile('gamma') };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+
+    const run = cli(['add', 'gamma', '--type', 'api-key'], c.env);
+    expect(run.status).toBe(0);
+    expect(out(run)).toMatch(/warning[^\n]*beta/i);
+    expect(out(run)).not.toContain(c.dir);
+  });
+
+  it('remove deletes the account, leaves its key file, and refuses to remove the last account', () => {
+    const c = setup();
+    const keyOfBeta = c.keyFile('beta');
+    expect(cli(['remove', 'beta'], c.env).status).toBe(0);
+    expect(loadProfile(c.env).profile.accounts.map((a) => a.id)).toEqual(['alpha']);
+    expect(existsSync(keyOfBeta)).toBe(true);
+    expect(statSync(keyOfBeta).mode & 0o777).toBe(0o600);
+    expect(cli(['remove', 'alpha'], c.env).status).toBe(2);
+    expect(loadProfile(c.env).profile.accounts.map((a) => a.id)).toEqual(['alpha']);
+  });
+});

@@ -1,27 +1,14 @@
-import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
+import type { ToolCategory } from '../constants/index.js';
+import {
+  DISABLE_TOOLS_GROUP_MAP as SHARED_DISABLE_TOOLS_GROUP_MAP,
+  parseDisabledGroups as parseSharedDisabledGroups,
+} from '../../scripts/lib/tool-groups.mjs';
 
 /**
  * Map from user-facing OMC_DISABLE_TOOLS group names to ToolCategory values.
- * Supports both canonical names and common aliases.
+ * Supports both canonical names and common aliases. The map lives in scripts/lib/tool-groups.mjs.
  */
-export const DISABLE_TOOLS_GROUP_MAP: Record<string, ToolCategory> = {
-  'lsp': TOOL_CATEGORIES.LSP,
-  'ast': TOOL_CATEGORIES.AST,
-  'python': TOOL_CATEGORIES.PYTHON,
-  'python-repl': TOOL_CATEGORIES.PYTHON,
-  'trace': TOOL_CATEGORIES.TRACE,
-  'state': TOOL_CATEGORIES.STATE,
-  'notepad': TOOL_CATEGORIES.NOTEPAD,
-  'memory': TOOL_CATEGORIES.MEMORY,
-  'project-memory': TOOL_CATEGORIES.MEMORY,
-  'skills': TOOL_CATEGORIES.SKILLS,
-  'interop': TOOL_CATEGORIES.INTEROP,
-  'shared-memory': TOOL_CATEGORIES.SHARED_MEMORY,
-  'deepinit': TOOL_CATEGORIES.DEEPINIT,
-  'deepinit-manifest': TOOL_CATEGORIES.DEEPINIT,
-  'wiki': TOOL_CATEGORIES.WIKI,
-  'task-list': TOOL_CATEGORIES.TASK_LIST,
-};
+export const DISABLE_TOOLS_GROUP_MAP = SHARED_DISABLE_TOOLS_GROUP_MAP as Record<string, ToolCategory>;
 
 /**
  * Parse OMC_DISABLE_TOOLS env var value into a Set of disabled ToolCategory values.
@@ -37,19 +24,7 @@ export const DISABLE_TOOLS_GROUP_MAP: Record<string, ToolCategory> = {
  * parseDisabledGroups(); // Set { 'lsp', 'python', 'memory' }
  */
 export function parseDisabledGroups(envValue?: string): Set<ToolCategory> {
-  const disabled = new Set<ToolCategory>();
-  const value = envValue ?? process.env.OMC_DISABLE_TOOLS;
-  if (!value || !value.trim()) return disabled;
-
-  for (const name of value.split(',')) {
-    const trimmed = name.trim().toLowerCase();
-    if (!trimmed) continue;
-    const category = DISABLE_TOOLS_GROUP_MAP[trimmed];
-    if (category !== undefined) {
-      disabled.add(category);
-    }
-  }
-  return disabled;
+  return parseSharedDisabledGroups(envValue) as Set<ToolCategory>;
 }
 
 export function tagCategory<T extends { name: string }>(

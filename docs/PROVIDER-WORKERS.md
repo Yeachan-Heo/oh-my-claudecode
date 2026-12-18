@@ -21,7 +21,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). |
 | `accounts` | non-empty array of account entries | required, or `apiKey` | Pool of accounts of the profile. Each entry: `id` (1 to 64 letters, digits, `_` or `-`, unique in the profile), `label`, `type` (`api-key` or `oauth-token`), `key` (object with exactly one of `file`, `env`, `command`), and optionally `priority` (whole number), `maxUsedPercent` (0 to 100), `roles` (string[]). An unknown field in an entry is an error (exit 2). |
 | `apiKey` | object with exactly one of `file`, `env`, `command` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
-| `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
+| `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name, off when null; see "Account pool"). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
@@ -114,6 +114,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_PROXY_LOG_MAX_BYTES` | 8 MiB | Proxy: size at which `proxy.log` rotates. |
 | `OMC_PROVIDER_PROXY_CLIENT_TOKEN` | `auto` | Proxy: `auto`, `none` or a token of at least 8 characters. |
 | `OMC_PROVIDER_PROXY_NON_RETRYABLE_PATTERNS` | none | Proxy: JSON array of regular expressions of bodies that are not retried. |
+| `OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE` | none | Proxy: file that gets one JSON row per provider answer to `POST /v1/messages`, with the status and the retry and rate-limit headers only. |
 | `OMC_PROVIDER_PROXY_TEST_UPSTREAM` | none | Test only: upstream override, a loopback address. |
 | `OMC_PROVIDER_BASE_URL` | none | Test only: loopback base URL (`127.0.0.1`, `localhost` or `[::1]`). Requires `OMC_PROVIDER_API_KEY_FILE`. |
 | `OMC_PROVIDER_API_KEY_FILE` | none | Test only: key file read by `provider-key-helper.cjs`. Requires a loopback `OMC_PROVIDER_BASE_URL`. |
@@ -398,6 +399,25 @@ Two small opt-in changes outside `scripts/provider/` let a provider session work
 - `OMC_PROVIDER_MODEL_PREFIXES` (comma-separated, case-insensitive): model ids that start with a listed prefix and end with an optional context suffix such as `[1m]` are accepted by the model gate of `scripts/pre-tool-enforcer.mjs` under forceInherit when the process talks to a non-Claude provider other than Bedrock and Vertex. The session settings set it from `modelIdPrefixes`. Without it the gate is unchanged.
 - `OMC_ALLOW_LOOPBACK_PROXY_PORT` (integer 1-65535): `src/config/models.ts` accepts `http://127.0.0.1:<port>` or `http://localhost:<port>` with exactly that port as `ANTHROPIC_BASE_URL` without the SSRF Guard line on stderr. The session settings set it while the local proxy is used. Other loopback addresses, other ports, `https`, credentials in the URL and metadata paths stay blocked; `validateUrlForSSRF` is unchanged.
 
+## Account command
+
+`scripts/provider/provider-accounts.cjs` manages the accounts of the `accounts` list of a profile. The `/oh-my-claudecode:accounts` slash command runs it from a session.
+
+```
+provider-accounts.cjs list | status [--json] [--labels]
+provider-accounts.cjs pin <id> [--session <id>]
+provider-accounts.cjs auto [--session <id>]
+provider-accounts.cjs reset <id>
+provider-accounts.cjs next [--session <id>]
+provider-accounts.cjs add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]
+provider-accounts.cjs remove <id>
+```
+
+- The output of `list` and `status` has the id, type, state, reset time and last reason of each account. It has no labels, key paths or tokens. `--labels` adds the labels; a session cannot use it (exit 2).
+- The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`.
+- `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
+- Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
+
 ## Security notes
 
 - Key values stay in memory of the helper and are never printed, logged or put in an argument list.
@@ -463,6 +483,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | `--response-header-timeout-ms` | `300000` | Time between sending a request and receiving response headers. Response bodies have no total timeout. |
 | `--stop-grace-ms` | `2000` | Time that requests in flight get when the server is told to stop. |
 | `--log-max-bytes` | 8 MiB | Size at which `proxy.log` is rotated (one previous file is kept). |
+| `--record-headers-file` | none | File that gets one JSON row per provider answer to `POST /v1/messages`: time, status, the request agent id, whether a session id was sent, and the `retry-after`, `x-should-retry` and `anthropic-ratelimit-*` headers of the answer. No other header and no secret is written. Off when unset. |
 | `--client-token` | `auto` | `auto`, `none`, or a token of at least 8 characters. See below. |
 | `--non-retryable-pattern` | none | Case-insensitive regular expression, repeatable. A 429/5xx body that matches is not retried. |
 | `--no-host-check` | host check on | Accept any `Host` header. |
@@ -501,7 +522,8 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - 429 without such a reset: retried on the same account with a delay. After `throttleBenchAfter` in a row (default 3) the account is benched for 30 seconds, then 2 minutes, then 5 minutes (reason `throttle_limit`).
 - 403: answered to the client. The third in a row benches the account for 10 minutes (reason `forbidden`).
 - 5xx or a transport failure: retried twice on the account, then once on the next account, then answered.
-- Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider.
+- Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider. Unless `fallbackProfile` is set (see below).
+- `fallbackProfile` (profile name, default `null`, off): with every account benched, the request goes to the accounts and the upstream of the named profile. Only the top-level `model` value changes: it becomes the id of the same tier (`opus`, `sonnet` or `haiku`) in that profile; every other byte of the body stays. A request whose history holds a thinking block is not sent there, and the client gets the local answer. The answer of the fallback profile, including a 400, reaches the client unchanged. The named profile must be another defined profile with `accountPool.enabled` true and no fallback of its own. The journal gets one `fallback_profile` row when a session starts going there. A change of the field needs `stop` and `start`. Anthropic does not support gateways, so this route may not be accepted by the provider; the owner decides whether to use it.
 - Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
 - `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
 
