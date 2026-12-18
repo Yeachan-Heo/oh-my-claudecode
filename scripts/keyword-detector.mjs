@@ -34,6 +34,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
+import { presenceHintLine } from './lib/presence-hint.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -2132,12 +2133,18 @@ function resolveConflicts(matches) {
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
  */
+// Presence hint for this prompt, '' when none is due (set in main before any output).
+let presenceHintForPrompt = '';
+
 function createHookOutput(additionalContext) {
+  const context = presenceHintForPrompt
+    ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
+    : additionalContext;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext
+      additionalContext: context
     }
   };
 }
@@ -2215,6 +2222,7 @@ async function main() {
     const sessionId = data.session_id || data.sessionId || '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
+    presenceHintForPrompt = await presenceHintLine(join(omcRoot, 'state'), sessionId);
     await attachJevDeliveryGuardMessage(data, omcRoot);
 
     const prompt = extractPrompt(input);
@@ -2699,7 +2707,7 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
+      console.log(JSON.stringify(taskSizeNotes.length > 0 || presenceHintForPrompt
         ? createHookOutput(taskSizeNotes.join(''))
         : { continue: true, suppressOutput: true }));
       return;
