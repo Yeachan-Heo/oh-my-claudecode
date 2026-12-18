@@ -1,9 +1,11 @@
 // Edit claims: one owner per file while OMC_FILE_LOCKS=1 (scripts/lib/file-edit-claims.mjs).
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   claimFile,
   fileClaimPath,
@@ -20,8 +22,8 @@ let project;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'edit-claims-'));
-  stateDir = join(root, 'state');
   project = join(root, 'project');
+  stateDir = join(project, '.omc', 'state');
   mkdirSync(join(project, 'src'), { recursive: true });
 });
 
@@ -166,5 +168,89 @@ describe('releaseFileClaim (operator release)', () => {
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
     const [entry] = listFileClaims({ stateDir });
     expect(entry).toMatchObject({ path: file('src/x.ts'), live: true });
+  });
+});
+
+describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
+  const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
+  const HOOK = join(ROOT, 'scripts', 'pre-tool-enforcer.mjs');
+  let home;
+
+  beforeEach(() => {
+    home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+  });
+
+  /** Run the PreToolUse hook the way Claude Code runs it: stdin JSON, cwd = the project, HOME isolated. */
+  const hook = (data, env = {}) => spawnSync(process.execPath, [HOOK], {
+    input: JSON.stringify({ session_id: 's1', cwd: project, hook_event_name: 'PreToolUse', ...data }),
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, OMC_FILE_LOCKS: '1', ...env },
+  });
+
+  const decisionOf = (r) => {
+    if (!r.stdout.trim()) return null;
+    return JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision ?? null;
+  };
+  const reasonOf = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+  const editOf = (agent, name) => ({
+    tool_name: 'Edit',
+    agent_id: agent,
+    tool_input: { file_path: join(project, name), old_string: 'a', new_string: 'b' },
+  });
+
+  it('lets the first agent edit and denies a second agent that edits the same file', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
+    expect(claimCount()).toBe(1);
+    const denied = hook(editOf('a2', 'src/x.ts'));
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('a1');
+    expect(reasonOf(denied)).toContain('src/x.ts');
+  });
+
+  it('claims a notebook through notebook_path with the agent as owner', () => {
+    trackerState('s1', { a2: 'running' });
+    const r = hook({
+      tool_name: 'NotebookEdit',
+      agent_id: 'a2',
+      tool_input: { notebook_path: join(project, 'n.ipynb'), new_source: 'x' },
+    });
+    expect(decisionOf(r)).toBeNull();
+    expect(readRecord(join(project, 'n.ipynb')).owner).toMatchObject({ agent_id: 'a2', session_id: 's1' });
+  });
+
+  it('lets an agent edit a file that no other agent claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    expect(decisionOf(hook(editOf('a2', 'src/y.ts')))).toBeNull();
+  });
+
+  it('lets a second agent edit after the first agent stopped and its claims were released', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    expect(releaseOwnerClaims({ stateDir: join(project, '.omc', 'state'), agentId: 'a1', sessionId: 's1' })).toBe(1);
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
+  });
+
+  it('does nothing without OMC_FILE_LOCKS=1: no denial and no claims directory', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    const env = { OMC_FILE_LOCKS: '' };
+    expect(decisionOf(hook(editOf('a1', 'src/x.ts'), env))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts'), env))).toBeNull();
+    expect(existsSync(join(project, '.omc', 'state', 'file-claims'))).toBe(false);
+  });
+
+  it('records the file ownership of the agent through the tracker when the plugin root is set', () => {
+    trackerState('s1', { a1: 'running' });
+    const pluginRoot = join(root, 'plugin');
+    const seen = join(root, 'ownership.json');
+    mkdirSync(join(pluginRoot, 'dist', 'hooks', 'subagent-tracker'), { recursive: true });
+    writeFileSync(
+      join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js'),
+      `import { writeFileSync } from 'node:fs';\nexport function recordFileOwnership(...args) { writeFileSync(${JSON.stringify(seen)}, JSON.stringify(args)); }\n`,
+    );
+    hook(editOf('a1', 'src/x.ts'), { CLAUDE_PLUGIN_ROOT: pluginRoot });
+    expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual([project, 'a1', join(project, 'src/x.ts'), 's1']);
   });
 });
