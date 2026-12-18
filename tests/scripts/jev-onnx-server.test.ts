@@ -21,7 +21,8 @@ import {
   verifyModel,
 } from '../../scripts/lib/jev-onnx/models.mjs';
 import { JEV_PATH, JevOnnxConfigError, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
-import { jevOnnxDownloadCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
+import { jevOnnxDownloadCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
+import { formatProbe, parseExamples, runProbe } from '../../scripts/lib/jev-onnx/probe.mjs';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
 
 describe('answers of the local decision server', () => {
@@ -399,5 +400,48 @@ describe('the classifier and the serve command', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
+describe('the probe', () => {
+  it('measures accuracy on examples and reports the spread of the top probabilities', async () => {
+    const examples = parseExamples([
+      '{"text":"fix typo","labels":["small","large"],"expected":"small"}',
+      '',
+      '{"text":"rewrite module","labels":["small","large"],"expected":"large"}',
+      '{"text":"rename variable","labels":["small","large"],"expected":"small"}',
+      '{"text":"new feature","labels":["small","large"],"expected":"large"}',
+    ].join('\n'));
+    expect(examples).toHaveLength(4);
+    // One pick per example: the last example is answered "small" where "large" is expected, so three of four hit.
+    const picks = ['small', 'large', 'small', 'small'];
+    const result = await runProbe({
+      classify: async (_text, labels) => {
+        const pick = picks.shift();
+        return labels.map((label) => (label === pick ? 0.8 : 0.2));
+      },
+      examples,
+      modelId: DEFAULT_MODEL_ID,
+    });
+    expect(result.hits).toBe(3);
+    expect(result.accuracy).toBe(0.75);
+    expect(formatProbe(result)).toMatch(/^accuracy 0\.75 \(3\/4\)/);
+    expect(result.minTop).toBeCloseTo(0.8, 12);
+    expect(result.maxTop).toBeCloseTo(0.8, 12);
+  });
+
+  it('refuses an examples file with a bad line, naming the line', () => {
+    expect(() => parseExamples('{"text":"a","labels":["x","y"],"expected":"x"}\n{"text":"b","labels":["x"],"expected":"x"}'))
+      .toThrow(/line 2: labels must be a list of at least two strings/);
+    expect(() => parseExamples('{"text":"a","labels":["x","y"],"expected":"z"}')).toThrow(/expected must be one of its labels/);
+    expect(() => parseExamples('\n\n')).toThrow(/has no examples/);
+  });
+
+  it('exits 2 for an unknown model or an examples file that is missing', async () => {
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+    expect(await jevOnnxProbeCommand('no-such-model', { examples: '/nonexistent.jsonl', io })).toBe(2);
+    expect(await jevOnnxProbeCommand(DEFAULT_MODEL_ID, { examples: '/nonexistent/examples.jsonl', io })).toBe(2);
+    expect(lines.join('\n')).toMatch(/cannot read the examples file/);
   });
 });

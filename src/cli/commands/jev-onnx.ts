@@ -4,8 +4,10 @@
  * Model files live under <omc root>/models/onnx/<model>/.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { JevOnnxInputError } from '../../../scripts/lib/jev-onnx/answers.mjs';
+import { formatProbe, parseExamples, runProbe } from '../../../scripts/lib/jev-onnx/probe.mjs';
 import {
   createClassifier,
   DEFAULT_MAX_LOADED,
@@ -120,6 +122,57 @@ export async function jevOnnxVerifyCommand(
   } catch (error) {
     io.err(`verify ${model.id} failed: ${describeError(error)}`);
     return 1;
+  }
+}
+
+/**
+ * `omc jev-onnx probe <model> --examples <file.jsonl>`: classify each example with the installed model and print the
+ * accuracy and the spread of the top probabilities. Exit codes: 0 measured; 1 a model file or the classifier failed; 2 the
+ * model, the examples file or the runtime is unusable.
+ */
+export async function jevOnnxProbeCommand(
+  id: string,
+  options: { examples: string; omcRoot?: string; io?: JevOnnxIo },
+): Promise<number> {
+  const io = options.io ?? CONSOLE_IO;
+  const model = modelOrReport(id, io);
+  if (!model) return 2;
+  let text: string;
+  try {
+    text = readFileSync(options.examples, 'utf8');
+  } catch (error) {
+    io.err(`cannot read the examples file: ${describeError(error)}`);
+    return 2;
+  }
+  let examples: ReturnType<typeof parseExamples>;
+  try {
+    examples = parseExamples(text);
+  } catch (error) {
+    io.err(describeError(error));
+    return 2;
+  }
+  const onnxRoot = rootOf(options.omcRoot);
+  let classifier: ReturnType<typeof createClassifier>;
+  try {
+    classifier = createClassifier({ onnxRoot, models: [model.id] });
+  } catch (error) {
+    io.err(describeError(error));
+    return 2;
+  }
+  try {
+    await classifier.warm();
+    const result = await runProbe({
+      classify: (value, labels, modelId) => classifier.classify(value, labels, modelId),
+      examples,
+      modelId: model.id,
+    });
+    io.out(formatProbe(result));
+    return 0;
+  } catch (error) {
+    io.err(`probe of ${model.id} failed: ${describeError(error)}`);
+    return error instanceof JevOnnxRuntimeError || error instanceof JevOnnxInputError ? 2 : 1;
+  } finally {
+    await classifier.close();
   }
 }
 

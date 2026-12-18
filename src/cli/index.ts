@@ -55,6 +55,7 @@ import {
   jevOnnxDownloadCommand,
   jevOnnxInstallRuntimeCommand,
   jevOnnxModelsCommand,
+  jevOnnxProbeCommand,
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
@@ -1416,6 +1417,17 @@ Examples:
   $ omc jev-onnx verify gliclass-edge-v3.0      Verify the default model`)
   .action(async (model: string) => {
     process.exit(await jevOnnxVerifyCommand(model));
+  });
+
+jevOnnxCmd
+  .command('probe <model>')
+  .description('Measure a model on examples (JSONL: text, labels, expected): accuracy and top-probability spread')
+  .requiredOption('--examples <file>', 'JSONL file of examples')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx probe gliclass-edge-v3.0 --examples ./examples.jsonl`)
+  .action(async (model: string, options: { examples: string }) => {
+    process.exit(await jevOnnxProbeCommand(model, { examples: options.examples }));
   });
 
 jevOnnxCmd

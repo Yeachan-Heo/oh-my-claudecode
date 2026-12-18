@@ -836,3 +836,32 @@ node scripts/jev-repair-transcript.mjs ~/.claude/projects/<project>/<session>.js
 - **Degradation Contract**: [ADR 03665](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/dev/docs/adr/03665-jev-degradation-contract.md) — how Jev fails gracefully
 - **Env Activation**: [ADR 03672](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/dev/docs/adr/03672-env-activated-active-mode.md) — `:active` syntax and union semantics
 - **Script-Side Points**: [ADR 03671](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/dev/docs/adr/03671-script-side-judgment-channel.md) — hook-script integration points
+
+## Local ONNX decision server
+
+`omc jev-onnx` runs a decision server on this machine. It answers the Jev API on a loopback address, so no request leaves the machine. Its classifiers are ONNX models that score the state text against the question's criteria on CPU.
+
+```bash
+OMC_JEV_ONNX=1 omc jev-onnx serve                       # 127.0.0.1:8768, default model
+export OMC_JEV_ENDPOINT="http://127.0.0.1:8768/v1/systemone"
+```
+
+Steps, in order. Nothing is fetched except by the explicit commands in steps 2 and 3:
+
+1. `omc jev-onnx install-runtime` installs `onnxruntime-node` and `@huggingface/tokenizers` at pinned versions into `<omc root>/models/onnx/runtime/`. Node 20 or later is required.
+2. `omc jev-onnx download gliclass-edge-v3.0` fetches the default model from its pinned revision. Each file is checked against its size and SHA-256 while it is written. A local GLiClass Instruct export is made with `download <model> --source <official checkpoint>`.
+3. `omc jev-onnx verify <model>` checks the files again. `omc jev-onnx models` lists the catalog.
+4. `omc jev-onnx probe <model> --examples <file.jsonl>` measures accuracy on examples, one object per line: `{"text", "labels", "expected"}`. The probabilities are model estimates, not calibrated guarantees: check the rubric on examples before relying on it.
+
+The server is off unless `OMC_JEV_ONNX=1` is set. It refuses any host other than `127.0.0.1` or `::1`, and it answers only `POST /v1/systemone`. A request over 256 KB gets 413; a question it cannot score gets 422; a classifier failure gets 500, which makes the Jev client degrade to the heuristic twin like any other failed request.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OMC_JEV_ONNX` | unset | `1` turns `serve` on. |
+| `OMC_JEV_ONNX_THREADS` | `2` | CPU threads per session, 1-8. |
+| `OMC_JEV_ONNX_MAX_LOADED` | `2` | Sessions kept in memory, 1-5; the least recently used is released. |
+| `OMC_JEV_ONNX_MAX_CHARS` | `8000` | Characters of the state text the classifier reads. |
+
+`serve --model <id>` may be repeated; the request's `model` field picks one of the served models, and any other value gets the first. GLiNER models are downloadable but `serve` refuses them: they extract entities rather than classify.
+
+The Jev points stay in shadow mode with a local server. Moving a point to active is a decision for the owner, after `probe` has been run on that point's examples.
