@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 
 /**
  * UserPromptSubmit hook: media understanding before the turn (switch: OMC_MEDIA_UNDERSTANDING=1, off by default).

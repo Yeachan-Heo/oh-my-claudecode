@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Media files named in a prompt, for the media understanding hook. A prompt names up to three existing regular files
  * with an audio or video extension. A file counts when it lies under the working directory, or when it is an absolute
