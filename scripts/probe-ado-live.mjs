@@ -1,4 +1,4 @@
-/* global process, console, fetch, Buffer, URL */
+/* global process, console, fetch, Buffer, URL, AbortSignal */
 // Owner probe for the Azure DevOps sync: lists the projects of an organization or server with a real token, to check the connection
 // the fakes in the tests stand in for. It calls the real service, so the owner runs it by hand; nothing else runs it.
 //   AZURE_DEVOPS_ORG=<org> AZURE_DEVOPS_PAT=<token> node scripts/probe-ado-live.mjs
