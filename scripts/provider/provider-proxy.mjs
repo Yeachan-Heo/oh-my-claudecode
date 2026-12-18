@@ -58,7 +58,7 @@ import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const wire = require('./lib/wire.cjs');
 
@@ -369,7 +369,8 @@ function resolveOptions(parsed, env) {
   opts.upstream = upstream;
 
   // Key sources, resolved independently. The server tries command, file, environment variable.
-  const fromProfile = profile ? profile.apiKey : {};
+  // The key of the first account stands for the pool until the gateway takes accounts per request.
+  const fromProfile = profile ? accountsOf(profile)[0].key : {};
   opts.keySources = {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
     file: nonEmpty(parsed.flags.apiKeyFile) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_FILE`]) ?? fromProfile.file ?? null,
