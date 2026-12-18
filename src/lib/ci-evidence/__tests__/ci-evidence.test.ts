@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CiEvidenceError } from '../canonical.js';
+import { readBundle } from '../bundle.js';
+import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
+import { ciEvidenceCollect } from '../commands.js';
 import { parseCiPolicy, readCiPolicy } from '../policy.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -79,5 +81,139 @@ describe('ci policy', () => {
     writeFileSync(big, ' '.repeat(256 * 1024 + 1));
     expect(() => readCiPolicy(big)).toThrow(CiEvidenceError);
     expect(() => readCiPolicy(join(dir, 'absent.json'))).toThrow(CiEvidenceError);
+  });
+});
+
+// A fake gh on PATH answers `gh api <endpoint>` from a JSON map; an endpoint missing from the map fails like gh does.
+const FAKE_GH = `#!${process.execPath}
+const { readFileSync } = require('node:fs');
+const fixtures = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURES, 'utf8'));
+const endpoint = process.argv[3];
+if (process.argv[2] !== 'api' || !Object.prototype.hasOwnProperty.call(fixtures, endpoint)) {
+  process.stderr.write('gh: not found\n');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify(fixtures[endpoint]));
+`;
+
+const SHA = '1234567890abcdef1234567890abcdef12345678';
+const TREE = '9'.repeat(40);
+const BLOB = '8'.repeat(40);
+const REPO = 'repos/owner/repo';
+const NOW = Date.parse('2026-12-18T12:00:00Z');
+const PACKAGE = Buffer.from('{"name":"fixture"}\n');
+
+type Fixtures = Record<string, any>;
+
+function successFixtures(): Fixtures {
+  return {
+    [`${REPO}/actions/runs/123/attempts/1`]: {
+      run_attempt: 1,
+      repository: { id: 42, full_name: 'owner/repo' },
+      workflow_id: 7,
+      path: '.github/workflows/ci.yml',
+      head_branch: 'main',
+      head_sha: SHA,
+      event: 'push',
+      status: 'completed',
+      conclusion: 'success',
+      completed_at: new Date(NOW - 60 * 60 * 1000).toISOString(),
+    },
+    [`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`]: {
+      total_count: 1,
+      jobs: [{
+        name: 'test',
+        conclusion: 'success',
+        steps: [
+          { name: 'Checkout', status: 'completed', conclusion: 'success', number: 1 },
+          { name: 'npm test', status: 'completed', conclusion: 'success', number: 2 },
+        ],
+      }],
+    },
+    [`${REPO}/git/commits/${SHA}`]: { sha: SHA, tree: { sha: TREE } },
+    [`${REPO}/git/trees/${TREE}?recursive=1`]: {
+      sha: TREE,
+      truncated: false,
+      tree: [{ path: 'package.json', mode: '100644', type: 'blob', sha: BLOB }],
+    },
+    [`${REPO}/git/blobs/${BLOB}`]: { encoding: 'base64', content: PACKAGE.toString('base64') },
+  };
+}
+
+function policyFor(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return policyDocument({
+    repository: 'owner/repo',
+    commit: SHA,
+    pins: { 'package.json': sha256Hex(PACKAGE) },
+    ...overrides,
+  });
+}
+
+describe('ci collect', () => {
+  let dir: string;
+  let binDir: string;
+  let originalPath: string | undefined;
+  let originalFixtures: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ci-evidence-collect-'));
+    binDir = mkdtempSync(join(tmpdir(), 'ci-evidence-gh-'));
+    writeFileSync(join(binDir, 'gh'), FAKE_GH, { mode: 0o755 });
+    chmodSync(join(binDir, 'gh'), 0o755);
+    originalPath = process.env.PATH;
+    originalFixtures = process.env.FAKE_GH_FIXTURES;
+    process.env.PATH = `${binDir}${delimiter}${originalPath ?? ''}`;
+  });
+
+  afterEach(() => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalFixtures === undefined) delete process.env.FAKE_GH_FIXTURES;
+    else process.env.FAKE_GH_FIXTURES = originalFixtures;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
+  });
+
+  function run(fixtures: Fixtures, policy: Record<string, unknown> = policyFor()): { code: number; out: string } {
+    const fixturesPath = join(dir, 'fixtures.json');
+    writeFileSync(fixturesPath, JSON.stringify(fixtures));
+    process.env.FAKE_GH_FIXTURES = fixturesPath;
+    const policyPath = join(dir, 'ci-policy.json');
+    writeFileSync(policyPath, JSON.stringify(policy));
+    const out = join(dir, 'b.json');
+    const code = ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: out, now: NOW, log: () => {} });
+    return { code, out };
+  }
+
+  it('writes a bundle whose artifact_sha256 is the digest of the canonical bytes without it', () => {
+    const { code, out } = run(successFixtures());
+    expect(code).toBe(0);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+    const text = readFileSync(out, 'utf8');
+    const { artifact_sha256: digest, ...rest } = JSON.parse(text);
+    expect(digest).toBe(sha256Hex(canonicalJson(rest)));
+    expect(readBundle(text).jobs).toEqual([{ name: 'test', steps: [{ name: 'npm test', conclusion: 'success' }] }]);
+  });
+
+  it('refuses each unsafe run with exit code 2 and no file', () => {
+    const cases: Array<[string, (fx: Fixtures) => void, Record<string, unknown>?]> = [
+      ['a pull request event', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].event = 'pull_request'; }],
+      ['a skipped step', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs[0].steps[1].conclusion = 'skipped'; }],
+      ['a missing step', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs[0].steps.pop(); }],
+      ['a duplicated step', (fx) => { const steps = fx[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs[0].steps; steps.push({ ...steps[1], number: 3 }); }],
+      ['a head sha other than the policy', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].head_sha = 'f'.repeat(40); }],
+      ['a blob with another digest', (fx) => { fx[`${REPO}/git/blobs/${BLOB}`].content = Buffer.from('other').toString('base64'); }],
+      ['a symbolic link entry', (fx) => { fx[`${REPO}/git/trees/${TREE}?recursive=1`].tree[0].mode = '120000'; }],
+      ['a failing gh call', (fx) => { delete fx[`${REPO}/actions/runs/123/attempts/1`]; }],
+      ['a completion older than 7 days', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 8 * 24 * 60 * 60 * 1000).toISOString(); }],
+      ['a policy with 33 pinned files', (fx) => { void fx; }, policyFor({ pins: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`f${i}`, sha256Hex(PACKAGE)])) })],
+    ];
+    for (const [name, mutate, policy] of cases) {
+      const fixtures = successFixtures();
+      mutate(fixtures);
+      const result = run(fixtures, policy ?? policyFor());
+      expect(result.code, name).toBe(2);
+      expect(() => statSync(result.out), name).toThrow();
+    }
   });
 });

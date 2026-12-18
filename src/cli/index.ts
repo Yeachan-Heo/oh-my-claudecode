@@ -56,6 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
+import { ciEvidenceCollect } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1334,6 +1335,29 @@ capabilitiesCmd
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
     process.exit(exitCode);
+  });
+
+/**
+ * CI evidence command - signed evidence of a passing push run (see omc ci-evidence --help)
+ */
+const ciEvidenceCmd = program
+  .command('ci-evidence')
+  .description('Collect, challenge, sign and verify the evidence of a passing CI run');
+
+ciEvidenceCmd
+  .command('collect')
+  .description('Read one push run from GitHub with gh and write its evidence bundle')
+  .requiredOption('--policy <path>', 'CI evidence policy file (ci-policy.json)')
+  .requiredOption('--run <id>', 'workflow run id')
+  .requiredOption('--attempt <n>', 'run attempt number')
+  .requiredOption('--out <path>', 'bundle file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceCollect({
+      policyPath: options.policy,
+      run: options.run,
+      attempt: options.attempt,
+      outPath: options.out,
+    });
   });
 
 /**
