@@ -92,7 +92,7 @@ describe('video-pipeline requirement check', () => {
     const result = runChecker(emptyBinDir(), { ELEVENLABS_API_KEY: secret });
 
     expect(result.status).toBe(1);
-    expect(result.stdout).toContain('ELEVENLABS_API_KEY');
+    expect(result.stdout).toContain('ffmpeg');
     expect(result.stdout).not.toContain(secret);
     expect(result.stderr).not.toContain(secret);
   });
