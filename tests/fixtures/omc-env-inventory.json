@@ -866,6 +866,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TOOLS_HTTP_ALLOW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },
