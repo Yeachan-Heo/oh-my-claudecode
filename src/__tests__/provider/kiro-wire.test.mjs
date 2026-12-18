@@ -1,3 +1,4 @@
+/* global Buffer, Response */
 // Kiro codec: request transform, event stream decoding and translation to Anthropic events. Uses hand-built frames only.
 import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';

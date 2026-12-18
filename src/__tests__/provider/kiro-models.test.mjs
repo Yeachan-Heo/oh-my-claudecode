@@ -1,3 +1,4 @@
+/* global Buffer, Response */
 // Kiro model roster: ListAvailableModels paged by nextToken, cached per key and region. The fetch is replaced in-process.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
