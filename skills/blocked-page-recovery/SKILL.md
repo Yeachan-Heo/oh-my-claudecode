@@ -20,6 +20,8 @@ Use this when a page will not fetch: 403 or 429, a Cloudflare "Just a moment..."
 5. Real browser     - the browser tool, the last and most expensive resort
 ```
 
+Steps 1 to 4 are the script (step 4 only with `--pivot`). For step 5 read `references/browser-tier.md`: archive, platform reader, then browser layers.
+
 Run steps 1 to 3 in one shot:
 
 ```bash
