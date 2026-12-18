@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console, process */
 
 /**
  * Code pointers hook. With OMC_CODE_POINTERS=1, UserPromptSubmit adds the index pointers of a task prompt to the context as
