@@ -55,7 +55,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
-import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRun } from './commands/finalize.js';
+import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1278,6 +1278,14 @@ finalizeCmd
   .action((options) => {
     const lanes = typeof options.lanes === 'string' ? options.lanes.split(',').map((lane: string) => lane.trim()).filter(Boolean) : undefined;
     process.exitCode = finalizeCheck({ cwd: process.cwd(), lanes, json: options.json === true });
+  });
+
+finalizeCmd
+  .command('require')
+  .description('Arm the completion gate for a session (default: CLAUDE_CODE_SESSION_ID)')
+  .option('--session <id>', 'session id to arm')
+  .action((options) => {
+    process.exitCode = finalizeRequire({ cwd: process.cwd(), session: options.session });
   });
 
 finalizeCmd

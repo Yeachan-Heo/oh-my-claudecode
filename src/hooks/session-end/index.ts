@@ -422,6 +422,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^hud-call-counts\.json$/,
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
+        // Finalize gate markers: the armed session marker and its per-HEAD block counter.
+        /^finalize-required\.json$/,
+        /^finalize-gate\.json$/,
       ];
       const isEndingSession = (sid: string): boolean =>
         typeof endingSessionId === 'string'

@@ -7,6 +7,8 @@ import { gitHead, recordReview, runCheck } from "../../../scripts/lib/finalize-r
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 
 export interface FinalizeCommand {
@@ -85,6 +87,29 @@ export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: F
     if (result.verdict === "NOT_CONFIGURED") out("Run `omc finalize init` to propose the commands.");
   }
   return result.verdict === "COMPLETE" ? 0 : 1;
+}
+
+export interface FinalizeRequireOptions {
+  cwd: string;
+  session?: string;
+  out?: (line: string) => void;
+}
+
+/** Arms the finalize gate for one session. The session defaults to CLAUDE_CODE_SESSION_ID. */
+export function finalizeRequire({ cwd, session, out = console.log }: FinalizeRequireOptions): number {
+  const sessionId = session ?? process.env.CLAUDE_CODE_SESSION_ID;
+  if (!sessionId) {
+    out("omc finalize require: pass --session, or set CLAUDE_CODE_SESSION_ID.");
+    return 1;
+  }
+  try {
+    requireFinalize(getOmcRoot(cwd), sessionId);
+  } catch (error) {
+    out(`omc finalize require: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  out(`Finalize gate armed for session ${sessionId}.`);
+  return 0;
 }
 
 const REVIEW_VERDICTS = ["APPROVE", "REQUEST_CHANGES", "COMMENT", "OWNER_CONFIRMATION_REQUIRED"];
