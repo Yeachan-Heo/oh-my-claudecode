@@ -16,7 +16,7 @@ Use this when a page will not fetch: 403 or 429, a Cloudflare "Just a moment..."
 1. Wayback Machine  - archive.org "available" API (snapshot + timestamp)
 2. archive.today    - domain rotation: archive.ph, .md, .li, .is
 3. Jina Reader      - only if JINA_API_KEY is set (live server-side render)
-4. API-first pivot  - a feed or sitemap of the same host (see the script's "feeds")
+4. API-first pivot  - same-host API, .json, feed or sitemap (`--pivot`, needs OMC_PAGE_RECOVERY=1)
 5. Real browser     - the browser tool, the last and most expensive resort
 ```
 
@@ -26,11 +26,13 @@ Run steps 1 to 3 in one shot:
 node ${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs "<url>" --json
 ```
 
-The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked; the JSON then lists `tried` and `next`. The JSON also lists `feeds`, the candidate RSS, Atom and sitemap addresses for step 4.
+The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked. The JSON `tried` list holds one `{route, outcome}` entry per attempt (`ok`, `none`, `rate_limited`, `stub`, `too_small`, `error`). On failure `next.pivot` lists the same-host addresses for step 4 and `next.browser` names the browser layer.
+
+Step 4 runs in the same call with `--pivot` and `OMC_PAGE_RECOVERY=1`. It queries at most six same-host addresses, in the order of `next.pivot`, never GraphQL. See [API-first pivot](#api-first-pivot).
 
 ## Privacy
 
-The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Tell the user this before you run the script.
+The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. `--pivot` sends requests to the blocked site itself, not to a third party. Tell the user this before you run the script.
 
 ## Provenance discipline
 
