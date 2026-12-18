@@ -528,6 +528,14 @@ async function main() {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
+    // The series that ends here (final state) marks its call as stopped when the loop guard runs in stop mode
+    // (OMC_LOOP_GUARD=stop, lib/loop-guard.mjs): the same call is refused by PreToolUse. Fail-open.
+    if (steeringText && seriesFlags.end) {
+      try {
+        await (await import('./lib/loop-guard.mjs')).markLoopGuardStopped(data, directory);
+      } catch { /* the guard never changes the failure output */ }
+    }
+
     // Inject continuation guidance so the model analyzes the error instead of stopping.
     // Without this, PostToolUseFailure returns silently and the model may end its turn.
     // The PostToolUse hook (post-tool-verifier.mjs) provides similar guidance for
