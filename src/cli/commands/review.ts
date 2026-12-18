@@ -5,7 +5,7 @@
  *   plan [--base REF] [--max-units N] [--json] [--out FILE] splits the change into review units (read-only, reads git)
  *   submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run] publishes the saved review
  *                                                    (needs OMC_ENABLE_REVIEW_SUBMIT=1) and dismisses superseded reviews
- *   rounds record|status                             numbers the review rounds of a pull request (needs OMC_REVIEW_ROUNDS=1)
+ *   rounds record|status|classify                    numbers the review rounds of a pull request and classifies a diff (needs OMC_REVIEW_ROUNDS=1)
  * Exit code 0 when done; 1 when the review or the report cannot be used, or the usage is wrong.
  */
 
@@ -19,7 +19,7 @@ import {
   validateBase,
   type ReviewPlan,
 } from '../../features/review-plan/index.js';
-import { readRoundsState, recordRound, roundsEnabled } from '../../features/review-rounds/index.js';
+import { classifyDiffFile, readRoundsState, recordRound, roundsEnabled } from '../../features/review-rounds/index.js';
 import { parseFloorOption } from '../../features/review-rounds/floor.js';
 import {
   REVIEW_ID_PATTERN,
@@ -47,6 +47,7 @@ Usage:
   omc review rounds record --pr <n> --artifact <review-id|file> --src-lines <n> [--severity-floor auto|suggestion|critical]
                                                   Number this round, print the findings to publish and to defer (needs OMC_REVIEW_ROUNDS=1)
   omc review rounds status --pr <n> [--json]       Print the last recorded round of the pull request
+  omc review rounds classify --diff <file>         Print docs-nav or full for a saved git diff (needs OMC_REVIEW_ROUNDS=1)
 
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
 With OMC_REVIEW_ROUNDS unset, the rounds commands print disabled and exit 0.
@@ -263,11 +264,22 @@ function roundsStatus(args: string[], cwd: string): void {
   console.log(`PR ${pr}: round ${state.round}, flat rounds ${state.flatRounds}${latched}`);
 }
 
+function roundsClassify(args: string[], cwd: string): void {
+  const { values } = parseOptions(args, ['--diff'], []);
+  const diff = requireOption(values, '--diff');
+  if (!roundsEnabled()) {
+    console.log('disabled');
+    return;
+  }
+  console.log(classifyDiffFile(resolve(cwd, diff), cwd));
+}
+
 function roundsCommand(args: string[], cwd: string): void {
   const [subcommand, ...rest] = args;
   if (subcommand === 'record') return roundsRecord(rest, cwd);
   if (subcommand === 'status') return roundsStatus(rest, cwd);
-  throw new ReviewCommandError('rounds needs record or status');
+  if (subcommand === 'classify') return roundsClassify(rest, cwd);
+  throw new ReviewCommandError('rounds needs record, status or classify');
 }
 
 export async function reviewCommand(args: string[], cwd = process.cwd()): Promise<void> {

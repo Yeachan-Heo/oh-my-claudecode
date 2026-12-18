@@ -2,8 +2,10 @@
  * Review rounds for one pull request, behind OMC_REVIEW_ROUNDS=1. This file reads a saved review, numbers the round and
  * keeps the state; the rules are pure and live in floor.ts, approach.ts and docs-nav.ts.
  */
+import { readFileSync } from 'node:fs';
 import { readStoredReview, type ReviewVerdict, type StoredFinding } from '../../tools/review-findings-tools.js';
 import { approachNote, approachRoundsSetting } from './approach.js';
+import { classifyNavDiff, navGlobsSetting, type ReviewProfile } from './docs-nav.js';
 import { decideFloor, partitionFindings, type DeferredFinding, type FloorKind, type FloorOption, type ReviewFloor } from './floor.js';
 import { readRoundsState, withRoundsLock, writeRoundsState, type RoundsState } from './state.js';
 
@@ -93,4 +95,9 @@ export function recordRound(options: RecordOptions): RecordResult {
       verdict: review.verdict,
     };
   });
+}
+
+/** The profile of a saved git diff of the repository at cwd: docs-nav or full. */
+export function classifyDiffFile(diffFile: string, cwd: string): ReviewProfile {
+  return classifyNavDiff(readFileSync(diffFile, 'utf8'), { cwd, globs: navGlobsSetting() });
 }
