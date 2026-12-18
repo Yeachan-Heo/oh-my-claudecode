@@ -62,6 +62,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUZZ_CHANNELS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_BUZZ_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_BUZZ_PRIVATE_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_BUZZ_RELAY_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CHANNEL_STREAM",
       "class": "internal"
     },
