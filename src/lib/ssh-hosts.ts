@@ -170,13 +170,13 @@ export function notifySshHostsChanged(): void {
   for (const listener of changeListeners) listener();
 }
 
-/** Polls both registry files and notifies the listeners when one of them changes. */
+/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
 export function watchSshHostFiles(): void {
   const paths = [userSshHostsPath()];
   const projectPath = projectSshHostsPathOrWarn();
   if (projectPath !== undefined) paths.push(projectPath);
   for (const path of paths) {
-    watchFile(path, { interval: WATCH_INTERVAL_MS }, (curr, prev) => {
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
       if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
     });
   }
