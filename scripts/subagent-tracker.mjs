@@ -67,6 +67,19 @@ async function agentResultTarget(data) {
   }
 }
 
+// Gives the declaration that the Agent call left pending (OMC_AGENT_YIELD=1) to the subagent that starts: its record names the declared
+// schema, steps and workpool. Imported only with the switch on; a failure leaves the subagent undeclared.
+async function adoptAgentDeclaration(data) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return;
+  try {
+    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const { adoptPendingDeclaration } = await import('./lib/agent-yield.mjs');
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
+    adoptPendingDeclaration(omcRoot, hookSessionId(data), data.agent_id, data.agent_type);
+  } catch { /* fail-open: the subagent runs without a declaration */ }
+}
+
 // The value the agent yielded through agent_yield (OMC_AGENT_YIELD=1), or undefined when it yielded none. Imported only with the switch on.
 async function agentYieldStructured(omcRoot, data) {
   if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
@@ -108,6 +121,7 @@ async function main() {
 
     let result;
     if (action === 'start') {
+      await adoptAgentDeclaration(data);
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
       try {

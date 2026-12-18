@@ -1,8 +1,8 @@
-/* global Buffer */
+/* global Buffer, process */
 // Structured result of a subagent (opt-in: OMC_AGENT_YIELD=1): the calls of agent_yield, checked against the declaration of the agent and
 // recorded per agent in state/sessions/<session>/agent-yields/<agent_id>.json (see agent-result-store.mjs for the session paths).
-// Ported from oh-my-pi (MIT) packages/coding-agent/src/prompts/tools/yield.md, yield-data-error-conflict.md, yield-schema-retry-hint.md
-// and yield-schema-overridden.md (the rules and the wording of the refusals; the code is written here).
+// Ported from oh-my-pi (MIT) packages/coding-agent/src/prompts/tools/yield.md, yield-data-error-conflict.md, yield-schema-retry-hint.md,
+// yield-schema-overridden.md and system/subagent-step.md (the rules and the wording of the prompts and refusals; the code is written here).
 //
 // A call is one of:
 //   terminal  {data} or {error}                  the result of the whole assignment (no type)
@@ -14,14 +14,26 @@
 // A section sent after a terminal result replaces that result.
 
 import Ajv from 'ajv';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
-import { agentSessionFile } from './agent-result-store.mjs';
+import { agentSessionFile, sessionDirPath } from './agent-result-store.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 
 export const YIELD_RECORD_DIR = 'agent-yields';
+/** The declarations of Agent calls not yet matched to their subagent (see declarePending). */
+export const PENDING_DIR = 'agent-declarations';
+/** A pending declaration that no subagent start took in this long is dropped (the start did not happen). */
+export const PENDING_TTL_MS = 2 * 60_000;
+/** The longest declaration block, in bytes. */
+export const DECLARATION_MAX_BYTES = 4096;
+/** The fewest and the most steps of a declaration. */
+export const STEPS_MIN = 2;
+export const STEPS_MAX = 8;
+const DEFAULT_SUBAGENT_TYPE = 'general-purpose';
+const DECLARATION_BLOCK = /^```(omc-yield|omc-steps|omc-workpool)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm;
 export const YIELD_RECORD_SCHEMA = 'omc.agent_yield.v1';
 /** Refused calls that fail the declared schema before the next one is recorded with schema_overridden. */
 export const SCHEMA_RETRY_LIMIT = 3;
@@ -278,4 +290,165 @@ export function recordYield(omcRoot, sessionId, agentId, input) {
     return { refusal: outcome.refusal, note: outcome.note };
   });
   return locked.acquired ? locked.value : undefined;
+}
+
+function typeKey(subagentType) {
+  if (typeof subagentType !== 'string' || subagentType.trim() === '') return DEFAULT_SUBAGENT_TYPE;
+  return subagentType.trim().replace(/^oh-my-claudecode:/, '');
+}
+
+/**
+ * Reads the declaration blocks of an Agent prompt: ```omc-yield``` (a JSON Schema of the terminal data), ```omc-steps``` (a JSON array of
+ * 2 to 8 step texts) and ```omc-workpool``` (a JSON array of item texts). Each block is at most once and at most DECLARATION_MAX_BYTES.
+ * @returns {undefined | { refusal: string } | { prompt: string, declaration: object }} undefined when the prompt has no block; the prompt with the
+ *   blocks removed and the declaration; or the refusal of the Agent call.
+ */
+export function parseAgentDeclaration(prompt) {
+  const bodies = new Map();
+  let refusal;
+  const rest = prompt.replace(DECLARATION_BLOCK, (match, kind, body) => {
+    if (bodies.has(kind)) refusal ??= `Only one \`\`\`${kind} block is allowed in an Agent prompt.`;
+    if (Buffer.byteLength(body, 'utf8') > DECLARATION_MAX_BYTES) {
+      refusal ??= `The \`\`\`${kind} block is longer than ${DECLARATION_MAX_BYTES} bytes.`;
+    }
+    bodies.set(kind, body);
+    return '';
+  });
+  if (bodies.size === 0 && refusal === undefined) return undefined;
+  if (refusal !== undefined) return { refusal };
+
+  const declaration = {};
+  const parsed = (kind) => {
+    if (!bodies.has(kind)) return undefined;
+    try {
+      return { value: JSON.parse(bodies.get(kind)) };
+    } catch {
+      return { error: `The \`\`\`${kind} block is not valid JSON.` };
+    }
+  };
+
+  const yieldBlock = parsed('omc-yield');
+  if (yieldBlock) {
+    if (yieldBlock.error) return { refusal: yieldBlock.error };
+    const schema = yieldBlock.value;
+    if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) {
+      return { refusal: 'The ```omc-yield block must be one JSON Schema object.' };
+    }
+    try {
+      new Ajv({ allErrors: true, strict: false }).compile(schema);
+    } catch (error) {
+      return { refusal: `The \`\`\`omc-yield block is not a valid JSON Schema: ${error.message}` };
+    }
+    declaration.schema = schema;
+  }
+
+  const stepsBlock = parsed('omc-steps');
+  if (stepsBlock) {
+    if (stepsBlock.error) return { refusal: stepsBlock.error };
+    const steps = stepsBlock.value;
+    if (!isStringList(steps) || steps.length < STEPS_MIN || steps.length > STEPS_MAX) {
+      return { refusal: `The \`\`\`omc-steps block must be a JSON array of ${STEPS_MIN} to ${STEPS_MAX} non-empty step texts (it lists ${Array.isArray(steps) ? steps.length : 'no'} steps; the limit is ${STEPS_MAX}).` };
+    }
+    declaration.steps = steps;
+    declaration.step = 1;
+  }
+
+  const workpoolBlock = parsed('omc-workpool');
+  if (workpoolBlock) {
+    if (workpoolBlock.error) return { refusal: workpoolBlock.error };
+    const items = workpoolBlock.value;
+    if (!isStringList(items) || items.length === 0) {
+      return { refusal: 'The ```omc-workpool block must be a JSON array of one or more non-empty item texts.' };
+    }
+    declaration.workpool = items;
+  }
+
+  return { prompt: rest.trim(), declaration };
+}
+
+function isStringList(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string' && item.trim() !== '');
+}
+
+/** The text of step `index` (1-based) of a declaration: the step, and what the agent does with it. */
+export function renderStep(declaration, index) {
+  const total = declaration.steps.length;
+  const structured = declaration.schema !== undefined || declaration.workpool !== undefined;
+  const heading = `# Step ${index} of ${total}\n${declaration.steps[index - 1]}`;
+  if (index === total) {
+    const finish = structured ? 'your terminal agent_yield' : 'your final message';
+    return `${heading}\n\nLast step: ${finish} is the result of the whole assignment and MUST cover every step.`;
+  }
+  return `${heading}\n\nDo ONLY this step, then end your turn with a short report. Step ${index + 1} arrives after; NEVER start it early.`;
+}
+
+/**
+ * The prompt the subagent gets: the Agent prompt without its blocks, the step that is due (the first one at the call), the workpool
+ * items and the schema the agent must submit with agent_yield.
+ */
+export function renderPrompt(prompt, declaration) {
+  const parts = [prompt];
+  if (declaration.steps) parts.push(renderStep(declaration, declaration.step ?? 1));
+  if (declaration.workpool) {
+    const items = declaration.workpool.map((text, i) => `${i + 1}. ${text}`).join('\n');
+    parts.push(`Submit the workpool with agent_yield, one item per call: {"key": N, "data": ...} or {"key": N, "error": "..."}. Items:\n${items}`);
+  }
+  if (declaration.schema) {
+    parts.push(`Your terminal agent_yield data MUST match this JSON Schema:\n\`\`\`json\n${JSON.stringify(declaration.schema, null, 2)}\n\`\`\``);
+  }
+  return parts.filter((part) => part !== '').join('\n\n');
+}
+
+/**
+ * Saves the declaration of an Agent call, pending until the subagent that the call starts is known (its start carries the agent id).
+ * @returns {void}
+ */
+export function declarePending(omcRoot, sessionId, subagentType, declaration) {
+  const dir = sessionDirPath(omcRoot, sessionId, PENDING_DIR);
+  if (dir === undefined) throw new Error('unsafe session id for a pending declaration');
+  mkdirSync(dir, { recursive: true });
+  // The name sorts by creation time, then by a monotonic counter of this process, so the oldest declaration comes first.
+  const created = Date.now();
+  const order = process.hrtime.bigint().toString().padStart(20, '0');
+  const name = `${String(created).padStart(16, '0')}-${order}-${randomBytes(4).toString('hex')}.json`;
+  const entry = { subagent_type: typeKey(subagentType), created_at: created, declaration };
+  atomicWriteFileSync(join(dir, name), JSON.stringify(entry, null, 2));
+}
+
+/**
+ * Gives a pending declaration to the subagent that starts: the oldest one of the same type that is not expired becomes the record of the
+ * agent. Returns true when a record was made.
+ */
+export function adoptPendingDeclaration(omcRoot, sessionId, agentId, agentType) {
+  const dir = sessionDirPath(omcRoot, sessionId, PENDING_DIR);
+  const file = yieldRecordFile(omcRoot, sessionId, agentId);
+  if (dir === undefined || file === undefined || !existsSync(dir)) return false;
+  const type = typeKey(agentType);
+  const locked = withStateFileLockSync(join(dir, 'adopt'), () => {
+    const now = Date.now();
+    const entries = readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => ({ name, entry: readJsonFile(join(dir, name)) }))
+      .filter(({ entry }) => entry !== undefined);
+    for (const { name, entry } of entries) {
+      if (now - entry.created_at > PENDING_TTL_MS) rmSync(join(dir, name), { force: true });
+    }
+    const pick = entries
+      .filter(({ name, entry }) => entry.subagent_type === type && now - entry.created_at <= PENDING_TTL_MS && existsSync(join(dir, name)))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))[0];
+    if (pick === undefined || existsSync(file)) return false;
+    mkdirSync(dirname(file), { recursive: true });
+    atomicWriteFileSync(file, JSON.stringify({ ...emptyRecord(sessionId, agentId), declaration: pick.entry.declaration }, null, 2));
+    rmSync(join(dir, pick.name), { force: true });
+    return true;
+  });
+  return locked.acquired && locked.value === true;
+}
+
+function readJsonFile(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
 }

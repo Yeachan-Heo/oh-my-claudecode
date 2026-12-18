@@ -2983,6 +2983,28 @@ async function evaluateAgentYield(toolName, data, omcRoot) {
   };
 }
 
+// Opt-in declaration (OMC_AGENT_YIELD=1): the omc-yield, omc-steps and omc-workpool blocks of an Agent prompt are kept pending until the
+// subagent starts (see scripts/lib/agent-yield.mjs), and the prompt the subagent gets is its first step with the items and the schema.
+// Undefined when the prompt has no block (the call passes unchanged).
+async function declareAgentYield(data, omcRoot) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (typeof toolInput.prompt !== 'string') return undefined;
+  const { parseAgentDeclaration, declarePending, renderPrompt } = await import('./lib/agent-yield.mjs');
+  const parsed = parseAgentDeclaration(toolInput.prompt);
+  if (parsed === undefined) return undefined;
+  if (parsed.refusal) return { refusal: parsed.refusal };
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const sessionId = hookSessionId(data);
+  if (!sessionId) return { refusal: 'The declaration blocks need the session id of the call, which this call does not carry.' };
+  try {
+    declarePending(omcRoot, sessionId, toolInput.subagent_type, parsed.declaration);
+  } catch {
+    return { refusal: 'The declaration blocks could not be recorded for the subagent. Retry the Agent call.' };
+  }
+  return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
@@ -3642,6 +3664,21 @@ async function main() {
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
       emitPreToolUseOutput({ continue: true, suppressOutput: true }, data);
       return;
+    }
+
+    // Opt-in declaration (OMC_AGENT_YIELD=1): the blocks of an Agent prompt are checked and the subagent gets the step that is due.
+    if (toolName === 'Task' || toolName === 'Agent') {
+      const declared = await declareAgentYield(data, omcRoot);
+      if (declared?.refusal) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: declared.refusal },
+        }, data);
+        return;
+      }
+      if (declared?.prompt !== undefined) {
+        updatedToolInput = { ...(updatedToolInput || data.toolInput || data.tool_input || {}), prompt: declared.prompt };
+      }
     }
 
     if (toolName === 'Task' || toolName === 'Agent') {

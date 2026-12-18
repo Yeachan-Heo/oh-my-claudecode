@@ -25,14 +25,20 @@ export const MASK_CHUNK_CHARS = 30_000;
 /** Time for all the masking passes of one result (ms); the passes not started by then are not kept. */
 export const MASK_BUDGET_MS = 1500;
 
+/** A directory of one session (agent-results, agent-yields, ...), or undefined when the session id is not safe for a directory name. */
+export function sessionDirPath(omcRoot, sessionId, dirName) {
+  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) return undefined;
+  return join(omcRoot, 'state', 'sessions', sessionId, dirName);
+}
+
 /**
- * The file of an agent in a session under one directory of the session (agent-results, agent-yields), or undefined when the session or the
- * agent id is not safe for a file name.
+ * The file of an agent in a session under one directory of the session, or undefined when the session or the agent id is not safe for a
+ * file name.
  */
 export function agentSessionFile(omcRoot, sessionId, agentId, dirName) {
-  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) return undefined;
   if (typeof agentId !== 'string' || !AGENT_ID_PATTERN.test(agentId)) return undefined;
-  return join(omcRoot, 'state', 'sessions', sessionId, dirName, `${agentId}.json`);
+  const dir = sessionDirPath(omcRoot, sessionId, dirName);
+  return dir === undefined ? undefined : join(dir, `${agentId}.json`);
 }
 
 /** The result file path of an agent in a session, or undefined when the session or the agent id is not safe for a file name. */
