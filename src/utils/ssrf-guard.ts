@@ -9,6 +9,9 @@
  * - Reserved/documentations ranges
  */
 
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+
 export interface SSRFValidationResult {
   allowed: boolean;
   reason?: string;
@@ -185,4 +188,60 @@ export function validateAnthropicBaseUrl(
   }
 
   return { allowed: true };
+}
+
+/** Resolves a host name to the addresses it currently maps to. */
+export type AddressResolver = (hostname: string) => Promise<string[]>;
+
+export interface PublicHttpUrlResult {
+  allowed: boolean;
+  reason?: string;
+  /** Addresses checked after name resolution (the IP literal itself for an IP host). */
+  addresses: string[];
+}
+
+async function resolveHostnameAddresses(hostname: string): Promise<string[]> {
+  const records = await lookup(hostname, { all: true, verbatim: true });
+  return records.map((record) => record.address);
+}
+
+/**
+ * Stronger than validateUrlForSSRF: the name-level check runs first, then every
+ * address the host name resolves to must pass the same blocked-address patterns.
+ * Use it before connecting to a URL the caller did not write itself.
+ */
+export async function validatePublicHttpUrl(
+  urlString: string,
+  options: { resolver?: AddressResolver } = {},
+): Promise<PublicHttpUrlResult> {
+  const named = validateUrlForSSRF(urlString);
+  if (!named.allowed) {
+    return { allowed: false, reason: named.reason, addresses: [] };
+  }
+
+  const hostname = new URL(urlString).hostname.replace(/^\[(.*)\]$/, '$1');
+  let addresses: string[];
+  if (isIP(hostname) !== 0) {
+    addresses = [hostname];
+  } else {
+    try {
+      addresses = await (options.resolver ?? resolveHostnameAddresses)(hostname);
+    } catch {
+      return { allowed: false, reason: `Hostname '${hostname}' could not be resolved`, addresses: [] };
+    }
+  }
+
+  if (addresses.length === 0) {
+    return { allowed: false, reason: `Hostname '${hostname}' could not be resolved`, addresses };
+  }
+  for (const address of addresses) {
+    if (BLOCKED_HOST_PATTERNS.some((pattern) => pattern.test(address))) {
+      return {
+        allowed: false,
+        reason: `Hostname '${hostname}' resolves to a blocked internal/private address`,
+        addresses,
+      };
+    }
+  }
+  return { allowed: true, addresses };
 }

@@ -1250,6 +1250,26 @@ export function syncUnifiedMcpRegistryTargets(
   };
 }
 
+/**
+ * Adds or replaces one entry in the unified MCP registry and syncs the Claude
+ * and Codex targets from it. Like `omc setup`, the registry is bootstrapped from
+ * the Claude config when the registry file does not exist yet.
+ */
+export function addUnifiedMcpRegistryEntry(
+  name: string,
+  entry: UnifiedMcpRegistryEntry,
+): UnifiedMcpRegistrySyncResult {
+  const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
+  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
+  const { registry } = loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {});
+
+  const registryPath = getUnifiedMcpRegistryPath();
+  ensureParentDir(registryPath);
+  writeFileSync(registryPath, JSON.stringify({ ...registry, [name]: entry }, null, 2));
+
+  return syncUnifiedMcpRegistryTargets({}).result;
+}
+
 function readJsonObject(path: string): Record<string, unknown> {
   if (!existsSync(path)) {
     return {};
