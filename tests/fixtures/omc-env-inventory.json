@@ -690,6 +690,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_SIMPLEX_ALLOWED_USERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIMPLEX_FILES_FOLDER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIMPLEX_GROUP_ALLOWED",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
