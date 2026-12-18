@@ -867,6 +867,40 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Web Search
+
+Web search through one configured provider. The `web` group is opt-in: its tool is registered only when `OMC_ENABLE_TOOLS` names `web`.
+
+### Tools
+
+#### `web_search`
+
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. Every URL is kept, and the longest texts are cut first.
+
+Parameters: `query` (required), `count` (1 to 20, default 10).
+
+### Providers
+
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
+
+| Provider | Priority | Environment |
+|----------|----------|-------------|
+| `brave` | 10 | `BRAVE_API_KEY` |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `exa` | 65 | `EXA_API_KEY` |
+| `tavily` | 70 | `TAVILY_API_KEY` |
+| `searxng` | 200 | `SEARXNG_BASE_URL` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
+| `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
+| `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
+
+A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +924,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `web` | `web_search` |
 
 ## Disabling Tool Groups
 

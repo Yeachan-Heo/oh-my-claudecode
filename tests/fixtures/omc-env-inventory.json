@@ -894,6 +894,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WEB_SEARCH_CACHE_MINUTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_PROVIDER",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },
