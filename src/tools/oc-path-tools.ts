@@ -14,6 +14,7 @@ import { parseJsonc } from "./oc-path/jsonc/parse.js";
 import { findOcPaths } from "./oc-path/find.js";
 import { formatOcPath, parseOcPath } from "./oc-path/oc-path.js";
 import { unifiedDiff } from "./oc-path/unified-diff.js";
+import { REDACTED_SENTINEL } from "./oc-path/sentinel.js";
 import { resolveOcPath, setOcPath, type OcAst } from "./oc-path/universal.js";
 
 const ACTIONS = ["resolve", "find", "set", "validate"] as const;
@@ -64,7 +65,8 @@ function loadJsonFile(file: string, addressFile: string): LoadedFile {
 
 function describeMatch(match: NonNullable<ReturnType<typeof resolveOcPath>>): string {
   if (match.kind === "leaf") {
-    return match.valueText;
+    // A stored masked value shows the masking marker as [REDACTED] (the marker itself is refused on write).
+    return match.valueText.split(REDACTED_SENTINEL).join("[REDACTED]");
   }
   if (match.kind === "root") {
     return "root";

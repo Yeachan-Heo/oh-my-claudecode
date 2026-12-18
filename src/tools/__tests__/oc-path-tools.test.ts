@@ -95,6 +95,19 @@ describe('oc_path tool', () => {
     expect(readFileSync(join(root, 'config.jsonc'), 'utf8')).toBe('{ "token": "old" }\n');
   });
 
+  it('resolve shows a stored masking marker as [REDACTED]', async () => {
+    writeFileSync(join(root, 'config.jsonc'), '{ "token": "sk-***" }\n');
+    const result = await call({ action: 'resolve', address: 'oc://config.jsonc/token' });
+    expect(textOf(result)).toBe('sk-[REDACTED]');
+  });
+
+  it('refuses to insert a key that carries the masking marker', async () => {
+    writeFileSync(join(root, 'config.jsonc'), '{ "plugins": {} }\n');
+    const result = await call({ action: 'set', address: 'oc://config.jsonc/plugins/+sk-***', value: 'true' });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(root, 'config.jsonc'), 'utf8')).toBe('{ "plugins": {} }\n');
+  });
+
   it('find lists every match of a wildcard with its line', async () => {
     writeFileSync(
       join(root, 'config.jsonc'),
