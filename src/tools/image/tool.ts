@@ -15,7 +15,7 @@ import { extensionForMime } from './bytes.js';
 import { frameProviderText, redactProviderText } from './guard.js';
 import { resolveImageOptions } from './options.js';
 import { buildPrompt } from './prompt.js';
-import { imageInput, imageShape } from './schema.js';
+import { imageInput, imageShape, type ImageArgs } from './schema.js';
 import { resolveInputImages } from './inputs.js';
 import { openaiImageProvider } from './providers/openai.js';
 import { geminiImageProvider } from './providers/gemini.js';
@@ -23,6 +23,7 @@ import { openrouterImageProvider } from './providers/openrouter.js';
 import { alibabaImageProvider } from './providers/alibaba.js';
 import type { ImageProvider, InlineImage } from './types.js';
 import { gifTools } from './gif/tools.js';
+import { gifFromSpriteSheet, spriteSheetInstruction } from './gif/sprite.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -55,21 +56,24 @@ function providerFor(name: ImageProviderName): ImageProvider {
   }
 }
 
-/** Writes one image under .omc/artifacts/images, named by its content, with mode 0600. Returns the path. */
-function saveImage(image: InlineImage): string {
-  const bytes = Buffer.from(image.data, 'base64');
+/** Writes one file under .omc/artifacts/images, named by its content, with mode 0600. Returns the path. */
+function saveArtifact(bytes: Buffer, extension: string): string {
   const name = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-  const file = resolveOmcPath(`artifacts/images/${name}.${extensionForMime(image.mimeType)}`, validateWorkingDirectory());
+  const file = resolveOmcPath(`artifacts/images/${name}.${extension}`, validateWorkingDirectory());
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, bytes, { mode: 0o600 });
   chmodSync(file, 0o600);
   return file;
 }
 
+function saveImage(image: InlineImage): string {
+  return saveArtifact(Buffer.from(image.data, 'base64'), extensionForMime(image.mimeType));
+}
+
 export const generateImageTool: ToolDef = {
   name: 'generate_image',
   description:
-    'Generate an image from a prompt, or edit input_images, with the provider that OMC_IMAGE_PROVIDER names. Each image is saved under .omc/artifacts/images and its path is returned.',
+    'Generate an image from a prompt, or edit input_images, with the provider that OMC_IMAGE_PROVIDER names. Each image is saved under .omc/artifacts/images and its path is returned. With gif, the provider draws the frames as a sprite sheet and one animated GIF is saved instead.',
   annotations: { openWorldHint: true },
   schema: imageShape,
   handler: async (args) => {
@@ -89,6 +93,12 @@ export const generateImageTool: ToolDef = {
         const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
         throw new Error(`Invalid arguments: ${details}`);
       }
+      if (input.data.gif && input.data.output_format !== undefined) {
+        throw new Error('gif cannot be combined with output_format: the sprite sheet is requested as png.');
+      }
+      if (input.data.gif && input.data.count !== undefined && input.data.count !== 1) {
+        throw new Error('gif makes one GIF: count must be 1 or unset.');
+      }
       const config = loadImageConfig();
       apiKey = config.apiKey;
       if (config.provider !== 'openai') {
@@ -97,26 +107,39 @@ export const generateImageTool: ToolDef = {
           throw new Error(`These options are only supported for the openai provider: ${used.join(', ')}.`);
         }
       }
-      const options = resolveImageOptions(input.data);
+      // With gif, the provider draws a PNG sprite sheet of the frames, and the GIF is cut from it.
+      const gif = input.data.gif;
+      const requestArgs: ImageArgs = gif ? { ...input.data, output_format: 'png', count: 1 } : input.data;
+      const options = resolveImageOptions(requestArgs);
       const provider = providerFor(config.provider);
       const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
+      const prompt = gif
+        ? `${buildPrompt(input.data)}\n\n${spriteSheetInstruction(gif.frame_count)}`
+        : buildPrompt(input.data);
       const result = await provider.generate(
         {
           model: config.model,
           apiKey: config.apiKey,
           baseUrl: config.baseUrl ?? provider.defaultBaseUrl,
-          prompt: buildPrompt(input.data),
+          prompt,
           inputImages,
           options,
         },
         controller.signal,
       );
+      const prose = result.text ? `\n\n${frameProviderText(result.text, apiKey, config.provider)}` : '';
+      if (gif) {
+        const sheet = result.images[0];
+        if (!sheet) throw new Error('The provider returned no sprite sheet.');
+        const bytes = gifFromSpriteSheet(Buffer.from(sheet.data, 'base64'), gif.frame_count, gif.frame_duration_ms);
+        const path = saveArtifact(bytes, 'gif');
+        return ok(`Generated an animated GIF with ${config.provider} (${config.model}), ${gif.frame_count} frames:\n${path}${prose}`);
+      }
       const paths = result.images.map(saveImage);
       const summary =
         paths.length === 0
           ? 'No image data returned.'
           : `Generated ${paths.length} image(s) with ${config.provider} (${config.model}):\n${paths.join('\n')}`;
-      const prose = result.text ? `\n\n${frameProviderText(result.text, apiKey, config.provider)}` : '';
       return ok(summary + prose);
     } catch (error) {
       const message = controller.signal.aborted
