@@ -210,6 +210,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FOLLOW_THROUGH",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
