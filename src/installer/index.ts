@@ -1849,7 +1849,7 @@ function renderCompactPlaybookSelector(catalog: PlaybookCatalog | undefined, ski
 }
 
 /** Manual-only skills (`disable-model-invocation: true`) are not listed to the model, so their shim costs no model context. */
-export function isModelInvocableSkill(content: string): boolean {
+function isModelInvocableSkill(content: string): boolean {
   return parseFrontmatter(content).metadata['disable-model-invocation'] !== 'true';
 }
 

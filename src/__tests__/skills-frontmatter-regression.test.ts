@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createBuiltinSkills, clearSkillsCache } from '../features/builtin-skills/skills.js';
 import { parseTools } from '../agents/utils.js';
-import { isModelInvocableSkill } from '../installer/index.js';
 import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -62,9 +61,8 @@ function listingEntryLength(name: string, description: unknown): number {
 function skillAndCommandListingChars(skillsDir: string, commandsDir: string): number {
   let chars = 0;
   for (const skillName of shippedSkillNames(skillsDir)) {
-    const skillPath = join(skillsDir, skillName, 'SKILL.md');
-    if (!isModelInvocableSkill(readFileSync(skillPath, 'utf-8'))) continue;
-    const metadata = parseMarkdownFrontmatter(skillPath);
+    const metadata = parseMarkdownFrontmatter(join(skillsDir, skillName, 'SKILL.md'));
+    if (metadata['disable-model-invocation'] === true) continue;
     const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
     chars += listingEntryLength(registeredName, metadata.description);
   }
@@ -95,7 +93,7 @@ describe('shipped skill frontmatter', () => {
       // description is never used as an autonomous trigger and may keep full
       // prose. Every model-invoked skill must fit the native shim budget so its
       // trigger is not cut mid-sentence.
-      if (!isModelInvocableSkill(readFileSync(join(SKILLS_DIR, skillName, 'SKILL.md'), 'utf-8'))) {
+      if (metadata['disable-model-invocation'] === true) {
         continue;
       }
       expect((description as string).length, `${skillName} description length`).toBeLessThanOrEqual(SHIM_DESCRIPTION_BUDGET);
