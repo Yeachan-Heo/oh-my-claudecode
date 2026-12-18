@@ -1,6 +1,6 @@
 ---
 name: issues
-description: Keep the project's open-issue register across sessions: add, list, resolve and show issues. Manual entry point.
+description: Keep the project open-issue register across sessions. Add, list, resolve and show issues. Manual entry point.
 argument-hint: "add --severity <s> --category <c> --desc <text> | list | resolve <ID> --note <text> | show <ID>"
 disable-model-invocation: true
 ---
