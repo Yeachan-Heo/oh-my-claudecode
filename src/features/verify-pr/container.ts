@@ -22,6 +22,8 @@ const NONCE_FILE = '.omc-verify-nonce';
 const FORWARDED_ENV = ['PATH', 'LANG'];
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
 const HOST_FILES = new Set(['boundary.json', 'boundary-gate.json', 'comments-before.json', 'context.json']);
+/** Machine-validated counts: the checker parses them and their keys (such as `pass`) read as credentials to the masker. */
+const STRUCTURED_FILES = new Set(['assertions.json', 'mutations.json']);
 const SECRET_ENV = /^(ANTHROPIC_|GH_TOKEN$|GITHUB_TOKEN$)|_API_KEY$|_TOKEN$|_SECRET$/;
 
 export interface ContainerGate {
@@ -161,7 +163,7 @@ export function scanArtifacts(roundDir: string): string[] {
   const flagged: string[] = [];
   for (const path of listFiles(roundDir, roundDir)) {
     const name = relative(roundDir, path);
-    if (HOST_FILES.has(name) || path.endsWith('.png')) continue;
+    if (HOST_FILES.has(name) || STRUCTURED_FILES.has(name) || path.endsWith('.png')) continue;
     // The nonce line is the host's own record of the round; a 64-hex value is not a secret the PR could leak.
     const text = readFileSync(path, 'utf8').split('\n').filter((line) => !line.startsWith('container-nonce: ')).join('\n');
     if (maskSecrets(text) !== text) flagged.push(name);
