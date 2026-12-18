@@ -18,8 +18,8 @@ import {
   type ReportItem,
 } from './contracts.js';
 
-function failFastArray<T>(element: z.ZodType<T>) {
-  return z.unknown().transform((value, ctx): T[] => {
+function failFastArray<S extends z.ZodTypeAny>(element: S) {
+  return z.unknown().transform((value, ctx): z.output<S>[] => {
     if (!Array.isArray(value)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -27,7 +27,7 @@ function failFastArray<T>(element: z.ZodType<T>) {
       });
       return z.NEVER;
     }
-    const entries: T[] = [];
+    const entries: z.output<S>[] = [];
     for (const entry of value) {
       const result = element.safeParse(entry);
       if (!result.success) {
