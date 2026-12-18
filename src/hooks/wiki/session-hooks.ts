@@ -11,7 +11,8 @@ import { existsSync, readFileSync } from 'fs';
 import { createHash } from 'crypto';
 
 import { join } from 'path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import {
   getWikiDir,
@@ -277,7 +278,7 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
  */
 function feedProjectMemory(root: string): void {
   try {
-    const pmPath = join(getOmcRoot(root), 'project-memory.json');
+    const pmPath = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
     if (!existsSync(pmPath)) return;
 
     const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));
