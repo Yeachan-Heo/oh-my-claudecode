@@ -18,6 +18,7 @@ import {
   type SessionRunner,
 } from '../../features/session-diagnosis/collect.js';
 import { classifyProcess, type Diagnosis } from '../../features/session-diagnosis/classify.js';
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 
 export interface SessionStuckDeps {
   procRoot?: string;
@@ -30,19 +31,26 @@ export interface SessionStuckDeps {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Command lines and log text are printed only after masking: a token in an argument or a log line never reaches output. */
 function formatEvidence(evidence: ProcessEvidence): string[] {
   const [first, second] = evidence.samples;
   const diagnosis: Diagnosis = classifyProcess(evidence);
   const lines = [
     `pid ${evidence.pid} (parent ${evidence.ppid}): state ${first.state} then ${second.state}`,
     `  cpu: ${first.cpuPercent.toFixed(1)}% then ${second.cpuPercent.toFixed(1)}%; rss: ${second.rssKb} KB`,
-    `  children: ${evidence.children.length}`,
     `  classes: ${diagnosis.classes.join(', ') || 'none'}`,
     ...diagnosis.proposals.map((proposal) => `  proposal: ${proposal}`),
   ];
   if (evidence.connections !== null) lines.push(`  connections: ${evidence.connections}`);
-  lines.push(`  command: ${evidence.command}`);
-  if (evidence.logTail !== null) lines.push(`  debug log: last ${evidence.logTail.length} lines`);
+  lines.push(`  command: ${maskSecrets(evidence.command)}`);
+  lines.push(`  children: ${evidence.children.length}`);
+  for (const child of evidence.children) {
+    lines.push(`    pid ${child.pid}, age ${child.ageSeconds} s: ${maskSecrets(child.command)}`);
+  }
+  if (evidence.logTail !== null) {
+    lines.push(`  debug log, last ${evidence.logTail.length} lines:`);
+    for (const line of evidence.logTail) lines.push(`    ${maskSecrets(line)}`);
+  }
   return lines;
 }
 
@@ -82,7 +90,7 @@ export async function sessionStuckCommand(target: string | undefined, deps: Sess
     write(`cannot list sessions: ${listing.error}`);
     return 1;
   }
-  if (target !== undefined) write(`symptom: ${target}`);
+  if (target !== undefined) write(`symptom: ${maskSecrets(target)}`);
   if (listed.length === 0) {
     write('no sessions listed');
     return 0;
