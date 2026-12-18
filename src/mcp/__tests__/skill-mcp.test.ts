@@ -173,3 +173,76 @@ describe('skill MCP tools in the registry', () => {
     expect(textOf(result)).toContain('"text"');
   });
 });
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForExit(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (!processAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+describe('skill MCP server lifecycle', () => {
+  let root: string;
+  let startsFile: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-life-'));
+    startsFile = join(root, 'starts.log');
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: { type: 'stdio', command: process.execPath, args: [FIXTURE, '--starts', startsFile] },
+    });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const startedPids = () =>
+    existsSync(startsFile) ? readFileSync(startsFile, 'utf-8').trim().split('\n').map(Number) : [];
+  const pidCall = { skill: 'fx', server: 'echo', tool: 'pid', arguments: {} };
+
+  it('keeps one server while it is called, and closes it after five idle minutes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const call = toolNamed('skill_mcp_call');
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    expect(startedPids()).toHaveLength(1);
+    const firstPid = startedPids()[0];
+
+    vi.advanceTimersByTime(4 * 60_000);
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    vi.advanceTimersByTime(5 * 60_000 + 1000);
+    vi.useRealTimers();
+    expect(await waitForExit(firstPid)).toBe(true);
+
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    expect(startedPids()).toHaveLength(2);
+    expect(startedPids()[1]).not.toBe(firstPid);
+  });
+
+  it('ends the server process when the server is closed on shutdown', async () => {
+    expect((await toolNamed('skill_mcp_call').handler(pidCall)).isError).toBeFalsy();
+    const pid = startedPids()[0];
+    await closeAllSkillMcp();
+    expect(await waitForExit(pid)).toBe(true);
+  });
+});
