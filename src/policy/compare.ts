@@ -4,7 +4,7 @@
  * flag may not be dropped. A key the base does not set is no requirement.
  */
 
-import { valueAt, type JsonObject } from './evidence.js';
+import { valueAt } from './evidence.js';
 import type { PolicyDocument } from './schema.js';
 import type { PolicyFinding } from './types.js';
 
@@ -26,7 +26,7 @@ const REQUIRED_FLAGS = [
 ];
 
 function at(document: PolicyDocument, path: string): unknown {
-  return valueAt(document as JsonObject, path.split('.'));
+  return valueAt(document, path.split('.'));
 }
 
 function strings(value: unknown): string[] | undefined {

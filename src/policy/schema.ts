@@ -14,7 +14,8 @@ import type { PolicyFinding } from './types.js';
 export const POLICY_RELATIVE_PATH = join('.omc', 'policy.jsonc');
 export const POLICY_INVALID_CHECK = 'policy/policy-jsonc-invalid';
 
-export interface PolicyDocument {
+// A type alias, not an interface: a document is read as a plain record of its sections.
+export type PolicyDocument = {
   permissions?: { allowModes?: string[]; requireDeny?: string[]; denyAllow?: string[] };
   sandbox?: { requireEnabled?: boolean; requireStrictAllowlist?: boolean };
   mcp?: { servers?: { allow?: string[]; deny?: string[] }; denyRemote?: boolean };
@@ -22,7 +23,7 @@ export interface PolicyDocument {
   env?: { denyVars?: string[]; denyPlaintextSecrets?: boolean };
   plugins?: { allow?: string[]; deny?: string[] };
   omc?: { requireSecurity?: string[] };
-}
+};
 
 type Spec =
   | { kind: 'boolean' }
@@ -108,9 +109,11 @@ export function parsePolicy(text: string): { policy: PolicyDocument | null; find
   const errors: ParseError[] = [];
   const value: unknown = parse(text, errors, { allowTrailingComma: true });
   if (errors.length > 0) {
+    // One finding per file: a parser usually reports the same break more than once.
+    const first = errors[0];
     return {
       policy: null,
-      findings: errors.map((error) => invalid('', `the file is not valid JSONC: ${printParseErrorCode(error.error)} at offset ${error.offset}`)),
+      findings: [invalid('', `the file is not valid JSONC: ${printParseErrorCode(first.error)} at offset ${first.offset}`)],
     };
   }
   if (!isObject(value)) {

@@ -149,7 +149,7 @@ export function collectEvidence(options: EvidenceOptions = {}): PolicyEvidence {
 }
 
 /** The value at a dotted path inside a settings object, or undefined. */
-export function valueAt(data: JsonObject, path: readonly string[]): unknown {
+export function valueAt(data: unknown, path: readonly string[]): unknown {
   let current: unknown = data;
   for (const key of path) {
     if (current === null || typeof current !== 'object' || Array.isArray(current)) return undefined;
