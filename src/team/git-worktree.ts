@@ -21,6 +21,11 @@ import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import {
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  preserveModeFromEnv,
+} from '../../scripts/lib/preserve-worktree.mjs';
 
 export type TeamWorktreeMode = 'disabled' | 'detached' | 'named';
 
@@ -562,6 +567,11 @@ export function createWorkerWorktree(
   return info;
 }
 
+interface WorkerRemovalOptions {
+  /** The changes of a dirty worktree are preserved by a snapshot before removal (OMC_PRESERVE_DIRTY). */
+  dirtyPreserved?: boolean;
+}
+
 /**
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.
@@ -571,6 +581,7 @@ export function checkWorkerWorktreeRemovalSafety(
   workerName: string,
   repoRoot: string,
   worktreePath?: string,
+  options: WorkerRemovalOptions = {},
 ): void {
   const wtPath = worktreePath ?? getWorktreePath(repoRoot, teamName, workerName);
   const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
@@ -598,7 +609,7 @@ export function checkWorkerWorktreeRemovalSafety(
   }
 
   const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignoreRootAgents ? ['AGENTS.md'] : []);
-  if (dirtyCheck.dirty) {
+  if (dirtyCheck.dirty && !options.dirtyPreserved) {
     const error = new Error(`worktree_dirty: preserving dirty worker worktree at ${wtPath}`);
     (error as Error & { code?: string }).code = 'worktree_dirty';
     throw error;
@@ -619,9 +630,10 @@ export function prepareWorkerWorktreeForRemoval(
   workerName: string,
   repoRoot: string,
   worktreePath?: string,
+  options: WorkerRemovalOptions = {},
 ): void {
   const wtPath = worktreePath ?? getWorktreePath(repoRoot, teamName, workerName);
-  checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, wtPath);
+  checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, wtPath, options);
 
   const agentsRestore = restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath);
   if (agentsRestore.reason === 'agents_dirty') {
@@ -649,11 +661,34 @@ export function removeWorkerWorktree(
       throw error;
     }
 
-    prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath);
+    // With OMC_PRESERVE_DIRTY set, the changes of a dirty worker are copied first (the copy outside the worktree survives the removal),
+    // so the dirty refusal is not needed: the copy is the protection, and a forced removal then drops the worktree.
+    const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+    const preserving = preserveMode !== 'off';
+    prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
+    if (preserving) {
+      const snapshot = preserveDirtyWorktree(wtPath, {
+        commonDirOf: repoRoot,
+        maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+      });
+      if (preserveMode === 'require' && !snapshot.snapshotComplete) {
+        const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
+        (error as Error & { code?: string }).code = 'worktree_preserve_incomplete';
+        throw error;
+      }
+      // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
+      try {
+        execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+      } catch { /* ignore */ }
+    }
 
     const wasRegisteredWorktree = isRegisteredWorktreePath(repoRoot, wtPath);
     try {
-      execFileSync('git', ['worktree', 'remove', wtPath], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+      execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
+        cwd: repoRoot,
+        stdio: 'pipe',
+        windowsHide: true,
+      });
     } catch (err) {
       if (wasRegisteredWorktree) {
         const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
