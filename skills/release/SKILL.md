@@ -189,6 +189,8 @@ After the push:
 
 Report success or flag any failures.
 
+For observation of the release for 24 hours after publication: /oh-my-claudecode:release-watch.
+
 ---
 
 ## Notes
