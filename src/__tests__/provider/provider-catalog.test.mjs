@@ -1,4 +1,4 @@
-/* global process, Response */
+/* global process, Response, URL, setTimeout */
 // Provider catalog: the entry format and its validation, the fetch (https only, 1 MiB, 3 s, ETag, redirects not followed,
 // 24 h interval), the update command, host pins, and `extends: "catalog:<id>"` in a profile. Nothing touches the network:
 // the fetch is a stub, and the background refresh runs against a closed loopback port.
