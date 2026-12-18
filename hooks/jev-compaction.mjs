@@ -8848,11 +8848,11 @@ async function stepSummaryPass($, cfg) {
     }
     if (cells.length === 0) return;
     const started = Date.now();
-    const { reason, texts } = await summarizeCells($, cells.map((x) => x.cell), { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS });
-    if (cfg.stepSummary === 'active') cells.forEach((x, k) => { if (texts[k] !== undefined) session.stepSummaries.set(x.id, texts[k]); });
+    const { reason, texts } = await summarizeCells($, cells.map((x) => ({ ...x.cell, id: x.id, kind: 'step' })), { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS });
+    if (cfg.stepSummary === 'active') for (const x of cells) if (texts.has(x.id)) session.stepSummaries.set(x.id, texts.get(x.id));
     await writeRecord($, cfg, {
       ts: isoNow(), point: POINT, event: 'step_summary', mode: cfg.stepSummary, model: cfg.stepSummaryModel,
-      sent: cells.length, withheld, answered: texts.filter((t) => t !== undefined).length, reason: reason ?? null, ms: Date.now() - started,
+      sent: cells.length, withheld, answered: texts.size, reason: reason ?? null, ms: Date.now() - started,
     });
   } catch { /* the summary never breaks a turn */ }
 }
