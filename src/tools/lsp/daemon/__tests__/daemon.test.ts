@@ -1,0 +1,323 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { fileURLToPath } from 'url';
+import type { LspToolResult } from '../protocol.js';
+import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
+import { LSP_DAEMON_IDLE_MS, startLspDaemonServer, type LspDaemonServer, type LspDaemonTool } from '../server.js';
+import {
+  assertSocketOwner,
+  closeLspDaemonConnection,
+  ensureLspDaemonConnection,
+  readLspDaemonStatus,
+  resolveLspDaemonPaths,
+  type LspDaemonPaths,
+} from '../ensure.js';
+
+const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
+const SAVED_ENV = { ...process.env };
+
+let scratch: string;
+const servers: LspDaemonServer[] = [];
+const connections: LspDaemonConnection[] = [];
+
+function restoreEnv(): void {
+  for (const key of Object.keys(process.env)) {
+    if (!(key in SAVED_ENV)) delete process.env[key];
+  }
+  Object.assign(process.env, SAVED_ENV);
+}
+
+// Polls with setImmediate only, so it keeps working while setTimeout is faked.
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('condition not met within 5 s');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+function pathsIn(name: string): LspDaemonPaths {
+  const dir = path.join(scratch, name);
+  fs.mkdirSync(dir, { recursive: true });
+  return { dir, socketPath: path.join(dir, 'd.sock'), pidPath: path.join(dir, 'd.pid') };
+}
+
+function hoverTool(onStart?: () => void): LspDaemonTool {
+  let started = false;
+  return {
+    name: 'lsp_hover',
+    handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+      if (!started) {
+        started = true;
+        onStart?.();
+      }
+      return { content: [{ type: 'text', text: `hover ${String(args.file)}` }] };
+    },
+  };
+}
+
+async function serve(paths: LspDaemonPaths, tools: LspDaemonTool[], onExit?: () => void): Promise<LspDaemonServer> {
+  const server = await startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools, onExit });
+  servers.push(server);
+  return server;
+}
+
+async function connect(paths: LspDaemonPaths): Promise<LspDaemonConnection> {
+  const connection = await LspDaemonConnection.attach(paths.socketPath);
+  connections.push(connection);
+  return connection;
+}
+
+beforeEach(() => {
+  scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lsp-daemon-'));
+  fs.chmodSync(scratch, 0o700);
+  process.env.XDG_RUNTIME_DIR = scratch;
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.doUnmock('../ensure.js');
+  await closeLspDaemonConnection();
+  for (const connection of connections.splice(0)) connection.close();
+  for (const server of servers.splice(0)) await server.close();
+  restoreEnv();
+  vi.resetModules();
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
+
+describe('LSP daemon server and client', () => {
+  it('two clients share one language server start', async () => {
+    const paths = pathsIn('shared');
+    let starts = 0;
+    await serve(paths, [hoverTool(() => { starts += 1; })]);
+    const first = await connect(paths);
+    const second = await connect(paths);
+
+    const args = { file: '/work/a.ts', line: 1, character: 0 };
+    const a = await first.call('lsp_hover', args, { cwd: '/work' });
+    const b = await second.call('lsp_hover', args, { cwd: '/work' });
+
+    expect(a.content[0].text).toBe(b.content[0].text);
+    expect(starts).toBe(1);
+  });
+
+  it('resolves relative file arguments against the client working directory', async () => {
+    const paths = pathsIn('cwd');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+
+    const result = await connection.call('lsp_hover', { file: 'rel.ts' }, { cwd: '/work' });
+
+    expect(result.content[0].text).toBe(`hover ${path.resolve('/work', 'rel.ts')}`);
+  });
+
+  it('cancel rejects the pending call with cancelled', async () => {
+    const paths = pathsIn('cancel');
+    const hanging: LspDaemonTool = {
+      name: 'lsp_hover',
+      handler: () => new Promise<LspToolResult>(() => undefined),
+    };
+    await serve(paths, [hanging]);
+    const connection = await connect(paths);
+    const controller = new AbortController();
+
+    const pending = connection.call('lsp_hover', {}, { cwd: '/work', signal: controller.signal });
+    controller.abort();
+
+    await expect(pending).rejects.toThrow('cancelled');
+  });
+
+  it('a call past its timeout is cancelled with a timeout error', async () => {
+    const paths = pathsIn('timeout');
+    const hanging: LspDaemonTool = {
+      name: 'lsp_hover',
+      handler: () => new Promise<LspToolResult>(() => undefined),
+    };
+    await serve(paths, [hanging]);
+    const connection = await connect(paths);
+
+    await expect(connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 50 })).rejects.toThrow(
+      'timed out after 50 ms',
+    );
+  });
+
+  it('an unknown tool name is an error response', async () => {
+    const paths = pathsIn('unknown');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+
+    await expect(connection.call('nope', {}, { cwd: '/work' })).rejects.toThrow('Unknown LSP tool: nope');
+  });
+
+  it('the daemon exits 30 minutes after the last lease closes and removes its socket', async () => {
+    const paths = pathsIn('idle-exit');
+    const onExit = vi.fn();
+    const server = await serve(paths, [hoverTool()], onExit);
+    expect(LSP_DAEMON_IDLE_MS).toBe(30 * 60 * 1000);
+    const lease = await connect(paths);
+    await until(() => server.leaseCount() === 1);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    lease.close();
+    await until(() => server.leaseCount() === 0);
+
+    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS - 1);
+    expect(onExit).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+
+    await until(() => onExit.mock.calls.length === 1);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+  });
+
+  it('the daemon keeps running past 30 minutes while one lease is open', async () => {
+    const paths = pathsIn('held');
+    const onExit = vi.fn();
+    const server = await serve(paths, [hoverTool()], onExit);
+    await connect(paths);
+    await until(() => server.leaseCount() === 1);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS + 60_000);
+
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it('status reports the running daemon pid and that it is reachable', async () => {
+    const paths = pathsIn('status');
+    await serve(paths, [hoverTool()]);
+
+    const status = await readLspDaemonStatus(paths);
+
+    expect(status.reachable).toBe(true);
+    expect(status.pid).toBe(process.pid);
+    expect(status.pidAlive).toBe(true);
+  });
+});
+
+describe('LSP daemon ensure', () => {
+  it('concurrent clients start exactly one daemon', async () => {
+    const paths = pathsIn('ensure-once');
+    let spawns = 0;
+    const spawnDaemon = (): void => {
+      spawns += 1;
+      void serve(paths, [hoverTool()]);
+    };
+    const entryPath = fileURLToPath(import.meta.url);
+
+    const [first, second] = await Promise.all([
+      ensureLspDaemonConnection({ paths, entryPath, spawnDaemon }),
+      ensureLspDaemonConnection({ paths, entryPath, spawnDaemon }),
+    ]);
+    connections.push(first, second);
+
+    expect(spawns).toBe(1);
+    expect(first.pid).toBe(second.pid);
+  });
+
+  it('a stale socket file of a dead daemon is removed before starting a new one', async () => {
+    const paths = pathsIn('stale');
+    fs.writeFileSync(paths.socketPath, 'not a socket');
+    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 999999999, startTime: 1, protocol: 1 }));
+    let spawns = 0;
+    const entryPath = fileURLToPath(import.meta.url);
+
+    const connection = await ensureLspDaemonConnection({
+      paths,
+      entryPath,
+      spawnDaemon: () => {
+        spawns += 1;
+        void serve(paths, [hoverTool()]);
+      },
+    });
+    connections.push(connection);
+
+    expect(spawns).toBe(1);
+    expect(connection.pid).toBe(process.pid);
+  });
+
+  it('a socket owned by another uid is refused', () => {
+    const paths = pathsIn('foreign');
+    const foreignUid = (process.getuid?.() ?? 0) + 1;
+
+    expect(() => assertSocketOwner(paths.socketPath, () => ({ uid: foreignUid }))).toThrow(/belongs to uid/);
+  });
+
+  it('a missing daemon bundle is an unavailable error and starts nothing', async () => {
+    const paths = pathsIn('no-bundle');
+    let spawns = 0;
+
+    await expect(
+      ensureLspDaemonConnection({
+        paths,
+        entryPath: path.join(paths.dir, 'missing.cjs'),
+        spawnDaemon: () => {
+          spawns += 1;
+        },
+      }),
+    ).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    expect(spawns).toBe(0);
+  });
+
+  it('the socket path changes with OMC_LSP_* settings and is stable otherwise', () => {
+    process.env.OMC_LSP_IDLE_TIMEOUT_MS = '1000';
+    const first = resolveLspDaemonPaths().socketPath;
+    expect(resolveLspDaemonPaths().socketPath).toBe(first);
+
+    process.env.OMC_LSP_IDLE_TIMEOUT_MS = '2000';
+    expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
+  });
+});
+
+describe('LSP tools switch', () => {
+  it('with the switch unset, lspTools is the same table as the local tools', async () => {
+    delete process.env.OMC_LSP_DAEMON;
+    vi.resetModules();
+
+    const lsp = await import('../../../lsp-tools.js');
+
+    expect(lsp.lspTools).toBe(lsp.lspLocalTools);
+  });
+
+  it('with the switch on and the daemon unavailable, the local handler answers and one stderr line is written', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    vi.resetModules();
+    const { LspDaemonUnavailableError: Unavailable } = await import('../client.js');
+    vi.doMock('../ensure.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../ensure.js')>()),
+      callLspDaemon: async () => {
+        throw new Unavailable('bundle missing');
+      },
+    }));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const lsp = await import('../../../lsp-tools.js');
+    type Handled = { name: string; handler: (args: Record<string, unknown>) => Promise<LspToolResult> };
+    const wrapped = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_servers');
+    const local = (lsp.lspLocalTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_servers');
+    expect(wrapped).toBeDefined();
+    expect(local).toBeDefined();
+
+    const viaWrapper = await wrapped!.handler({});
+    const viaLocal = await local!.handler({});
+    await wrapped!.handler({});
+
+    expect(viaWrapper).toEqual(viaLocal);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(String(errorSpy.mock.calls[0][0])).toContain('LSP daemon unavailable');
+    errorSpy.mockRestore();
+    delete process.env.OMC_LSP_DAEMON;
+  });
+});
+
+describe('LSP daemon bundle', () => {
+  it('the build script writes bridge/lsp-daemon.cjs', () => {
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-lsp-daemon.mjs')], {
+      cwd: REPO_ROOT,
+      stdio: 'ignore',
+    });
+
+    expect(fs.existsSync(path.join(REPO_ROOT, 'bridge', 'lsp-daemon.cjs'))).toBe(true);
+  }, 120_000);
+});
