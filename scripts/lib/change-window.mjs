@@ -1,7 +1,13 @@
 // Repository change window: a local schedule of blocked periods for commits and pushes.
 // The design follows loopx capabilities/repository_change_window/README.md (Apache-2.0): blocked periods per weekday
 // set and IANA timezone, git hooks that run the hook they replace first, and a ledger of pending changes.
-// This module is hook-safe: it has no top-level await and imports only Node built-ins.
+// This module is hook-safe: it has no top-level await and imports only Node built-ins and the atomic writer.
+
+import { execFileSync, spawnSync } from 'node:child_process';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
@@ -180,4 +186,201 @@ export function changeWindowNow(env = process.env) {
     return ms;
   }
   return Date.now();
+}
+
+// Client hooks of githooks(5). fsmonitor-watchman is not a hook of this kind: git runs it from core.fsmonitor.
+export const CLIENT_HOOKS = [
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg',
+  'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite',
+  'sendemail-validate', 'reference-transaction', 'post-index-change',
+];
+
+export const CONFIG_PATH = join('.omc', 'change-window.json');
+const STATE_DIR = join('.omc', 'change-window');
+const LOCATOR_NAME = 'locator.json';
+const HOOKS_NAME = 'hooks';
+const ENTRY_NAME = 'change-window-hook.mjs';
+const WRAPPER_NAME = 'wrapper.sh';
+const GIT_TIMEOUT_MS = 10_000;
+
+/** The package root that holds scripts/: found from this module in the source tree, dist/ and the CJS bundle alike. */
+function packageRoot() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [join(here, '..'), join(here, '..', '..'), join(here, '..', '..', '..')];
+  return candidates.find((candidate) => existsSync(join(candidate, 'package.json'))) ?? candidates[1];
+}
+
+export function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS });
+}
+
+function gitOptional(cwd, args) {
+  try {
+    return git(cwd, args);
+  } catch {
+    return null;
+  }
+}
+
+/** The top of the working tree that holds `cwd`. */
+export function repoRoot(cwd) {
+  const top = gitOptional(cwd, ['rev-parse', '--show-toplevel']);
+  if (top === null) throw new ChangeWindowError('not inside a git repository');
+  return top.replace(/\n$/, '');
+}
+
+// A repository-local value, or null when the key is not set there.
+function localConfig(root, key) {
+  const value = gitOptional(root, ['config', '--local', '--get', key]);
+  return value === null ? null : value.replace(/\n$/, '');
+}
+
+function restoreLocalConfig(root, key, value) {
+  if (value === null) {
+    spawnSync('git', ['config', '--local', '--unset', key], { cwd: root, stdio: 'ignore' });
+  } else {
+    git(root, ['config', '--local', key, value]);
+  }
+}
+
+// The hooks directory git uses without the window: the configured one, or the default of the repository.
+function effectiveHooksDir(root) {
+  return resolve(root, git(root, ['rev-parse', '--git-path', HOOKS_NAME]).replace(/\n$/, ''));
+}
+
+function stateDirOf(root) {
+  return join(root, STATE_DIR);
+}
+
+function hooksDirOf(root) {
+  return join(stateDirOf(root), HOOKS_NAME);
+}
+
+function locatorOf(root) {
+  return join(stateDirOf(root), LOCATOR_NAME);
+}
+
+function configOf(root) {
+  return join(root, CONFIG_PATH);
+}
+
+function readLocator(root) {
+  const path = locatorOf(root);
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+}
+
+/** The config of the window in `root`, normalized, or null when none is written. */
+export function readConfig(root) {
+  const path = configOf(root);
+  return existsSync(path) ? normalizeConfig(JSON.parse(readFileSync(path, 'utf8'))) : null;
+}
+
+function scriptPath(...parts) {
+  return join(packageRoot(), 'scripts', ...parts);
+}
+
+function writeWrapper(path, template, values) {
+  let body = template;
+  for (const [key, value] of Object.entries(values)) body = body.replaceAll(`@${key}@`, shellQuote(value));
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+}
+
+/**
+ * Installs the window in `root`: writes the config, one wrapper per client hook, and points core.hooksPath at the wrappers.
+ * The previous core.hooksPath value and the previous hooks directory are kept in the locator; a reinstall keeps them.
+ */
+export function installChangeWindow(root, config) {
+  const hooksDir = hooksDirOf(root);
+  const locator = readLocator(root) ?? {
+    version: 1,
+    hooksPath: localConfig(root, 'core.hooksPath'),
+    previousHooksDir: effectiveHooksDir(root),
+  };
+  if (resolve(locator.previousHooksDir) === resolve(hooksDir)) {
+    throw new ChangeWindowError('the previous hooks directory is the change window directory; run uninstall first');
+  }
+  const template = readFileSync(scriptPath('change-window-hooks', WRAPPER_NAME), 'utf8');
+  const entry = scriptPath(ENTRY_NAME);
+  mkdirSync(hooksDir, { recursive: true });
+  atomicWriteFileSync(configOf(root), `${JSON.stringify(config, null, 2)}\n`);
+  atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
+  for (const name of CLIENT_HOOKS) {
+    writeWrapper(join(hooksDir, name), template, {
+      NODE: process.execPath,
+      ENTRY: entry,
+      HOOK: name,
+      PREVIOUS: locator.previousHooksDir,
+    });
+  }
+  git(root, ['config', '--local', 'core.hooksPath', hooksDir]);
+  return { hooksDir };
+}
+
+/** Removes the window and restores the git values that were in place before the install. False when none is installed. */
+export function uninstallChangeWindow(root) {
+  const locator = readLocator(root);
+  if (locator === null) return false;
+  restoreLocalConfig(root, 'core.hooksPath', locator.hooksPath);
+  rmSync(hooksDirOf(root), { recursive: true, force: true });
+  rmSync(locatorOf(root), { force: true });
+  rmSync(configOf(root), { force: true });
+  return true;
+}
+
+function wrapperIsIntact(path, entry) {
+  try {
+    accessSync(path, constants.X_OK);
+  } catch {
+    return false;
+  }
+  return readFileSync(path, 'utf8').includes(shellQuote(entry));
+}
+
+/** The problems of an installed window, one line each. An empty list means the window is intact. */
+export function verifyChangeWindow(root) {
+  if (readLocator(root) === null) return ['not installed: the locator is missing'];
+  const problems = [];
+  if ((statSync(locatorOf(root)).mode & 0o777) !== 0o600) problems.push('the locator is not mode 0600');
+  try {
+    if (readConfig(root) === null) problems.push('the config is missing');
+  } catch (error) {
+    problems.push(`the config is invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const hooksDir = hooksDirOf(root);
+  if (localConfig(root, 'core.hooksPath') !== hooksDir) problems.push('core.hooksPath does not point at the change window hooks');
+  const entry = scriptPath(ENTRY_NAME);
+  for (const name of CLIENT_HOOKS) {
+    if (!wrapperIsIntact(join(hooksDir, name), entry)) problems.push(`missing hook wrapper ${name}`);
+  }
+  return problems;
+}
+
+function isExecutable(path) {
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs the hook that the window replaced, with the git arguments and standard input. Its exit code is returned. */
+function runPreviousHook(name, previousDir, args, input) {
+  const hook = join(previousDir, name);
+  if (!isExecutable(hook)) return 0;
+  const result = input === undefined
+    ? spawnSync(hook, args, { stdio: 'inherit' })
+    : spawnSync(hook, args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
+  if (result.error) throw result.error;
+  return result.status ?? 1;
+}
+
+/** The git hook wrapper: runs the replaced hook, then the window check. Returns the exit code of git's hook. */
+export function runClientHook({ name, previousDir, args }) {
+  return runPreviousHook(name, previousDir, args);
 }
