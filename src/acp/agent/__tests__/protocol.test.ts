@@ -29,13 +29,13 @@ describe('omc acp agent: framing and initialize (06.1)', () => {
     expect(acpAgentStatus(ENV)).toMatchObject({ kind: 'acp', supported: true });
   });
 
-  it('answers initialize with protocolVersion 1 and no loadSession capability', async () => {
+  it('answers initialize with protocolVersion 1 and declares loadSession', async () => {
     const agent = new AgentHarness(ENV);
     agent.send({ id: 1, method: 'initialize', params: { protocolVersion: 1 } });
 
     const response = await waitForId(agent, 1);
     expect(response.result.protocolVersion).toBe(1);
-    expect(response.result.agentCapabilities?.loadSession).toBeFalsy();
+    expect(response.result.agentCapabilities?.loadSession).toBe(true);
 
     await agent.close();
   });

@@ -13,7 +13,10 @@ import {
   resultMessage,
 } from './helpers/agent-harness.js';
 
-vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
+vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>()),
+  query: vi.fn(),
+}));
 
 const ENV = { OMC_ACP_AGENT: '1' };
 
