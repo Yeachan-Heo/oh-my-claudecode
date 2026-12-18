@@ -172,6 +172,7 @@ describe('Builtin Skills', () => {
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'models',
+        'native-first',
         'omc-doctor',
         'omc-plan',
         'omc-review',
