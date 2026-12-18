@@ -1,0 +1,160 @@
+In script.sh line 1:
+echo $var0
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 2:
+echo $var1
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 3:
+echo $var2
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 4:
+echo $var3
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 5:
+echo $var4
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 6:
+echo $var5
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 7:
+echo $var6
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 8:
+echo $var7
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 9:
+echo $var8
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 10:
+echo $var9
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 11:
+echo $var10
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 12:
+echo $var11
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 13:
+echo $var12
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 14:
+echo $var13
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 15:
+echo $var14
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 16:
+echo $var15
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 17:
+echo $var16
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 18:
+echo $var17
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 19:
+echo $var18
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 20:
+echo $var19
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 21:
+echo $var20
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 22:
+echo $var21
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 23:
+echo $var22
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 24:
+echo $var23
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 25:
+echo $var24
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 26:
+echo $var25
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 27:
+echo $var26
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 28:
+echo $var27
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 29:
+echo $var28
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 30:
+echo $var29
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 31:
+echo $var30
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 32:
+echo $var31
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 33:
+echo $var32
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 34:
+echo $var33
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 35:
+echo $var34
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 36:
+echo $var35
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 37:
+echo $var36
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 38:
+echo $var37
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 39:
+echo $var38
+     ^-- SC2086: Double quote to prevent globbing.
+
+In script.sh line 40:
+echo $var39
+     ^-- SC2086: Double quote to prevent globbing.
+

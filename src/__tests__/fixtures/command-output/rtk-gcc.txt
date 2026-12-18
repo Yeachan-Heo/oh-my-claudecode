@@ -1,0 +1,57 @@
+In file included from /usr/include/header-0.h:1:
+In file included from /usr/include/header-1.h:2:
+In file included from /usr/include/header-2.h:3:
+In file included from /usr/include/header-3.h:4:
+In file included from /usr/include/header-4.h:5:
+In file included from /usr/include/header-5.h:6:
+In file included from /usr/include/header-6.h:7:
+In file included from /usr/include/header-7.h:8:
+In file included from /usr/include/header-8.h:9:
+In file included from /usr/include/header-9.h:10:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+                 from main.c:1:
+main.c:10:5: warning: unused variable 'v0' [-Wunused-variable]
+    int v0 = 0;
+        ^
+main.c:11:5: warning: unused variable 'v1' [-Wunused-variable]
+    int v1 = 1;
+        ^
+main.c:12:5: warning: unused variable 'v2' [-Wunused-variable]
+    int v2 = 2;
+        ^
+main.c:13:5: warning: unused variable 'v3' [-Wunused-variable]
+    int v3 = 3;
+        ^
+main.c:14:5: warning: unused variable 'v4' [-Wunused-variable]
+    int v4 = 4;
+        ^
+main.c:15:5: warning: unused variable 'v5' [-Wunused-variable]
+    int v5 = 5;
+        ^
+main.c:16:5: warning: unused variable 'v6' [-Wunused-variable]
+    int v6 = 6;
+        ^
+main.c:17:5: warning: unused variable 'v7' [-Wunused-variable]
+    int v7 = 7;
+        ^
+main.c:18:5: warning: unused variable 'v8' [-Wunused-variable]
+    int v8 = 8;
+        ^
+main.c:19:5: warning: unused variable 'v9' [-Wunused-variable]
+    int v9 = 9;
+        ^
+main.c:20:5: warning: unused variable 'v10' [-Wunused-variable]
+    int v10 = 10;
+        ^
+main.c:21:5: warning: unused variable 'v11' [-Wunused-variable]
+    int v11 = 11;
+        ^
+12 warnings generated.

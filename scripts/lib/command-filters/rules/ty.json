@@ -1,0 +1,42 @@
+{
+  "id": "ty",
+  "source": "rtk/src/filters/ty.toml",
+  "match_command": "^ty\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$",
+        "^Checking \\d+ file",
+        "^ty \\d+\\.\\d+"
+      ]
+    },
+    {
+      "max_lines": 50
+    },
+    {
+      "on_empty": "ty: ok"
+    }
+  ],
+  "tests": [
+    {
+      "name": "strips noise, keeps diagnostics",
+      "input": "ty 0.1.0\nChecking 15 files\n\nerror[unresolved-reference]: Name `foo` used when not defined\n  --> app/main.py:10:5\n   |\n10 |     foo()\n   |     ^^^\n   |\n\nwarning[unused-variable]: Variable `x` is not used\n  --> app/utils.py:8:9\n   |\n 8 |     x = 42\n   |     ^\n   |\n\nFound 1 error, 1 warning\n",
+      "expected": "error[unresolved-reference]: Name `foo` used when not defined\n  --> app/main.py:10:5\n   |\n10 |     foo()\n   |     ^^^\n   |\nwarning[unused-variable]: Variable `x` is not used\n  --> app/utils.py:8:9\n   |\n 8 |     x = 42\n   |     ^\n   |\nFound 1 error, 1 warning"
+    },
+    {
+      "name": "clean output",
+      "input": "ty 0.1.0\nChecking 10 files\n\nAll checks passed!\n",
+      "expected": "All checks passed!"
+    },
+    {
+      "name": "empty input returns on_empty message",
+      "input": "",
+      "expected": "ty: ok"
+    }
+  ],
+  "savings": {
+    "command": "ty check",
+    "file": "rtk-ty.txt"
+  }
+}

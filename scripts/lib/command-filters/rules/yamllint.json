@@ -1,0 +1,35 @@
+{
+  "id": "yamllint",
+  "source": "rtk/src/filters/yamllint.toml",
+  "match_command": "^yamllint\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$"
+      ]
+    },
+    {
+      "truncate_lines_at": 120
+    },
+    {
+      "max_lines": 50
+    }
+  ],
+  "tests": [
+    {
+      "name": "multi-warning output stripped of blank lines",
+      "input": "config.yml\n  3:1     warning  missing document start \"---\"  (document-start)\n  5:12    error    too many spaces inside braces  (braces)\n\n  8:1     error    wrong indentation: expected 2 but found 4  (indentation)\n",
+      "expected": "config.yml\n  3:1     warning  missing document start \"---\"  (document-start)\n  5:12    error    too many spaces inside braces  (braces)\n  8:1     error    wrong indentation: expected 2 but found 4  (indentation)"
+    },
+    {
+      "name": "empty input passes through",
+      "input": "",
+      "expected": ""
+    }
+  ],
+  "savings": {
+    "command": "yamllint config",
+    "file": "rtk-yamllint.txt"
+  }
+}

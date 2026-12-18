@@ -1,0 +1,60 @@
+[INFO] Installing environment for https://github.com/example/hook-0.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-0 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-1.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-1 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-2.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-2 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-3.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-3 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-4.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-4 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-5.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-5 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-6.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-6 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-7.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-7 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-8.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-8 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-9.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-9 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-10.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-10 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-11.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-11 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-12.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-12 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-13.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-13 check........................................................Passed
+[INFO] Installing environment for https://github.com/example/hook-14.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+hook-14 check........................................................Passed

@@ -1,0 +1,35 @@
+{
+  "id": "markdownlint",
+  "source": "rtk/src/filters/markdownlint.toml",
+  "match_command": "^markdownlint\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$"
+      ]
+    },
+    {
+      "truncate_lines_at": 120
+    },
+    {
+      "max_lines": 50
+    }
+  ],
+  "tests": [
+    {
+      "name": "linting errors stripped of blank lines",
+      "input": "README.md:1:1 MD041/first-line-heading/first-line-h1 First line in file should be a top level heading\nREADME.md:10:1 MD022/blanks-around-headings Headings should be surrounded by blank lines\n\nREADME.md:15:80 MD013/line-length Line length [Expected: 80; Actual: 95]\n",
+      "expected": "README.md:1:1 MD041/first-line-heading/first-line-h1 First line in file should be a top level heading\nREADME.md:10:1 MD022/blanks-around-headings Headings should be surrounded by blank lines\nREADME.md:15:80 MD013/line-length Line length [Expected: 80; Actual: 95]"
+    },
+    {
+      "name": "empty input passes through",
+      "input": "",
+      "expected": ""
+    }
+  ],
+  "savings": {
+    "command": "markdownlint docs",
+    "file": "rtk-markdownlint.txt"
+  }
+}

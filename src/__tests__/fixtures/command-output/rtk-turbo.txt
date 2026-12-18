@@ -1,0 +1,74 @@
+ cache hit, replaying logs abc0000
+ cache hit, replaying logs abc0001
+ cache hit, replaying logs abc0002
+ cache hit, replaying logs abc0003
+ cache hit, replaying logs abc0004
+ cache hit, replaying logs abc0005
+ cache hit, replaying logs abc0006
+ cache hit, replaying logs abc0007
+ cache hit, replaying logs abc0008
+ cache hit, replaying logs abc0009
+ cache hit, replaying logs abc0010
+ cache hit, replaying logs abc0011
+ cache hit, replaying logs abc0012
+ cache hit, replaying logs abc0013
+ cache hit, replaying logs abc0014
+ cache hit, replaying logs abc0015
+ cache hit, replaying logs abc0016
+ cache hit, replaying logs abc0017
+ cache hit, replaying logs abc0018
+ cache hit, replaying logs abc0019
+ cache hit, replaying logs abc0020
+ cache hit, replaying logs abc0021
+ cache hit, replaying logs abc0022
+ cache hit, replaying logs abc0023
+ cache hit, replaying logs abc0024
+ cache hit, replaying logs abc0025
+ cache hit, replaying logs abc0026
+ cache hit, replaying logs abc0027
+ cache hit, replaying logs abc0028
+ cache hit, replaying logs abc0029
+ cache hit, replaying logs abc0030
+ cache hit, replaying logs abc0031
+ cache hit, replaying logs abc0032
+ cache hit, replaying logs abc0033
+ cache hit, replaying logs abc0034
+ cache hit, replaying logs abc0035
+ cache hit, replaying logs abc0036
+ cache hit, replaying logs abc0037
+ cache hit, replaying logs abc0038
+ cache hit, replaying logs abc0039
+
+> app0:build
+
+Compiled successfully.
+> app1:build
+
+Compiled successfully.
+> app2:build
+
+Compiled successfully.
+> app3:build
+
+Compiled successfully.
+> app4:build
+
+Compiled successfully.
+> app5:build
+
+Compiled successfully.
+> app6:build
+
+Compiled successfully.
+> app7:build
+
+Compiled successfully.
+> app8:build
+
+Compiled successfully.
+> app9:build
+
+Compiled successfully.
+
+Tasks:    10 successful, 10 total (10 cached)
+Duration: 3.2s

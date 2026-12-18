@@ -1,0 +1,42 @@
+{
+  "id": "oxlint",
+  "source": "rtk/src/filters/oxlint.toml",
+  "match_command": "^oxlint\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$",
+        "^Finished in \\d+",
+        "^Found \\d+ warning"
+      ]
+    },
+    {
+      "max_lines": 50
+    },
+    {
+      "on_empty": "oxlint: ok"
+    }
+  ],
+  "tests": [
+    {
+      "name": "strips noise, keeps diagnostics",
+      "input": "  × eslint(no-console): Unexpected console statement.\n   ╭─[src/app.ts:5:3]\n 5 │   console.log(\"debug\");\n   │   ^^^^^^^^^^^\n   ╰────\n\n  × eslint(no-unused-vars): 'x' is defined but never used.\n   ╭─[src/utils.ts:2:7]\n 2 │   let x = 42;\n   │       ^\n   ╰────\n\nFound 2 warnings on 2 files.\nFinished in 12ms on 100 files.\n",
+      "expected": "  × eslint(no-console): Unexpected console statement.\n   ╭─[src/app.ts:5:3]\n 5 │   console.log(\"debug\");\n   │   ^^^^^^^^^^^\n   ╰────\n  × eslint(no-unused-vars): 'x' is defined but never used.\n   ╭─[src/utils.ts:2:7]\n 2 │   let x = 42;\n   │       ^\n   ╰────"
+    },
+    {
+      "name": "clean output",
+      "input": "Finished in 5ms on 100 files.\n",
+      "expected": "oxlint: ok"
+    },
+    {
+      "name": "empty input returns on_empty message",
+      "input": "",
+      "expected": "oxlint: ok"
+    }
+  ],
+  "savings": {
+    "command": "oxlint src",
+    "file": "rtk-oxlint.txt"
+  }
+}

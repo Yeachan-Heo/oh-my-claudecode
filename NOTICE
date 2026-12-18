@@ -7,4 +7,6 @@ module is written in JavaScript from that description.
   documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
 - rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result, and the
   list of commands and the output each one cuts (docs/guide/resources/what-rtk-covers.md) for scripts/lib/command-filters/.
-  The filters are written in JavaScript from that list; no rtk text or fixture is copied.
+  The filters are written in JavaScript from that list. The 17 output rules under scripts/lib/command-filters/rules/ port the
+  stages, match patterns and inline tests of rtk/src/filters/<id>.toml (the source file is named in each rule); the sample
+  outputs in src/__tests__/fixtures/command-output/rtk-*.txt are written for this repository, not copied from rtk.

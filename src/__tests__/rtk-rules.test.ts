@@ -19,6 +19,7 @@ import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { compressRulesTestCommand } from '../cli/commands/compress.js';
 
 const RULES = new URL('../../scripts/lib/command-filters/rules/', import.meta.url);
+const FIXTURES = new URL('./fixtures/command-output/', import.meta.url);
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
 interface RtkRuleFile {
@@ -27,7 +28,7 @@ interface RtkRuleFile {
   match_command: string;
   chain: unknown[];
   tests: Array<{ name: string; input: string; expected: string }>;
-  savings: { command: string; input: string };
+  savings: { command: string; file: string };
 }
 
 const EXPECTED_IDS = [
@@ -62,8 +63,9 @@ describe('rtk rule files', () => {
   });
 
   it.each(rules.map((rule) => [rule.id, rule] as const))('%s cuts at least 20% of its sample output', (id, rule) => {
-    const out = filterFor(rule.savings.command).apply(rule.savings.input);
-    expect(bytes(out), id).toBeLessThanOrEqual(bytes(rule.savings.input) * 0.8);
+    const sample = readFileSync(new URL(rule.savings.file, FIXTURES), 'utf8');
+    const out = filterFor(rule.savings.command).apply(sample);
+    expect(bytes(out), id).toBeLessThanOrEqual(bytes(sample) * 0.8);
   });
 
   it('registers every rule in the command filter registry', () => {

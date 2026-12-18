@@ -1,0 +1,44 @@
+{
+  "id": "basedpyright",
+  "source": "rtk/src/filters/basedpyright.toml",
+  "match_command": "^basedpyright\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$",
+        "^Searching for source files",
+        "^Found \\d+ source file",
+        "^Pyright \\d+\\.\\d+",
+        "^basedpyright \\d+\\.\\d+"
+      ]
+    },
+    {
+      "max_lines": 50
+    },
+    {
+      "on_empty": "basedpyright: ok"
+    }
+  ],
+  "tests": [
+    {
+      "name": "strips noise, keeps errors and summary",
+      "input": "basedpyright 1.22.0\nSearching for source files\nFound 42 source files\n\n/home/user/app/main.py\n  /home/user/app/main.py:10:5 - error: \"foo\" is not defined (reportUndefinedVariable)\n  /home/user/app/main.py:25:1 - error: Type \"str\" is not assignable to type \"int\" (reportAssignmentType)\n\n/home/user/app/utils.py\n  /home/user/app/utils.py:8:9 - warning: Variable \"x\" is not accessed (reportUnusedVariable)\n\n3 errors, 1 warning, 0 informations\n",
+      "expected": "/home/user/app/main.py\n  /home/user/app/main.py:10:5 - error: \"foo\" is not defined (reportUndefinedVariable)\n  /home/user/app/main.py:25:1 - error: Type \"str\" is not assignable to type \"int\" (reportAssignmentType)\n/home/user/app/utils.py\n  /home/user/app/utils.py:8:9 - warning: Variable \"x\" is not accessed (reportUnusedVariable)\n3 errors, 1 warning, 0 informations"
+    },
+    {
+      "name": "clean output",
+      "input": "basedpyright 1.22.0\nSearching for source files\nFound 10 source files\n\n0 errors, 0 warnings, 0 informations\n",
+      "expected": "0 errors, 0 warnings, 0 informations"
+    },
+    {
+      "name": "empty input returns on_empty message",
+      "input": "",
+      "expected": "basedpyright: ok"
+    }
+  ],
+  "savings": {
+    "command": "basedpyright src",
+    "file": "rtk-basedpyright.txt"
+  }
+}

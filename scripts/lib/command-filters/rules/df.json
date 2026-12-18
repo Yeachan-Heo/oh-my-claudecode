@@ -1,0 +1,30 @@
+{
+  "id": "df",
+  "source": "rtk/src/filters/df.toml",
+  "match_command": "^df(\\s|$)",
+  "chain": [
+    "ansi",
+    {
+      "truncate_lines_at": 80
+    },
+    {
+      "max_lines": 20
+    }
+  ],
+  "tests": [
+    {
+      "name": "short output passes through unchanged",
+      "input": "Filesystem     1K-blocks   Used Available Use% Mounted on\n/dev/sda1        4096000 123456   3972544   4% /",
+      "expected": "Filesystem     1K-blocks   Used Available Use% Mounted on\n/dev/sda1        4096000 123456   3972544   4% /"
+    },
+    {
+      "name": "empty input passes through",
+      "input": "",
+      "expected": ""
+    }
+  ],
+  "savings": {
+    "command": "df -h",
+    "file": "rtk-df.txt"
+  }
+}
