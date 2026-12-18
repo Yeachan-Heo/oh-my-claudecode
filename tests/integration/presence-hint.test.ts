@@ -3,7 +3,7 @@
  * so this test needs a built dist/ (the CI run builds it).
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,8 @@ describe("presence hint in SessionStart and UserPromptSubmit", () => {
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "omc-presence-hint-"));
     home = join(dir, "home");
+    // SessionStart takes the workspace path only inside a repository.
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
   });
 
   afterAll(() => {
