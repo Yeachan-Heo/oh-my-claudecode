@@ -220,8 +220,8 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
   let configDir: string;
   let project: string;
   let previous: { config?: string; switch?: string };
-  let log: ReturnType<typeof vi.spyOn>;
-  let errorLog: ReturnType<typeof vi.spyOn>;
+  let log: { mock: { calls: unknown[][] } };
+  let errorLog: { mock: { calls: unknown[][] } };
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-skills-cli-'));
