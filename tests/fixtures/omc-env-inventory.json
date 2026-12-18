@@ -334,6 +334,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_MAGIC_EDIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MAGIC_EDIT_MODEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MAX_BACKGROUND_TASKS",
       "class": "internal"
     },

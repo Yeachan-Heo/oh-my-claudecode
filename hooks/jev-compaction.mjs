@@ -270,6 +270,7 @@ import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
+import { magicEditCall, registerMagicTool } from '../scripts/lib/magic-edit.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
@@ -4510,8 +4511,10 @@ async function* firstRequest($, e, next) {
 }
 
 // session.start: keeps the directory the session starts in; the first one is kept.
-function sessionStart($, e, next) {
+async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
+  // The magic_edit tool is registered only with OMC_MAGIC_EDIT=1; a host that refuses the registration keeps the session.
+  try { await registerMagicTool($); } catch { /* no tool registration */ }
   return next(e);
 }
 
@@ -8902,5 +8905,6 @@ export function register(on) {
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
+  try { on('tool.call', { tool: 'mcp__oh-my-claudecode__magic_edit' }, magicEditCall); } catch { /* no tool.call */ }
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }
