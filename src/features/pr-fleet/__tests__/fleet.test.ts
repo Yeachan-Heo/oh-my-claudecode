@@ -1,0 +1,188 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import type { GhRunner } from '../../../factory/map-ingest.js';
+import {
+  FLEET_NEEDS_HUMAN_LABEL,
+  FLEET_TAKEOVER_LABEL,
+  FleetError,
+  fleetEnabled,
+  NEEDS_HUMAN_MARKER,
+  readFleetSettings,
+  readFleetState,
+  recordFleetRound,
+  type FleetContext,
+  type FleetState,
+} from '../index.js';
+
+interface FakeComment {
+  body: string;
+  createdAt: string;
+}
+
+/**
+ * Stateful stand-in for `gh`: it keeps labels and comments per PR and answers
+ * only the calls the fleet makes. Every call is recorded for assertions.
+ */
+function fakeGh(): { runner: GhRunner; calls: string[][]; labels: Map<number, Set<string>>; comments: Map<number, FakeComment[]> } {
+  const calls: string[][] = [];
+  const labels = new Map<number, Set<string>>();
+  const comments = new Map<number, FakeComment[]>();
+  const repoLabels = new Set<string>();
+  const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+  const flag = (args: string[], name: string): string => args[args.indexOf(name) + 1];
+
+  const runner: GhRunner = (args) => {
+    calls.push(args);
+    const [cmd, sub] = args;
+    const pr = Number(args[2]);
+    if (cmd === 'label' && sub === 'list') return ok(JSON.stringify([...repoLabels].map((name) => ({ name }))));
+    if (cmd === 'label' && sub === 'create') {
+      repoLabels.add(args[2]);
+      return ok();
+    }
+    if (cmd === 'pr' && sub === 'edit') {
+      const set = labels.get(pr) ?? new Set<string>();
+      if (args.includes('--add-label')) set.add(flag(args, '--add-label'));
+      if (args.includes('--remove-label')) set.delete(flag(args, '--remove-label'));
+      labels.set(pr, set);
+      return ok();
+    }
+    if (cmd === 'pr' && sub === 'comment') {
+      const list = comments.get(pr) ?? [];
+      list.push({ body: flag(args, '--body'), createdAt: new Date().toISOString() });
+      comments.set(pr, list);
+      return ok();
+    }
+    if (cmd === 'pr' && sub === 'view') {
+      return ok(JSON.stringify({ comments: comments.get(pr) ?? [] }));
+    }
+    return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+  };
+  return { runner, calls, labels, comments };
+}
+
+const SETTINGS = { maxRounds: 8, autoReleaseDays: 3 };
+
+describe('PR fleet record', () => {
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function ctxWith(gh: GhRunner, now = Date.now()): FleetContext {
+    return { stateDir, gh, settings: SETTINGS, now };
+  }
+
+  function record(gh: GhRunner, round: number, verdict: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed', now = Date.now()) {
+    return recordFleetRound(ctxWith(gh, now), { repo: 'o/r', pr: 12, round, verdict });
+  }
+
+  function registry(): FleetState {
+    return readFleetState(stateDir);
+  }
+
+  it('takes the PR over on the first record and creates the missing labels once', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'progress');
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    const creates = fake.calls.filter((c) => c[0] === 'label' && c[1] === 'create');
+    expect(creates.map((c) => c[2])).toEqual([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]);
+
+    record(fake.runner, 2, 'progress');
+    expect(fake.calls.filter((c) => c[0] === 'label' && c[1] === 'create')).toHaveLength(2);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 2, lastRound: 2, takeover: true, needsHumanAt: null });
+  });
+
+  it('escalates once after eight records: one needs-human edit and one marker comment', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
+
+    const needsEdits = fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL));
+    expect(needsEdits).toHaveLength(1);
+    const markerComments = (fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER));
+    expect(markerComments).toHaveLength(1);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+
+    record(fake.runner, 9, 'progress');
+    expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(1);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(9);
+  });
+
+  it('escalates after three failed rounds in a row and a success resets the streak', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'failed');
+    record(fake.runner, 2, 'failed');
+    record(fake.runner, 3, 'ready');
+    record(fake.runner, 4, 'blocked');
+    record(fake.runner, 5, 'failed');
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).toBeNull();
+
+    record(fake.runner, 6, 'failed');
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 6, consecutiveFailures: 3 });
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('does not repeat the comment when a marker comment was already written since the takeover', () => {
+    const fake = fakeGh();
+    const start = Date.now();
+    record(fake.runner, 1, 'progress', start);
+    // Simulate a registry that lost its escalation flag but kept the PR's comment.
+    const state = registry();
+    state.prs['o/r#12'] = { ...state.prs['o/r#12'], rounds: 7 };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    fake.comments.set(12, [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(start + 1000).toISOString() }]);
+
+    record(fake.runner, 8, 'progress', start + 2000);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(fake.comments.get(12)).toHaveLength(1);
+  });
+
+  it('refuses a corrupt registry instead of resetting the round counts', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'progress');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), '{ not json');
+    expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
+  });
+
+  it('surfaces a failed gh call and keeps the round recorded before an escalation error', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'edit' && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? { status: 1, stdout: '', stderr: 'forbidden' }
+        : fake.runner(args);
+    expect(() => record(failing, 8, 'progress')).toThrow(/forbidden/);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 8, needsHumanAt: null });
+
+    record(fake.runner, 9, 'progress');
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+});
+
+describe('PR fleet settings and switch', () => {
+  it('is off unless OMC_FLEET is exactly 1', () => {
+    expect(fleetEnabled({})).toBe(false);
+    expect(fleetEnabled({ OMC_FLEET: 'true' })).toBe(false);
+    expect(fleetEnabled({ OMC_FLEET: '1' })).toBe(true);
+  });
+
+  it('takes the defaults when unset and refuses malformed values', () => {
+    expect(readFleetSettings({})).toEqual({ maxRounds: 8, autoReleaseDays: 3 });
+    expect(readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '5', OMC_FLEET_AUTO_RELEASE_DAYS: '0.5' })).toEqual({ maxRounds: 5, autoReleaseDays: 0.5 });
+    expect(() => readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '2.5' })).toThrow(/OMC_FLEET_MAX_ROUNDS/);
+    expect(() => readFleetSettings({ OMC_FLEET_AUTO_RELEASE_DAYS: 'soon' })).toThrow(/OMC_FLEET_AUTO_RELEASE_DAYS/);
+  });
+});

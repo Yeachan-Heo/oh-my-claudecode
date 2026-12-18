@@ -1,0 +1,81 @@
+/**
+ * Fleet command: the registry of PRs under babysit and the escalation to a
+ * human (src/features/pr-fleet). Off unless OMC_FLEET=1.
+ *
+ *   omc fleet record --repo <owner/repo> --pr <N> --round <K> --verdict <V>
+ */
+
+import { Command } from 'commander';
+import { join } from 'path';
+import { defaultGhRunner } from '../../factory/map-ingest.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import {
+  FLEET_VERDICTS,
+  FleetError,
+  fleetEnabled,
+  readFleetSettings,
+  recordFleetRound,
+  type FleetContext,
+  type FleetVerdict,
+} from '../../features/pr-fleet/index.js';
+
+const SWITCH_HINT = 'omc fleet is off. Set OMC_FLEET=1 to enable it (default off).';
+
+function positiveInteger(raw: string, flag: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new FleetError(`${flag} must be a positive integer, got "${raw}"`);
+  return value;
+}
+
+function parseVerdict(raw: string): FleetVerdict {
+  if (!(FLEET_VERDICTS as readonly string[]).includes(raw)) {
+    throw new FleetError(`--verdict must be one of ${FLEET_VERDICTS.join(', ')}, got "${raw}"`);
+  }
+  return raw as FleetVerdict;
+}
+
+/** Runs one fleet action with the switch check, the state directory and gh; prints its result or the error. */
+function runFleet(action: (ctx: FleetContext) => string): void {
+  if (!fleetEnabled()) {
+    console.error(SWITCH_HINT);
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const ctx: FleetContext = {
+      stateDir: join(getOmcRoot(process.cwd()), 'state'),
+      gh: defaultGhRunner,
+      settings: readFleetSettings(),
+      now: Date.now(),
+    };
+    console.log(action(ctx));
+  } catch (error) {
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
+}
+
+export function fleetCommand(): Command {
+  const cmd = new Command('fleet');
+  cmd.description('Registry of PRs under babysit, with escalation to a human (requires OMC_FLEET=1)');
+
+  cmd
+    .command('record')
+    .description('Record one babysit round for a PR (the first record takes the PR over; the stop escalates it)')
+    .requiredOption('--repo <owner/repo>', 'repository of the PR')
+    .requiredOption('--pr <number>', 'PR number')
+    .requiredOption('--round <number>', 'babysit round number (1-based)')
+    .requiredOption('--verdict <verdict>', `round verdict: ${FLEET_VERDICTS.join(', ')}`)
+    .action((options: { repo: string; pr: string; round: string; verdict: string }) => {
+      runFleet((ctx) => {
+        const pr = positiveInteger(options.pr, '--pr');
+        const round = positiveInteger(options.round, '--round');
+        const verdict = parseVerdict(options.verdict);
+        const entry = recordFleetRound(ctx, { repo: options.repo, pr, round, verdict });
+        const stop = entry.needsHumanAt ? '; escalated to a human (omc:needs-human), stop the loop' : '';
+        return `recorded round ${round} for ${options.repo}#${pr}: ${entry.rounds} rounds, ${entry.consecutiveFailures} failed in a row${stop}`;
+      });
+    });
+
+  return cmd;
+}

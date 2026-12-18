@@ -1,0 +1,225 @@
+/**
+ * PR fleet: the registry of PRs that babysit keeps moving, and the escalation
+ * of a PR to a human when babysit stops on it.
+ *
+ * Idea credit: qwen-code (Apache-2.0), takeover fleet visibility: a
+ * `needs-human` label set on a stop, a second table of takeovers, and an
+ * auto-release after a number of days with a per-run limit.
+ *
+ * All GitHub access goes through an injected `gh` runner, so the policy is
+ * testable without a network. The registry lives in the OMC state root and a
+ * corrupt file is an error, never a silent reset (a reset would lose the round
+ * counts that decide escalation).
+ */
+
+import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { join } from 'path';
+import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { type GhRunner } from '../../factory/map-ingest.js';
+
+export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
+export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
+export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
+
+const DEFAULT_MAX_ROUNDS = 8;
+const DEFAULT_AUTO_RELEASE_DAYS = 3;
+const CONSECUTIVE_FAILURE_LIMIT = 3;
+
+export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
+export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
+const FAILURE_VERDICTS: ReadonlySet<FleetVerdict> = new Set<FleetVerdict>(['blocked', 'failed']);
+
+export class FleetError extends Error {}
+
+/** The feature is off unless OMC_FLEET is exactly "1". */
+export function fleetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_FLEET === '1';
+}
+
+export interface FleetSettings {
+  maxRounds: number;
+  autoReleaseDays: number;
+}
+
+function readPositive(raw: string | undefined, name: string, fallback: number, integer: boolean): number {
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0 || (integer && !Number.isInteger(value))) {
+    throw new FleetError(`${name} must be a positive ${integer ? 'integer' : 'number'}, got "${raw}"`);
+  }
+  return value;
+}
+
+/** Unset variables take the defaults; a malformed value is refused, not guessed. */
+export function readFleetSettings(env: NodeJS.ProcessEnv = process.env): FleetSettings {
+  return {
+    maxRounds: readPositive(env.OMC_FLEET_MAX_ROUNDS, 'OMC_FLEET_MAX_ROUNDS', DEFAULT_MAX_ROUNDS, true),
+    autoReleaseDays: readPositive(env.OMC_FLEET_AUTO_RELEASE_DAYS, 'OMC_FLEET_AUTO_RELEASE_DAYS', DEFAULT_AUTO_RELEASE_DAYS, false),
+  };
+}
+
+export interface FleetContext {
+  /** Directory holding pr-fleet.json (the OMC state directory, resolved by the caller). */
+  stateDir: string;
+  gh: GhRunner;
+  settings: FleetSettings;
+  now: number;
+}
+
+export interface FleetEntry {
+  repo: string;
+  pr: number;
+  rounds: number;
+  lastRound: number;
+  lastVerdict: FleetVerdict;
+  consecutiveFailures: number;
+  takeover: boolean;
+  /** When the takeover began or was last re-armed; comments older than this do not count. */
+  armedAt: string;
+  /** When the PR was escalated to a human; null while babysit still works on it. */
+  needsHumanAt: string | null;
+  releasedAt: string | null;
+}
+
+export interface FleetState {
+  version: 1;
+  prs: Record<string, FleetEntry>;
+}
+
+export function prKey(repo: string, pr: number): string {
+  return `${repo}#${pr}`;
+}
+
+function statePath(stateDir: string): string {
+  return join(stateDir, 'pr-fleet.json');
+}
+
+export function readFleetState(stateDir: string): FleetState {
+  const path = statePath(stateDir);
+  if (!existsSync(path)) return { version: 1, prs: {} };
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
+    if (parsed.version !== 1 || typeof parsed.prs !== 'object' || parsed.prs === null) {
+      throw new Error('unexpected shape');
+    }
+    return parsed;
+  } catch (error) {
+    throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
+  }
+}
+
+function writeFleetState(stateDir: string, state: FleetState): void {
+  mkdirSync(stateDir, { recursive: true });
+  atomicWriteJsonSync(statePath(stateDir), state);
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+/** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
+function run(ctx: FleetContext, args: string[]): string {
+  const result = ctx.gh(args);
+  if (result.status !== 0) {
+    throw new FleetError(`gh ${args.slice(0, 2).join(' ')} failed:\n${result.stderr.trim().slice(0, 400)}`);
+  }
+  return result.stdout;
+}
+
+function parseJson<T>(text: string, what: string): T {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new FleetError(`cannot parse gh output for ${what}`);
+  }
+}
+
+/** Creates the two fleet labels the repository lacks (same first-use shape as harbor). */
+function ensureFleetLabels(ctx: FleetContext, repo: string): void {
+  const existing = new Set(
+    parseJson<Array<{ name: string }>>(run(ctx, ['label', 'list', '--repo', repo, '--json', 'name', '--limit', '200']), 'label list').map((l) => l.name),
+  );
+  for (const label of [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]) {
+    if (!existing.has(label)) run(ctx, ['label', 'create', label, '--repo', repo, '--color', '7c7c7c']);
+  }
+}
+
+function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-label' | '--remove-label', label: string): void {
+  run(ctx, ['pr', 'edit', String(pr), '--repo', repo, flag, label]);
+}
+
+/** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
+function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since: string): boolean {
+  const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
+    run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
+    `pr view ${repo}#${pr}`,
+  );
+  const sinceMs = Date.parse(since);
+  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
+}
+
+function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
+  editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
+  if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
+    const body = [
+      NEEDS_HUMAN_MARKER,
+      '',
+      `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
+    ].join('\n');
+    run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
+  }
+  return { ...entry, needsHumanAt: iso(ctx.now) };
+}
+
+export interface RoundInput {
+  repo: string;
+  pr: number;
+  round: number;
+  verdict: FleetVerdict;
+}
+
+/**
+ * Records one babysit round. The first record takes the PR over (`omc:takeover`).
+ * Escalation happens once per PR: after `maxRounds` records, or after three
+ * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
+ * The round is persisted before escalation, so a failed label edit is retried by
+ * the next record instead of losing the count.
+ */
+export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
+  const state = readFleetState(ctx.stateDir);
+  const key = prKey(input.repo, input.pr);
+  let entry = state.prs[key];
+  if (!entry) {
+    ensureFleetLabels(ctx, input.repo);
+    editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    entry = {
+      repo: input.repo,
+      pr: input.pr,
+      rounds: 0,
+      lastRound: 0,
+      lastVerdict: input.verdict,
+      consecutiveFailures: 0,
+      takeover: true,
+      armedAt: iso(ctx.now),
+      needsHumanAt: null,
+      releasedAt: null,
+    };
+  }
+  entry = {
+    ...entry,
+    rounds: entry.rounds + 1,
+    lastRound: input.round,
+    lastVerdict: input.verdict,
+    consecutiveFailures: FAILURE_VERDICTS.has(input.verdict) ? entry.consecutiveFailures + 1 : 0,
+  };
+  state.prs[key] = entry;
+  writeFleetState(ctx.stateDir, state);
+
+  const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
+  if (entry.needsHumanAt === null && stopped) {
+    entry = escalate(ctx, entry);
+    state.prs[key] = entry;
+    writeFleetState(ctx.stateDir, state);
+  }
+  return entry;
+}
