@@ -37,7 +37,7 @@ capture_panes() {
 
 (
   cd "$repo"
-  OMC_TEAM_WORKER_PERMISSIONS=guarded timeout 900 omc team 1:claude:executor "utwórz plik probe.txt z tekstem ok" \
+  OMC_TEAM_WORKER_PERMISSIONS=guarded timeout 900 omc team 1:claude:executor "create the file probe.txt with the text ok" \
     > "$out/team-claude.log" 2>&1 || echo "omc team (claude) exited $?" >> "$out/team-claude.log"
 )
 capture_panes claude
@@ -45,7 +45,7 @@ cp "$repo/probe.txt" "$out/probe-claude.txt" 2>/dev/null || echo "no probe.txt w
 
 (
   cd "$repo"
-  OMC_TEAM_WORKER_PERMISSIONS=guarded timeout 900 omc team 1:codex:executor "utwórz plik probe-codex.txt z tekstem ok" \
+  OMC_TEAM_WORKER_PERMISSIONS=guarded timeout 900 omc team 1:codex:executor "create the file probe-codex.txt with the text ok" \
     > "$out/team-codex.log" 2>&1 || echo "omc team (codex) exited $?" >> "$out/team-codex.log"
 )
 capture_panes codex
