@@ -1,33 +1,48 @@
 /**
- * Sandbox tools: `sandbox_run` runs python, node or bash code in a child process of the project, and keeps the output of a
- * large run in the output index (`output`, source `run:`), so that the reply holds only its best chunks and its sha.
+ * Sandbox tools. `sandbox_run` runs python, node or bash code in a child process of the project; `sandbox_batch` runs bash
+ * commands in order and answers with the hits of its queries. The output of a large run, and every output of a batch, is kept
+ * in the output index (`output`, source `run:`), so the reply holds only the best chunks and the sha of each output.
  * Registered only with OMC_ENABLE_TOOLS=sandbox (opt-in-tools.ts).
  */
 
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { add, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
+import { add, ftsStoreUnavailableReason, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
 import { withOutputIndex } from '../output-tools.js';
 import { capToolText } from '../tool-output.js';
 import { RUN_TIMEOUT_MS, runProgram, type RunResult, type SandboxLanguage } from './runner.js';
 
 /** A run whose full output is at most this many bytes comes back whole. */
 const INLINE_MAX_BYTES = 4096;
-/** The longest reply of a sandbox tool, in bytes (the same bound as output_fetch). */
+/** The longest reply of sandbox_run, in bytes (the same bound as output_fetch). */
 const REPLY_MAX_BYTES = 3000;
+/** The longest reply of sandbox_batch, in bytes. */
+const BATCH_REPLY_MAX_BYTES = 16584;
 /** The code of one run, in characters. */
 const CODE_MAX = 100_000;
-/** The search reads this many hits of the index, and the reply keeps the first CHUNKS_MAX of this run. */
+/** The search reads this many hits of the index. */
 const SEARCH_LIMIT = 50;
+/** sandbox_run keeps this many chunks of its own output for intent. */
 const CHUNKS_MAX = 8;
 const CHUNK_SEPARATOR = '\n...\n';
 /** Bytes of the head, and of the tail, of a large run that has no intent. */
 const HEAD_TAIL_BYTES = 1200;
+const BATCH_COMMANDS_MAX = 10;
+const BATCH_QUERIES_MAX = 5;
+/** Bytes of the head of each command's output in a batch reply, and the hits and bytes of each query. */
+const COMMAND_HEAD_BYTES = 600;
+const QUERY_HITS_MAX = 4;
+const QUERY_HIT_BYTES = 400;
 
 const sandboxRunSchema = {
   language: z.enum(['python', 'node', 'bash']).describe('python, node or bash'),
   code: z.string().min(1).max(CODE_MAX).describe('The program; 30 s limit'),
   intent: z.string().min(1).max(200).optional().describe('Text whose best chunks a large output shows'),
+};
+
+const sandboxBatchSchema = {
+  commands: z.array(z.string().min(1).max(2000)).min(1).max(BATCH_COMMANDS_MAX).describe('Bash commands, run in order'),
+  queries: z.array(z.string().min(1).max(200)).max(BATCH_QUERIES_MAX).optional().describe('Words to find in their outputs'),
 };
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -36,8 +51,8 @@ const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-function reply(text: string, isError = false): Reply {
-  const body = { content: [{ type: 'text' as const, text: capToolText(text, REPLY_MAX_BYTES) }] };
+function reply(text: string, isError = false, max = REPLY_MAX_BYTES): Reply {
+  const body = { content: [{ type: 'text' as const, text: capToolText(text, max) }] };
   return isError ? { ...body, isError: true } : body;
 }
 
@@ -71,6 +86,9 @@ function tailWithin(text: string, max: number): string {
   return text.slice(start);
 }
 
+// The words of a query or an intent that a match is looked for: lower case, two characters or more.
+const termsOf = (text: string) => text.toLowerCase().split(/\s+/).filter((term) => term.length >= 2);
+
 // The part of `text` around its first word of `terms`, at most `budget` bytes; the head when no term is in it.
 function excerpt(text: string, terms: string[], budget: number): string {
   if (bytes(text) <= budget) return text;
@@ -91,9 +109,8 @@ function bestChunks(store: FtsStore, intent: string, sha: string, budget: number
     .filter((hit) => hit.sha === sha)
     .slice(0, CHUNKS_MAX);
   if (hits.length === 0) return null;
-  const terms = intent.toLowerCase().split(/\s+/).filter((term) => term.length >= 2);
   const share = Math.floor((budget - bytes(CHUNK_SEPARATOR) * (hits.length - 1)) / hits.length);
-  return hits.map((hit) => excerpt(hit.text, terms, share)).join(CHUNK_SEPARATOR);
+  return hits.map((hit) => excerpt(hit.text, termsOf(intent), share)).join(CHUNK_SEPARATOR);
 }
 
 // The head and the tail of a large run, with the count of the bytes between them.
@@ -120,7 +137,7 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   if (bytes(text) <= INLINE_MAX_BYTES && !result.cut) return reply(whole);
 
   return withOutputIndex((store) => {
-    const stored = add(store, { sourceKey: `run:${randomUUID()}`, kind: `run:${language}`, tool: 'sandbox_run', text: fullText(result) });
+    const stored = add(store, { sourceKey: `run:${randomUUID()}`, kind: `run:${language}`, tool: 'sandbox_run', text });
     if (!stored) return reply('sandbox_run: the output index did not keep the output', true);
     const header = `[sandbox_run ${language} sha=${stored.sha} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`}]`;
     const budget = REPLY_MAX_BYTES - bytes(header) - 1;
@@ -143,5 +160,61 @@ const sandboxRunTool = {
   },
 };
 
+// The outputs of a batch run in order, then the hits of each query among them. The index is written once all commands ended.
+async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
+  const unavailable = ftsStoreUnavailableReason();
+  if (unavailable !== null) return reply(`sandbox_batch: ${unavailable}`, true);
+
+  const runs: RunResult[] = [];
+  for (const command of commands) {
+    try {
+      runs.push(await runProgram('bash', command));
+    } catch (error) {
+      return reply(`sandbox_batch: ${errorText(error)}`, true);
+    }
+  }
+
+  return withOutputIndex((store) => {
+    const shas: string[] = [];
+    const lines: string[] = [];
+    for (const [index, run] of runs.entries()) {
+      const status = run.timedOut ? `timed out after ${RUN_TIMEOUT_MS / 1000} s` : `exit ${run.exitCode ?? 'signal'}`;
+      const text = fullText(run);
+      const stored = add(store, { sourceKey: `run:${randomUUID()}`, kind: 'run:bash', tool: 'sandbox_batch', text: `[${status}]\n${text}` });
+      if (!stored) return reply('sandbox_batch: the output index did not keep an output', true, BATCH_REPLY_MAX_BYTES);
+      shas.push(stored.sha);
+      lines.push(`[${index + 1}] ${status} sha=${stored.sha} bytes=${bytes(text)}\n${headWithin(text, COMMAND_HEAD_BYTES)}`);
+    }
+
+    const batch = new Set(shas);
+    for (const query of queries) {
+      const hits = search(store, query, { limit: SEARCH_LIMIT, source: 'run:', sort: 'rank' })
+        .filter((hit) => batch.has(hit.sha))
+        .slice(0, QUERY_HITS_MAX);
+      if (hits.length === 0) {
+        lines.push(`query "${query}": no hit`);
+        continue;
+      }
+      lines.push(`query "${query}": ${hits.length} hit(s)`);
+      for (const hit of hits) lines.push(`sha=${hit.sha} ${excerpt(hit.text, termsOf(query), QUERY_HIT_BYTES)}`);
+    }
+    return reply(lines.join('\n'), false, BATCH_REPLY_MAX_BYTES);
+  });
+}
+
+const sandboxBatchTool = {
+  name: 'sandbox_batch',
+  description: 'Run up to 10 bash commands in the project, in order (30 s each). Each output goes to the output index; the reply gives each exit code and sha with its head, then the hits of up to 5 queries among these outputs.',
+  schema: sandboxBatchSchema,
+  annotations: { destructiveHint: true },
+  handler: async (args: unknown): Promise<Reply> => {
+    const parsed = z.object(sandboxBatchSchema).safeParse(args ?? {});
+    if (!parsed.success) {
+      return reply(`sandbox_batch: ${parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
+    }
+    return runBatch(parsed.data.commands, parsed.data.queries ?? []);
+  },
+};
+
 /** The sandbox tools, registered only with OMC_ENABLE_TOOLS=sandbox. */
-export const sandboxTools = [sandboxRunTool];
+export const sandboxTools = [sandboxRunTool, sandboxBatchTool];

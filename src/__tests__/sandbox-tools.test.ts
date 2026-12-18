@@ -136,3 +136,31 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
     expect(parsed.safeParse('ruby').success).toBe(false);
   });
 });
+
+describe('sandbox_batch: commands in order, their outputs in the index, hits for queries', () => {
+  it('is registered in the sandbox category with destructiveHint', () => {
+    const tool = toolNamed('sandbox_batch');
+    expect(tool.category).toBe('sandbox');
+    expect(tool.annotations?.destructiveHint).toBe(true);
+  });
+
+  it('answers each command with its exit code and sha, and the hits of a query among the batch outputs', async () => {
+    const reply = await call('sandbox_batch', { commands: ['echo alpha', 'echo beta; echo gamma >&2; exit 2'], queries: ['gamma'] });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toMatch(/\[1\] exit 0 sha=[0-9a-f]{12}/);
+    expect(text).toMatch(/\[2\] exit 2 sha=[0-9a-f]{12}/);
+    expect(text).toMatch(/query "gamma": \d hit\(s\)/);
+    expect(text).toMatch(/sha=[0-9a-f]{12} [\s\S]*gamma/);
+  });
+
+  it('says no hit for a query that no output of the batch contains', async () => {
+    const reply = await call('sandbox_batch', { commands: ['echo alpha'], queries: ['zzqnomatchword'] });
+    expect(replyText(reply)).toContain('query "zzqnomatchword": no hit');
+  });
+
+  it('refuses more than 10 commands and more than 5 queries', async () => {
+    expect((await call('sandbox_batch', { commands: Array.from({ length: 11 }, () => 'echo x') })).isError).toBe(true);
+    expect((await call('sandbox_batch', { commands: ['echo x'], queries: ['a', 'b', 'c', 'd', 'e', 'f'] })).isError).toBe(true);
+  });
+});
