@@ -2,6 +2,7 @@
 name: screenpipe
 description: Search the screen (OCR) and audio history that a local Screenpipe service recorded, for a stated time window. Use only when the user asks to recall what was on screen or heard.
 argument-hint: "[--start ISO --end ISO] [--query TEXT] [--app NAME] [--type ocr|audio|all]"
+short_description: "Search local Screenpipe screen and audio history for a stated time window"
 disable-model-invocation: true
 ---
 
