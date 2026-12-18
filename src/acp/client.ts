@@ -11,6 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import type { AcpAgentSpec } from './config.js';
+import { PermissionGate, type PermissionContext, type PermissionParams } from './permissions.js';
 import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
 
 const PROTOCOL_VERSION = 1;
@@ -51,8 +52,7 @@ export interface OpenOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
   onUpdate(params: unknown): void;
-  /** Answers session/request_permission; the returned value is the JSON-RPC result. */
-  onPermission(params: unknown): Promise<unknown>;
+  permission: PermissionContext;
 }
 
 interface InitializeResult {
@@ -64,6 +64,7 @@ export class AcpConnection {
   private constructor(
     private readonly child: ChildProcess,
     private readonly peer: JsonRpcPeer,
+    private readonly gate: PermissionGate,
     readonly protocolVersion: number,
     readonly loadSession: boolean,
     private readonly stderrOf: () => string,
@@ -79,12 +80,14 @@ export class AcpConnection {
       // Own process group, so close() can reach the adapter's children too.
       ...(process.platform === 'win32' ? {} : { detached: true }),
     });
+    // A policy the run cannot answer ends the turn: the gate fails the peer with its error.
+    const gate = new PermissionGate(options.permission, (error) => peer.fail(error));
     const peer = new JsonRpcPeer(
       child.stdout!,
       child.stdin!,
       {
         onRequest: async (method, params) => {
-          if (method === 'session/request_permission') return options.onPermission(params);
+          if (method === 'session/request_permission') return gate.answer(params as PermissionParams);
           throw new Error(`unsupported client method ${method}`);
         },
         onNotification: (method, params) => {
@@ -107,6 +110,7 @@ export class AcpConnection {
       return new AcpConnection(
         child,
         peer,
+        gate,
         init.protocolVersion ?? PROTOCOL_VERSION,
         init.agentCapabilities?.loadSession === true,
         () => stderrTail,
@@ -145,9 +149,10 @@ export class AcpConnection {
     }
   }
 
-  /** Notification: the adapter answers the turn with stopReason "cancelled". */
+  /** Notification: the adapter answers the turn with stopReason "cancelled". Held permission requests are cancelled too. */
   cancel(sessionId: string): void {
     this.peer.notify('session/cancel', { sessionId });
+    this.gate.cancelHeld();
   }
 
   /** Kills the adapter's process group and waits for the leader to exit. Safe to call twice. */
@@ -165,11 +170,6 @@ export class AcpConnection {
   }
 }
 
-/** Refuses every permission request until a policy is configured; sub-steps replace this. */
-export function refuseAllPermissions(): Promise<unknown> {
-  return Promise.resolve({ outcome: { outcome: 'cancelled' } });
-}
-
 export interface TurnOptions {
   spec: AcpAgentSpec;
   cwd: string;
@@ -177,6 +177,7 @@ export interface TurnOptions {
   model?: string;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  permission: PermissionContext;
 }
 
 export interface TurnResult {
@@ -215,7 +216,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
         text += update.content.text ?? '';
       }
     },
-    onPermission: refuseAllPermissions,
+    permission: options.permission,
   });
   try {
     const sessionId = await connection.newSession(options.cwd);

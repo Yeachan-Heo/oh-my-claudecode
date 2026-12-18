@@ -6,6 +6,7 @@
 import { Command } from 'commander';
 import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
 import { runAcpTurn } from '../../acp/client.js';
+import { permissionContext } from '../../acp/permissions.js';
 
 export function acpCommand(): Command {
   const command = new Command('acp');
@@ -20,11 +21,12 @@ export function acpCommand(): Command {
     .option('--timeout <seconds>', 'Cancel the turn after this many seconds')
     .action(async (alias: string, options: { cwd: string; task: string; model?: string; timeout?: string }) => {
       assertAcpEnabled();
-      const spec = resolveAgentSpec(loadAcpConfig(options.cwd), alias);
+      const config = loadAcpConfig(options.cwd);
       const result = await runAcpTurn({
-        spec,
+        spec: resolveAgentSpec(config, alias),
         cwd: options.cwd,
         task: options.task,
+        permission: permissionContext(config, false),
         ...(options.model ? { model: options.model } : {}),
         ...(options.timeout ? { timeoutMs: Number(options.timeout) * 1000 } : {}),
       });
