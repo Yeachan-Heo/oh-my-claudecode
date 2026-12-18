@@ -9,8 +9,6 @@ export interface CutToolOutput {
   kind: 'log' | 'search' | 'diff' | 'json';
 }
 
-export function utf8Bytes(text: string): number;
-
 export function cutToolOutput(input: {
   toolName: string;
   text: string;

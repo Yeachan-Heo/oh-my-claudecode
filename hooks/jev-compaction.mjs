@@ -278,7 +278,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
 import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
-import { compressedMarker, cutToolOutput, utf8Bytes } from '../scripts/lib/tool-output-cut.mjs';
+import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.

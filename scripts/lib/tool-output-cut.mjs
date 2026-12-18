@@ -38,7 +38,7 @@ const DIFF_CHANGE = /^[+-]/;
 
 const encoder = new TextEncoder();
 /** The length of a text in UTF-8 bytes. */
-export const utf8Bytes = (text) => encoder.encode(text).length;
+const utf8Bytes = (text) => encoder.encode(text).length;
 
 /**
  * The marker that ends a compressed result, with the sizes and the path of the stored original. With `sha12` (the original is
