@@ -421,6 +421,12 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "approval-request",
 ]);
 
+/** Compaction events: off at session verbosity; verbose passes them, agent passes them with OMC_NOTIFY_COMPACTION=1 */
+const COMPACTION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
+  "compact-start",
+  "compact-end",
+]);
+
 /**
  * Get the effective verbosity level.
  *
@@ -464,7 +470,7 @@ export function getTmuxTailLines(config: NotificationConfig): number {
  * Level matrix:
  * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
- * - agent:   session events + agent-call
+ * - agent:   session events + agent-call (+ compaction events with OMC_NOTIFY_COMPACTION=1)
  * - verbose: all events
  */
 export function isEventAllowedByVerbosity(
@@ -475,7 +481,11 @@ export function isEventAllowedByVerbosity(
     case "verbose":
       return true;
     case "agent":
-      return SESSION_EVENTS.has(event) || event === "agent-call";
+      return (
+        SESSION_EVENTS.has(event) ||
+        event === "agent-call" ||
+        (COMPACTION_EVENTS.has(event) && process.env.OMC_NOTIFY_COMPACTION === "1")
+      );
     case "session":
     case "minimal":
       return SESSION_EVENTS.has(event);

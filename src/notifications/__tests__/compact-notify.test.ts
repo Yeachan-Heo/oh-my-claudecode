@@ -86,6 +86,8 @@ describe("compaction notification gating", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.unstubAllEnvs();
+    // The webhook platform counts as active only with OMC_WEBHOOK=1 (real isEventEnabled runs here).
+    vi.stubEnv("OMC_WEBHOOK", "1");
     mockConfig = null;
     mockDispatchNotifications.mockResolvedValue({
       anySuccess: true,

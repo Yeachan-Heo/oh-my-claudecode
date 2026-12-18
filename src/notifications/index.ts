@@ -147,8 +147,13 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
+    // Compaction notices are off by default; an explicit event switch is user intent, like ask-user-question.
+    const isExplicitCompactEvent =
+      (event === "compact-start" || event === "compact-end") &&
+      config.events?.[event]?.enabled === true;
     if (
       !isExplicitAskUserQuestionEvent &&
+      !isExplicitCompactEvent &&
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
@@ -187,6 +192,8 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      compactTrigger: data.compactTrigger,
+      compactSummaryChars: data.compactSummaryChars,
     };
 
     // Capture tmux tail for events that benefit from it

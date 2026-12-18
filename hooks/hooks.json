@@ -228,6 +228,22 @@
         ]
       }
     ],
+    "PostCompact": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 10,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/post-compact.mjs"
+            ]
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "matcher": "*",

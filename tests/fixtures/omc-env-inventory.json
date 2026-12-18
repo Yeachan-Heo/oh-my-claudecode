@@ -374,6 +374,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },

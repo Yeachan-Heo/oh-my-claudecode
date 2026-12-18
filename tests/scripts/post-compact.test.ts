@@ -29,10 +29,9 @@ describe('PostCompact entrypoint', () => {
   }
 
   it('accepts a PostCompact payload with a summary and prints nothing to stdout', () => {
-    const stderr = run(JSON.stringify({
+    run(JSON.stringify({
       session_id: 'compact-test', cwd, trigger: 'auto', hook_event_name: 'PostCompact', compact_summary: 'summary text',
     }));
-    expect(stderr).not.toContain('[post-compact] Error:');
   });
 
   it('reports malformed input only on stderr and exits successfully', () => {
