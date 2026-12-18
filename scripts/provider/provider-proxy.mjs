@@ -69,6 +69,7 @@ const wire = require('./lib/wire.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
+const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -637,7 +638,7 @@ function recordAnswer(file, secrets, logger, requestHeaders, status, answerHeade
   }
 }
 
-function createLogger(dir, maxBytes, secrets) {
+function createLogger(dir, maxBytes, secretsOf) {
   const file = join(dir, 'proxy.log');
   let size = 0;
   try {
@@ -646,7 +647,7 @@ function createLogger(dir, maxBytes, secrets) {
   } catch { /* new file */ }
   return {
     line(text) {
-      const data = `${new Date().toISOString()} ${redactText(text, secrets)}\n`;
+      const data = `${new Date().toISOString()} ${redactText(text, secretsOf())}\n`;
       const bytes = Buffer.byteLength(data);
       try {
         if (size > 0 && size + bytes > maxBytes) {
@@ -735,13 +736,18 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 const errorBody = (message) => ({ type: 'error', error: { type: 'proxy_error', message } });
-const wireErrorBody = (status, message) => ({ type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message } });
+const wireErrorBody = (status, message) => ({
+  type: 'error',
+  error: { type: status >= 500 ? 'api_error' : status === 404 ? 'not_found_error' : 'invalid_request_error', message },
+});
 
 // --- wire translation (profile models with wireApi other than anthropic) ------------------------------
 
 // The translation of one client request, or null when the request goes to the provider unchanged.
 function wireRoute(models, method, pathOnly, body, ids) {
-  if (method !== 'POST' || pathOnly !== '/v1/messages' || !wire.usesTranslation(models)) return null;
+  if (!wire.usesTranslation(models)) return null;
+  if (pathOnly === '/v1/messages/count_tokens') throw new wire.WireError('count_tokens is not available through this provider', 404);
+  if (method !== 'POST' || pathOnly !== '/v1/messages') return null;
   let parsed;
   try {
     parsed = JSON.parse(body.toString('utf8'));
@@ -997,22 +1003,37 @@ function forward(res, upstreamRes, heldChunks, complete) {
 // auth: { key } for a single key source, or { pool, env } for the account pool (opts.pool).
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
-  const { key = null, pool = null, env = {} } = auth;
+  const { key = null, pool = null, env = {}, fallback = null } = auth;
   const perAccount = pool ? opts.profile.accountPool.maxConcurrencyPerAccount : null;
   const limit = perAccount ?? opts.maxConcurrency;
-  const secrets = pool ? pool.secrets : [key, clientToken];
-  const logger = createLogger(stateDir, opts.logMaxBytes, secrets);
+  // Every text the log may print is redacted against the keys of the pools in use and the client token.
+  const secretsOf = () => (pool ? [...pool.secrets, ...(fallback ? fallback.pool.secrets : [])] : [key, clientToken]);
+  const logger = createLogger(stateDir, opts.logMaxBytes, secretsOf);
   // Pool: all accounts share one global limit (per-account limit times the accounts) and each account has its own limit.
   const gate = createGate(pool ? () => perAccount * Math.max(1, pool.accountCount()) : opts.maxConcurrency);
-  const accountGates = new Map();
-  const gateOf = (id) => {
-    let accountGate = accountGates.get(id);
-    if (!accountGate) {
-      accountGate = createGate(perAccount);
-      accountGates.set(id, accountGate);
-    }
-    return accountGate;
+  // One gate per account of a pool, `limitPerAccount` requests at a time.
+  const accountGateOf = (limitPerAccount) => {
+    const gates = new Map();
+    return (id) => {
+      let accountGate = gates.get(id);
+      if (!accountGate) {
+        accountGate = createGate(limitPerAccount);
+        gates.set(id, accountGate);
+      }
+      return accountGate;
+    };
   };
+  // The routes a pool request can take: the profile's own pool and, when set, the fallback profile's pool with its upstream.
+  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, models: opts.profile.models } : null;
+  const fallbackRoute = fallback ? {
+    pool: fallback.pool,
+    gateOf: accountGateOf(fallback.profile.accountPool.maxConcurrencyPerAccount),
+    upstream: fallback.upstream,
+    models: fallback.profile.models,
+    name: fallback.profile.name,
+  } : null;
+  // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
+  const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
   const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
   const startedAt = new Date();
@@ -1147,12 +1168,17 @@ function startServer(opts, auth, clientToken, onReady) {
       })();
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
-      const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
-        status = 404;
-        sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
+      if (pool) {
+        const outcome = await poolRequest({
+          req, res, body: body.body, ctx: { upstream: opts.upstream, opts, method: req.method, target }, abort,
+          session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), route: mainRoute,
+          agent: req.headers['x-claude-code-agent-id'],
+        });
+        status = outcome.status;
+        attempts = outcome.attempts;
         return;
       }
+      const pathOnly = target.split('?')[0];
       let route = null;
       try {
         route = wireRoute(models, req.method, pathOnly, body.body, toolIdsFor(req.headers));
@@ -1164,15 +1190,6 @@ function startServer(opts, auth, clientToken, onReady) {
       }
       const payload = route ? route.body : body.body;
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method };
-      if (pool) {
-        const outcome = await poolRequest({
-          req, res, body: payload, ctx, abort, route, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
-          agent: req.headers['x-claude-code-agent-id'],
-        });
-        status = outcome.status;
-        attempts = outcome.attempts;
-        return;
-      }
       const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
 
       let retries = 0;
@@ -1189,12 +1206,12 @@ function startServer(opts, auth, clientToken, onReady) {
           const upstreamRes = result.res;
           const code = upstreamRes.statusCode;
           if (opts.recordHeadersFile && req.method === 'POST' && requestPath === '/v1/messages') {
-            recordAnswer(opts.recordHeadersFile, secrets, logger, req.headers, code, upstreamRes.headers);
+            recordAnswer(opts.recordHeadersFile, secretsOf(), logger, req.headers, code, upstreamRes.headers);
           }
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
-            if (route) await answerTranslated(res, upstreamRes, route, opts, secrets);
+            if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
             else await forward(res, upstreamRes, [], false);
             return;
           }
@@ -1230,7 +1247,7 @@ function startServer(opts, auth, clientToken, onReady) {
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
-          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secrets);
+          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secretsOf());
           else if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
           else sendJson(res, heldStatus, errorBody(timedOut ? 'upstream timed out' : 'upstream unavailable'));
           return;
@@ -1271,9 +1288,9 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
-  async function oneAttempt({ req, res, body, ctx, abort, key, account, session, route }) {
+  async function oneAttempt({ req, res, body, ctx, abort, key, account, session, pool, translated }) {
     const { opts: options } = ctx;
-    const headers = buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method);
+    const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1285,12 +1302,12 @@ function startServer(opts, auth, clientToken, onReady) {
     const code = upstreamRes.statusCode;
     if (code >= 200 && code < 400) {
       accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
-      if (route) await answerTranslated(res, upstreamRes, route, options, secrets);
+      if (translated) await answerTranslated(res, upstreamRes, translated, options, secretsOf());
       else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
     if (code === 429) counters.rate_limit_429 += 1;
-    const read = await readHeld(upstreamRes, route ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    const read = await readHeld(upstreamRes, translated ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
     if (abort.signal.aborted) {
       upstreamRes.destroy();
       return { kind: 'aborted' };
@@ -1324,9 +1341,9 @@ function startServer(opts, auth, clientToken, onReady) {
   }
 
   // Sends a held answer (or the proxy's own error when the provider gave none) to the client.
-  async function forwardAnswer(res, answer, route) {
-    if (answer.held && route) {
-      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secrets);
+  async function forwardAnswer(res, answer, translated) {
+    if (answer.held && translated) {
+      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secretsOf());
     } else if (answer.held) {
       await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
     } else {
@@ -1336,7 +1353,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // No free account: the last quota answer of the account whose bench ends first, with retry-after counted from now. Without
   // a kept answer a plain rate_limit_error. No provider request is made. Returns the status sent.
-  function answerExhausted(res, pick) {
+  function answerExhausted(res, pick, pool) {
     const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
     const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
     if (!record) {
@@ -1356,12 +1373,52 @@ function startServer(opts, auth, clientToken, onReady) {
     return record.status;
   }
 
-  // A request through the account pool. Every attempt uses the key of the account the pool picks for the session. The answer
-  // decides the next step: auth (401) rereads the key once and then benches the account; quota (402, 429 with a reset) benches
-  // it and resends at once; throttle (429) retries on the account until the refusals bench it; forbidden (403) is answered
-  // to the client and benches the account after three in a row; infra (5xx, transport failure) is retried twice on the
-  // account, then once on the next account without a bench, then answered. Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, ctx, abort, session, route, agent }) {
+  function toFallback(pool, body, ctx, session) {
+    if (!fallbackRoute) return null;
+    const doc = parseBody(body);
+    if (doc === null || typeof doc.model !== 'string') return null;
+    const model = mapModel(pool.view(), fallbackRoute.pool.view(), doc.model);
+    if (model === null || hasThinkingBlock(doc)) return null;
+    const rewritten = replaceModel(body, model);
+    if (rewritten === null) return null;
+    const sessionKey = session ?? '';
+    if (!onFallback.has(sessionKey)) {
+      onFallback.add(sessionKey);
+      // The journal row is an audit record: a failure to write it is logged and the request goes on.
+      try {
+        accountsLib.recordFallback(pool.view(), env, { session, now: Date.now() });
+      } catch (error) {
+        logger.line(`fallback journal row not written: ${error.code ?? 'error'}`);
+      }
+      logger.line(`requests go to the fallback profile ${fallbackRoute.name}`);
+    }
+    return {
+      route: fallbackRoute,
+      ctx: { ...ctx, upstream: fallbackRoute.upstream },
+      body: rewritten,
+    };
+  }
+
+  // A request through one account pool (the profile's own, or the fallback profile's when route is the fallback route). Every
+  // attempt uses the key of the account the pool picks for the session. The answer decides the next step: auth (401) rereads
+  // the key once and then benches the account; quota (402, 429 with a reset) benches it and resends at once; throttle (429)
+  // retries on the account until the refusals bench it; forbidden (403) is answered to the client and benches the account
+  // after three in a row; infra (5xx, transport failure) is retried twice on the account, then once on the next account without
+  // a bench, then answered. When no account is free, the request goes to the fallback profile (allowFallback, which is false
+  // for a request already there) or gets the local answer. The body and path are translated for the route's profile models
+  // when a model there has a wireApi other than anthropic. Resolves { status, attempts }.
+  async function poolRequest({ req, res, body, ctx, abort, session, route, agent, allowFallback = true }) {
+    const { pool, gateOf } = route;
+    let translated = null;
+    try {
+      translated = wireRoute(route.models, req.method, ctx.target.split('?')[0], body, toolIdsFor(req.headers));
+    } catch (error) {
+      if (!(error instanceof wire.WireError)) throw error;
+      sendJson(res, error.status, wireErrorBody(error.status, error.message));
+      return { status: error.status, attempts: 0 };
+    }
+    const sent = translated ? translated.body : body;
+    const sentCtx = { ...ctx, path: ctx.upstream.basePath + (translated ? translated.path : ctx.target) };
     const tries = new Map(); // account -> attempts of this request by answer kind
     const role = accountsLib.agentRole(pool.view(), env, session, agent); // a subagent takes an account of its role when one is free
     const avoid = [];
@@ -1379,11 +1436,19 @@ function startServer(opts, auth, clientToken, onReady) {
       const pick = byRole?.ok ? byRole : accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
       if (!pick.ok) {
         if (final) {
-          await forwardAnswer(res, final, route);
+          await forwardAnswer(res, final, translated);
           return { status: final.status, attempts };
         }
-        return { status: answerExhausted(res, pick), attempts };
+        const via = allowFallback ? toFallback(pool, body, ctx, session) : null;
+        if (via) {
+          const nested = await poolRequest({
+            req, res, body: via.body, ctx: via.ctx, abort, session, route: via.route, agent, allowFallback: false,
+          });
+          return { ...nested, attempts: attempts + nested.attempts };
+        }
+        return { status: answerExhausted(res, pick, pool), attempts };
       }
+      if (route === mainRoute) onFallback.delete(session ?? '');
       const account = pick.account;
       if (previous !== null && previous !== account) counters.rotations += 1;
       previous = account;
@@ -1395,7 +1460,7 @@ function startServer(opts, auth, clientToken, onReady) {
       attempts += 1;
       let outcome;
       try {
-        outcome = await oneAttempt({ req, res, body, ctx, abort, key: pool.key(account), account, session, route });
+        outcome = await oneAttempt({ req, res, body: sent, ctx: sentCtx, abort, key: pool.key(account), account, session, pool, translated });
       } finally {
         slot();
       }
@@ -1408,12 +1473,12 @@ function startServer(opts, auth, clientToken, onReady) {
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'other') {
-        await forwardAnswer(res, outcome, route);
+        await forwardAnswer(res, outcome, translated);
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'forbidden') {
         accountsLib.refuse(pool.view(), env, { session, account, reason: 'forbidden', now });
-        await forwardAnswer(res, outcome, route);
+        await forwardAnswer(res, outcome, translated);
         return { status: outcome.status, attempts };
       }
       // The held answer is dropped unless it is the one sent to the client (the final infra answer).
@@ -1463,7 +1528,7 @@ function startServer(opts, auth, clientToken, onReady) {
         avoid.push(account);
         continue;
       }
-      await forwardAnswer(res, final, route);
+      await forwardAnswer(res, final, translated);
       return { status: final.status, attempts };
     }
   }
@@ -1556,6 +1621,14 @@ function readBody(req, maxBytes, signal) {
   });
 }
 
+// The pool of the fallback profile named by the profile's accountPool.fallbackProfile: its own accounts, its own upstream.
+// Throws a ProfileError or an OptionError with a message that names no key.
+function openFallback(opts, env, token) {
+  const profile = loadProfile(env, { name: opts.profile.accountPool.fallbackProfile, file: opts.profile.file, onWarning: () => {} }).profile;
+  const pool = createAccountPool(profile, env, token, (line) => process.stderr.write(`provider-proxy: ${line}\n`));
+  return { pool, profile, upstream: parseUpstream(profile.baseUrl) };
+}
+
 function serve(opts, env) {
   let key = null;
   if (!opts.pool) {
@@ -1585,7 +1658,20 @@ function serve(opts, env) {
       process.stderr.write('provider-proxy: no account has a usable API key\n');
       return EXIT.MISSING;
     }
-    startServer(opts, { pool, env }, token, () => {});
+    let fallback = null;
+    if (opts.profile.accountPool.fallbackProfile) {
+      try {
+        fallback = openFallback(opts, env, token);
+      } catch (error) {
+        process.stderr.write(`provider-proxy: ${redactText(error.message)}\n`);
+        return EXIT.CONFIG;
+      }
+      if (fallback.pool.usableCount() === 0) {
+        process.stderr.write('provider-proxy: the fallback profile has no account with a usable API key\n');
+        return EXIT.MISSING;
+      }
+    }
+    startServer(opts, { pool, env, fallback }, token, () => {});
   } else {
     startServer(opts, { key, env }, token, () => {});
   }

@@ -1,3 +1,27 @@
+# oh-my-claudecode v5.17.0: accounts list in, checkpoint before a, mask credential patterns
+
+## Release Notes
+
+Release with **4 new features** across **4 merged PRs**.
+
+### Highlights
+
+- **feat(provider): accounts list in the profile with strict entry validation** (#5634)
+- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT** (#5647)
+- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT** (#5616)
+- **feat(hooks): block main-session writes outside plan roots while planning** (#5606)
+
+### New Features
+
+- **feat(provider): accounts list in the profile with strict entry validation** (#5634)
+- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT** (#5647)
+- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT** (#5616)
+- **feat(hooks): block main-session writes outside plan roots while planning** (#5606)
+
+### Stats
+
+- **4 PRs merged** | **4 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.16.0: add OMC_ENABLE_TOOLS opt-in, snapshot dirty worktrees, start the first
 
 ## Release Notes
