@@ -518,3 +518,102 @@ describe("persistent-mode Stop progress with tool errors", () => {
     expect(String(o.reason ?? "")).toMatch(/Connection failed/);
   });
 });
+
+describe("persistent-mode cadence hint (OMC_CADENCE_HINT=1)", () => {
+  const CADENCE: Record<string, string> = { OMC_CADENCE_HINT: "1" };
+  const READ = { tool: "Read", input: { file_path: "/p/notes.md" } };
+  const GREP = { tool: "Grep", input: { pattern: "todo" } };
+
+  async function writeRalphState(sid: string): Promise<void> {
+    const root = await stateRoot();
+    const dir = path.join(root, "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(dir, "ralph-state.json"), JSON.stringify({ active: true, session_id: sid, project_path: PROJECT, prompt: "write the report", iteration: 1, max_iterations: 100, started_at: now, updated_at: now }));
+  }
+
+  // The transcript of one continuation: its calls, each with a result row stamped now.
+  function writeCallsTranscript(sid: string, calls: Array<{ tool: string; input: Record<string, unknown> }>): string {
+    const rows = calls.flatMap((call, i) => {
+      const id = `${sid}-call-${Date.now()}-${i}`;
+      return [
+        JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_use", id, name: call.tool, input: call.input }] } }),
+        JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } }),
+      ];
+    });
+    const file = path.join(TRANSCRIPTS, sid + ".jsonl");
+    fs.writeFileSync(file, rows.join("\n") + "\n");
+    return file;
+  }
+
+  const cadenceLine = (reason: string): string => reason.split("\n").find((line) => line.startsWith("[CADENCE]")) ?? "";
+
+  it("appends the delivery cadence line to the third thin ralph continuation", async () => {
+    const sid = "cadence-thin";
+    await writeRalphState(sid);
+    const reasons: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ, GREP]) });
+      expect(r.status).toBe(0);
+      const o = json(r);
+      expect(o.decision).toBe("block");
+      reasons.push(String(o.reason ?? ""));
+    }
+    expect(reasons[0]).not.toContain("[CADENCE]");
+    expect(reasons[1]).not.toContain("[CADENCE]");
+    const line = cadenceLine(reasons[2]);
+    expect(line).toMatch(/^\[CADENCE\] 2 continuations without a saved file, test run or checkpoint\. /);
+    expect(line).toContain("(level=delivery)");
+    expect(Buffer.byteLength(line, "utf8")).toBeLessThanOrEqual(230);
+  });
+
+  it("resets the thin count when a continuation saves a new file", async () => {
+    const sid = "cadence-saved";
+    await writeRalphState(sid);
+    const saved = { tool: "Edit", input: { file_path: "/p/cadence-saved.md" } };
+    const events = [[READ], [READ], [saved], [READ], [READ]];
+    const reasons: string[] = [];
+    for (const calls of events) {
+      reasons.push(String(json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, calls) })).reason ?? ""));
+    }
+    expect(reasons.slice(0, 4).map((reason) => reason.includes("[CADENCE]"))).toEqual([false, false, false, false]);
+    expect(cadenceLine(reasons[4])).toMatch(/^\[CADENCE\] 2 continuations/);
+  });
+
+  it("writes no cadence state and no line without the switch", async () => {
+    const sid = "cadence-off";
+    await writeRalphState(sid);
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook({}, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(last).not.toContain("[CADENCE]");
+    const state = JSON.parse(fs.readFileSync(path.join(await stateRoot(), "state", "sessions", sid, "ralph-state.json"), "utf8"));
+    expect("cadence" in state).toBe(false);
+  });
+
+  it("adds the line to the ultragoal stop progress window with both switches on", async () => {
+    const sid = "cadence-ultragoal";
+    await writeState(sid);
+    const scenario = { OMC_JEV_STOP_PROGRESS: "1", OMC_CADENCE_HINT: "1" };
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook(scenario, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(cadenceLine(last)).toMatch(/^\[CADENCE\] 2 continuations/);
+  });
+
+  it("holds the cadence line while a tracked subagent runs and says so with a wait note", async () => {
+    const sid = "cadence-subagent";
+    await writeRalphState(sid);
+    const root = await stateRoot();
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(root, "state", "sessions", sid, "subagent-tracking-state.json"), JSON.stringify({ agents: [{ agent_id: "a1", agent_type: "executor", status: "running", started_at: now }] }));
+    const o = json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ]) }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toContain("[WAIT]");
+    expect(JSON.stringify(o)).not.toContain("[CADENCE]");
+    const plain = json(runHook({}, sid, { transcript_path: writeCallsTranscript(sid, [READ]) }));
+    expect(plain.systemMessage).toBeUndefined();
+  });
+});
