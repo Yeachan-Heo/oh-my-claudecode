@@ -34,6 +34,7 @@
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
     "./skills/create-verification-skill/",
+    "./skills/debate/",
     "./skills/debug/",
     "./skills/deep-interview/",
     "./skills/deepinit/",
