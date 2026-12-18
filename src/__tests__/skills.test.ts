@@ -158,6 +158,7 @@ describe('Builtin Skills', () => {
         'handoff',
         'harbor',
         'hillclimb',
+        'hook-author',
         'how',
         'hud',
         'in-your-own-words',
