@@ -16,3 +16,8 @@ export function assertAcpAgentEnabled(env: NodeJS.ProcessEnv = process.env): voi
     throw new AcpError('ACP_AGENT_DISABLED', 'The ACP agent is off. Set OMC_ACP_AGENT=1 to use omc acp agent or omc serve.');
   }
 }
+
+/** The bearer token omc serve requires on every /v1 request. */
+export function serveToken(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return env.OMC_SERVE_TOKEN;
+}

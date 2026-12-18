@@ -71,3 +71,24 @@ the client's own ACP documentation for the file and the keys.
 
 Incoming lines larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 64 MiB) end the agent with
 `ACP_MESSAGE_TOO_LARGE`.
+
+## omc serve
+
+`omc serve` runs the same engine behind a local HTTP API. It listens on `127.0.0.1` only. Every `/v1`
+request needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to start without one.
+
+```bash
+OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
+```
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/v1/capabilities` | What this server supports |
+| POST | `/v1/runs` | `{prompt, session?}` returns 202 and `run_id` |
+| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `run.completed`, `run.failed`, `run.cancelled` |
+| POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny` |
+| POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running |
+| POST | `/v1/runs/:id/stop` | Cancels the run |
+| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied |
+
+Requests without the bearer token get 401.
