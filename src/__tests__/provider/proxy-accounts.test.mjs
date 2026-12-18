@@ -444,4 +444,24 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(response.status).toBe(200);
     expect(fake.seen[0].headers['x-omc-accounts-token']).toBeUndefined();
   });
+
+  it('(16) a translated model through the pool: the request goes out in chat-completions form and the chat-completions answer reaches the client as an Anthropic message', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'translated');
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.models = { opus: { id: 'acme-opus' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    fake.answer = () => ({
+      status: 200,
+      body: JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'acme-large', choices: [{ index: 0, message: { role: 'assistant', content: 'hi there' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } }),
+    });
+    expect((await start(c)).code).toBe(0);
+    const response = await call(c);
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.text).content).toEqual([{ type: 'text', text: 'hi there' }]);
+    expect(fake.seen[0].account).toBe('alpha');
+    expect(JSON.parse(fake.seen[0].body).model).toBe('acme-large');
+    expect(Array.isArray(JSON.parse(fake.seen[0].body).messages)).toBe(true);
+  });
 });
