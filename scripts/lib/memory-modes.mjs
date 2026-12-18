@@ -24,7 +24,7 @@ const DEFAULT_MODE = 'code';
 const MODE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 const TYPE_NAME = /^[a-z][a-z0-9-]*$/;
 const KEYS = ['role', 'types', 'concepts', 'language'];
-const languageNames = JSON.parse(readFileSync(join(BUILTIN_DIR, `${LANGUAGES}.json`), 'utf8'));
+let languageTable = null;
 
 class ModeError extends Error {}
 
@@ -37,6 +37,12 @@ function readJson(file) {
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new ModeError(`${file} is not a mode object`);
   return value;
+}
+
+// The language codes and names, read on first use: importing this module must not need templates/ (a copy of scripts/ has none).
+function languageNames() {
+  if (languageTable === null) languageTable = readJson(join(BUILTIN_DIR, `${LANGUAGES}.json`));
+  return languageTable;
 }
 
 function userModesDir(configDir) {
@@ -53,7 +59,7 @@ function layerOf(name, parent, configDir, log) {
   }
   if (existsSync(userFile)) return readJson(userFile);
   const segment = name.slice(parent.length + 2);
-  if (name !== parent && Object.prototype.hasOwnProperty.call(languageNames, segment)) return { language: languageNames[segment] };
+  if (name !== parent && Object.prototype.hasOwnProperty.call(languageNames(), segment)) return { language: languageNames()[segment] };
   return null;
 }
 
@@ -183,6 +189,6 @@ export function listModes({ configDir = getOmcConfigDir() } = {}) {
       .filter((id) => MODE_ID.test(id) && !bundled.some((mode) => mode.id === id))
       .map((id) => ({ id, source: 'user' }))
     : [];
-  const languages = Object.keys(languageNames).map((code) => ({ id: `${DEFAULT_MODE}--${code}`, source: 'language' }));
+  const languages = Object.keys(languageNames()).map((code) => ({ id: `${DEFAULT_MODE}--${code}`, source: 'language' }));
   return [...bundled, ...user, ...languages];
 }
