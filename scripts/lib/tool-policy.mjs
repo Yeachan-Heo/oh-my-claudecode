@@ -1,12 +1,13 @@
 // Tool policy: the switch files that enable the catalog policies (tool-policy-catalog.mjs), the decision a policy hit gets, and the
 // hit log. The hook (pre-tool-enforcer.mjs) and the omc tool-policy command both read this module.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
-import { POLICIES } from './tool-policy-catalog.mjs';
+import { POLICIES, bashPipelines, maskArgv } from './tool-policy-catalog.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
+export const LOG_FILE = 'tool-policy-log.jsonl';
 
 // The switch files in precedence order: the project file, the local file (meant for git ignore), the user file.
 export const SCOPES = ['project', 'local', 'user'];
@@ -79,4 +80,85 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
   return path;
+}
+
+// The argv of a Bash call, or the path of a write call, for the log.
+const describeCall = (input) => [input.command, input.file_path, input.path].find((value) => typeof value === 'string') ?? '';
+
+// The log is advisory: a row that cannot be written does not change the decision.
+function appendLog(stateDir, rows) {
+  if (!stateDir || rows.length === 0) return;
+  try {
+    mkdirSync(stateDir, { recursive: true });
+    appendFileSync(join(stateDir, LOG_FILE), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+  } catch {
+    // Dropped: the decision is the same without the row.
+  }
+}
+
+// The decision for one tool call under the switch: null when no enabled policy hits or the switch is off, otherwise
+// { decision, policy, reason } with decision deny, ask or instruct. Observe mode logs each hit as would-<decision> and lets the call
+// through. Every hit is logged in both modes; the first hit in catalog order is the one enforced.
+export function evaluateToolPolicies({
+  toolName,
+  toolInput,
+  cwd,
+  home = homedir(),
+  permissionMode = '',
+  careful = false,
+  stateDir,
+  env = process.env,
+}) {
+  if (env.OMC_TOOL_POLICIES === '0') return null;
+  const config = loadToolPolicyConfig(cwd, home);
+  if (config.enabled.size === 0) return null;
+  const candidates = POLICIES.filter((policy) => config.enabled.has(policy.name) && policy.tools.includes(toolName));
+  if (candidates.length === 0) return null;
+  const input = isObject(toolInput) ? toolInput : {};
+  const bash = toolName === 'Bash' && typeof input.command === 'string' ? bashPipelines(input.command) : null;
+  const hits = [];
+  for (const policy of candidates) {
+    const result = policy.decide({ toolName, toolInput: input, cwd, params: config.paramsOf(policy.name), bash });
+    if (result.decision !== 'allow') hits.push({ policy, reason: result.reason, decision: decisionFor(policy, result.decision, { permissionMode, careful }) });
+  }
+  if (hits.length === 0) return null;
+  const observe = config.mode === 'observe';
+  const at = new Date().toISOString();
+  const argv = maskArgv(describeCall(input)).slice(0, 300);
+  appendLog(
+    stateDir,
+    hits.map((hit) => ({ at, policy: hit.policy.name, decision: observe ? `would-${hit.decision}` : hit.decision, tool: toolName, argv })),
+  );
+  if (observe) return null;
+  const [{ policy, reason, decision }] = hits;
+  let text = `[tool-policy ${policy.name}] ${reason}.`;
+  if (decision === 'deny' && policy.category === 'destructive') text += ` ${CONFIRM_HINT}`;
+  if (config.hint) text += ` ${config.hint}`;
+  return { decision, policy: policy.name, reason: text };
+}
+
+// The hit log summarised: the rows, and the count of each decision per policy (what `omc tool-policy review` prints).
+export function summarizeToolPolicyLog(stateDir) {
+  const policies = {};
+  let rows = 0;
+  let text = '';
+  try {
+    text = readFileSync(join(stateDir, LOG_FILE), 'utf8');
+  } catch {
+    return { rows, policies };
+  }
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    rows += 1;
+    const counts = policies[row.policy] ?? {};
+    counts[row.decision] = (counts[row.decision] ?? 0) + 1;
+    policies[row.policy] = counts;
+  }
+  return { rows, policies };
 }
