@@ -1583,6 +1583,20 @@ program
     process.exitCode = result.code;
   });
 
+const computerCmd = program
+  .command('computer')
+  .description('Computer use over the qwen-cua-driver server (opt-in: OMC_COMPUTER=1)');
+
+computerCmd
+  .command('doctor')
+  .description('Check that this host can run computer use (on Linux: an X11 display)')
+  .action(async () => {
+    const { computerDoctorCommand } = await import('./commands/computer.js');
+    const result = computerDoctorCommand();
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 /**
  * Team command - CLI API for team worker lifecycle operations
  * Exposes OMC's `omc team api` interface.

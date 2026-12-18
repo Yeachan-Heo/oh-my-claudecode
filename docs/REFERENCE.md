@@ -1488,6 +1488,7 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 ```bash
 omc hud                              # Render the current HUD statusline
 omc team status <team-name>          # Inspect a running team job
+OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: an X11 DISPLAY)
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
