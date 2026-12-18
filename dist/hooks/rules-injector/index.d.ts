@@ -14,6 +14,7 @@ export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
+export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
 /**
  * Create a rules injector hook for Claude Code.
  *
