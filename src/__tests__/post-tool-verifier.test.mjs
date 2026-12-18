@@ -1760,6 +1760,17 @@ describe('research gate marker (OMC_RESEARCH_GATE)', () => {
     });
   });
 
+  it('research_complete with final=false (run incomplete) removes the marker too', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+      writeRun(dir, 'incomplete');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_complete', GATE_ENV, { researchSessionID: RUN_ID, summary: 'draft', final: false });
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
   it('writes nothing without OMC_RESEARCH_GATE=1, and nothing for tools that are not research tools', () => {
     withTempDir((dir) => {
       writeRun(dir, 'active');
