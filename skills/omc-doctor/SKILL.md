@@ -200,6 +200,19 @@ Print guide section `step-8` with the Guide block above, then run the Jev comman
 
 ---
 
+### Step 9: Check for a Secret Scanner
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" secret-scan-hint
+```
+
+**Diagnosis**:
+- If it prints a recommendation: INFO - no trace of a secret scanner (pre-commit config, git hooks or baseline file) was found in the working directory's repository; show the printed text as it is. Never WARN or CRITICAL
+- If it prints nothing: OK (a scanner trace is there, the directory is not a git repository, or `OMC_SECRET_HINT=0` is set)
+
+---
+
 ## Report Format
 
 After running all checks, output a report:
@@ -221,6 +234,7 @@ After running all checks, output a report:
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
+| Secret scanner hint (Step 9) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |
 | Legacy Commands (~/.claude/commands/) | OK/WARN | ... |
