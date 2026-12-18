@@ -190,8 +190,8 @@ beforeEach(() => {
   process.env.FAKE_GIT_LOG = gitLog;
   process.env.FAKE_GIT_REAL = realGit;
   process.env.CLAUDE_PLUGIN_DATA = join(root, 'plugin-data');
-  process.env.GITLAB_TOKEN = 'token-one';
   clearEnv();
+  process.env.GITLAB_TOKEN = 'token-one';
   setRoutes(baseRoutes());
 });
 
