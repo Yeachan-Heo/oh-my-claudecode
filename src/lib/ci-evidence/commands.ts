@@ -3,11 +3,13 @@
  * written then). The commands run only when the owner types them; nothing calls them from a hook.
  */
 
-import { sealBundle } from './bundle.js';
+import { readBundle, sealBundle } from './bundle.js';
 import { CiEvidenceError } from './canonical.js';
+import { issueChallenge } from './challenge.js';
 import { collectCiBundle } from './collect.js';
-import { writeOwnerOnlyFile } from './files.js';
+import { readDocument, writeOwnerOnlyFile } from './files.js';
 import { readCiPolicy } from './policy.js';
+import { getOmcRoot } from '../worktree-paths.js';
 
 export type CiEvidenceLog = (line: string) => void;
 
@@ -25,6 +27,28 @@ function report(log: CiEvidenceLog, command: string, error: unknown): number {
   const message = error instanceof Error ? error.message : String(error);
   log(`omc ci-evidence ${command}: ${message}`);
   return 2;
+}
+
+export interface ChallengeOptions {
+  bundlePath: string;
+  outPath: string;
+  /** OMC state root that holds the nonce journal; the project's state root by default. */
+  omcRoot?: string;
+  now?: number;
+  log?: CiEvidenceLog;
+}
+
+/** `omc ci-evidence challenge`: issues the challenge for a verified bundle and journals its nonce. */
+export function ciEvidenceChallenge(options: ChallengeOptions): number {
+  const log = options.log ?? defaultLog;
+  try {
+    const bundle = readBundle(readDocument(options.bundlePath, 'ci bundle'));
+    const omcRoot = options.omcRoot ?? getOmcRoot(process.cwd());
+    writeOwnerOnlyFile(options.outPath, issueChallenge(bundle, omcRoot, options.now ?? Date.now()));
+    return 0;
+  } catch (error) {
+    return report(log, 'challenge', error);
+  }
 }
 
 export interface CollectOptions {

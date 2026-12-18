@@ -56,7 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
-import { ciEvidenceCollect } from '../lib/ci-evidence/commands.js';
+import { ciEvidenceChallenge, ciEvidenceCollect } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1358,6 +1358,15 @@ ciEvidenceCmd
       attempt: options.attempt,
       outPath: options.out,
     });
+  });
+
+ciEvidenceCmd
+  .command('challenge')
+  .description('Issue the challenge for an evidence bundle and journal its nonce')
+  .requiredOption('--bundle <path>', 'evidence bundle from ci-evidence collect')
+  .requiredOption('--out <path>', 'challenge file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceChallenge({ bundlePath: options.bundle, outPath: options.out });
   });
 
 /**

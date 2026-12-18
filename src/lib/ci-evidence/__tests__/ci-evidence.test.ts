@@ -2,9 +2,10 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { readBundle } from '../bundle.js';
+import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
-import { ciEvidenceCollect } from '../commands.js';
+import { nonceState } from '../challenge.js';
+import { ciEvidenceChallenge, ciEvidenceCollect } from '../commands.js';
 import { parseCiPolicy, readCiPolicy } from '../policy.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -215,5 +216,66 @@ describe('ci collect', () => {
       expect(result.code, name).toBe(2);
       expect(() => statSync(result.out), name).toThrow();
     }
+  });
+});
+
+const BUNDLE_BODY: CiBundleBody = {
+  v: 1,
+  repository: 'owner/repo',
+  repository_id: 42,
+  workflow_id: 7,
+  workflow_path: '.github/workflows/ci.yml',
+  branch: 'main',
+  commit: SHA,
+  event: 'push',
+  conclusion: 'success',
+  completed_at: new Date(NOW - 60 * 60 * 1000).toISOString(),
+  run_id: 123,
+  attempt: 1,
+  jobs: [{ name: 'test', steps: [{ name: 'npm test', conclusion: 'success' }] }],
+  pins: [{ path: 'package.json', blob: BLOB, sha256: sha256Hex(PACKAGE) }],
+};
+
+describe('ci challenge', () => {
+  let dir: string;
+  let bundlePath: string;
+  let omcRoot: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ci-evidence-challenge-'));
+    bundlePath = join(dir, 'b.json');
+    omcRoot = join(dir, '.omc');
+    writeFileSync(bundlePath, sealBundle(BUNDLE_BODY));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('issues a 32-byte nonce bound to the bundle and journals it as issued', () => {
+    const outPath = join(dir, 'c.json');
+    expect(ciEvidenceChallenge({ bundlePath, outPath, omcRoot, now: NOW, log: () => {} })).toBe(0);
+    const challenge = JSON.parse(readFileSync(outPath, 'utf8'));
+    expect(statSync(outPath).mode & 0o777).toBe(0o600);
+    expect(challenge).toEqual({
+      v: 1,
+      nonce: expect.stringMatching(/^[0-9a-f]{64}$/),
+      artifact_sha256: JSON.parse(readFileSync(bundlePath, 'utf8')).artifact_sha256,
+      commit: SHA,
+      run_id: 123,
+      attempt: 1,
+      issued_at: new Date(NOW).toISOString(),
+      ttl_s: 3600,
+    });
+    expect(nonceState(omcRoot, challenge.nonce)).toBe('issued');
+  });
+
+  it('refuses a bundle that is not the canonical bytes of its own digest, with no challenge file', () => {
+    const outPath = join(dir, 'c.json');
+    writeFileSync(bundlePath, readFileSync(bundlePath, 'utf8').replace('owner/repo', 'owner/Repo'));
+    expect(ciEvidenceChallenge({ bundlePath, outPath, omcRoot, now: NOW, log: () => {} })).toBe(2);
+    expect(() => statSync(outPath)).toThrow();
+    writeFileSync(bundlePath, `${JSON.stringify(BUNDLE_BODY, null, 2)}\n`);
+    expect(ciEvidenceChallenge({ bundlePath, outPath, omcRoot, now: NOW, log: () => {} })).toBe(2);
   });
 });
