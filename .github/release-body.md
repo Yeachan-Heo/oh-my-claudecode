@@ -1,20 +1,22 @@
-# oh-my-claudecode v5.13.0: run advisor roles
+# oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
 
 ## Release Notes
 
-Release with **1 new feature** across **1 merged PR**.
+Release with **2 new features** across **2 merged PRs**.
 
 ### Highlights
 
-- **feat(ask): run advisor roles read-only by default** (#5578)
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
 
 ### New Features
 
-- **feat(ask): run advisor roles read-only by default** (#5578)
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
 
 ### Stats
 
-- **1 PR merged** | **1 new feature** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -23,7 +25,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.13.0
+npm install -g oh-my-claude-sisyphus@5.14.0
 ```
 
 **Claude Code plugin:**
@@ -32,7 +34,7 @@ npm install -g oh-my-claude-sisyphus@5.13.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.12.0...v5.13.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.13.0...v5.14.0
 
 ## Contributors
 
