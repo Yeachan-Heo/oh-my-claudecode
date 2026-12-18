@@ -108,16 +108,18 @@ function envelopeResult(root, variables) {
 }
 
 describe('context-text-loader.mjs loadEnvelope', () => {
-  it('loads the module for OMC_UNTRUSTED_ENVELOPE 1 or true, with any case and spaces', () => {
+  it('loads the module by default and for every value except 0 and false, with any case and spaces', () => {
     withPluginCopy(true, (root) => {
-      for (const value of ['1', 'true', ' TRUE ']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBe('function');
-      for (const value of ['0', 'false', 'yes', '2', '']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBeNull();
+      expect(envelopeResult(root, {})).toBe('function');
+      for (const value of ['1', 'true', ' TRUE ', 'yes', '']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBe('function');
+      for (const value of ['0', 'false', ' FALSE ']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBeNull();
     });
   });
 
   it('reads EVAL_OMC_UNTRUSTED_ENVELOPE only when OMC_UNTRUSTED_ENVELOPE is unset', () => {
     withPluginCopy(true, (root) => {
       expect(envelopeResult(root, { EVAL_OMC_UNTRUSTED_ENVELOPE: '1' })).toBe('function');
+      expect(envelopeResult(root, { EVAL_OMC_UNTRUSTED_ENVELOPE: '0' })).toBeNull();
       expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: '0', EVAL_OMC_UNTRUSTED_ENVELOPE: '1' })).toBeNull();
       expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: '1', EVAL_OMC_UNTRUSTED_ENVELOPE: '0' })).toBe('function');
     });
