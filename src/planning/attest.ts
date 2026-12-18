@@ -8,6 +8,7 @@ import { resolveOmcPath } from '../lib/worktree-paths.js';
 /**
  * Plan attestation: the registry records the SHA-256 of the plan version a user approved.
  * A hash is a local record, not a signature or a human consent.
+ * Idea from planning-with-files docs/attestation-locking.md (MIT); implementation is our own.
  *
  * `full` attests the exact text. `checkbox-only` attests a text whose only change since the
  * previous attested version is checkbox state ("- [ ]" to "- [x]"); the normalized hash keeps
@@ -95,4 +96,28 @@ export function attestPlan(planFile: string, options: AttestPlanOptions = {}): P
     },
     { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS },
   );
+}
+
+export type PlanAttestationStatus = 'none' | 'match' | 'changed';
+
+/**
+ * Compare the current text of a plan file with its attested version.
+ * `none`: the plan has no entry. `match`: the attested text, or for a checkbox-only entry any tick state of it.
+ * `changed`: anything else, including a file that can no longer be read.
+ */
+export function checkPlanAttestation(planFile: string, root: string = process.cwd()): PlanAttestationStatus {
+  const path = resolve(planFile);
+  const file = registryFile(root);
+  const entry = existsSync(file) ? readRegistry(file).plans[path] : undefined;
+  if (entry === undefined) return 'none';
+  let content: string;
+  try {
+    content = readFileSync(path, 'utf8');
+  } catch {
+    return 'changed';
+  }
+  if (entry.mode === 'checkbox-only') {
+    return sha256Hex(normalizePlanCheckboxes(content)) === entry.normalizedSha256 ? 'match' : 'changed';
+  }
+  return sha256Hex(content) === entry.sha256 ? 'match' : 'changed';
 }
