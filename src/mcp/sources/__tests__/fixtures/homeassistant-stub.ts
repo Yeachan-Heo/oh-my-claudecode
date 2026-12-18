@@ -234,7 +234,7 @@ function takeClientFrames(buffer: Buffer): { texts: string[]; rest: Buffer; clos
       length = Number(buffer.readBigUInt64BE(position));
       position += 8;
     }
-    let mask: Buffer | undefined;
+    let mask: Uint8Array | undefined;
     if (masked) {
       if (buffer.length - position < 4) break;
       mask = buffer.subarray(position, position + 4);

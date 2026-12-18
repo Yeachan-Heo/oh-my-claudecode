@@ -9,7 +9,7 @@ import {
   shouldWatch,
   wsUrl,
 } from '../homeassistant.js';
-import { startHomeassistantStub, type HomeassistantStub, type StubState } from './fixtures/homeassistant-stub.js';
+import { startHomeassistantStub, type StubState } from './fixtures/homeassistant-stub.js';
 
 const TOKEN = 'source-test-token';
 const WS_AVAILABLE = typeof WebSocket !== 'undefined';

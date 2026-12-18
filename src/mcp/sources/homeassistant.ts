@@ -177,7 +177,6 @@ function runConnection(
     let nextId = 1;
     let subscribeId = -1;
     let lastPong = Date.now();
-    let heartbeat: ReturnType<typeof setInterval> | undefined;
     let finished = false;
 
     const finish = (): void => {
@@ -233,7 +232,7 @@ function runConnection(
     ws.addEventListener('error', finish);
     ctx.signal.addEventListener('abort', finish, { once: true });
 
-    heartbeat = setInterval(() => {
+    const heartbeat = setInterval(() => {
       // No pong for a full interval after the last one: the connection is dead, so drop it and reconnect.
       if (Date.now() - lastPong > 2 * HEARTBEAT_MS) {
         finish();
