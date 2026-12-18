@@ -14,6 +14,7 @@ import {
   applyTools,
   proposeTools,
   quietCheck,
+  applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
   toolPruneThresholds,
@@ -152,6 +153,49 @@ describe('quietCheck', () => {
     const project = '/work/p';
     const stats = statsOf([session(project, { Read: 1 }, 3600), session('/work/other', { Read: 1 }, 60)]);
     expect(quietCheck(stats, project, { quietMinutes: 60, nowSec: NOW })).toEqual({ ok: true });
+  });
+});
+
+describe('applyToolPruneAtSessionStart', () => {
+  const APPLY = { OMC_TOOLPRUNE: 'apply' };
+  // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
+  const quietStats = (repo) =>
+    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', PYTHON]), n * 100 + 3600)));
+
+  it('writes nothing and returns nothing unless the mode is apply', () => {
+    withTempDir((repo) => {
+      const statsFile = join(repo, 'stats.json');
+      writeFileSync(statsFile, JSON.stringify(quietStats(repo)));
+      expect(applyToolPruneAtSessionStart(repo, { env: { OMC_TOOLPRUNE: 'propose' }, statsFile, nowSec: NOW })).toBeNull();
+      expect(applyToolPruneAtSessionStart(repo, { env: {}, statsFile, nowSec: NOW })).toBeNull();
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+
+  it('writes the proposal in mode apply after the quiet window and returns a one-line notice', () => {
+    withTempDir((repo) => {
+      const statsFile = join(repo, 'stats.json');
+      writeFileSync(statsFile, JSON.stringify(quietStats(repo)));
+      const notice = applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW });
+      expect(notice).toContain('removed 2 unused tool(s)');
+      expect(notice).toContain('omc toolprune restore');
+      expect(notice.length).toBeLessThan(200);
+      const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', PYTHON]);
+      // The same proposal again changes nothing and returns nothing.
+      expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
+    });
+  });
+
+  it('stays silent and writes nothing while a session of the project was active within the window', () => {
+    withTempDir((repo) => {
+      const statsFile = join(repo, 'stats.json');
+      const active = quietStats(repo);
+      active.sessions.recent = session(repo, { Read: 1 }, 600);
+      writeFileSync(statsFile, JSON.stringify(active));
+      expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
   });
 });
 

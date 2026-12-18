@@ -1,0 +1,233 @@
+/* global process */
+/**
+ * Tool pruning (OMC_TOOLPRUNE=off|propose|apply). A candidate tool that no recent session of the project used is proposed
+ * for a permissions.deny rule, which removes it from the model's context. Thresholds and the idea follow the TokenEconomizer
+ * README (MIT licence): ten calls per session, a window of five sessions, a minimum of two sessions per tool.
+ *
+ * Every function here reads and writes files only; the hook and the CLI decide when to call them.
+ */
+
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { dirname, join } from 'path';
+import { getClaudeConfigDir } from './config-dir.mjs';
+
+export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
+
+// Built-in tools that may be pruned. Read, Edit, Write, Bash, Grep, Glob, Agent, Task, AskUserQuestion and TodoWrite are never pruned.
+const BUILTIN_CANDIDATES = ['NotebookEdit', 'WebSearch', 'WebFetch'];
+
+// MCP tools of the OMC server (src/mcp/tool-registry.ts). The task list tool is never pruned; a parity test checks this list.
+const MCP_CANDIDATES = [
+  'lsp_hover', 'lsp_goto_definition', 'lsp_find_references', 'lsp_document_symbols', 'lsp_workspace_symbols',
+  'lsp_diagnostics', 'lsp_diagnostics_directory', 'lsp_servers', 'lsp_prepare_rename', 'lsp_rename',
+  'lsp_code_actions', 'lsp_code_action_resolve', 'ast_grep_search', 'ast_grep_replace', 'python_repl',
+  'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
+  'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
+  'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
+  'trace_timeline', 'trace_summary', 'session_search',
+  'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
+  'deepinit_manifest',
+  'wiki_ingest', 'wiki_query', 'wiki_lint', 'wiki_add', 'wiki_list', 'wiki_read', 'wiki_delete',
+  'load_omc_skills_local', 'load_omc_skills_global', 'list_omc_skills',
+];
+
+export const TOOLPRUNE_CANDIDATES = [
+  ...BUILTIN_CANDIDATES,
+  ...MCP_CANDIDATES.map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`),
+];
+
+const NEVER_PRUNED = new Set([
+  'Read', 'Edit', 'Write', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite',
+  'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop',
+  `${TOOLPRUNE_MCP_PREFIX}task_list`,
+]);
+
+const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
+const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function positiveInteger(raw, fallback) {
+  return typeof raw === 'string' && /^[1-9]\d*$/.test(raw.trim()) ? Number(raw.trim()) : fallback;
+}
+
+/** 'off' unless OMC_TOOLPRUNE names 'propose' or 'apply'. */
+export function toolPruneMode(env = process.env) {
+  const value = env.OMC_TOOLPRUNE;
+  return value === 'propose' || value === 'apply' ? value : 'off';
+}
+
+/** Sessions to look back over, calls a session needs to count, and the quiet window before SessionStart writes. */
+export function toolPruneThresholds(env = process.env) {
+  return {
+    sessions: positiveInteger(env.OMC_TOOLPRUNE_SESSIONS, 5),
+    minCalls: positiveInteger(env.OMC_TOOLPRUNE_MIN_CALLS, 20),
+    quietMinutes: positiveInteger(env.OMC_TOOLPRUNE_QUIET_MINUTES, 60),
+  };
+}
+
+/** The per-session statistics written by scripts/post-tool-verifier.mjs. A missing or broken file reads as no sessions. */
+export function readStats(statsFile = join(getClaudeConfigDir(), '.session-stats.json')) {
+  try {
+    const stats = JSON.parse(readFileSync(statsFile, 'utf8'));
+    if (isRecord(stats) && isRecord(stats.sessions)) return stats;
+  } catch {
+    // No statistics yet, or an unreadable file: nothing to propose.
+  }
+  return { sessions: {} };
+}
+
+// Sessions of one project, newest first.
+function projectSessions(stats, project) {
+  return Object.values(stats.sessions)
+    .filter((session) => isRecord(session) && session.project === project)
+    .sort((left, right) => activityOf(right) - activityOf(left));
+}
+
+function activityOf(session) {
+  return Number(session.updated_at || session.started_at || 0);
+}
+
+/**
+ * Candidates no one of the newest `sessions` qualifying sessions of the project used. A session qualifies with at least
+ * `minCalls` calls. Fewer qualifying sessions than `sessions` proposes nothing.
+ */
+export function proposeTools(stats, project, { sessions, minCalls }) {
+  const qualifying = projectSessions(stats, project)
+    .filter((session) => Number(session.total_calls || 0) >= minCalls)
+    .slice(0, sessions);
+  if (qualifying.length < sessions) return [];
+  const used = new Set();
+  for (const session of qualifying) {
+    for (const [name, count] of Object.entries(session.tool_counts ?? {})) {
+      if (Number(count) > 0) used.add(name);
+    }
+  }
+  return TOOLPRUNE_CANDIDATES.filter((name) => !NEVER_PRUNED.has(name) && !used.has(name));
+}
+
+/** Refuses while a session of the project was active less than `quietMinutes` ago. */
+export function quietCheck(stats, project, { quietMinutes, nowSec = Math.floor(Date.now() / 1000) }) {
+  const sessions = projectSessions(stats, project);
+  if (sessions.length === 0) return { ok: true };
+  const agoSec = nowSec - activityOf(sessions[0]);
+  if (agoSec >= quietMinutes * 60) return { ok: true };
+  const minutes = Math.floor(agoSec / 60);
+  const when = minutes < 1 ? 'less than a minute ago' : `${minutes} minutes ago`;
+  return {
+    ok: false,
+    message: `a session of this project was active ${when}; tool pruning waits until no session has been active for ${quietMinutes} minutes (OMC_TOOLPRUNE_QUIET_MINUTES)`,
+  };
+}
+
+function writeFileAtomic(path, text) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  try {
+    writeFileSync(tmp, text);
+    renameSync(tmp, path);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* the temp file may not exist */ }
+    throw error;
+  }
+}
+
+// Reads the project settings. A file that is not a JSON object, or whose permissions.deny is not a list, is refused.
+function readSettings(projectDir) {
+  const path = join(projectDir, SETTINGS_RELATIVE);
+  if (!existsSync(path)) return { ok: true, settings: {}, deny: [] };
+  let settings;
+  try {
+    settings = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return { ok: false, message: `${SETTINGS_RELATIVE} is not valid JSON; nothing was changed` };
+  }
+  if (!isRecord(settings) || (settings.permissions !== undefined && !isRecord(settings.permissions))) {
+    return { ok: false, message: `${SETTINGS_RELATIVE} has no object at its root or in permissions; nothing was changed` };
+  }
+  const deny = settings.permissions?.deny ?? [];
+  if (!Array.isArray(deny) || !deny.every((rule) => typeof rule === 'string')) {
+    return { ok: false, message: `${SETTINGS_RELATIVE} has permissions.deny that is not a list of strings; nothing was changed` };
+  }
+  return { ok: true, settings, deny };
+}
+
+// The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
+function readOwned(projectDir) {
+  const path = join(projectDir, STATE_RELATIVE);
+  if (!existsSync(path)) return { ok: true, tools: [] };
+  try {
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) {
+      return { ok: true, tools: state.tools };
+    }
+  } catch {
+    // Handled below with the same message.
+  }
+  return { ok: false, message: `${STATE_RELATIVE} is not readable; nothing was changed` };
+}
+
+/**
+ * Adds a deny rule for each tool that the settings do not already deny, and records those rules as this module's own.
+ * Returns { ok, added } or { ok: false, message } with no file changed.
+ */
+export function applyTools(projectDir, tools) {
+  try {
+    const owned = readOwned(projectDir);
+    if (!owned.ok) return owned;
+    const current = readSettings(projectDir);
+    if (!current.ok) return current;
+    const existing = new Set(current.deny);
+    const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
+    if (added.length === 0) return { ok: true, added };
+    const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
+    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    const ownTools = [...new Set([...owned.tools, ...added])];
+    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    return { ok: true, added };
+  } catch (error) {
+    return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
+  }
+}
+
+/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
+export function restoreTools(projectDir) {
+  try {
+    const owned = readOwned(projectDir);
+    if (!owned.ok) return owned;
+    if (owned.tools.length === 0) {
+      rmSync(join(projectDir, STATE_RELATIVE), { force: true });
+      return { ok: true, removed: [] };
+    }
+    const current = readSettings(projectDir);
+    if (!current.ok) return current;
+    const removed = current.deny.filter((rule) => owned.tools.includes(rule));
+    if (removed.length > 0) {
+      const deny = current.deny.filter((rule) => !owned.tools.includes(rule));
+      const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
+      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    }
+    rmSync(join(projectDir, STATE_RELATIVE), { force: true });
+    return { ok: true, removed };
+  } catch (error) {
+    return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
+  }
+}
+
+/**
+ * SessionStart: in mode apply, write the proposal when the project has been quiet for the window. Returns the one-line
+ * notice for the session start, or null when nothing was written or the mode is not apply.
+ */
+export function applyToolPruneAtSessionStart(projectDir, { env = process.env, statsFile, nowSec } = {}) {
+  if (toolPruneMode(env) !== 'apply') return null;
+  const thresholds = toolPruneThresholds(env);
+  const stats = readStats(statsFile);
+  if (!quietCheck(stats, projectDir, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
+  const proposal = proposeTools(stats, projectDir, thresholds);
+  if (proposal.length === 0) return null;
+  const result = applyTools(projectDir, proposal);
+  if (!result.ok || result.added.length === 0) return null;
+  return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore`;
+}
