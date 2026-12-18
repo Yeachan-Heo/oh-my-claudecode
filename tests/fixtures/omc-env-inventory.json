@@ -775,7 +775,7 @@
     },
     {
       "name": "OMC_TEAM_WORKER_PERMISSIONS",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_WORKTREE_MODE",

@@ -6983,6 +6983,8 @@ export async function startTeamV2(
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
+            ...(assignment.role ? { role: assignment.role } : {}),
+            stateRoot: teamStateRoot(leaderCwd, sanitized),
           },
           promptArgs,
         );

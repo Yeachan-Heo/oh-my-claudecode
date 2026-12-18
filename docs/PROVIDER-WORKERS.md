@@ -284,7 +284,7 @@ Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*
 
 ## Worker shim and team wrapper
 
-`provider-worker.cjs` is the `claude` of a worker pane. `provider-team.cjs` starts `omc team` with a directory first on `PATH` whose `claude` shim runs `provider-worker.cjs`, and with `OMC_TRUSTED_CLI_DIRS` naming that directory. Plain `omc team` is unchanged.
+`provider-worker.cjs` is the `claude` of a worker pane. `provider-team.cjs` starts `omc team` with a directory first on `PATH` whose `claude` shim runs `provider-worker.cjs`, and with `OMC_TRUSTED_CLI_DIRS` naming that directory. Plain `omc team` keeps the provider bypass unless `OMC_TEAM_WORKER_PERMISSIONS` selects a profile (see the next section).
 
 Modes of `provider-worker.cjs`, chosen from the environment:
 
@@ -333,6 +333,17 @@ The whole append of the wrapper goes into one channel. The default is the file r
 Events go to `<stateDir>/workers.jsonl`: a start row (role, name, team, provider, `session_id`, `role_source`, `started_with`, and for a provider role `project_settings_not_carried`, the count of what the project files held beyond the carried rules (every hook group counts), and `project_instructions`, the number of instruction sections read), rows for aborted starts (`aborted-*`, with the cause in `reason` where there is one), a slot wait of one second or more (`slot_wait_ms`), a final row with the failure `class` after a failed provider worker, and an `integrity` row with the failure `class` `integrity` when the shared part of `.git` changed (exit 1). The task journal reports that class for the task whatever rows follow it. Next to the rows, the wrapper keeps `<stateDir>/git-baseline/<team>/<worker>.json` (the digest of the shared part of `.git` at the start of the observation window, marked `checked` after the wrapper's own check; files older than 7 days are removed when a worker starts, and the Bash guard refuses commands that name the directory).
 
 `provider-team.cjs` refuses in a provider process or with a foreign `ANTHROPIC_BASE_URL` (exit 2). It sets `OMC_TEAM_WORKTREE_MODE=named` unless the user set a value, `OMC_TEAM_ENGAGED_PANE_RECHECK_MS=120000` when it is unset or empty, warns about dirty tracked files of the lead, passes the profile selectors and every set `OMC_PROVIDER_*` name to the pane through `OMC_TEAM_WORKER_ENV_PASSTHROUGH` (the pane has a clean environment), and runs the quota gate before the team starts (exit 4 on refusal).
+
+## Team worker permission profiles
+
+`OMC_TEAM_WORKER_PERMISSIONS` selects the permission profile of `omc team` workers. Unset or `bypass` keeps the approval-bypass flag of every provider. That is the default.
+
+`guarded` gives Claude and Codex workers a profile without the bypass flag:
+
+- Claude: `--permission-mode acceptEdits`, `--settings '{"permissions":{"denyInsteadOfPrompting":true}}'` (a tool that needs consent is denied, not asked), `--add-dir <team state root>`, and `--allowedTools` with `Bash(omc team api:*)` plus the rules in `team.workerAllow` of `.omc-config.json`. Auto mode is not used until the host probe (`scripts/probe-team-worker-permissions.sh`) confirms it on a logged-in host.
+- Codex: `-s workspace-write -a never --add-dir <team state root>`.
+
+Gemini, cursor, grok and antigravity workers keep their bypass. Under a profile the caller's `extraFlags` lose the flags that widen permissions (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`).
 
 ## Advisor consultations
 

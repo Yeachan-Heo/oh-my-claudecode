@@ -570,6 +570,8 @@ export interface TeamConfigBlock {
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
+  /** Extra Bash rules (`Bash(npm test:*)`) that a guarded Claude worker may run, added to its allowed tools. */
+  workerAllow?: string[];
 }
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */

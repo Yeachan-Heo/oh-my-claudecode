@@ -3,8 +3,11 @@
  *
  * `bypass` (the default, and the value when the variable is unset) keeps each provider's own approval-bypass
  * flag, so existing launches are unchanged. `guarded` and `probe` replace that flag with a profile that never
- * waits for a human answer and refuses what the profile does not allow.
+ * waits for a human answer and refuses what the profile does not allow. Only Claude and Codex have profiles;
+ * the other providers keep their bypass.
  */
+import { loadConfig } from '../config/loader.js';
+import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import type { CliAgentType } from './model-contract.js';
 
 export type WorkerPermissionSwitch = 'bypass' | 'guarded' | 'probe';
@@ -26,6 +29,13 @@ export interface WorkerPermission {
   reason: string;
 }
 
+/**
+ * Claude asks for consent in the pane unless denyInsteadOfPrompting is set. The auto mode is not used here: it
+ * is only available when the host probe confirms it (the probe is run by the owner), so guarded Claude workers
+ * use acceptEdits and the allowed tools.
+ */
+const DENY_INSTEAD_OF_PROMPTING_SETTINGS = '{"permissions":{"denyInsteadOfPrompting":true}}';
+
 export function parseWorkerPermissionSwitch(value: string | undefined): WorkerPermissionSwitch {
   const trimmed = value?.trim() ?? '';
   if (trimmed === '' || trimmed === 'bypass') return 'bypass';
@@ -38,9 +48,47 @@ function readWorkerPermissionSwitch(env: NodeJS.ProcessEnv): WorkerPermissionSwi
 }
 
 export function resolveWorkerPermission(request: WorkerPermissionRequest): WorkerPermission {
-  const switchValue = readWorkerPermissionSwitch(request.env ?? process.env);
-  if (switchValue === 'bypass') {
-    return { mode: 'bypass', flags: [], reason: 'OMC_TEAM_WORKER_PERMISSIONS is unset or bypass' };
+  const env = request.env ?? process.env;
+  const switchValue = readWorkerPermissionSwitch(env);
+  if (switchValue === 'bypass' || (request.agentType !== 'claude' && request.agentType !== 'codex')) {
+    return { mode: 'bypass', flags: [], reason: 'provider bypass (OMC_TEAM_WORKER_PERMISSIONS is unset, bypass, or the provider has no profile)' };
   }
-  throw new Error(`OMC_TEAM_WORKER_PERMISSIONS=${switchValue} is not implemented for ${request.agentType} workers`);
+  if (switchValue === 'probe') {
+    throw new Error(`OMC_TEAM_WORKER_PERMISSIONS=probe is not implemented for ${request.agentType} workers`);
+  }
+  return guardedProfile(request, env);
+}
+
+function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
+  const addDir = request.stateRoot ? ['--add-dir', request.stateRoot] : [];
+  if (request.agentType === 'codex') {
+    return {
+      mode: 'profile',
+      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir],
+      reason: 'guarded codex worker: workspace-write, approval never asked',
+    };
+  }
+  const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
+  const allowed = [`Bash(${prefix} team api:*)`, ...readWorkerAllow(request.cwd)];
+  return {
+    mode: 'profile',
+    flags: [
+      '--permission-mode',
+      'acceptEdits',
+      '--settings',
+      DENY_INSTEAD_OF_PROMPTING_SETTINGS,
+      ...addDir,
+      '--allowedTools',
+      ...allowed,
+    ],
+    reason: 'guarded claude worker: acceptEdits, denied instead of prompted, team api and team.workerAllow tools',
+  };
+}
+
+function readWorkerAllow(cwd: string | undefined): string[] {
+  const configured: unknown[] = loadConfig(cwd).team?.workerAllow ?? [];
+  return configured
+    .filter((rule): rule is string => typeof rule === 'string')
+    .map((rule) => rule.trim())
+    .filter((rule) => rule.length > 0);
 }
