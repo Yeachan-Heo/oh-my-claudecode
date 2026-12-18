@@ -10,6 +10,9 @@
  * of one file a single note says the fix rounds stop there; a passing run clears the count. Without a lint command the syntax
  * report of scripts/lib/syntax-context.mjs is given instead.
  *
+ * When the formatter of scripts/post-tool-formatter.mjs is on, the edited file is formatted here first, before the lint reads it.
+ * The formatter hook stays silent while OMC_AUTO_CHECK=1, because the hooks of one event run in parallel.
+ *
  * The fix loop follows the idea of aider's linting docs (Apache-2.0); the code is written here.
  */
 
@@ -17,9 +20,11 @@ import { spawnSync } from 'child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join, relative, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { appendRegularFile } from './lib/regular-file.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
-import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { formatAfterEdit, formatterConfigFor, loadFormatterSetting } from './lib/formatter.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 const LINT_OUTPUT_LINES = 40;
 const CONTEXT_BYTES = 1800;
@@ -35,8 +40,11 @@ function emitContinue() {
   emit({ continue: true, suppressOutput: true });
 }
 
-function emitContext(text) {
-  emit({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
+// The non-empty parts are joined into one PostToolUse context; with no part the hook continues silently.
+function emitNotes(parts) {
+  const text = parts.filter(Boolean).join('\n');
+  if (text === '') return emitContinue();
+  emit({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: boundedBytes(text, CONTEXT_BYTES) } });
 }
 
 // The text is cut at a byte count; a character cut in two is written as the replacement character.
@@ -92,6 +100,27 @@ async function stateFileFor(cwd, sessionId) {
   return writePath;
 }
 
+// The formatter of scripts/post-tool-formatter.mjs, run in this process. Returns the formatter name when it changed the file.
+async function formatEdited(cwd, file) {
+  const config = formatterConfigFor(loadFormatterSetting(cwd), process.env);
+  if (config === false) return null;
+  const result = formatAfterEdit({ filePath: file, cwd, config });
+  if (result.errors.length > 0) await logFormatterErrors(cwd, file, result.errors);
+  return result.changed ? result.formatter : null;
+}
+
+async function logFormatterErrors(cwd, file, errors) {
+  try {
+    const stateDir = join(await resolveOmcStateRoot(cwd), 'state');
+    mkdirSync(stateDir, { recursive: true });
+    const ts = new Date().toISOString();
+    const lines = errors.map(error => `${JSON.stringify({ ts, file: String(file).slice(0, 300), error })}\n`);
+    appendRegularFile(join(stateDir, 'formatter.log'), lines.join(''));
+  } catch {
+    // Logging never breaks the hook.
+  }
+}
+
 async function postToolUse(data) {
   const toolInput = data.tool_input || data.toolInput || {};
   const rawPath = toolInput.file_path || toolInput.filePath;
@@ -99,6 +128,9 @@ async function postToolUse(data) {
 
   const cwd = data.cwd || process.cwd();
   const file = resolve(cwd, rawPath);
+  const name = relative(cwd, file) || file;
+  const formatter = await formatEdited(cwd, file);
+  const formatNote = formatter ? `[AUTO CHECK] ${name} was formatted by ${formatter}. Read it before an edit that depends on its contents.` : '';
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
   const state = readState(statePath);
   state.dirty = true;
@@ -109,26 +141,25 @@ async function postToolUse(data) {
     writeState(statePath, state);
     const { syntaxReport } = await import('./lib/syntax-context.mjs');
     const report = await syntaxReport(file, { pluginRoot: process.env.CLAUDE_PLUGIN_ROOT || join(SCRIPT_DIR, '..'), cwd }).catch(() => null);
-    return report ? emitContext(boundedBytes(report, CONTEXT_BYTES)) : emitContinue();
+    return emitNotes([formatNote, report]);
   }
 
-  const name = relative(cwd, file) || file;
   const lint = runArgv(argv, cwd, LINT_TIMEOUT_MS);
   if (!lint.failed) {
     delete state.files[file];
     writeState(statePath, state);
-    return emitContinue();
+    return emitNotes([formatNote]);
   }
 
   const rounds = (state.files[file] ?? 0) + 1;
   state.files[file] = rounds;
   writeState(statePath, state);
-  if (rounds > config.maxFixRounds + 1) return emitContinue();
+  if (rounds > config.maxFixRounds + 1) return emitNotes([formatNote]);
   if (rounds === config.maxFixRounds + 1) {
-    return emitContext(`[AUTO CHECK] ${name} still fails lint after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining problems.`);
+    return emitNotes([formatNote, `[AUTO CHECK] ${name} still fails lint after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining problems.`]);
   }
   const text = `[AUTO CHECK] Lint failed for ${name} (fix round ${rounds} of ${config.maxFixRounds}). Fix the problems below, then edit the file again.\n${lastLines(lint.output, LINT_OUTPUT_LINES)}`;
-  return emitContext(boundedBytes(text, CONTEXT_BYTES));
+  return emitNotes([formatNote, text]);
 }
 
 // The test step on Stop: one run of autoCheck.test after an edit since the last run. A failure blocks the Stop with the last
