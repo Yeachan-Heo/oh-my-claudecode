@@ -1105,7 +1105,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:arena <brief>`                        | N-candidate bakeoff: fan out, cross-judge, pick by rubric, graft                               |
 | `/oh-my-claudecode:architect`                            | Parallel design exploration before cross-boundary code                                        |
 | `/oh-my-claudecode:blast-radius [path]`                  | Map what a change could break and prove safety by running code                                |
-| `/oh-my-claudecode:brainstorm <topic>`                   | Explore one idea through questions and export the session                                     |
+| `/oh-my-claudecode:brainstorm <topic> [--team]`          | Explore one idea through questions and export the session; `--team` adds a multi-provider round |
 | `/oh-my-claudecode:bro`                                  | Restate the last message in plain language                                                    |
 | `/oh-my-claudecode:babysit <PR>`                         | Drive an open PR to merge-ready; watch verdicts, fix CI, never merges                          |
 | `/oh-my-claudecode:benchmark-checklist`                  | Vet a measured number before reporting or acting on it                                        |
