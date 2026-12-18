@@ -59,6 +59,16 @@ export function secretCommand(): Command {
     });
 
   command
+    .command('get <name>')
+    .description('Print a secret for one nonce: the hook runs this inside a command, the model never does')
+    .option('--nonce <nonce>', 'the one-use nonce that the hook issued for this secret')
+    .action((name: string, options: { nonce?: string }) => {
+      assertSecretsEnabled();
+      if (!options.nonce) throw new Error('a nonce is required');
+      process.stdout.write(store.redeemNonce(store.secretsDir(), name, options.nonce));
+    });
+
+  command
     .command('delete <name>')
     .description('Delete a stored secret')
     .action((name: string) => {

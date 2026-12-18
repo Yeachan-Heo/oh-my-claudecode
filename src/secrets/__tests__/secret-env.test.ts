@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,6 +40,11 @@ describe('env secrets in a Bash command', () => {
     expect(result?.command).toMatch(/"\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
     expect(result?.command).not.toContain(VALUE);
     expect(result?.command).not.toContain('{{omc-secret');
+  });
+
+  it('writes a rewritten command that the shell parses', () => {
+    const result = rewriteSecretCommand(STRIPE_CALL, { dir });
+    expect(spawnSync('sh', ['-n', '-c', result?.command ?? ''], { encoding: 'utf8' }).status).toBe(0);
   });
 
   it('gives a command without a marker no rewrite', () => {
