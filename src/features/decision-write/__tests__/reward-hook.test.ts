@@ -41,11 +41,12 @@ function runHook(payload: Record<string, unknown>): { status: number | null; std
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-// The permission decision the hook printed, or undefined when it printed none.
+// The permission decision the hook printed, or undefined when it printed none. The output is one JSON document, possibly
+// printed over several lines.
 function decisionOf(result: ReturnType<typeof runHook>): string | undefined {
   const text = result.stdout.trim();
   if (!text) return undefined;
-  const parsed = JSON.parse(text.split('\n').filter(Boolean).pop() ?? '{}') as { hookSpecificOutput?: { permissionDecision?: string } };
+  const parsed = JSON.parse(text) as { hookSpecificOutput?: { permissionDecision?: string } };
   return parsed.hookSpecificOutput?.permissionDecision;
 }
 
