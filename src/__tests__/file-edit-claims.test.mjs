@@ -6,6 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
+import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
 import {
   claimFile,
   fileClaimPath,
@@ -254,5 +256,39 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     );
     hook(editOf('a1', 'src/x.ts'), { CLAUDE_PLUGIN_ROOT: pluginRoot });
     expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual([project, 'a1', join(project, 'src/x.ts'), 's1']);
+  });
+});
+
+describe('claim release at the end of an agent and of a session', () => {
+  let home;
+  let savedHome;
+
+  beforeEach(() => {
+    // The TypeScript side resolves the state root from HOME, the way the hook does for a project outside git.
+    savedHome = process.env.HOME;
+    home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    process.env.HOME = home;
+    stateDir = join(home, '.omc', 'state');
+  });
+
+  afterEach(() => {
+    process.env.HOME = savedHome;
+  });
+
+  it('removes the claims of a stopped subagent when its SubagentStop is processed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    claimFile({ stateDir, filePath: file('src/y.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    processSubagentStop({ session_id: 's1', cwd: project, agent_id: 'a1', agent_type: 'executor' });
+    expect(existsSync(fileClaimPath(stateDir, file('src/x.ts')))).toBe(false);
+    expect(existsSync(fileClaimPath(stateDir, file('src/y.ts')))).toBe(true);
+  });
+
+  it('removes the main-thread claims of a session when its foreground cleanup runs', async () => {
+    trackerState('s1', {});
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'main', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    await runForegroundSessionEndCleanup(project, 's1', false);
+    expect(claimCount()).toBe(0);
   });
 });
