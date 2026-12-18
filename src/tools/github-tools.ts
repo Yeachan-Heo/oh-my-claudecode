@@ -1,15 +1,20 @@
 /**
  * github_view, the tool of the `github` opt-in group: the text of an issue, a pull request or a pull request diff, read
- * with the gh CLI and kept in the view memory (lib/github-view-cache.ts). The gh calls and the review comment lines follow
+ * with the gh CLI and kept in the view memory (lib/view-cache.ts). The gh calls and the review comment lines follow
  * gajae-code (packages/coding-agent/src/tools/gh.ts, MIT). The text is gh's own output, framed as untrusted data because
  * issue and pull request bodies are written by other people.
  */
 
 import { execFile } from 'child_process';
+import { readFileSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 import { promisify } from 'util';
 import { z } from 'zod';
-import { formatFreshnessNote, getGithubView, type ViewKind } from '../lib/github-view-cache.js';
+import { credentialFingerprint, formatFreshnessNote, getView } from '../lib/view-cache.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
+
+type GhViewKind = 'issue' | 'pr' | 'pr-diff';
 
 interface ToolResult {
   content: Array<{ type: 'text'; text: string }>;
@@ -25,6 +30,40 @@ const NOTE_RESERVE_BYTES = 128;
 const FRAME_META = { tool: 'github_view', source: 'github' };
 const VIEW_MAX_BYTES = RESULT_MAX_BYTES - NOTE_RESERVE_BYTES - Buffer.byteLength(frameUntrusted('', FRAME_META));
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+const GH_TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
+
+function ghConfigDir(): string {
+  if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
+  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
+  return join(homedir(), '.config', 'gh');
+}
+
+function readHostsFile(): string | undefined {
+  try {
+    return readFileSync(join(ghConfigDir(), 'hosts.yml'), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** The credential parts of gh in use: the host, the token variables and the gh hosts file; undefined when there is none. */
+function githubCredentialParts(): string[] | undefined {
+  const parts = [`host:${process.env.GH_HOST || 'github.com'}`];
+  let found = false;
+  for (const name of GH_TOKEN_VARIABLES) {
+    const value = process.env[name];
+    if (value) {
+      found = true;
+      parts.push(`${name}=${value}`);
+    }
+  }
+  const hosts = readHostsFile();
+  if (hosts !== undefined) {
+    found = true;
+    parts.push(`hosts:${hosts}`);
+  }
+  return found ? parts : undefined;
+}
 
 const viewInput = z.object({
   kind: z.enum(['issue', 'pr', 'pr-diff']).describe('issue, pr (pull request) or pr-diff (pull request diff)'),
@@ -113,7 +152,7 @@ function reviewCommentLines(pages: string): string[] {
     });
 }
 
-async function fetchGhView(kind: ViewKind, repo: string, number: number, comments: boolean): Promise<string> {
+async function fetchGhView(kind: GhViewKind, repo: string, number: number, comments: boolean): Promise<string> {
   const n = String(number);
   const commentFlag = comments ? ['--comments'] : [];
   let text: string;
@@ -145,8 +184,10 @@ async function githubView(args: unknown): Promise<ToolResult> {
     return fail('github_view: gh could not resolve the repository of this directory; pass repo as owner/name.');
   }
   try {
-    const view = await getGithubView({
-      repo,
+    const view = await getView({
+      authKey: credentialFingerprint(githubCredentialParts()),
+      provider: 'github',
+      target: repo,
       kind,
       number,
       comments,

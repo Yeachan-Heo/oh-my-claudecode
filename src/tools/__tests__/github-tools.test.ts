@@ -98,7 +98,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     mkdirSync(bin);
     writeFileSync(join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
     logPath = join(root, 'gh-calls.log');
-    cacheDir = join(root, 'plugin-data', 'github-cache');
+    cacheDir = join(root, 'plugin-data', 'view-cache');
     const ghConfig = join(root, 'gh-config');
     mkdirSync(ghConfig);
     writeFileSync(join(ghConfig, 'hosts.yml'), 'github.com:\n  user: tester\n');

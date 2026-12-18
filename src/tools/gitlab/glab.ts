@@ -166,6 +166,25 @@ export function assertHostTrusted(host: string, remoteHost?: string): void {
   }
 }
 
+/** The credential parts of glab in use: the host, the token variables and glab's config file; undefined when there is none. */
+export function credentialParts(): string[] | undefined {
+  const parts = [`host:${defaultHost()}`];
+  let found = false;
+  for (const name of TOKEN_VARIABLES) {
+    const value = process.env[name];
+    if (value) {
+      found = true;
+      parts.push(`${name}=${value}`);
+    }
+  }
+  const config = glabConfigText();
+  if (config !== undefined) {
+    found = true;
+    parts.push(`config:${config}`);
+  }
+  return found ? parts : undefined;
+}
+
 /** Checks the project and host of a request and resolves what is missing from the origin remote. */
 export async function resolveTarget(input: { project?: string; host?: string }): Promise<GitlabTarget> {
   if (input.project !== undefined && !PROJECT_PATTERN.test(input.project)) {
