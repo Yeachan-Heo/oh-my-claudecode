@@ -39,6 +39,10 @@ import {
 import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate } from './stop-gate.js';
 
+// scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
+// and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
+export { resolveSubagentReport };
+
 // ============================================================================
 // Types
 // ============================================================================

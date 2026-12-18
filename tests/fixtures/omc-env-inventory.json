@@ -10,6 +10,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_RESULT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ALIAS_NO_WARNING",
       "class": "internal"
     },
