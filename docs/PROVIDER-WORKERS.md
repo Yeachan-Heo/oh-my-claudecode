@@ -21,7 +21,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). |
 | `accounts` | non-empty array of account entries | required, or `apiKey` | Pool of accounts of the profile. Each entry: `id` (1 to 64 letters, digits, `_` or `-`, unique in the profile), `label`, `type` (`api-key` or `oauth-token`), `key` (object with exactly one of `file`, `env`, `command`), and optionally `priority` (whole number), `maxUsedPercent` (0 to 100), `roles` (string[]). An unknown field in an entry is an error (exit 2). |
 | `apiKey` | object with exactly one of `file`, `env`, `command` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
-| `accountPool` | object | defaults in Notes | Account pool settings: `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
+| `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
 | `models.<tier>.wireApi` | `anthropic`, `chat-completions` or `responses` | `anthropic` | Wire format of that model at the provider. `anthropic` sends the request unchanged. The other two translate requests and answers (text, tools, images, streams) through the gateway; a context overflow becomes a 400 `invalid_request_error` with `capability_rejected: prompt_too_long`. No auto-detection; any other value is a profile error that names the field. |
@@ -247,6 +247,7 @@ Values used in state files and output. Defined in `scripts/provider/lib/vocab.cj
 | Cause | `model`, `task_engine`, `environment`, `provider_429`, `quota`, `timeout`, `idle`, `no_access`, `needs_decision`, `check_failed`, `worker_dead`, `start_failed`, `empty_response`, `very_short_run` |
 | Failure class | `auth`, `quota`, `throttle`, `infra`, `advisor`, `other`, `integrity` |
 | Gate reason | `breaker`, `pool`, `auth`, `quota` |
+| Account response reason | `retry_after`, `body_pattern`, `unified_rejected`, `billing`, `forbidden`, `throttle_limit`, `auth_rejected` (`ACCOUNT_REASONS`; the class is a failure class) |
 | Quota level | `PAUSE`, `STOP`, `WORK` (below both thresholds; written to `QUOTA-STATE`) |
 | Worker event result | `aborted-no-key`, `aborted-quota`, `aborted-bad-config`, `aborted-no-role`, `aborted-no-slot`, `aborted-project-settings`, `end`, `integrity` |
 | Advisor status | `ok`, `empty-answer-on-zero-exit`, `no-verdict`, `no-advice`, `stale`, `invalid-citations`, `stop`, `refused-limit`, `refused-task-limit`, `refused-missing-decision`, `refused-path`, `refused-env`, `refused-event`, `queue-timeout`, `timeout`, `error`, `aborted`, `empty-question`, `bad-model`, `input-error`, `start-error`, `no-binary`, `no-role`, `json-error`, `response-error`, `from-journal`, `limit-error` |
@@ -469,6 +470,20 @@ Any local process can reach a loopback port, and the proxy attaches the real key
 `GET /health` (not counted, no permit) returns `status`, `port`, `upstream`, `limit`, `active`, `queued`, `total_requests`, `uptime_sec`, `retry_attempts`, `retry_successes` and `rate_limit_429`. It never contains the key.
 
 A process is the proxy when `proxy.pid` and `proxy.port` hold valid numbers, signal 0 to the pid succeeds and, where `/proc` exists, its command line contains `provider-proxy` and `_serve`. A recycled pid therefore counts as not running, and stale files after SIGKILL are harmless: `start` removes them.
+
+### Account pool
+
+With `accountPool.enabled` set to `true` and the proxy started with `--profile`, the proxy serves all of the profile's `accounts`. The default is `false`, and then the proxy uses one key source as before. A request takes the account chosen for its session (header `x-claude-code-session-id`). A request without that header takes the first free account and writes no session entry.
+
+- Keys are read from each account's key source at start and kept in memory. The server gets the profile name and the profile file as arguments, never a key. Before each choice the profile file is checked; a changed file is reread, removed accounts leave the pool and new ones are read.
+- 401: the key is read again and the same account is tried once. A second 401 benches the account for 1 hour (reason `auth_rejected`).
+- 402, a 429 with a `retry-after` above `quotaRetryAfterSeconds`, or a body matching `quotaBodyPatterns`: the account is benched until its reset (a 402 has no reset, so 24 hours: reason `billing`), and the request goes to the next account at once.
+- 429 without such a reset: retried on the same account with a delay. After `throttleBenchAfter` in a row (default 3) the account is benched for 30 seconds, then 2 minutes, then 5 minutes (reason `throttle_limit`).
+- 403: answered to the client. The third in a row benches the account for 10 minutes (reason `forbidden`).
+- 5xx or a transport failure: retried twice on the account, then once on the next account, then answered.
+- Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider.
+- Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
+- `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
 
 ### Limits of what the proxy guarantees
 

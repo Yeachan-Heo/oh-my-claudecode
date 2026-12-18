@@ -103,7 +103,7 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     const f = fixture(join(tmp.dir, 'exhausted'));
     accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + 5 * HOUR, now: T0 });
     accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + 2 * HOUR, now: T0 });
-    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 })).toEqual({ ok: false, reason: 'exhausted', resetAt: T0 + 2 * HOUR });
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 })).toEqual({ ok: false, reason: 'exhausted', resetAt: T0 + 2 * HOUR, account: 'b' });
   });
 
   it('soft pin: a pinned session gets the pinned account, moves to the next one when it is benched, and returns after the reset', () => {
@@ -139,7 +139,7 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
 
   it('markSuccess writes when the throttle counter goes back to zero and when usage moves by a point', () => {
     const f = fixture(join(tmp.dir, 'counters'));
-    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'throttle', resetAt: T0 + 60_000, now: T0 });
+    expect(accounts.refuse(f.profile, f.env, { session: 's1', account: 'a', reason: 'throttle', now: T0 })).toEqual({ benched: false, until: null });
     expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].throttle).toBe(1);
     accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
     expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).toMatchObject({ throttle: 0, usedPercent: 40 });
@@ -148,6 +148,59 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(statSync(pathsOf(f.dir).state, { bigint: true }).ino).toBe(before.ino);
     accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 41.2, now: T0 });
     expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBe(41.2);
+  });
+
+  it('throttle benches an account on the third refusal in a row, then the ladder grows to 2 and 5 minutes; a success starts it again', () => {
+    const f = fixture(join(tmp.dir, 'throttle-ladder'));
+    const refuse = (now) => accounts.refuse(f.profile, f.env, { session: 's1', account: 'a', reason: 'throttle', now });
+    expect(refuse(T0).benched).toBe(false);
+    expect(refuse(T0).benched).toBe(false);
+    expect(refuse(T0)).toEqual({ benched: true, until: T0 + 30_000 });
+    expect(refuse(T0 + 1)).toEqual({ benched: true, until: T0 + 30_000 });
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 + 1 }).account).toBe('b');
+    const back = T0 + 30_000 + 1;
+    refuse(back);
+    refuse(back);
+    expect(refuse(back)).toEqual({ benched: true, until: back + 2 * 60_000 });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: back + 3 * 60_000 });
+    expect(refuse(back + 4 * 60_000).benched).toBe(false);
+    expect(readJournal(f.dir).filter((r) => r.reason === 'throttle_limit')).toHaveLength(2);
+  });
+
+  it('forbidden benches an account for 10 minutes on the third 403 in a row; a success clears the count', () => {
+    const f = fixture(join(tmp.dir, 'forbidden'));
+    const refuse = (now) => accounts.refuse(f.profile, f.env, { session: 's1', account: 'a', reason: 'forbidden', now });
+    refuse(T0);
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
+    refuse(T0);
+    expect(refuse(T0).benched).toBe(false);
+    expect(refuse(T0)).toEqual({ benched: true, until: T0 + 10 * 60_000 });
+    expect(readJournal(f.dir).filter((r) => r.reason === 'forbidden')).toHaveLength(1);
+  });
+
+  it('a null session selects without writing a session entry, and avoid skips an account for that choice only', () => {
+    const f = fixture(join(tmp.dir, 'null-session'));
+    expect(accounts.select(f.profile, f.env, { session: null, now: T0 })).toEqual({ ok: true, account: 'a', reason: 'first' });
+    expect(existsSync(pathsOf(f.dir).state)).toBe(false);
+    expect(accounts.select(f.profile, f.env, { session: 's1', avoid: ['a'], now: T0 })).toEqual({ ok: true, account: 'b', reason: 'first' });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: true, account: 'b', reason: 'sticky' });
+    expect(accounts.select(f.profile, f.env, { session: null, avoid: ['a', 'b'], now: T0 })).toEqual({ ok: false, reason: 'exhausted', resetAt: null, account: null });
+  });
+
+  it('a session that points at an account removed from the profile moves to an account still in it', () => {
+    const dir = join(tmp.dir, 'removed');
+    const before = fixture(dir, [account('a'), account('b')]);
+    expect(accounts.select(before.profile, before.env, { session: 's1', now: T0 }).account).toBe('a');
+    const after = fixture(dir, [account('b')]);
+    expect(accounts.select(after.profile, after.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: true, account: 'b', reason: 'benched' });
+  });
+
+  it('keeps the last quota answer of an account in a 0600 file and reads it back; a missing one reads as null', () => {
+    const f = fixture(join(tmp.dir, 'last-quota'));
+    expect(accounts.lastQuota(f.profile, f.env, 'a')).toBeNull();
+    accounts.saveLastQuota(f.profile, f.env, 'a', { status: 429, headers: ['retry-after', '60'], body: '{}', resetAt: T0 });
+    expect(accounts.lastQuota(f.profile, f.env, 'a')).toEqual({ status: 429, headers: ['retry-after', '60'], body: '{}', resetAt: T0 });
+    expect(statSync(join(pathsOf(f.dir).accounts, 'last-quota', 'a.json')).mode & 0o777).toBe(0o600);
   });
 
   it('removes a session with no requests for sessionTtlDays at the next write, with its agents directory', () => {
