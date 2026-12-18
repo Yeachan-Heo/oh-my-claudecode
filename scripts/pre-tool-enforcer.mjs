@@ -36,6 +36,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -3139,6 +3140,41 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
   } catch { /* logging never breaks the hook */ }
 }
 
+// The absolute target of a write tool call: the first non-blank path field (PLAN_WRITE_PATH_FIELDS) of tool_input or
+// toolInput, resolved against the call's cwd. Null for any other tool and when no field names a path.
+function writeTargetPath(toolName, data, directory) {
+  if (!PLAN_WRITE_TOOLS.has(toolName)) return null;
+  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  for (const input of [data?.tool_input, data?.toolInput]) {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
+    for (const field of PLAN_WRITE_PATH_FIELDS) {
+      const value = input[field];
+      if (typeof value === 'string' && value.trim() !== '') return resolve(cwd, value);
+    }
+  }
+  return null;
+}
+
+// Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
+// into the generator's source. Only the write tools are checked, and Bash writes are not. Fail-open: an error gives no denial.
+function evaluateGeneratedFileGuard(toolName, data, directory) {
+  if (process.env.OMC_GENERATED_FILE_GUARD !== '1') return null;
+  try {
+    const target = writeTargetPath(toolName, data, directory);
+    if (target === null) return null;
+    const marker = generatedFileMarker(target);
+    if (marker === undefined) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[GENERATED FILE GUARD] Cannot modify auto-generated file "${target.slice(0, 300)}" (${marker}). Change the generator's source and regenerate the file instead.`,
+      },
+    };
+  } catch { return null; }
+}
+
 function planWriteTargets(data) {
   return [data.tool_input, data.toolInput]
     .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
@@ -3330,6 +3366,14 @@ async function main() {
         emitPreToolUseOutput(planWriteDeny, data);
         return;
       }
+    }
+
+    // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is refused.
+    const generatedFileDeny = evaluateGeneratedFileGuard(toolName, data, directory);
+    if (generatedFileDeny) {
+      generatedFileDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('generated-file', generatedFileDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(generatedFileDeny, data);
+      return;
     }
 
     // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state

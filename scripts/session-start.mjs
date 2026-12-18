@@ -1557,11 +1557,11 @@ async function checkHudInstallation(retryCount = 0) {
  * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
  * Returns {context?, systemMessage?}.
  */
-async function jevCompactionAfterSessionStart(data, logDirOf) {
+async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
   if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
   try {
     const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined }) || {};
+    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot }) || {};
   } catch {
     return {};
   }
@@ -1724,11 +1724,7 @@ async function main() {
       }
       refreshUpdateCacheInBackground();
       // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(
-        process.env.OMC_STATE_DIR ? resolve(process.env.OMC_STATE_DIR, 'non-git') : join(homedir(), '.omc'),
-        'state',
-        'jev',
-      ));
+      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
@@ -1793,7 +1789,7 @@ async function main() {
 
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));
+    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
@@ -2220,6 +2216,23 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
+    // is fitted after the handoff block and before the advisories. It is claimed once the final context carries it.
+    let planClaim = null;
+    if ((data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { preparePlanReminder } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        planClaim = preparePlanReminder({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The plan reminder is advisory: never break session start on a plan error.
+      }
+    }
+    const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
+    if (planDelivered.length > 0) {
+      messages = [...messages, ...planDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below).
     let overlayBlock = null;
@@ -2259,6 +2272,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
+    }
+    if (planDelivered.length > 0) {
+      commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
