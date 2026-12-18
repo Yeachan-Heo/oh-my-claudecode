@@ -534,6 +534,33 @@ describe('task list: storage library', () => {
     expect(statuses(listOf(sid, 'r9').items)).toBe('pending,completed,in_progress');
   });
 
+  it('a list without a task in progress starts its first pending task; the status of a task with an id stays with the host', async () => {
+    const sid = session();
+    const a = { agent_id: 'n1' };
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }, a);
+    await stan(sid, LIST_TOOL, { done: [1] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('completed,in_progress,pending');
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('in_progress,pending');
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'in_progress' }] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('in_progress,pending');
+
+    const withIds = session();
+    await stan(withIds, 'TaskCreate', { subject: 'First' }, { agent_id: 'n2', tool_response: 'Task #1 created successfully: First' });
+    await stan(withIds, 'TaskCreate', { subject: 'Second' }, { agent_id: 'n2', tool_response: 'Task #2 created successfully: Second' });
+    await stan(withIds, LIST_TOOL, { done: [1] }, { agent_id: 'n2' });
+    expect(statuses(listOf(withIds, 'n2').items)).toBe('completed,pending');
+  });
+
+  it('TodoWrite and update_plan lists are saved as sent: no task starts by itself', async () => {
+    const sid = session();
+    const todos = [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }];
+    await stan(sid, 'TodoWrite', { todos }, { agent_id: 'n3' });
+    expect(statuses(listOf(sid, 'n3').items)).toBe('pending,pending');
+    await stan(sid, 'mcp__ccd_turn__update_plan', { items: todos }, {});
+    expect(statuses(listOf(sid, 'main').items)).toBe('pending,pending');
+  });
+
   it('a note moves only to the same task still in progress; a note is dropped when the task is pending or completed', async () => {
     const sid = session();
     const a = { agent_id: 'r10' };
@@ -618,7 +645,8 @@ describe('task list: storage library', () => {
     expect(s.code).toBe(0);
     const statuses = L.readList(sid, 'j1', envFor()).items.map((x) => x.status);
     expect(statuses).toHaveLength(50);
-    expect(statuses.every((x) => (Object.keys(sent)[0] === 'done' ? x === 'completed' : x === 'pending'))).toBe(true);
+    // the first task of an items list starts, as none is in progress; a done list completes all, so no task starts
+    expect(statuses).toEqual(Object.keys(sent)[0] === 'done' ? Array(50).fill('completed') : ['in_progress', ...Array(49).fill('pending')]);
     // and the event on disk holds the array itself, not text
     const kept = eventFiles(sid, 'j1').map((f) => JSON.parse(readFileSync(join(LOGS, 'lists', sid, 'j1.events', f), 'utf8')).tool_input);
     expect(kept.some((x) => Array.isArray(x.done) && x.done.length === 50)).toBe(Object.keys(sent)[0] === 'done');
@@ -1225,7 +1253,7 @@ describe('task list: session retention sweep', () => {
         L.recordListCall(postToolUse(sid, LIST_TOOL, { done: [2] }), envFor(), now);
         sweepAgain();
         expect(existsSync(moved)).toBe(false);
-        expect(shown(sid)).toEqual(['Moved list:pending', 'Second:completed']);
+        expect(shown(sid)).toEqual(['Moved list:in_progress', 'Second:completed']); // the first open task without an id starts after the list call
         expect(rowsSince(rows)).toBe(0);
       });
 
@@ -1843,7 +1871,7 @@ describe('task list: the open tasks line of SessionStart', () => {
     mkdirSync(home, { recursive: true });
     const env = envFor({ HOME: home, USERPROFILE: home });
     const out = await sessionStart(sid, 'compact', env, join(TMP, sid, 'subagents', 'agent-a1b2.jsonl'));
-    expect(contextOf(out)).toContain('Open tasks: [pending] Sub task');
+    expect(contextOf(out)).toContain('Open tasks: [in progress] Sub task'); // the only pending task of the list starts by itself
   });
 
   it('a resume shows the open tasks of the list instead of the pending todos.json message; startup keeps that message', async () => {

@@ -1,3 +1,64 @@
+# oh-my-claudecode v5.16.0: add OMC_ENABLE_TOOLS opt-in, snapshot dirty worktrees, start the first
+
+## Release Notes
+
+Release with **11 new features**, **2 other changes** across **13 merged PRs**.
+
+### Highlights
+
+- **feat: add OMC_ENABLE_TOOLS opt-in tool groups and shared tool helpers** (#5605)
+- **feat(guardrails): snapshot dirty worktrees before destructive git and removals** (#5622)
+- **feat(task-list): start the first pending task when no task is in progress** (#5642)
+- **feat(provider): classify account responses for the gate** (#5636)
+- **feat(provider): account pool core with sticky selection and soft pin** (#5635)
+
+### New Features
+
+- **feat: add OMC_ENABLE_TOOLS opt-in tool groups and shared tool helpers** (#5605)
+- **feat(guardrails): snapshot dirty worktrees before destructive git and removals** (#5622)
+- **feat(task-list): start the first pending task when no task is in progress** (#5642)
+- **feat(provider): classify account responses for the gate** (#5636)
+- **feat(provider): account pool core with sticky selection and soft pin** (#5635)
+- **feat(model-overlay): add the opt-in model behavior overlay** (#5627)
+- **feat(jev): add OMC_JEV_DIAG diagnostic log for resolver requests** (#5646)
+- **feat(tools): group search and LSP output by directory and file behind OMC_GROUPED_OUTPUT** (#5615)
+- **feat(cli): add omc tasks to show the agent task lists** (#5652)
+- **feat(provider): record retry and rate-limit headers of proxy answers** (#5633)
+- **feat(persistent-mode): opt-in Stop background-wait release and context output** (#5593)
+
+### Other Changes
+
+- **Gate SubagentStop on a VERDICT field behind OMC_VERDICT_GATE** (#5611)
+- **Take graph node route from ROUTE/SCORE output behind OMC_GRAPH_OUTPUT_ROUTE** (#5610)
+
+### Stats
+
+- **13 PRs merged** | **11 new features** | **0 bug fixes** | **0 security/hardening improvements** | **2 other changes**
+
+# oh-my-claudecode v5.15.0: checkpoint stage replaces, read the agent
+
+## Release Notes
+
+Release with **2 new features**, **1 other change** across **3 merged PRs**.
+
+### Highlights
+
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
+
+### New Features
+
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
+
+### Other Changes
+
+- **Read team task claim lease length from OMC_TEAM_TASK_LEASE_MS** (#5609)
+
+### Stats
+
+- **3 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **1 other change**
+
 # oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
 
 ## Release Notes

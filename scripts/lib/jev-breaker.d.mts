@@ -83,3 +83,10 @@ export function claimOutageNotice(
   breaker: OpenBreaker | undefined,
   now?: number,
 ): string | undefined;
+export function diagEnabled(env?: Record<string, string | undefined>): boolean;
+export function diag(
+  env: Record<string, string | undefined>,
+  logDir: string | undefined,
+  row: object,
+  rotate?: (path: string) => void,
+): void;
