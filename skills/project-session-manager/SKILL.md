@@ -200,6 +200,8 @@ Parse `{{ARGUMENTS}}` to determine:
    gh pr view <pr_number> --repo <repo> --json number,title,author,headRefName,baseRefName,body,files,url
    ```
 
+   With `OMC_PSM_PR_PRECHECK=1` the PR is then assessed by `scripts/pr-safety-precheck.mjs` (the same check as `omc pr-precheck`). A PR that changes the authority surface (`.github/`, `.claude/`, `.omc/`, `hooks/`, `scripts/`, `skills/`, `agents/`, `templates/`, or a manifest or settings file) stops the review with exit 3 before any clone or worktree. `OMC_PSM_REVIEW_ACK=1` reviews it anyway. Default: off.
+
 3. **Ensure local repo exists**:
    ```bash
    # If local path doesn't exist, clone
