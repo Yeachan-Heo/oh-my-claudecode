@@ -134,6 +134,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_TOOLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
@@ -199,6 +203,10 @@
     },
     {
       "name": "OMC_GROK_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GROUPED_OUTPUT",
       "class": "public"
     },
     {
@@ -759,6 +767,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },
     {
