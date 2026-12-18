@@ -99,6 +99,12 @@ describe('start_session, stop_session', () => {
     expect(argv.at(-1)).toBe('write the report');
   });
 
+  it('an optional worktree is passed to claude as --worktree with its name', async () => {
+    await callCoordinatorTool('start_session', { cwd: project, prompt: 'in a worktree', worktree: 'feat-x' }, CALL);
+    const [argv] = startRuns();
+    expect(argv.slice(argv.indexOf('--worktree'), argv.indexOf('--worktree') + 2)).toEqual(['--worktree', 'feat-x']);
+  });
+
   it('writes a settings file with the three coordinator variables and no OMC_COORDINATED', async () => {
     await callCoordinatorTool('start_session', { cwd: project, prompt: 'go', name: 'env-check' }, CALL);
     const [argv] = startRuns();
