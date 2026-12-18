@@ -85,14 +85,18 @@ describe('chat client: failover and holds', () => {
 
   it('a 429 that names a daily limit holds 30 minutes; a 429 without that text holds 90 seconds; the hold file never holds the key', async () => {
     const b = box();
-    const srv = await server((entry, res) => (entry.url.startsWith('/v1/') ? reply(res, 429, entry.url.includes('daily') ? '{"error":"daily quota"}' : '{"error":"busy"}') : reply(res, 200, answer('OK'))));
+    let body = '{"error":"busy"}';
+    const srv = await server((entry, res) => (entry.url.startsWith('/v1/') ? reply(res, 429, body) : reply(res, 200, answer('OK'))));
     const now = { t: 5_000_000 };
     try {
-      await complete(callOf(srv.port, KEYS, now, b.hold, { main: { keySlots: [1] } }));
-      const hold = JSON.parse(readFileSync(b.hold, 'utf8'));
-      const until = Object.values(hold).map((entry) => entry.until);
-      expect(until).toEqual([now.t + 90_000]);
+      await complete(callOf(srv.port, KEYS, now, b.hold));
+      expect(Object.values(JSON.parse(readFileSync(b.hold, 'utf8'))).map((entry) => entry.until)).toEqual([now.t + 90_000]);
       expect(readFileSync(b.hold, 'utf8')).not.toContain('k1-secret');
+
+      const daily = box();
+      body = '{"error":"Daily limit reached for this key"}';
+      await complete(callOf(srv.port, KEYS, now, daily.hold)).catch(() => {});
+      expect(Object.values(JSON.parse(readFileSync(daily.hold, 'utf8'))).map((entry) => entry.until)).toEqual([now.t + 1_800_000]);
     } finally {
       await srv.close();
     }
