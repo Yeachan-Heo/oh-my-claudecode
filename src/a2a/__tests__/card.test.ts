@@ -101,6 +101,23 @@ describe('fetchWithAuthRetry', () => {
     expect(seen).toHaveLength(1);
     expect(seen[0].authorization).toBeUndefined();
   });
+
+  it('follows a same-origin 303 by hand with a GET and the credential', async () => {
+    respond = (req, res) => {
+      if (req.url === '/task') {
+        res.writeHead(303, { location: '/done' });
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    };
+    const entry = agent({ auth: { type: 'http', scheme: 'Bearer', token: 'tok' } });
+    const response = await fetchWithAuthRetry(entry, `${baseUrl}/task`, { method: 'POST', body: 'x' });
+    expect(response.status).toBe(200);
+    expect(seen.map((s) => s.method)).toEqual(['POST', 'GET']);
+    expect(seen[1].authorization).toBe('Bearer tok');
+  });
 });
 
 describe('fetchAgentCard', () => {
