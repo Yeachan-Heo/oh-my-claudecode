@@ -17,6 +17,8 @@ import {
   isContainerImageReference,
 } from "../../team/container-launch.js";
 import { resolveRunDirHandle } from "./run-dir.js";
+import type { RunDirHandle } from "./run-dir.js";
+import { readContainedFileNoFollow, withContainedOperations } from "./safe-fs.js";
 
 export const GRAPH_TARGETS_SWITCH = "OMC_GRAPH_TARGETS";
 
@@ -169,30 +171,45 @@ function gitOutput(cwd: string, args: readonly string[]): string {
   }
 }
 
-/**
- * Resolves the target of one run and materializes its revision. Returns undefined for a local run.
- * A target run needs a clean tree: the node executes the committed HEAD, not the working copy.
- */
-export function prepareGraphTarget(options: PrepareGraphTargetOptions): ResolvedGraphTarget | undefined {
-  const { targetName } = options;
-  if (targetName === undefined) return undefined;
-  assertGraphTargetsEnabled(options.env);
+/** Run-directory file that records the target and the revision a run started on. */
+const TARGET_RECORD_FILE = "target.json";
 
-  const registry = listGraphTargets(options.registryPath);
-  if (!Object.prototype.hasOwnProperty.call(registry, targetName)) {
-    throw new GraphTargetError(`unknown graph target ${JSON.stringify(targetName)}`);
+interface TargetRecord {
+  readonly name: string;
+  readonly target: GraphTarget;
+  readonly revision: string;
+}
+
+function readTargetRecord(runDir: RunDirHandle): TargetRecord | undefined {
+  let raw: string;
+  try {
+    raw = readContainedFileNoFollow(runDir, TARGET_RECORD_FILE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
-  const target = registry[targetName]!;
-
-  const repoDir = resolve(options.repoDir);
-  const revision = gitOutput(repoDir, ["rev-parse", "--verify", "HEAD"]).trim();
-  if (gitOutput(repoDir, ["status", "--porcelain", "--untracked-files=normal"]).trim() !== "") {
-    throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
+  const value: unknown = JSON.parse(raw);
+  if (typeof value !== "object" || value === null) {
+    throw new GraphTargetError("target record of this run is malformed");
   }
+  const { name, revision, target } = value as Record<string, unknown>;
+  if (typeof name !== "string" || typeof revision !== "string") {
+    throw new GraphTargetError("target record of this run is malformed");
+  }
+  return { name, revision, target: parseGraphTarget(target) };
+}
 
-  const runDir = resolveRunDirHandle(resolve(options.runsRoot), options.runId).path;
-  const workspace = join(runDir, "workspace");
-  const archive = join(runDir, "source.tar");
+function writeTargetRecord(runDir: RunDirHandle, record: TargetRecord): void {
+  const content = `${JSON.stringify({ schema_version: 1, ...record }, null, 2)}\n`;
+  withContainedOperations(runDir, (operations) => {
+    atomicWriteFileSync(TARGET_RECORD_FILE, content, undefined, operations);
+  });
+}
+
+/** Replaces the run workspace with the extraction of `revision`: `git archive` written, then unpacked. */
+function materializeRevision(repoDir: string, revision: string, runDirPath: string): void {
+  const workspace = join(runDirPath, "workspace");
+  const archive = join(runDirPath, "source.tar");
   rmSync(workspace, { recursive: true, force: true });
   mkdirSync(workspace, { recursive: true });
   gitOutput(repoDir, ["archive", "--format=tar", `--output=${archive}`, revision]);
@@ -205,8 +222,70 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
   } catch (error) {
     throw new GraphTargetError(`cannot extract the revision: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
 
-  return { name: targetName, target, revision, workspace, archive };
+/**
+ * Resolves the target of one run. Returns undefined for a local run, and refuses a run that was
+ * started on another target, at another revision, or locally. A target run needs a clean tree: the
+ * node executes the committed HEAD, not the working copy. A resumed run keeps its workspace.
+ */
+export function prepareGraphTarget(options: PrepareGraphTargetOptions): ResolvedGraphTarget | undefined {
+  const runsRoot = resolve(options.runsRoot);
+  const runDir = resolveRunDirHandle(runsRoot, options.runId);
+  const stored = readTargetRecord(runDir);
+  const { targetName } = options;
+  if (targetName === undefined) {
+    if (stored !== undefined) {
+      throw new GraphTargetError(
+        `run ${options.runId} was started on graph target "${stored.name}"; resume it with --target ${stored.name}`,
+      );
+    }
+    return undefined;
+  }
+  assertGraphTargetsEnabled(options.env);
+
+  const registry = listGraphTargets(options.registryPath);
+  if (!Object.prototype.hasOwnProperty.call(registry, targetName)) {
+    throw new GraphTargetError(`unknown graph target ${JSON.stringify(targetName)}`);
+  }
+  const target = registry[targetName]!;
+
+  const repoDir = resolve(options.repoDir);
+  const revision = gitOutput(repoDir, ["rev-parse", "--verify", "HEAD"]).trim();
+  const workspace = join(runDir.path, "workspace");
+  const archive = join(runDir.path, "source.tar");
+  const resolved: ResolvedGraphTarget = { name: targetName, target, revision, workspace, archive };
+
+  if (stored !== undefined) {
+    if (stored.name !== targetName) {
+      throw new GraphTargetError(
+        `run ${options.runId} was started on graph target "${stored.name}"; cannot resume it on "${targetName}"`,
+      );
+    }
+    if (JSON.stringify(stored.target) !== JSON.stringify(target)) {
+      throw new GraphTargetError(`graph target "${targetName}" changed since run ${options.runId} started`);
+    }
+    if (stored.revision !== revision) {
+      throw new GraphTargetError(
+        `run ${options.runId} was started at revision ${stored.revision}; cannot resume it at revision ${revision}`,
+      );
+    }
+  } else if (existsSync(join(runDir.path, "descriptor.json"))) {
+    throw new GraphTargetError(
+      `run ${options.runId} was started locally; cannot resume it on graph target "${targetName}"`,
+    );
+  }
+
+  if (gitOutput(repoDir, ["status", "--porcelain", "--untracked-files=normal"]).trim() !== "") {
+    throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
+  }
+  if (stored !== undefined) {
+    if (!existsSync(workspace)) materializeRevision(repoDir, revision, runDir.path);
+    return resolved;
+  }
+  materializeRevision(repoDir, revision, runDir.path);
+  writeTargetRecord(runDir, { name: targetName, target, revision });
+  return resolved;
 }
 
 /** Where the run workspace is mounted, or extracted, and where every command node starts. */
@@ -215,7 +294,7 @@ export const CONTAINER_WORKDIR = "/work";
 /** Pod script: unpack the revision archive from stdin, then run the command with `sh -c`. */
 const KUBERNETES_SCRIPT = `mkdir -p ${CONTAINER_WORKDIR} && tar -x -C ${CONTAINER_WORKDIR} && cd ${CONTAINER_WORKDIR} && sh -c "$1"`;
 
-/** Deterministic-looking, unique name of one node attempt: docker container or Kubernetes pod. */
+/** Unique name of one node attempt: a docker container or a Kubernetes pod (DNS label, lowercase). */
 export function graphNodeName(runId: string, nodeId: string): string {
   const slug = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   const head = `omc-graph-${slug(runId)}-${slug(nodeId)}`.slice(0, 54).replace(/-+$/, "");
