@@ -9,7 +9,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 const mockGetNotificationConfig = vi.fn();
-const mockDispatch = vi.fn(async () => ({ event: 'agent-stuck', results: [], anySuccess: true }));
+const mockDispatch = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ event: 'agent-stuck', results: [], anySuccess: true }));
 
 vi.mock('../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../config.js')>()),
