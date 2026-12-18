@@ -23,6 +23,7 @@ import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memo
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1709,7 +1710,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
-    observationIndexMessage(omcRoot),
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
@@ -1719,14 +1720,15 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
 }
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
-async function observationIndexMessage(omcRoot) {
+async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
   const db = openEvents(omcRoot, { create: false });
   if (!db) return null;
   try {
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
-    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
   } catch {
     return null;
   } finally {

@@ -57,6 +57,7 @@ import { sessionFrictionReportCommand } from './commands/session-friction-report
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1300,6 +1301,7 @@ memorySkillsCmd
   });
 
 registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')
