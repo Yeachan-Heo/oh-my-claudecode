@@ -106,6 +106,16 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 })).toEqual({ ok: false, reason: 'exhausted', resetAt: T0 + 2 * HOUR, account: 'b' });
   });
 
+  it('a role pick takes a free account that declares the role, writes nothing, and reports no free role account when all of them are benched', () => {
+    const f = fixture(join(tmp.dir, 'roles'), [account('a', { roles: ['executor'] }), account('b', { roles: ['critic'] })]);
+    expect(accounts.select(f.profile, f.env, { session: null, role: 'critic', now: T0 })).toEqual({ ok: true, account: 'b', reason: 'first' });
+    expect(accounts.select(f.profile, f.env, { session: null, role: 'executor', now: T0 })).toEqual({ ok: true, account: 'a', reason: 'first' });
+    expect(existsSync(pathsOf(f.dir).state)).toBe(false);
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: null, role: 'critic', now: T0 + 1 }).ok).toBe(false);
+    expect(accounts.select(f.profile, f.env, { session: null, role: 'reviewer', now: T0 + 1 }).ok).toBe(false);
+  });
+
   it('soft pin: a pinned session gets the pinned account, moves to the next one when it is benched, and returns after the reset', () => {
     const f = fixture(join(tmp.dir, 'soft-pin'));
     accounts.pin(f.profile, f.env, { session: 's1', account: 'b', now: T0 });
