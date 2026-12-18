@@ -97,7 +97,7 @@ describe('omc review', () => {
 
     await reviewCommand(['show', reviewFile()]);
 
-    expect(logged.join('\n')).toContain('APPROVE');
+    expect(logged.join('\n')).toContain('COMMENT');
     expect(process.exitCode).toBeUndefined();
   });
 
