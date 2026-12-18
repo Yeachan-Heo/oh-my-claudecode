@@ -14,10 +14,14 @@ import {
 } from './channel-runtime.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
+import { registerEmailSource } from './sources/email.js';
 
 const POLL_INTERVAL_MS = 1000;
 
 hardenWindowsExeSearch();
+
+// The mailbox source is registered only with OMC_EMAIL=1; without the switch, `email` in OMC_CHANNEL_SOURCES is unknown.
+if (process.env.OMC_EMAIL === '1') registerEmailSource();
 
 // The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
 registerChannelSource('inbox', (ctx) => {
