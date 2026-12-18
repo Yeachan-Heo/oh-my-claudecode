@@ -61,7 +61,7 @@ describe('crash-log recordCrash', () => {
       kind: 'uncaught',
       hook: 'mcp',
       exitCode: 1,
-      stack: 'Error: other message\n    at f (/root/z/run.js:10:9)\n    at g (/root/z/b.js:3:4)\n    at h (D:\\work\\c.js:7:8)\n    at j (/x/k.js:1:1)',
+      stack: 'Error: other message\n    at f (/srv/z/run.js:10:9)\n    at g (/srv/z/b.js:3:4)\n    at h (D:\\work\\c.js:7:8)\n    at j (/x/k.js:1:1)',
     });
     expect(a).toBe(b);
     expect(normalizeFrame('    at f (/home/jan/a/run.js:10:5)')).toBe('at f (run.js:10)');
