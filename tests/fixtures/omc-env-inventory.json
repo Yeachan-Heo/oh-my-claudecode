@@ -486,6 +486,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RALPH_VERIFY_REUSE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
     },
@@ -631,6 +635,10 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_TOKEN_LIMIT",
       "class": "public"
     },
     {
@@ -848,6 +856,10 @@
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
+      "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",

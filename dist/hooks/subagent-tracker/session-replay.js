@@ -104,6 +104,8 @@ export function recordAgentStop(directory, sessionId, agentId, agentType, succes
         telemetry_status: metadata?.telemetry_status,
         reason: metadata?.reason,
         dirty_worktree: metadata?.dirty_worktree,
+        tokens: metadata?.tokens,
+        token_limit_exceeded: metadata?.token_limit_exceeded,
     });
 }
 /**
@@ -247,6 +249,15 @@ export function getReplaySummary(directory, sessionId) {
                 // excluded from completed/failed counters.
                 if (event.dirty_worktree) {
                     summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
+                }
+                if (event.tokens) {
+                    (summary.agent_tokens ??= []).push({
+                        agent: event.agent,
+                        agent_type: event.agent_type || "unknown",
+                        total_tokens: event.tokens.total_tokens,
+                        ...(event.tokens.partial ? { partial: true } : {}),
+                        ...(event.token_limit_exceeded ? { token_limit_exceeded: true } : {}),
+                    });
                 }
                 if (event.synthetic || event.telemetry_status === 'unmatched_stop') {
                     summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
