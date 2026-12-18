@@ -1,6 +1,6 @@
 ---
 name: session-audit
-description: Audit the premises of the current session in a fresh context: a critic reads an evidence bundle of the user requests, tool calls, subagent transcripts and workspace state, and returns a verdict (OKAY, ITERATE, REJECT or INSUFFICIENT_EVIDENCE).
+description: "Audit the premises of the current session in a fresh context: a critic reads an evidence bundle of the user requests, tool calls, subagent transcripts and workspace state, and returns a verdict (OKAY, ITERATE, REJECT or INSUFFICIENT_EVIDENCE)."
 argument-hint: "[focus text]"
 disable-model-invocation: true
 context: fork
