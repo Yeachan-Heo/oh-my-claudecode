@@ -32,7 +32,8 @@ const CLOSED = 'ACP_CLOSED';
 export function runAcpAgent(io: AcpAgentIo): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const limit = maxMessageBytes(io.env ?? process.env);
-    new AcpAgentServer(io.input, io.output, limit, (error) => {
+    const server = new AcpAgentServer(io.input, io.output, limit, (error) => {
+      server.closeSessions();
       if (error.code === CLOSED) resolve();
       else reject(error);
     });
@@ -60,6 +61,11 @@ class AcpAgentServer {
       },
       limit,
     );
+  }
+
+  /** Ends every conversation: their prompt input closes, so the SDK finishes its turns and exits. */
+  closeSessions(): void {
+    for (const { session } of this.sessions.values()) session.close();
   }
 
   private async dispatch(method: string, params: unknown): Promise<unknown> {

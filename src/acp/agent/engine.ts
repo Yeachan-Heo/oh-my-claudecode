@@ -124,14 +124,15 @@ export class AgentSession {
 
   private async pump(): Promise<void> {
     try {
-      for await (const message of this.query) this.dispatch(message as Block);
+      for await (const message of this.query) this.dispatch(message);
       this.fail(new AcpError('ACP_SESSION_ENDED', 'the Claude session ended'));
     } catch (error) {
       this.fail(error instanceof Error ? error : new Error(String(error)));
     }
   }
 
-  private dispatch(message: Block): void {
+  private dispatch(raw: unknown): void {
+    const message = raw as Block;
     const sessionId = message.session_id;
     if (typeof sessionId === 'string' && sessionId !== '' && sessionId !== this.sdkSessionId) {
       this.sdkSessionId = sessionId;
