@@ -48,6 +48,13 @@ function targetError(input: { addr?: string; name?: string }): string | undefine
 
 /** The longest a query of the Ghidra worker may run. */
 const QUERY_TIMEOUT_MS = 120_000;
+/** A script may run longer than a query. */
+const SCRIPT_TIMEOUT_MS = 120_000;
+const SCRIPT_MAX = 20_000;
+const COMMENT_MAX = 512;
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+/** The return types binary_edit accepts: the names the worker maps to Ghidra built-in types (scripts/binary/ghidra_worker.py). */
+const RETURN_TYPES = ['void', 'char', 'uchar', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'] as const;
 
 interface OpenValue {
   program: string;
@@ -126,7 +133,63 @@ export function createBinaryTools(worker: GhidraWorker) {
     },
   };
 
-  return [binaryOpen, binaryList, binaryGet];
+  const binaryEdit = {
+    name: 'binary_edit',
+    description: 'Change the current binary in Ghidra: rename a function, comment an address, or retype a function return type. One action per call.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    schema: {
+      addr: z.string().max(256).optional().describe('Address of the target (comment), or of a function'),
+      name: z.string().max(256).optional().describe('Function name of the target'),
+      rename: z.string().max(128).optional().describe('New function name'),
+      comment: z.string().max(COMMENT_MAX).optional().describe('End-of-line comment at addr'),
+      retype: z.enum(RETURN_TYPES).optional().describe('New return type of the function'),
+    },
+    handler: async (args: unknown): Promise<ToolResult> => {
+      const input = args as { addr?: string; name?: string; rename?: string; comment?: string; retype?: string };
+      try {
+        const invalid = targetError(input);
+        if (invalid) return fail(invalid);
+        const actions = (['rename', 'comment', 'retype'] as const).filter((key) => input[key] !== undefined);
+        if (actions.length !== 1) return fail('Give exactly one of rename, comment or retype.');
+        if ((input.addr === undefined) === (input.name === undefined)) return fail('Give exactly one of addr or name.');
+        const action = actions[0];
+        const value = input[action] as string;
+        if (action === 'rename' && !IDENTIFIER.test(value)) return fail('rename: a name of letters, digits and _, starting with a letter or _.');
+        if (action === 'comment' && input.addr === undefined) return fail('comment needs addr.');
+        if (action === 'comment' && value.length > COMMENT_MAX) return fail(`comment: at most ${COMMENT_MAX} characters.`);
+        if (action === 'retype' && !RETURN_TYPES.includes(value as (typeof RETURN_TYPES)[number])) return fail(`retype: one of ${RETURN_TYPES.join(', ')}.`);
+        const project = await currentProject();
+        if (!project) return fail(NO_BINARY);
+        await worker.request('edit', { ...projectFields(project), addr: input.addr, name: input.name, action, value }, QUERY_TIMEOUT_MS);
+        return ok(`Edited ${input.addr ?? input.name}: ${action}.`);
+      } catch (error) {
+        return fail(errorText(error));
+      }
+    },
+  };
+
+  const binaryScript = {
+    name: 'binary_script',
+    description: 'Run Python in the Ghidra worker against the current binary (currentProgram is set). Runs code; it can change the project.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    schema: {
+      code: z.string().min(1).max(SCRIPT_MAX).describe('Python code to run'),
+    },
+    handler: async (args: unknown): Promise<ToolResult> => {
+      const { code } = args as { code: string };
+      try {
+        if (code.length > SCRIPT_MAX) return fail(`code: at most ${SCRIPT_MAX} characters.`);
+        const project = await currentProject();
+        if (!project) return fail(NO_BINARY);
+        const value = (await worker.request('script', { ...projectFields(project), code }, SCRIPT_TIMEOUT_MS)) as string;
+        return ok(binaryText(value !== '' ? value : '(no output)', 'binary_script'));
+      } catch (error) {
+        return fail(errorText(error));
+      }
+    },
+  };
+
+  return [binaryOpen, binaryList, binaryGet, binaryEdit, binaryScript];
 }
 
 /** The binary tools on the default worker: the Ghidra install from GHIDRA_INSTALL_DIR, the worker script of this package. */
