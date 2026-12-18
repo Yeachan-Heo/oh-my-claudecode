@@ -6,7 +6,9 @@
  */
 
 import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Command, Option } from 'commander';
 import chalk from 'chalk';
@@ -20,7 +22,12 @@ import {
   type SmitherySearchResult,
 } from '../../lib/smithery-registry.js';
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
-import { addUnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import {
+  addUnifiedMcpRegistryEntry,
+  readUnifiedMcpRegistry,
+  removeUnifiedMcpRegistryEntry,
+  type UnifiedMcpRegistryEntry,
+} from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
 
 const execFileAsync = promisify(execFile);
@@ -30,8 +37,11 @@ export interface McpSearchOptions {
   limit?: number;
 }
 
+/** Where a server entry lives: the OMC MCP registry (user, synced to Claude and Codex) or the Claude Code project scope. */
+export type McpServerScope = 'user' | 'project';
+
 export interface McpAddOptions {
-  scope?: 'user' | 'project';
+  scope?: McpServerScope;
   input?: string[];
   yes?: boolean;
 }
@@ -179,17 +189,63 @@ function redactSecrets(text: string, secrets: readonly string[]): string {
   return secrets.filter((secret) => secret.length > 0).reduce((out, secret) => out.split(secret).join('<redacted>'), text);
 }
 
-async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig, secrets: readonly string[]): Promise<void> {
+/** Runs `claude mcp <args>`; a failure becomes a user-facing error with its stderr, secrets redacted. */
+async function runClaudeMcp(args: string[], secrets: readonly string[]): Promise<void> {
   try {
-    await execFileAsync('claude', ['mcp', 'add-json', '--scope', 'project', name, JSON.stringify(config)]);
+    await execFileAsync('claude', ['mcp', ...args]);
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stderr?: string };
     if (failure.code === 'ENOENT') {
-      throw new McpCommandError('claude CLI was not found on PATH; nothing was added.');
+      throw new McpCommandError('claude CLI was not found on PATH; the Claude Code config was not changed.');
     }
     const stderr = redactSecrets((failure.stderr ?? '').trim(), secrets);
-    throw new McpCommandError(`claude mcp add-json failed${stderr ? `: ${stderr}` : '.'}`);
+    throw new McpCommandError(`claude mcp ${args[0]} failed${stderr ? `: ${stderr}` : '.'}`);
   }
+}
+
+/** Project-scope servers are kept in .mcp.json at the project root (the working directory). */
+function projectMcpServers(): Record<string, unknown> {
+  const path = join(process.cwd(), '.mcp.json');
+  if (!existsSync(path)) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new McpCommandError(`${path} is not valid JSON; nothing was changed.`);
+  }
+  const servers = parsed && typeof parsed === 'object' ? (parsed as { mcpServers?: unknown }).mcpServers : undefined;
+  return servers && typeof servers === 'object' && !Array.isArray(servers) ? servers as Record<string, unknown> : {};
+}
+
+/** Whether the scope already holds a server with this name. */
+export function hasMcpServer(scope: McpServerScope, name: string): boolean {
+  const servers = scope === 'user' ? readUnifiedMcpRegistry() : projectMcpServers();
+  return Object.hasOwn(servers, name);
+}
+
+/** Writes one server entry in the scope and returns the line to print. */
+export async function writeMcpServer(
+  scope: McpServerScope,
+  name: string,
+  config: UnifiedMcpRegistryEntry,
+  secrets: readonly string[] = [],
+): Promise<string> {
+  if (scope === 'project') {
+    await runClaudeMcp(['add-json', '--scope', 'project', name, JSON.stringify(config)], secrets);
+    return `Added ${name} to the Claude Code project scope.`;
+  }
+  const sync = addUnifiedMcpRegistryEntry(name, config);
+  return `Added ${name} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
+}
+
+/** Removes one server entry from the scope it was written to and returns the line to print. */
+export async function removeMcpServer(scope: McpServerScope, name: string): Promise<string> {
+  if (scope === 'project') {
+    await runClaudeMcp(['remove', '--scope', 'project', name], []);
+    return `Removed ${name} from the Claude Code project scope.`;
+  }
+  const sync = removeUnifiedMcpRegistryEntry(name);
+  return `Removed ${name} from the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
 }
 
 /** Adds a Smithery server to the user scope (OMC registry) or the project scope (Claude Code); returns the exit code. */
@@ -238,13 +294,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       }
     }
 
-    if (scope === 'project') {
-      await addToClaudeProjectScope(name, config, secrets);
-      console.log(`Added ${name} to the Claude Code project scope.`);
-    } else {
-      const sync = addUnifiedMcpRegistryEntry(name, config);
-      console.log(`Added ${name} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
-    }
+    console.log(await writeMcpServer(scope, name, config, secrets));
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

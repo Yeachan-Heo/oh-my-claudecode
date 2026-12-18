@@ -1259,14 +1259,44 @@ export function addUnifiedMcpRegistryEntry(
   name: string,
   entry: UnifiedMcpRegistryEntry,
 ): UnifiedMcpRegistrySyncResult {
+  const registry = loadRegistryForWrite();
+  registry[name] = entry;
+  return writeRegistryAndSync(registry);
+}
+
+/**
+ * Removes one entry from the unified MCP registry and syncs the Claude and Codex
+ * targets, so the server leaves both. The caller checks that the entry exists.
+ */
+export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistrySyncResult {
+  const registry = loadRegistryForWrite();
+  delete registry[name];
+  return writeRegistryAndSync(registry);
+}
+
+/**
+ * The registry as the add and remove functions see it, read without writing: the
+ * registry file, or the Claude config the registry would be bootstrapped from.
+ */
+export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) {
+      return loadRegistryFromDisk(registryPath);
+    }
+  }
+  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+}
+
+function loadRegistryForWrite(): UnifiedMcpRegistry {
   const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
   const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
-  const { registry } = loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {});
+  return loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
+}
 
+function writeRegistryAndSync(registry: UnifiedMcpRegistry): UnifiedMcpRegistrySyncResult {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
-  writeFileSync(registryPath, JSON.stringify({ ...registry, [name]: entry }, null, 2));
-
+  writeFileSync(registryPath, JSON.stringify(registry, null, 2));
   return syncUnifiedMcpRegistryTargets({}).result;
 }
 
