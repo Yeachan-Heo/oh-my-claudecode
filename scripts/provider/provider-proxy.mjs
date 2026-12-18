@@ -1301,6 +1301,8 @@ function ensureClientToken(opts) {
 
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
+  // The profile carries the mixture-of-agents section and the reference profiles; the server reads it again.
+  if (opts.profile) args.push('--profile', opts.profile.name);
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
   if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
   if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
