@@ -9,6 +9,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { truncateUtf8 } from '../../mcp/channel-server.js';
 import type { GraphClient } from './client.js';
+import { transcribeRecording } from './stt.js';
 
 /** The part of the transcript that goes into the event. The channel frame cuts it further to its own budget. */
 export const TRANSCRIPT_EXCERPT_BYTES = 8 * 1024;
@@ -89,7 +90,11 @@ async function runJob(id: string, resource: TranscriptResource, deps: Transcript
       saveJob(deps.omcRoot, id, { state: 'fetched', meetingId, transcriptPath });
       text = vtt;
     } else {
-      throw new Error('no transcript for the meeting');
+      // No transcript: fall back to the recording and speech-to-text.
+      const transcript = await transcribeRecording({ graph: deps.graph, meetingId, dir, env: deps.env });
+      transcriptPath = transcript.path;
+      saveJob(deps.omcRoot, id, { state: 'stt', meetingId, transcriptPath });
+      text = transcript.text;
     }
     const delivered = await deps.emit(id, {
       content: truncateUtf8(text, TRANSCRIPT_EXCERPT_BYTES),
