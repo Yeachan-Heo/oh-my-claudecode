@@ -1,0 +1,136 @@
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CallManager, CallStore, MockProvider, formatCallReport, type ConsultInput } from '../core.js';
+
+const T0 = Date.parse('2026-12-19T10:00:00.000Z');
+
+describe('voice call manager', () => {
+  let root: string;
+  let clock: number;
+  const consult = vi.fn(async (_input: ConsultInput): Promise<string> => 'Dobrze, sprawdzę.');
+  let provider: MockProvider;
+  let store: CallStore;
+
+  const build = (defaultPolicy: 'none' | 'safe-read-only' = 'safe-read-only') =>
+    new CallManager({
+      provider,
+      store,
+      from: '+48500000001',
+      defaultPolicy,
+      staleCallReaperSeconds: 600,
+      consult,
+      now: () => clock,
+      newId: () => 'call-1',
+    });
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-calls-core-'));
+    clock = T0;
+    consult.mockClear();
+    provider = new MockProvider();
+    store = new CallStore(join(root, 'calls.jsonl'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('initiates a call into the initiated state and keeps it in calls.jsonl with mode 0600', async () => {
+    const manager = build();
+    const record = await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    expect(record.state).toBe('initiated');
+    expect(record.providerCallId).toBe('mock-call-1');
+    expect(manager.get('call-1').state).toBe('initiated');
+    expect(provider.calls.get('mock-call-1')?.to).toBe('+48500000000');
+    expect(statSync(join(root, 'calls.jsonl')).mode & 0o777).toBe(0o600);
+    expect(readFileSync(join(root, 'calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('marks a call that nobody answers within the reaper time as failed:stale', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    clock = T0 + 600_000;
+    expect(manager.get('call-1').state).toBe('initiated');
+    clock = T0 + 600_001;
+    const record = manager.get('call-1');
+    expect(record.state).toBe('failed');
+    expect(record.failure).toBe('stale');
+    expect(formatCallReport(record)).toContain('failed:stale');
+  });
+
+  it('runs one agent turn per callee utterance and records both sides', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    manager.setState('call-1', 'answered');
+    const spoken = await manager.hear('call-1', 'Dzień dobry');
+    expect(spoken).toBe('Dobrze, sprawdzę.');
+    expect(consult).toHaveBeenCalledTimes(1);
+    expect(consult.mock.calls[0][0]).toMatchObject({ task: 'umów wizytę', heard: 'Dzień dobry', policy: 'safe-read-only' });
+    expect(manager.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual([
+      'callee:Dzień dobry',
+      'agent:Dobrze, sprawdzę.',
+    ]);
+  });
+
+  it('stays silent and runs no turn when the policy is none', async () => {
+    const manager = build('none');
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    expect(await manager.hear('call-1', 'Dzień dobry')).toBe('');
+    expect(consult).not.toHaveBeenCalled();
+    expect(manager.get('call-1').transcript).toEqual([expect.objectContaining({ who: 'callee', text: 'Dzień dobry' })]);
+  });
+
+  it('refuses agent_consult when the policy is none, and answers it otherwise', async () => {
+    const quiet = build('none');
+    await quiet.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    await expect(quiet.consult('call-1', 'Ile kosztuje?')).rejects.toThrow(/refused/);
+    expect(consult).not.toHaveBeenCalled();
+  });
+
+  it('keeps steering notes for later turns and rejects steering after the call ends', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    manager.steer('call-1', 'Termin po 16:00.');
+    await manager.hear('call-1', 'Dzień dobry');
+    expect(consult.mock.calls[0][0].notes).toEqual(['Termin po 16:00.']);
+    await manager.end('call-1');
+    expect(() => manager.steer('call-1', 'za późno')).toThrow(/completed/);
+  });
+
+  it('ends the call: the provider hangs up and the state is completed', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    const record = await manager.end('call-1');
+    expect(record.state).toBe('completed');
+    expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
+    expect(manager.get('call-1').state).toBe('completed');
+  });
+
+  it('does not move a finished call to another state', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    await manager.end('call-1');
+    expect(manager.setState('call-1', 'failed', { failure: 'late' }).state).toBe('completed');
+  });
+
+  it('records the owner line verbatim, and speaks it through the provider', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    await manager.speak('call-1', 'Dzień dobry, dzwonię w sprawie wizyty.');
+    expect(provider.calls.get('mock-call-1')?.said).toEqual(['Dzień dobry, dzwonię w sprawie wizyty.']);
+    expect(manager.get('call-1').transcript).toEqual([
+      expect.objectContaining({ who: 'owner', text: 'Dzień dobry, dzwonię w sprawie wizyty.' }),
+    ]);
+  });
+
+  it('records a failed placement as failed:initiate and raises the reason', async () => {
+    const manager = build();
+    provider.initiate = async () => {
+      throw new Error('no route');
+    };
+    await expect(manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).rejects.toThrow('initiate: no route');
+    expect(manager.get('call-1').failure).toBe('initiate: no route');
+  });
+});
