@@ -36,6 +36,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `how` skill | idea | pstack how | explorer/explainer two-pass subsystem walkthrough |
 | `correct` skill | idea | pstack correct | repeated-mistake elimination ladder (lint > type > runtime > script > text) |
 | `blast-radius` skill | idea | pstack blast-radius | dependents mapping and classification with executed proof |
+| `brainstorm` skill | text port (MIT) | [claude-octopus](https://github.com/nyldn/claude-octopus) skill-thought-partner | four breakthrough techniques, session phases and export structure, re-expressed in OMC's words |
 | `architect` skill | idea | pstack architect | parallel design exploration with accepted-deviations register |
 | `figure-it-out` skill | idea | pstack figure-it-out | bespoke playbook designer, stored under `.omc/playbooks/` |
 | `show-me-your-work` skill | idea | pstack show-me-your-work | TSV decision trail with formula-cell guard |
@@ -53,6 +54,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
+| `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over `omc ask`, read-only seats, synthesis without applying the verdict |
+| `scripts/debate-tally.mjs` | mechanism | claude-octopus council-verdicts (MIT) | verdict counting, quorum and panel-independence statuses re-expressed in OMC's own code |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |

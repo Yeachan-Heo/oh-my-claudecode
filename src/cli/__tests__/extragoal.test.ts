@@ -1,0 +1,331 @@
+import { describe, expect, it } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { delimiter, dirname, join } from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = join(__dirname, '..', '..', '..');
+const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const BRANCH_STATE = join('.omc', 'state', 'extragoal', 'feature.json');
+const REVIEW_TIMEOUT_MS = 120_000;
+
+interface CliResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  const result = spawnSync('git', ['-c', 'commit.gpgsign=false', '-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function writeRepoFile(root: string, relative: string, content: string): void {
+  const path = join(root, relative);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content, 'utf8');
+}
+
+// A repository without .gitignore: `main` with one commit, `feature` with one commit that adds src/a.txt.
+function makeRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'omc-extragoal-'));
+  git(root, 'init', '-q', '-b', 'main');
+  writeRepoFile(root, 'README.md', 'base\n');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'base');
+  git(root, 'checkout', '-q', '-b', 'feature');
+  writeRepoFile(root, 'src/a.txt', 'line one\nline two\nline three\n');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'feature work');
+  return root;
+}
+
+// Fake provider binary: answers according to FAKE_MODE (or FAKE_SEQUENCE, one mode per call) and records each call.
+// The prompt arrives on stdin (multi-line) or as the last argument; the token is read from the INPUT TOKEN line.
+function writeFakeProvider(dir: string, provider: string): string {
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const binPath = join(binDir, provider);
+  writeFileSync(binPath, [
+    '#!/usr/bin/env node',
+    "const fs = require('fs');",
+    'const env = process.env;',
+    'const argv = process.argv.slice(2);',
+    "if (argv[0] === '--version') { process.stdout.write('fake\\n'); process.exit(0); }",
+    'let stdin = "";',
+    "try { stdin = fs.readFileSync(0, 'utf8'); } catch { stdin = ''; }",
+    'const prompt = stdin.length > 0 ? stdin : String(argv[argv.length - 1] ?? "");',
+    "if (env.FAKE_CALLS) fs.appendFileSync(env.FAKE_CALLS, 'call\\n');",
+    "if (env.FAKE_PROMPT_BYTES) fs.writeFileSync(env.FAKE_PROMPT_BYTES, String(Buffer.byteLength(prompt)));",
+    "if (env.FAKE_PROMPT_COPY) fs.writeFileSync(env.FAKE_PROMPT_COPY, prompt);",
+    "let mode = env.FAKE_MODE || 'go';",
+    'if (env.FAKE_SEQUENCE) {',
+    "  const seq = env.FAKE_SEQUENCE.split(',');",
+    '  let n = 0;',
+    "  try { n = Number(fs.readFileSync(env.FAKE_COUNTER, 'utf8')) || 0; } catch { n = 0; }",
+    '  mode = seq[Math.min(n, seq.length - 1)];',
+    "  fs.writeFileSync(env.FAKE_COUNTER, String(n + 1));",
+    '}',
+    "if (mode === 'write') fs.writeFileSync(require('path').join(process.cwd(), 'notes.txt'), 'written by reviewer\\n');",
+    'const token = (prompt.match(/INPUT TOKEN: (\\S+)/) || [])[1] || "missing";',
+    "const lines = [];",
+    "if (mode === 'garbage') lines.push('Analyzing the diff now.');",
+    "else if (mode === 'notoken') lines.push('VERDICT: GO', 'SUMMARY: fine', 'SOURCE: src/a.txt:1');",
+    "else {",
+    "  lines.push(`TOKEN: ${token}`);",
+    "  if (mode === 'stop') lines.push('VERDICT: STOP', 'CONCERN 1: HIGH the first line is wrong', 'SOURCE: src/a.txt:1');",
+    "  else if (mode === 'go-high') lines.push('VERDICT: GO', 'CONCERN 1: HIGH a claim', 'SOURCE: src/a.txt:1');",
+    "  else if (mode === 'go-nosource') lines.push('VERDICT: GO');",
+    "  else lines.push('VERDICT: GO', 'SOURCE: src/a.txt:1');",
+    "  lines.push('SUMMARY: reviewed');",
+    '}',
+    "process.stdout.write(lines.join('\\n') + '\\n');",
+    "process.stderr.write('fake stderr 1\\nfake stderr 2\\nfake stderr 3\\n');",
+    '',
+  ].join('\n'), 'utf8');
+  chmodSync(binPath, 0o755);
+  return binDir;
+}
+
+function runCli(root: string, args: readonly string[], env: Record<string, string> = {}): CliResult {
+  const result = spawnSync(process.execPath, ['--import', TSX_LOADER, CLI_ENTRY, ...args], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, CLAUDECODE: '', ...env },
+  });
+  return { status: result.status, stdout: result.stdout || '', stderr: result.stderr || '' };
+}
+
+function reviewEnv(binDir: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { PATH: `${binDir}${delimiter}${process.env.PATH || ''}`, ...extra };
+}
+
+function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }>; waivedSecrets: number } {
+  return JSON.parse(readFileSync(join(root, BRANCH_STATE), 'utf8'));
+}
+
+// One disposition per concern of every counted round: fixed with the current HEAD. The file lives outside the repository,
+// as a user's file would: a file in the tree would itself make the work tree dirty.
+function writeDispositions(root: string): string {
+  const head = git(root, 'rev-parse', 'HEAD');
+  const state = existsSync(join(root, BRANCH_STATE)) ? readState(root) : { rounds: [] };
+  const entries = state.rounds.flatMap((r) => r.concerns.map((c) => ({ id: c.id, fixed: head })));
+  const path = join(mkdtempSync(join(tmpdir(), 'omc-extragoal-disp-')), 'dispositions.json');
+  writeFileSync(path, JSON.stringify(entries), 'utf8');
+  return path;
+}
+
+function review(root: string, binDir: string, extraArgs: string[] = [], env: Record<string, string> = {}): CliResult {
+  return runCli(root, ['extragoal', 'review', '--base', 'main', '--provider', 'codex', ...extraArgs], reviewEnv(binDir, env));
+}
+
+function withRepo<T>(fn: (root: string, binDir: string, scratch: string) => T): T {
+  const scratch = mkdtempSync(join(tmpdir(), 'omc-extragoal-bin-'));
+  const root = makeRepo();
+  try {
+    return fn(root, writeFakeProvider(scratch, 'codex'), scratch);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+describe('omc extragoal review', () => {
+  it('exits 0 on GO with a valid citation and records round 1', () => {
+    withRepo((root, binDir) => {
+      const result = review(root, binDir, [], { FAKE_MODE: 'go' });
+      expect(result.status).toBe(0);
+      const state = readState(root);
+      expect(state.round).toBe(1);
+      expect(state.rounds[0]).toMatchObject({ round: 1, status: 'ok', code: 0 });
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('exits 10 on STOP and records the concern with an id', () => {
+    withRepo((root, binDir) => {
+      const result = review(root, binDir, [], { FAKE_MODE: 'stop' });
+      expect(result.status).toBe(10);
+      const state = readState(root);
+      expect(state.round).toBe(1);
+      expect(state.rounds[0]).toMatchObject({ round: 1, status: 'stop', code: 10 });
+      expect(state.rounds[0].concerns).toEqual([expect.objectContaining({ id: 'R1-1' })]);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it.each([
+    ['notoken', 'no TOKEN line'],
+    ['go-nosource', 'GO without SOURCE'],
+    ['go-high', 'GO with a HIGH concern'],
+  ])('exits 11 for an invalid verdict (%s: %s) without using a round', (mode) => {
+    withRepo((root, binDir) => {
+      const result = review(root, binDir, [], { FAKE_MODE: mode });
+      expect(result.status).toBe(11);
+      expect(readState(root).round).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses the default branch with exit 2 and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      git(root, 'checkout', '-q', 'main');
+      const calls = join(scratch, 'calls.txt');
+      const result = review(root, binDir, [], { FAKE_CALLS: calls, FAKE_MODE: 'go' });
+      expect(result.status).toBe(2);
+      expect(existsSync(calls)).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses an uncommitted change with exit 2 but ignores files under .omc/', () => {
+    withRepo((root, binDir) => {
+      writeRepoFile(root, 'scratch.txt', 'uncommitted\n');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(2);
+      rmSync(join(root, 'scratch.txt'));
+      writeRepoFile(root, '.omc/notes.txt', 'state of a previous run\n');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses the same-family provider claude without --allow-same-family', () => {
+    withRepo((root, binDir, scratch) => {
+      writeFakeProvider(scratch, 'claude');
+      const calls = join(scratch, 'calls.txt');
+      const result = runCli(root, ['extragoal', 'review', '--base', 'main', '--provider', 'claude'], reviewEnv(binDir, { FAKE_CALLS: calls }));
+      expect(result.status).toBe(2);
+      expect(existsSync(calls)).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses a provider outside the read-only list without --allow-unverified-provider', () => {
+    withRepo((root, binDir, scratch) => {
+      const calls = join(scratch, 'calls.txt');
+      const result = runCli(root, ['extragoal', 'review', '--base', 'main', '--provider', 'grok'], reviewEnv(binDir, { FAKE_CALLS: calls }));
+      expect(result.status).toBe(2);
+      expect(existsSync(calls)).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('runs rounds 1 to 3 with dispositions, then exits 13 on the fourth review', () => {
+    withRepo((root, binDir, scratch) => {
+      const sequence = { FAKE_SEQUENCE: 'stop,stop,stop,go', FAKE_COUNTER: join(scratch, 'counter.txt') };
+      expect(review(root, binDir, [], sequence).status).toBe(10);
+      expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(10);
+      expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(10);
+      expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(13);
+      expect(readState(root).round).toBe(3);
+    });
+  }, REVIEW_TIMEOUT_MS * 2);
+
+  it('requires --dispositions from round 2 on and exits 2 without it', () => {
+    withRepo((root, binDir, scratch) => {
+      const sequence = { FAKE_SEQUENCE: 'stop,go', FAKE_COUNTER: join(scratch, 'counter.txt') };
+      expect(review(root, binDir, [], sequence).status).toBe(10);
+      expect(review(root, binDir, [], sequence).status).toBe(2);
+      expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(0);
+      expect(readState(root).round).toBe(2);
+    });
+  }, REVIEW_TIMEOUT_MS * 2);
+
+  it('exits 11 and records no round when the reviewer changes the tree before GO', () => {
+    withRepo((root, binDir) => {
+      expect(review(root, binDir, [], { FAKE_MODE: 'write' }).status).toBe(11);
+      const state = readState(root);
+      expect(state.round).toBe(0);
+      expect(state.rounds[0]).toMatchObject({ round: null, status: 'stale', code: 11 });
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('exits 12 on a PEM key in the diff and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, 'src/key.txt', '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'key');
+      const calls = join(scratch, 'calls.txt');
+      const result = review(root, binDir, [], { FAKE_CALLS: calls, FAKE_MODE: 'go' });
+      expect(result.status).toBe(12);
+      expect(existsSync(calls)).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('does not treat NODE_ENV=production in the diff as a secret', () => {
+    withRepo((root, binDir) => {
+      writeRepoFile(root, 'src/env.txt', 'NODE_ENV=production\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'env');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('passes at most 100000 bytes of prompt to the provider for a 300 KB diff', () => {
+    withRepo((root, binDir, scratch) => {
+      const big = Array.from({ length: 30_000 }, (_, i) => `row ${i} ${'x'.repeat(4)}`).join('\n') + '\n';
+      writeRepoFile(root, 'src/big.txt', big);
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'big');
+      const bytesFile = join(scratch, 'bytes.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_BYTES: bytesFile });
+      expect(result.status).toBe(0);
+      expect(Number(readFileSync(bytesFile, 'utf8'))).toBeLessThanOrEqual(100_000);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('prints the state with omc extragoal status', () => {
+    withRepo((root, binDir) => {
+      review(root, binDir, [], { FAKE_MODE: 'stop' });
+      const result = runCli(root, ['extragoal', 'status']);
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ branch: 'feature', base: 'main', round: 1 });
+    });
+  }, REVIEW_TIMEOUT_MS);
+});
+
+describe('omc extragoal review, later rounds and secret waiver', () => {
+  it('takes round 2 after a fix commit and passes the previous concern as a fixed disposition', () => {
+    withRepo((root, binDir, scratch) => {
+      const promptCopy = join(scratch, 'prompt-round-2.txt');
+      const sequence = { FAKE_SEQUENCE: 'stop,go', FAKE_COUNTER: join(scratch, 'counter.txt'), FAKE_PROMPT_COPY: promptCopy };
+      expect(review(root, binDir, [], sequence).status).toBe(10);
+      writeRepoFile(root, 'src/a.txt', 'line one\nline two fixed\nline three\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'address concern');
+      const head = git(root, 'rev-parse', 'HEAD');
+      expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(0);
+      expect(readState(root).round).toBe(2);
+      expect(readFileSync(promptCopy, 'utf8')).toContain(`R1-1 fixed in ${head}`);
+    });
+  }, REVIEW_TIMEOUT_MS * 2);
+
+  it('waives a secret match only on request, records the waiver, and keeps the secret out of the prompt', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, 'src/key.txt', '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'key');
+      const promptCopy = join(scratch, 'prompt-waived.txt');
+      const result = review(root, binDir, ['--waive-secrets'], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy });
+      expect(result.status).toBe(0);
+      expect(readState(root).waivedSecrets).toBe(1);
+      expect(readFileSync(promptCopy, 'utf8')).not.toContain('BEGIN PRIVATE KEY');
+    });
+  }, REVIEW_TIMEOUT_MS);
+});
+
+describe('extragoal skill', () => {
+  const skillPath = join(REPO_ROOT, 'skills', 'extragoal', 'SKILL.md');
+
+  it('stays within 6000 bytes and is invoked by the user only', () => {
+    const source = readFileSync(skillPath, 'utf8');
+    expect(Buffer.byteLength(source)).toBeLessThanOrEqual(6000);
+    expect(source).toMatch(/^disable-model-invocation: true$/m);
+  });
+});

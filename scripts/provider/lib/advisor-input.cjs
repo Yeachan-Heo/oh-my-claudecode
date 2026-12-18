@@ -55,6 +55,9 @@ const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 const UNDER_DIRECTORY = (path, directory) => { const s = String(path).replace(/\/+$/, ''); const k = String(directory).replace(/\/+$/, ''); return s === k || s.startsWith(`${k}/`); };
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
+// OMC state under the worktree (.omc/) is never part of a task's diff: the gate writes its round records there while a
+// review is running, and those writes must not make the diff hash stale or enter the reviewed input.
+const OMC_STATE_EXCLUDE = [':(exclude).omc'];
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
@@ -257,9 +260,9 @@ function buildInput({ env, question, planSection, context, token }) {
   const git = (args) => spawnSync('git', ['-C', base, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   const gitOk = (result) => result && result.status === 0 ? String(result.stdout || '') : null;
   const head = base ? gitOk(git(['rev-parse', 'HEAD']))?.trim() || null : null;
-  const statText = base ? gitOk(git(['diff', diffBase, '--stat'])) : null;
-  const diffText = base ? gitOk(git(['diff', diffBase])) : null;
-  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard'])) || '').split('\n').filter(Boolean) : [];
+  const statText = base ? gitOk(git(['diff', diffBase, '--stat', '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const diffText = base ? gitOk(git(['diff', diffBase, '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE])) || '').split('\n').filter(Boolean) : [];
   // Fixed sections: context, plan, question (fields; materials trimmed to head plus tail).
   const sections = [];
   if (context) sections.push(`WORKER CONTEXT:\n${context}\n`);
@@ -451,10 +454,10 @@ function redactPatterns(text) {
 // worktree or on a git failure.
 function collectTaskDiff(base, diffBase = 'HEAD') {
   if (!base) return { ok: false, text: '' };
-  const g = spawnSync('git', ['-C', base, 'diff', diffBase], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const g = spawnSync('git', ['-C', base, 'diff', diffBase, '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (!g || g.status !== 0) return { ok: false, text: '' };
   let text = String(g.stdout || '');
-  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (ls && ls.status === 0) {
     for (const name of String(ls.stdout || '').split('\n')) {
       if (!name.trim()) continue;
