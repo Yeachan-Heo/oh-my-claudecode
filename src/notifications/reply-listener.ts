@@ -51,11 +51,19 @@ import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import {
   lookupByMessageId,
+  lookupBySessionId,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
   type SessionMapping,
 } from "./session-registry.js";
+import {
+  ChatActivation,
+  debounceMsFromEnv,
+  InboundBatcher,
+  resolveRoute,
+  type InboundMessage,
+} from "./inbound-router.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig } from "./types.js";
@@ -532,6 +540,84 @@ class RateLimiter {
 // Injection
 // ============================================================================
 
+// ============================================================================
+// Chat Routes (OMC_REPLY_ROUTES=1)
+// ============================================================================
+
+/** Routed messages wait here for their debounce; the activation then decides which texts are injected. */
+let routing: { batcher: InboundBatcher; activation: ChatActivation } | null = null;
+
+function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } {
+  if (!routing) {
+    routing = {
+      batcher: new InboundBatcher({ debounceMs: debounceMsFromEnv(), now: () => Date.now() }),
+      activation: new ChatActivation(),
+    };
+  }
+  return routing;
+}
+
+/**
+ * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
+ * the switch is off or no route covers the message: the reply path then handles the message as before.
+ */
+function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig): boolean {
+  if (process.env.OMC_REPLY_ROUTES !== "1" || !config.routes || config.routes.length === 0) return false;
+  if (message.text === "") return false;
+  const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return false;
+  chatRouting().batcher.push(message, match);
+  return true;
+}
+
+const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
+  telegram: "telegram",
+  "discord-bot": "discord",
+  "slack-bot": "slack",
+};
+
+/**
+ * Inject the routed texts that are due. The activation of each conversation decides which texts go into its pane;
+ * the rate limiter applies to every injection, as it does to replies.
+ */
+export async function deliverRoutedMessages(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: { canProceed(): boolean },
+): Promise<void> {
+  if (!routing) return;
+  for (const batch of routing.batcher.flush()) {
+    const { route, paneId } = batch.match;
+    for (const text of routing.activation.consider(batch.match, batch.messages)) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+        state.errors++;
+        continue;
+      }
+      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform], {
+        ...config,
+        maxMessageLength: route.maxInjectChars,
+      });
+      if (success) state.messagesInjected++;
+      else state.errors++;
+    }
+  }
+}
+
+function telegramInbound(msg: any): InboundMessage {
+  const sender = msg.from ?? {};
+  return {
+    platform: "telegram",
+    chat: String(msg.chat.id),
+    thread: msg.message_thread_id === undefined ? undefined : String(msg.message_thread_id),
+    senderId: String(sender.id ?? ""),
+    sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
+    messageId: String(msg.message_id),
+    text: msg.text ?? "",
+    replyToBot: msg.reply_to_message?.from?.is_bot === true,
+  };
+}
+
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
  *
@@ -936,7 +1022,7 @@ async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string };
+      author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
     }>;
@@ -947,6 +1033,29 @@ async function pollDiscord(
     const sorted = [...messages].reverse();
 
     for (const msg of sorted) {
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.message_reference?.message_id
+        ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
+        : null;
+      if (
+        !repliedTo &&
+        routeInbound(
+          {
+            platform: "discord-bot",
+            chat: config.discordChannelId ?? "",
+            senderId: msg.author.id,
+            sender: msg.author.username ?? msg.author.id,
+            messageId: msg.id,
+            text: msg.content,
+          },
+          config,
+        )
+      ) {
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+        continue;
+      }
+
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
         // Still advance the offset
@@ -1092,7 +1201,7 @@ async function pollDiscord(
  * Poll Telegram for new replies and inject them.
  * Uses httpsRequest with family:4 to match sendTelegram() pattern.
  */
-async function pollTelegram(
+export async function pollTelegram(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1151,6 +1260,16 @@ async function pollTelegram(
       const msg = update.message;
       if (!msg) {
         // Always advance offset even for non-message updates
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.reply_to_message?.message_id
+        ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
+        : null;
+      if (!repliedTo && routeInbound(telegramInbound(msg), config)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1395,6 +1514,28 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+            const threadRoot =
+              event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
+            if (
+              !repliedTo &&
+              routeInbound(
+                {
+                  platform: "slack-bot",
+                  chat: slackChannelId,
+                  thread: threadRoot,
+                  senderId: event.user,
+                  sender: event.user,
+                  messageId: event.ts,
+                  text: event.text,
+                },
+                config,
+              )
+            ) {
+              return;
+            }
+
             // Rate limiting
             if (!rateLimiter.canProceed()) {
               log(
@@ -1517,6 +1658,7 @@ async function pollLoop(): Promise<void> {
       // Poll platforms sequentially (shared state, avoid race conditions)
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {
