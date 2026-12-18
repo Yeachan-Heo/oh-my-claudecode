@@ -3,7 +3,7 @@
  * that runs a job, the wake hook and the delivery at session start. Provider HTTP is a real local server; no test
  * reaches an external service.
  */
-import { spawn } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ import {
   listJobs,
   readJob,
   requestHashOf,
+  undeliveredSummary,
   updateJob,
 } from '../../../../scripts/lib/media-jobs.mjs';
 import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
@@ -40,6 +41,7 @@ import {
 const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', import.meta.url));
 const WAKE = fileURLToPath(new URL('../../../../scripts/media-wake.mjs', import.meta.url));
 const HOOKS_JSON = fileURLToPath(new URL('../../../../hooks/hooks.json', import.meta.url));
+const SESSION_ADVISORY = fileURLToPath(new URL('../../../../scripts/lib/session-advisory.mjs', import.meta.url));
 
 let root = '';
 let omcRoot = '';
@@ -561,6 +563,61 @@ describe('media wake hook (08.5)', { timeout: 20_000 }, () => {
 
     expect(result.code).toBe(2);
     expect(result.stderr).toContain(`media job ${job.id} failed: timeout`);
+  });
+});
+
+describe('media delivery at session start (08.6)', () => {
+  /** Finished jobs with created times 1..n, so the newest is the last one created. */
+  function finishedJobs(count: number, delivered: (index: number) => boolean): string[] {
+    return Array.from({ length: count }, (_, index) => {
+      const job = createJob(omcRoot, { kind: 'video', prompt: `p${index}`, candidates: [] }, 1_000 + index);
+      updateJob(omcRoot, job.id, {
+        status: index % 2 === 0 ? 'succeeded' : 'failed',
+        error: index % 2 === 0 ? null : 'timeout',
+        delivered: delivered(index),
+        finishedAt: 1_000 + index,
+      });
+      return job.id;
+    });
+  }
+
+  it('lists up to five finished jobs that were not delivered, newest first, and skips delivered and running ones', () => {
+    const ids = finishedJobs(7, (index) => index === 6);
+    createJob(omcRoot, { kind: 'video', prompt: 'running', candidates: [] }, 9_000);
+
+    const lines = undeliveredSummary(omcRoot).split('\n');
+
+    expect(lines).toHaveLength(6);
+    expect(lines[1]).toContain(ids[5]);
+    expect(lines[5]).toContain(ids[1]);
+    expect(lines.join('\n')).not.toContain(ids[6]);
+    expect(lines[3]).toContain(ids[3]);
+    expect(lines[3]).toContain('failed: timeout');
+  });
+
+  it('lists a job that finished long ago, since no time limit applies to the delivery', () => {
+    const job = createJob(omcRoot, { kind: 'music', prompt: 'old', candidates: [] }, 1_000);
+    updateJob(omcRoot, job.id, { status: 'succeeded', outputPath: '/x.mp3', finishedAt: 1_000 });
+
+    expect(undeliveredSummary(omcRoot)).toContain(job.id);
+  });
+
+  it('returns null when nothing is left to report', () => {
+    expect(undeliveredSummary(omcRoot)).toBeNull();
+  });
+
+  it('the advisory child step reports the same summary to SessionStart', async () => {
+    const ids = finishedJobs(2, () => false);
+    const expected = undeliveredSummary(omcRoot);
+    const child = fork(SESSION_ADVISORY, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const reply = await new Promise((resolve) => {
+      child.once('message', resolve);
+      child.send({ step: 'media', options: { stateRoot: omcRoot }, deadline: Date.now() + 10_000 });
+    });
+    child.kill();
+
+    expect(reply).toBe(expected);
+    expect(String(reply)).toContain(ids[0]);
   });
 });
 
