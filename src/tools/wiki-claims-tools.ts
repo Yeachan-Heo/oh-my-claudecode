@@ -5,7 +5,7 @@
 
 import { z } from 'zod';
 import { runClaimWrite, type ClaimWriteInput } from '../hooks/wiki/claims.js';
-import { claimView, searchClaims } from '../hooks/wiki/claims-query.js';
+import { claimTimeline, claimView, searchClaims } from '../hooks/wiki/claims-query.js';
 import { listClaims } from '../hooks/wiki/claims.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
 import { renderLintReport, writeLintReport } from '../hooks/wiki/lint-report.js';
@@ -263,5 +263,41 @@ export const wikiLintReportTool: ToolDefinition<typeof wikiLintReportSchema> = {
   },
 };
 
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+const wikiTimelineSchema = {
+  field: z.enum(['occurred_at', 'recorded_at', 'updated_at', 'due_at']).describe('Date axis of the claims'),
+  from: z.string().max(10).optional().describe('First day, YYYY-MM-DD (inclusive)'),
+  to: z.string().max(10).optional().describe('Last day, YYYY-MM-DD (inclusive)'),
+  mode: z.enum(['day', 'last_seen']).describe('day: one group per day; last_seen: one row per claim, in date order'),
+  groupBy: z.enum(['source']).optional().describe('source: group the rows by the first evidence of each claim'),
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+/** wiki_timeline: the active claims on a date axis. A different axis from wiki_graph timeline, which uses relation dates. */
+export const wikiTimelineTool: ToolDefinition<typeof wikiTimelineSchema> = {
+  name: 'wiki_timeline',
+  description: 'Active wiki claims on a date axis: occurred_at, recorded_at, updated_at or due_at. Filter with from and to (YYYY-MM-DD). mode day groups by day; last_seen lists one row per claim; groupBy source groups by the first evidence.',
+  schema: wikiTimelineSchema,
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) return errorResult('Error reading wiki timeline', resolved.error);
+      for (const day of [args.from, args.to]) {
+        if (day !== undefined && !DAY.test(day)) throw new Error(`not a day, use YYYY-MM-DD: ${day}`);
+      }
+      return jsonResult(claimTimeline(resolved.root, {
+        field: args.field,
+        from: args.from,
+        to: args.to,
+        mode: args.mode,
+        groupBy: args.groupBy,
+      }));
+    } catch (error) {
+      return errorResult('Error reading wiki timeline', error);
+    }
+  },
+};
+
 /** The claim tools of a server with OMC_WIKI_CLAIMS=1 (wikiToolsFor adds them). */
-export const wikiClaimTools = [wikiEvidenceTool, wikiClaimTool, wikiClaimsTool, wikiStatusTool];
+export const wikiClaimTools = [wikiEvidenceTool, wikiClaimTool, wikiClaimsTool, wikiStatusTool, wikiTimelineTool];
