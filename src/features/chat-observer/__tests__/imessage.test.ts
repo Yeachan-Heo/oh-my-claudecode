@@ -40,10 +40,15 @@ function liveStream(items: PhotonEvent[], closed: Promise<void>): AsyncIterable<
   })();
 }
 
+// A subscription that drops as soon as it is read.
 function failingStream(): AsyncIterable<PhotonEvent> {
-  return (async function* () {
-    throw new Error('socket hang up');
-  })();
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: async (): Promise<IteratorResult<PhotonEvent>> => {
+        throw new Error('socket hang up');
+      },
+    }),
+  };
 }
 
 function fakeSdk(events: PhotonEvent[], chats: Chats, failFirstSubscription = false): { sdk: PhotonSdk; subscriptions: () => number } {
