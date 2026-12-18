@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { researchRunDir } from '../../lib/research-notebook.js';
 import { stopAllResearchRunners } from '../../lib/research-runner.js';
 import { clearSecurityConfigCache } from '../../lib/security-config.js';
+import { researchLedgerPath, researchLedgerTool } from '../research-ledger-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from '../research-notebook-tools.js';
 
 const execFileAsync = promisify(execFile);
@@ -23,13 +24,18 @@ type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: bo
 type Cell = { cell_type: string; source: string; outputs: Array<Record<string, unknown>>; metadata: Record<string, unknown> };
 
 let stateDir: string;
-const savedEnv = { OMC_STATE_DIR: process.env.OMC_STATE_DIR, OMC_SECURITY: process.env.OMC_SECURITY };
+const savedEnv = {
+  OMC_STATE_DIR: process.env.OMC_STATE_DIR,
+  OMC_SECURITY: process.env.OMC_SECURITY,
+  OMC_RESEARCH_MIN_RUNS: process.env.OMC_RESEARCH_MIN_RUNS,
+};
 
 beforeEach(() => {
   stateDir = mkdtempSync(join(tmpdir(), 'omc-research-notebook-state-'));
   state.projectRoot = mkdtempSync(join(tmpdir(), 'omc-research-notebook-project-'));
   process.env.OMC_STATE_DIR = stateDir;
   delete process.env.OMC_SECURITY;
+  delete process.env.OMC_RESEARCH_MIN_RUNS;
   clearSecurityConfigCache();
 });
 
@@ -261,5 +267,112 @@ describe('research_complete draft report', () => {
     expect(readRun().status).toBe('incomplete');
     await exec('print(1)');
     expect(readRun().status).toBe('active');
+  });
+});
+
+describe('research_complete final report gates', () => {
+  const complete = async (args: Record<string, unknown>, run = 'run-1'): Promise<ToolResult> =>
+    (await researchCompleteTool.handler({ researchSessionID: run, summary: 'Done.', ...args })) as ToolResult;
+  const claim = async (run = 'run-1'): Promise<string> => {
+    const result = (await researchLedgerTool.handler({
+      op: 'claim',
+      researchSessionID: run,
+      claim: 'The doubling holds',
+      confidence: 'medium',
+      unknowns: [],
+      evidenceNeeded: ['a source'],
+      counterexampleQueries: ['a counterexample'],
+      sourceConflictPolicy: 'accept majority',
+      dropCondition: 'x',
+      verifierChecks: ['check the source'],
+    })) as ToolResult;
+    return result.content[0].text.replace('claimId: ', '');
+  };
+  const evidence = async (claimId: string, source: string, verdict: string, run = 'run-1') =>
+    researchLedgerTool.handler({
+      op: 'evidence',
+      researchSessionID: run,
+      claimId,
+      source,
+      confidence: 'high',
+      verdict,
+    });
+
+  it('refuses final=true with no successful run and names the one required run', async () => {
+    await start('run-1');
+    const result = await complete({ final: true });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('1 successful run');
+    expect(readRun().status).toBe('active');
+    expect(() => readFileSync(join(researchRunDir('run-1'), 'report.md'))).toThrow();
+  });
+
+  it('counts a failed cell as no successful run', async () => {
+    await start('run-1');
+    await exec('raise RuntimeError("no")');
+    expect((await complete({ final: true })).isError).toBe(true);
+  });
+
+  it('reads OMC_RESEARCH_MIN_RUNS: a larger number needs more cells, 0 needs none', async () => {
+    await start('run-1');
+    await exec('print(1)');
+    process.env.OMC_RESEARCH_MIN_RUNS = '2';
+    expect((await complete({ final: true })).isError).toBe(true);
+    await exec('print(2)');
+    expect((await complete({ final: true })).isError).toBeUndefined();
+    expect(readRun().status).toBe('closed');
+  });
+
+  it('accepts final=true with OMC_RESEARCH_MIN_RUNS=0 and no cells', async () => {
+    await start('run-1');
+    process.env.OMC_RESEARCH_MIN_RUNS = '0';
+    expect((await complete({ final: true })).isError).toBeUndefined();
+    expect(readRun().status).toBe('closed');
+  });
+
+  it('refuses a value of OMC_RESEARCH_MIN_RUNS that is not a whole number', async () => {
+    await start('run-1');
+    await exec('print(1)');
+    process.env.OMC_RESEARCH_MIN_RUNS = 'many';
+    const result = await complete({ final: true });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('OMC_RESEARCH_MIN_RUNS');
+  });
+
+  it('refuses final=true while a claim is uncertain, and names its claimId', async () => {
+    await start('run-1');
+    await exec('print(1)');
+    const claimId = await claim();
+    const result = await complete({ final: true });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(claimId);
+    expect(readRun().status).toBe('active');
+  });
+
+  it('closes the run when every claim is accepted or rejected', async () => {
+    await start('run-1');
+    await exec('print(1)');
+    const accepted = await claim();
+    await evidence(accepted, 'source a', 'support');
+    await evidence(accepted, 'source b', 'support');
+    const rejected = await claim();
+    await evidence(rejected, 'source c', 'contradict');
+    const result = await complete({ final: true });
+    expect(result.isError).toBeUndefined();
+    expect(readRun().status).toBe('closed');
+    expect(readFileSync(join(researchRunDir('run-1'), 'report.md'), 'utf-8')).toContain('Done.');
+  });
+
+  it('refuses any change to a closed run', async () => {
+    await start('run-1');
+    process.env.OMC_RESEARCH_MIN_RUNS = '0';
+    await complete({ final: true });
+    expect((await complete({ final: false })).isError).toBe(true);
+    expect((await exec('print(1)')).isError).toBe(true);
+    expect(readRun().status).toBe('closed');
+  });
+
+  it('keeps the ledger file where research_ledger writes it', () => {
+    expect(researchLedgerPath('run-1').endsWith(join('research', 'runs', 'run-1', 'ledger.json'))).toBe(true);
   });
 });
