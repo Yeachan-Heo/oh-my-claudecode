@@ -1,0 +1,242 @@
+/* global process */
+// Account pool core: sticky selection, soft pin, benches per account and per model, exhaustion, the state lock across
+// processes, the read rule, the write-only-on-change rule, journal rotation and session pruning. Fixtures use key
+// references by name only; nothing here reads a key or opens a network connection.
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import { makeTmp, writeProfile } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
+const accounts = require(join(LIB, 'accounts.cjs'));
+const { loadProfile } = require(join(LIB, 'profile.cjs'));
+
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+const T0 = Date.UTC(2026, 11, 16, 12, 0, 0);
+
+const account = (id, extra = {}) => ({ id, label: `label-${id}`, type: 'api-key', key: { env: `KEY_${id.toUpperCase()}` }, ...extra });
+
+// The code a rejected call throws, or null when it does not throw.
+const codeOf = (fn) => {
+  try {
+    fn();
+    return null;
+  } catch (error) {
+    return error.code;
+  }
+};
+
+const pathsOf = (dir) => ({
+  accounts: join(dir, 'state', 'accounts'),
+  state: join(dir, 'state', 'accounts', 'state.json'),
+  journal: join(dir, 'state', 'accounts', 'journal.jsonl'),
+});
+const readState = (dir) => JSON.parse(readFileSync(pathsOf(dir).state, 'utf8'));
+const readJournal = (dir) => readFileSync(pathsOf(dir).journal, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+
+// Writes a profile whose pool is the given accounts; the pool settings are the defaults unless overridden.
+function fixture(dir, list = [account('a'), account('b')], accountPool = {}) {
+  mkdirSync(dir, { recursive: true });
+  const { env } = writeProfile(dir, { apiKey: undefined, accounts: list, accountPool });
+  return { dir, env, profile: loadProfile(env).profile };
+}
+
+// A child process that runs a body against the same profile and state (LIB is the library directory), for the cross-process tests.
+function runChild(dir, body, env) {
+  const script = join(dir, `child-${Math.random().toString(36).slice(2, 8)}.cjs`);
+  writeFileSync(script, `const LIB = process.argv[2];\n${body}\n`, { mode: 0o600 });
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [script, LIB], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('exit', (code) => done({ code, stderr }));
+  });
+}
+
+describe.skipIf(process.platform === 'win32')('account pool core', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('provider-accounts-core-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('keeps one session on one account in 10 of 10 selections', () => {
+    const f = fixture(join(tmp.dir, 'sticky'));
+    const picks = Array.from({ length: 10 }, () => accounts.select(f.profile, f.env, { session: 's1', now: T0 }));
+    expect(picks.every((p) => p.ok && p.account === 'a')).toBe(true);
+    expect(picks[0].reason).toBe('first');
+    expect(picks.slice(1).every((p) => p.reason === 'sticky')).toBe(true);
+  });
+
+  it('orders the pool by priority, then by list order, lower value first', () => {
+    const f = fixture(join(tmp.dir, 'priority'), [account('c'), account('b', { priority: 2 }), account('a', { priority: 1 })]);
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 }).account).toBe('a');
+  });
+
+  it('moves a session off a benched account and keeps it there after the reset; a new session takes the free account', () => {
+    const f = fixture(join(tmp.dir, 'bench'));
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    const moved = accounts.select(f.profile, f.env, { session: 's1', now: T0 + 1 });
+    expect(moved).toEqual({ ok: true, account: 'b', reason: 'benched' });
+    const afterReset = accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR });
+    expect(afterReset).toEqual({ ok: true, account: 'b', reason: 'sticky' });
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 + 2 * HOUR }).account).toBe('a');
+  });
+
+  it('a per-model bench blocks one of two models and leaves the other model on the account', () => {
+    const f = fixture(join(tmp.dir, 'model-bench'));
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', model: 'opus', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's2', model: 'opus', now: T0 }).account).toBe('b');
+    expect(accounts.select(f.profile, f.env, { session: 's3', model: 'sonnet', now: T0 }).account).toBe('a');
+  });
+
+  it('returns exhausted with the nearest reset when every account is benched', () => {
+    const f = fixture(join(tmp.dir, 'exhausted'));
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + 5 * HOUR, now: T0 });
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + 2 * HOUR, now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 })).toEqual({ ok: false, reason: 'exhausted', resetAt: T0 + 2 * HOUR });
+  });
+
+  it('soft pin: a pinned session gets the pinned account, moves to the next one when it is benched, and returns after the reset', () => {
+    const f = fixture(join(tmp.dir, 'soft-pin'));
+    accounts.pin(f.profile, f.env, { session: 's1', account: 'b', now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: true, account: 'a', reason: 'pinned_benched' });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+    const rows = readJournal(f.dir).filter((r) => r.session === 's1');
+    expect(rows.map((r) => r.reason)).toEqual(['pin', 'pinned', 'quota', 'pinned_benched', 'pinned']);
+  });
+
+  it('a repeated markFailure with the same reason and reset writes one journal row', () => {
+    const f = fixture(join(tmp.dir, 'dedupe'));
+    for (let i = 0; i < 13; i += 1) {
+      accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    }
+    expect(readJournal(f.dir).filter((r) => r.reason === 'quota')).toHaveLength(1);
+  });
+
+  it('markSuccess writes nothing when the state does not change', () => {
+    const f = fixture(join(tmp.dir, 'quiet'));
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
+    const before = statSync(pathsOf(f.dir).state, { bigint: true });
+    for (let i = 0; i < 100; i += 1) {
+      accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40.2, now: T0 });
+    }
+    const after = statSync(pathsOf(f.dir).state, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+  });
+
+  it('markSuccess writes when the throttle counter goes back to zero and when usage moves by a point', () => {
+    const f = fixture(join(tmp.dir, 'counters'));
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'throttle', resetAt: T0 + 60_000, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].throttle).toBe(1);
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).toMatchObject({ throttle: 0, usedPercent: 40 });
+    const before = statSync(pathsOf(f.dir).state, { bigint: true });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40.5, now: T0 });
+    expect(statSync(pathsOf(f.dir).state, { bigint: true }).ino).toBe(before.ino);
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 41.2, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBe(41.2);
+  });
+
+  it('removes a session with no requests for sessionTtlDays at the next write, with its agents directory', () => {
+    const f = fixture(join(tmp.dir, 'ttl'));
+    accounts.markSuccess(f.profile, f.env, { session: 'old', account: 'a', now: T0 });
+    const agentsOld = join(pathsOf(f.dir).accounts, 'agents', 'old');
+    mkdirSync(agentsOld, { recursive: true });
+    writeFileSync(join(agentsOld, 'agent.json'), '{}\n');
+    accounts.markSuccess(f.profile, f.env, { session: 'keep', account: 'b', now: T0 + 14 * DAY });
+    expect(Object.keys(readState(f.dir).sessions).sort()).toEqual(['keep', 'old']);
+    accounts.markSuccess(f.profile, f.env, { session: 'new', account: 'a', now: T0 + 15 * DAY });
+    expect(Object.keys(readState(f.dir).sessions).sort()).toEqual(['keep', 'new']);
+    expect(existsSync(agentsOld)).toBe(false);
+  });
+
+  it('rotates the journal past journalMaxBytes the way proxy.log rotates', () => {
+    const f = fixture(join(tmp.dir, 'rotate'), undefined, { journalMaxBytes: 400 });
+    for (let i = 0; i < 12; i += 1) accounts.pin(f.profile, f.env, { session: `s${i}`, account: 'a', now: T0 });
+    expect(existsSync(`${pathsOf(f.dir).journal}.1`)).toBe(true);
+    expect(statSync(pathsOf(f.dir).journal).size).toBeLessThanOrEqual(400 + 300);
+  });
+
+  it('rejects strict pinning, pinning to an unknown account, and session names that are not plain names', () => {
+    const f = fixture(join(tmp.dir, 'reject'));
+    expect(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'a', strict: true, now: T0 })).toThrow(/not available yet/);
+    expect(codeOf(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'zz', now: T0 }))).toBe('bad_argument');
+    for (const bad of ['../x', '__proto__', '.', '', 'a/b']) {
+      expect(codeOf(() => accounts.markSuccess(f.profile, f.env, { session: bad, account: 'a', now: T0 })), bad).toBe('bad_argument');
+    }
+  });
+
+  it('shows a pin written by another process to the next select, without a restart', async () => {
+    const f = fixture(join(tmp.dir, 'cross-pin'));
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');
+    const run = await runChild(f.dir, `const p = require(LIB + '/profile.cjs'); const acc = require(LIB + '/accounts.cjs');
+acc.pin(p.loadProfile(process.env).profile, process.env, { session: 's1', account: 'b', now: ${T0} });`, f.env);
+    expect(run.code, run.stderr).toBe(0);
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+  }, 20_000);
+
+  it('serializes two processes making 50 changes each: 100 of 100 sessions are kept', async () => {
+    const f = fixture(join(tmp.dir, 'parallel'));
+    const body = (tag) => `const p = require(LIB + '/profile.cjs'); const acc = require(LIB + '/accounts.cjs');
+const profile = p.loadProfile(process.env).profile;
+for (let i = 0; i < 50; i += 1) acc.markSuccess(profile, process.env, { session: '${tag}-' + i, account: 'a', now: ${T0} });`;
+    const runs = await Promise.all([runChild(f.dir, body('x'), f.env), runChild(f.dir, body('y'), f.env)]);
+    for (const run of runs) expect(run.code, run.stderr).toBe(0);
+    const sessions = readState(f.dir).sessions;
+    expect(Object.keys(sessions)).toHaveLength(100);
+    expect(Object.values(sessions).every((s) => s.account === 'a')).toBe(true);
+  }, 30_000);
+
+  it('takes over a lock left by a dead process, then releases its own lock', () => {
+    const f = fixture(join(tmp.dir, 'stale-lock'));
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    mkdirSync(pathsOf(f.dir).accounts, { recursive: true });
+    writeFileSync(join(pathsOf(f.dir).accounts, '.lock'), JSON.stringify({ pid: dead, ts: Date.now(), token: 'stale' }));
+    expect(accounts.withAccountsLock(pathsOf(f.dir).accounts, () => ({ value: 'ok' }))).toEqual({ value: 'ok' });
+    expect(existsSync(join(pathsOf(f.dir).accounts, '.lock'))).toBe(false);
+  });
+
+  it('lease records the owner, pid and account, and a later write drops a lease whose pid is gone', () => {
+    const f = fixture(join(tmp.dir, 'lease'));
+    expect(accounts.lease(f.profile, f.env, { owner: 'w1', pid: process.pid, now: T0 })).toEqual({ ok: true, account: 'a' });
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    accounts.lease(f.profile, f.env, { owner: 'w2', pid: dead, now: T0 });
+    accounts.markSuccess(f.profile, f.env, { session: 'x', account: 'b', now: T0 });
+    expect(Object.keys(readState(f.dir).leases)).toEqual(['w1']);
+    expect(accounts.releaseLease(f.profile, f.env, { owner: 'w1', now: T0 })).toEqual({ released: true });
+    expect(accounts.releaseLease(f.profile, f.env, { owner: 'w1', now: T0 })).toEqual({ released: false });
+  });
+
+  it('unpin removes the soft pin, and clearBench puts an account back in the pool', () => {
+    const f = fixture(join(tmp.dir, 'unpin-clear'));
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 }).account).toBe('b');
+    accounts.clearBench(f.profile, f.env, { account: 'a', now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's3', now: T0 }).account).toBe('a');
+    accounts.pin(f.profile, f.env, { session: 's4', account: 'b', now: T0 });
+    accounts.unpin(f.profile, f.env, { session: 's4', now: T0 });
+    expect(readState(f.dir).sessions.s4.pin).toBeUndefined();
+  });
+
+  it('status and the state files carry account ids and reasons, never labels or key references', () => {
+    const f = fixture(join(tmp.dir, 'no-secrets'));
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 12, now: T0 });
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    accounts.lease(f.profile, f.env, { owner: 'w1', pid: process.pid, now: T0 });
+    const text = [JSON.stringify(accounts.status(f.profile, f.env, { now: T0 })), readFileSync(pathsOf(f.dir).state, 'utf8'), readFileSync(pathsOf(f.dir).journal, 'utf8')].join('\n');
+    expect(text).not.toMatch(/label-|KEY_A|fake\.key/);
+  });
+});

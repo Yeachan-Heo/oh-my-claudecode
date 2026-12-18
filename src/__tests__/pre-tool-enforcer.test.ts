@@ -3473,7 +3473,7 @@ describe('pre-tool-enforcer task list status prefix', () => {
 
     const output = runPreToolEnforcerWithEnv(bashInput(sid, { agent_id: 'a1' }), switchOn());
 
-    // The first pending task is auto-started, so the subagent's list has 1 active, 0 pending.
+    // The subagent list call auto-starts its first pending task, so it has one active task.
     expect(advisoryOf(output).startsWith('[1 active, 0 pending] ')).toBe(true);
   });
 
