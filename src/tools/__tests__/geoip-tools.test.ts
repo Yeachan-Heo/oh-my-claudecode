@@ -1,0 +1,339 @@
+/**
+ * ip_lookup (opt-in group geoip): answers from a local MMDB database, download and refresh of the database, and the
+ * release of the reader after an idle minute. The fixture database is built here: one IPv4 network, 203.0.113.0/24.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import * as maxmind from 'maxmind';
+import { buildAllTools } from '../../mcp/tool-registry.js';
+import { createIpLookupTool, type IpLookupToolOptions } from '../geoip-tools.js';
+import type { FetchLike } from '../geoip/db.js';
+
+// 2026-12-18 12:00 UTC: the current release month is 2026-12, the previous one is 2026-11.
+const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+type FixtureValue = string | number | FixtureValue[] | { readonly [key: string]: FixtureValue };
+
+const FIXTURE_RECORD = {
+  city: { names: { en: 'Fixture City' } },
+  country: { iso_code: 'FX', names: { en: 'Fixturia' } },
+  subdivisions: [{ names: { en: 'Fixture Region' } }],
+};
+
+const METADATA_MARKER = Buffer.from('ABCDEF4D61784D696E642E636F6D', 'hex');
+
+/** Control byte, extended type byte and size bytes of one MMDB data field (MaxMind DB format, section "Data Section"). */
+function controlBytes(type: number, size: number): Buffer {
+  const extended = type > 7;
+  let control = (extended ? 0 : type) << 5;
+  const sizeBytes: number[] = [];
+  if (size < 29) {
+    control |= size;
+  } else if (size < 285) {
+    control |= 29;
+    sizeBytes.push(size - 29);
+  } else if (size < 65821) {
+    control |= 30;
+    sizeBytes.push((size - 285) >> 8, (size - 285) & 0xff);
+  } else {
+    control |= 31;
+    sizeBytes.push((size - 65821) >> 16, ((size - 65821) >> 8) & 0xff, (size - 65821) & 0xff);
+  }
+  return Buffer.from(extended ? [control, type - 7, ...sizeBytes] : [control, ...sizeBytes]);
+}
+
+function encodeField(value: FixtureValue): Buffer {
+  if (typeof value === 'string') {
+    const bytes = Buffer.from(value, 'utf8');
+    return Buffer.concat([controlBytes(2, bytes.length), bytes]);
+  }
+  if (typeof value === 'number') {
+    const bytes: number[] = [];
+    for (let rest = value; rest > 0; rest = Math.floor(rest / 256)) bytes.unshift(rest % 256);
+    return Buffer.concat([controlBytes(6, bytes.length), Buffer.from(bytes)]);
+  }
+  if (Array.isArray(value)) {
+    return Buffer.concat([controlBytes(11, value.length), ...value.map((item) => encodeField(item))]);
+  }
+  const entries = Object.entries(value);
+  return Buffer.concat([
+    controlBytes(7, entries.length),
+    ...entries.flatMap(([key, child]) => [encodeField(key), encodeField(child)]),
+  ]);
+}
+
+/** A 24-bit record MMDB with one data record for 203.0.113.0/24: a chain of 24 tree nodes, empty elsewhere. */
+function buildFixtureDatabase(record: FixtureValue): Buffer {
+  const depth = 24;
+  const network = ((203 << 24) | (0 << 16) | (113 << 8)) >>> 0;
+  const tree = Buffer.alloc(depth * 6);
+  const dataPointer = depth + 16; // node count + 16 + offset in the data section (offset 0)
+  for (let node = 0; node < depth; node++) {
+    const bit = (network >>> (31 - node)) & 1;
+    const next = node + 1 < depth ? node + 1 : dataPointer;
+    tree.writeUIntBE(bit === 0 ? next : depth, node * 6, 3);
+    tree.writeUIntBE(bit === 1 ? next : depth, node * 6 + 3, 3);
+  }
+  const metadata = encodeField({
+    node_count: depth,
+    record_size: 24,
+    ip_version: 4,
+    database_type: 'DBIP-City-Lite-Fixture',
+    languages: ['en'],
+    binary_format_major_version: 2,
+    binary_format_minor_version: 0,
+    build_epoch: 1_767_225_600,
+    description: { en: 'Fixture for the ip_lookup tests' },
+  });
+  return Buffer.concat([tree, Buffer.alloc(16), encodeField(record), METADATA_MARKER, metadata]);
+}
+
+const GZIPPED_FIXTURE = gzipSync(buildFixtureDatabase(FIXTURE_RECORD));
+
+type Entry = {
+  ip: string;
+  status: string;
+  reason?: string;
+  error?: string;
+  city?: string;
+  region?: string;
+  country?: string;
+  countryCode?: string;
+};
+type Payload = { attribution: { text: string; url: string }; results: Entry[] };
+
+function payloadOf(result: { content: Array<{ type: 'text'; text: string }> }): Payload {
+  return JSON.parse(result.content[0].text) as Payload;
+}
+
+function fetchStub(respond: (url: string) => Response): Mock<FetchLike> {
+  return vi.fn<FetchLike>(async (url) => respond(url));
+}
+
+const UNEXPECTED_FETCH: FetchLike = () => Promise.reject(new Error('network access is not expected in this test'));
+
+let root: string;
+let storeDir: string;
+let fixturePath: string;
+let env: Record<string, string | undefined>;
+
+function tool(options: IpLookupToolOptions = {}) {
+  return createIpLookupTool({
+    env,
+    storeDir: () => storeDir,
+    now: () => NOW,
+    fetchImpl: UNEXPECTED_FETCH,
+    ...options,
+  });
+}
+
+function onlyCachedFile(): string {
+  const names = readdirSync(storeDir);
+  expect(names).toHaveLength(1);
+  return join(storeDir, names[0]);
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-geoip-'));
+  storeDir = join(root, 'geoip');
+  fixturePath = join(root, 'fixture.mmdb');
+  writeFileSync(fixturePath, buildFixtureDatabase(FIXTURE_RECORD));
+  env = { OMC_GEOIP_DB: fixturePath };
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('ip_lookup registration', () => {
+  it('is registered only when OMC_ENABLE_TOOLS names the geoip group, and OMC_DISABLE_TOOLS wins', () => {
+    expect(buildAllTools({}).map((t) => t.name)).not.toContain('ip_lookup');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'geoip' }).find((t) => t.name === 'ip_lookup');
+    expect(enabled?.category).toBe('geoip');
+    expect(buildAllTools({ OMC_ENABLE_TOOLS: 'geoip', OMC_DISABLE_TOOLS: 'geoip' }).map((t) => t.name)).not.toContain(
+      'ip_lookup',
+    );
+  });
+});
+
+describe('ip_lookup with OMC_GEOIP_DB', () => {
+  it('returns found and not-found per address, with the DB-IP attribution by default', async () => {
+    const result = await tool().handler({ ips: ['203.0.113.7', '198.51.100.1'] });
+    expect(result.isError).toBeFalsy();
+    const payload = payloadOf(result);
+    expect(payload.results[0]).toMatchObject({
+      ip: '203.0.113.7',
+      status: 'found',
+      city: 'Fixture City',
+      region: 'Fixture Region',
+      country: 'Fixturia',
+      countryCode: 'FX',
+    });
+    expect(payload.results[1]).toEqual({ ip: '198.51.100.1', status: 'not-found' });
+    expect(payload.attribution).toEqual({ text: 'IP Geolocation by DB-IP', url: 'https://db-ip.com' });
+  });
+
+  it('takes the attribution text and link from OMC_GEOIP_ATTRIBUTION_TEXT and OMC_GEOIP_ATTRIBUTION_URL', async () => {
+    env = {
+      ...env,
+      OMC_GEOIP_ATTRIBUTION_TEXT: 'Test source',
+      OMC_GEOIP_ATTRIBUTION_URL: 'https://example.test/attribution',
+    };
+    const payload = payloadOf(await tool().handler({ ips: ['203.0.113.7'] }));
+    expect(payload.attribution).toEqual({ text: 'Test source', url: 'https://example.test/attribution' });
+  });
+
+  it('rejects more than 200 addresses with a validation error and looks none up', async () => {
+    const fetchImpl = fetchStub(() => new Response(''));
+    const result = await tool({ fetchImpl }).handler({ ips: Array.from({ length: 201 }, () => '203.0.113.7') });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ip_lookup');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('gives private, loopback and link-local addresses not-found with reason private', async () => {
+    const ips = ['10.0.0.1', '127.0.0.1', '::1', 'fd00::1', '169.254.1.1', '::ffff:10.1.2.3'];
+    const payload = payloadOf(await tool().handler({ ips }));
+    expect(payload.results.map((entry) => [entry.status, entry.reason])).toEqual(ips.map(() => ['not-found', 'private']));
+  });
+
+  it('reports an address that is not an IP as an error for that address and processes the rest', async () => {
+    const result = await tool().handler({ ips: ['abc', '203.0.113.7'] });
+    expect(result.isError).toBeFalsy();
+    const payload = payloadOf(result);
+    expect(payload.results[0]).toEqual({ ip: 'abc', status: 'error', error: 'not an IP address' });
+    expect(payload.results[1]).toMatchObject({ ip: '203.0.113.7', status: 'found' });
+  });
+
+  it('says unavailable and names the variables when no database exists and downloads are off', async () => {
+    env = { OMC_GEOIP_DOWNLOAD: '0' };
+    const fetchImpl = fetchStub(() => new Response(''));
+    const result = await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('unavailable');
+    expect(result.content[0].text).toContain('OMC_GEOIP_DB');
+    expect(result.content[0].text).toContain('OMC_GEOIP_DOWNLOAD');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('says unavailable when OMC_GEOIP_DB is not an MMDB file', async () => {
+    const textPath = join(root, 'not-a-database.mmdb');
+    writeFileSync(textPath, 'this is not a database');
+    env = { OMC_GEOIP_DB: textPath };
+    const result = await tool().handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('unavailable');
+  });
+
+  it('reports one sentence about the dependency when the maxmind package cannot be loaded', async () => {
+    const loadMaxmind = () => Promise.reject(new Error("Cannot find package 'maxmind'"));
+    const result = await tool({ loadMaxmind }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('maxmind');
+  });
+});
+
+describe('ip_lookup download, cache and refresh', () => {
+  beforeEach(() => {
+    env = {};
+  });
+
+  it('downloads the gzip database once and answers the next lookup from the copy on disk', async () => {
+    const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
+    const lookup = tool({ fetchImpl });
+    const first = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
+    const second = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
+    expect(first.results[0]).toMatchObject({ status: 'found', city: 'Fixture City' });
+    expect(second.results[0]).toMatchObject({ status: 'found' });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0][0]).toContain('dbip-city-lite-2026-12.mmdb.gz');
+    onlyCachedFile();
+  });
+
+  it('uses the previous month when the current month is not published yet', async () => {
+    const fetchImpl = fetchStub((url) =>
+      url.includes('2026-12') ? new Response('', { status: 404 }) : new Response(GZIPPED_FIXTURE),
+    );
+    const payload = payloadOf(await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(fetchImpl.mock.calls.map((call) => call[0])).toEqual([
+      expect.stringContaining('2026-12'),
+      expect.stringContaining('2026-11'),
+    ]);
+  });
+
+  it('keeps serving the cached copy when the refresh of a copy older than 30 days fails', async () => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const cached = onlyCachedFile();
+    const old = (NOW - 31 * DAY_MS) / 1000;
+    utimesSync(cached, old, old);
+    const failing = fetchStub(() => new Response('', { status: 500 }));
+    const payload = payloadOf(await tool({ fetchImpl: failing }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(failing).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the cached database when the refreshed download is not an MMDB file', async () => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const cached = onlyCachedFile();
+    const old = (NOW - 31 * DAY_MS) / 1000;
+    utimesSync(cached, old, old);
+    const before = readFileSync(cached);
+    const garbage = gzipSync(Buffer.from('not a database'));
+    const payload = payloadOf(
+      await tool({ fetchImpl: fetchStub(() => new Response(garbage)) }).handler({ ips: ['203.0.113.7'] }),
+    );
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(readFileSync(cached).equals(before)).toBe(true);
+    onlyCachedFile();
+  });
+
+  it('refuses a download URL on a loopback address before any request is made', async () => {
+    env = { OMC_GEOIP_DB_URL: 'http://127.0.0.1/dbip-{yyyy}-{mm}.mmdb.gz' };
+    const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
+    const result = await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('refused');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('says unavailable when no release is published and nothing is cached', async () => {
+    const result = await tool({ fetchImpl: fetchStub(() => new Response('', { status: 404 })) }).handler({
+      ips: ['203.0.113.7'],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('unavailable');
+  });
+});
+
+describe('ip_lookup reader release', () => {
+  it('releases the reader after a minute without lookups and opens it again on the next one', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let built = 0;
+    class CountingReader extends maxmind.Reader<maxmind.CityResponse> {
+      constructor(db: Buffer) {
+        super(db);
+        built += 1;
+      }
+    }
+    const loadMaxmind = async () => ({ ...maxmind, Reader: CountingReader }) as unknown as typeof maxmind;
+    const lookup = tool({ loadMaxmind });
+    const ask = () => lookup.handler({ ips: ['203.0.113.7'] });
+
+    await ask();
+    expect(built).toBe(1);
+    vi.advanceTimersByTime(30_000);
+    await ask();
+    vi.advanceTimersByTime(31_000);
+    await ask();
+    expect(built).toBe(1);
+    vi.advanceTimersByTime(61_000);
+    await ask();
+    expect(built).toBe(2);
+  });
+});
