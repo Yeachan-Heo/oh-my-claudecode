@@ -3,6 +3,7 @@
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
+import { spendPolicy } from './lib/spend-admission.mjs';
 
 function shouldSkipSubagentTracker(action) {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') {
@@ -18,10 +19,10 @@ function shouldSkipSubagentTracker(action) {
   return skipHooks.includes(hookName) || skipHooks.includes('subagent-tracker');
 }
 
-// Opt-in agent pool (OMC_JEV_POOL=1): the pool module is imported only when the variable is set,
-// so with it unset this hook does no extra work. The pool is independent of the tracker skip
+// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling, whose reservations the stop releases): the pool module is imported only
+// when one of them is set, so with both unset this hook does no extra work. The pool is independent of the tracker skip
 // switches and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
+const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1' || spendPolicy(process.env) !== null;
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its

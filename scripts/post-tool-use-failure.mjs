@@ -8,6 +8,7 @@
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { spendPolicy } from './lib/spend-admission.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
@@ -336,7 +337,7 @@ function shouldSuppressOptionalStartupMethodNotFound(toolName, error) {
 // Opt-in agent pool (OMC_JEV_POOL=1): releases the reservation of a failed Agent/Task call. The
 // pool module is imported only when the variable is set, so with it unset this hook does no extra
 // work. The pool is independent of the skip switches and of the early returns below, and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
+const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1' || spendPolicy(process.env) !== null;
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
