@@ -97,6 +97,15 @@ function runHook(payload: unknown, env: Record<string, string> = {}): HookOutput
   return JSON.parse(result.stdout.trim()) as HookOutput;
 }
 
+function existsRan(): boolean {
+  try {
+    readFileSync(join(proj, 'ran.txt'), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findFiles(dir: string, name: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
@@ -233,12 +242,3 @@ describe('post-tool-formatter.mjs (PostToolUse, opt-in)', () => {
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 });
-
-function existsRan(): boolean {
-  try {
-    readFileSync(join(proj, 'ran.txt'), 'utf8');
-    return true;
-  } catch {
-    return false;
-  }
-}
