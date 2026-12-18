@@ -627,6 +627,10 @@ when: { exit_code: "!=0", lines: ">3" }
 
 A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. `intent`, `goal` and `recent_calls` read the transcript or the ultragoal plan only when a loaded rule uses them. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
 
+##### Judges (`classifier`)
+
+A `classifier.<name>` block, an inline flow map, asks a judge about the call: `type: noul` (yes or no), `type: score` (0 to 4) or `type: choice` with `choices: [...]`, and the `question`. Example: `classifier.risky: { type: noul, question: "Does this call touch production data?" }`. The judge is the judgment point `content-rule-judge` (see the table in [JEV.md](JEV.md)): it is opted in with `OMC_JEV=content-rule-judge` (shadow: sent and recorded, no rule gets a fact) or `OMC_JEV=content-rule-judge:active` (the answer counts), and it needs `TYPESAFE_API_KEY` or a loopback `OMC_JEV_ENDPOINT`, as every point does. The judge sees the tool, the masked input and output (2000 characters each) and the intent; an off-record session sends nothing. An answer that does not come within 3 seconds, has a confidence below 0.5, or is missing gives no fact and writes a `judge-error` row (no text in it).
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

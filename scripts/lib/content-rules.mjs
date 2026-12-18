@@ -20,6 +20,7 @@ import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-r
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { contextKeysOf, exitCodeOf, intentOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
 import { readTranscript } from './transcript-reader.mjs';
+import { classifierIsValid } from './content-rule-judge.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -190,20 +191,28 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
   if (changed) writeJsonLocked(indexPath, { version: 1, whenOn, entries: nextEntries });
   for (const row of rows) appendRow(stateDir, row);
 
-  // A rule whose `when` block is unusable is skipped; its row is written once per session, not per call.
-  for (const rule of loaded.filter((candidate) => !whenIsValid(candidate.metadata.when))) {
-    const key = `invalid-when:${rule.contentHash}`;
+  // A rule whose `when` block or classifier is unusable is skipped; its row is written once per session, not per call.
+  for (const rule of loaded) {
+    const fault = ruleFault(rule);
+    if (!fault) continue;
+    const key = `${fault}:${rule.contentHash}`;
     let first = false;
     updateMemory(memoryPath, (memory) => {
       first = !memory.logged[key];
       memory.logged[key] = true;
     });
-    if (first) appendRow(stateDir, { rule: rule.relativePath, reason: 'invalid-when', session_id: sessionId, agent_id: agent });
+    if (first) appendRow(stateDir, { rule: rule.relativePath, reason: fault, session_id: sessionId, agent_id: agent });
   }
 
   const disabled = readMemory(memoryPath).disabled;
-  const usable = loaded.filter((rule) => whenIsValid(rule.metadata.when) && !(rule.contentHash in disabled));
+  const usable = loaded.filter((rule) => !ruleFault(rule) && !(rule.contentHash in disabled));
   return { ...base, injector, rules: usable, context: await readCallContext(usable, { directory, transcriptPath }) };
+}
+
+/** Why a loaded rule is not usable: 'invalid-classifier' or 'invalid-when', or null when it is usable. */
+function ruleFault(rule) {
+  if (!Object.values(rule.metadata.classifier ?? {}).every(classifierIsValid)) return 'invalid-classifier';
+  return whenIsValid(rule.metadata.when) ? null : 'invalid-when';
 }
 
 /**
