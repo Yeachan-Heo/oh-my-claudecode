@@ -1670,7 +1670,8 @@ async function pollLoop(): Promise<void> {
       );
     } else {
       try {
-        const { SlackSocketClient } = await import("./slack-socket.js");
+        const { SlackSocketClient, addSlackReaction } =
+          await import("./slack-socket.js");
         const slackChannelId = config.slackChannelId;
         const slackBotToken = config.slackBotToken;
 
