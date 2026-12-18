@@ -1,0 +1,228 @@
+import { execFile } from 'child_process';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { pathToFileURL } from 'url';
+import { promisify } from 'util';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { researchRunDir } from '../../lib/research-notebook.js';
+import { stopAllResearchRunners } from '../../lib/research-runner.js';
+import { clearSecurityConfigCache } from '../../lib/security-config.js';
+import { researchExecTool, researchStartTool } from '../research-notebook-tools.js';
+
+const execFileAsync = promisify(execFile);
+const PROJECT_ROOT = join(import.meta.dirname, '../../..');
+
+const state = vi.hoisted(() => ({ projectRoot: '' }));
+vi.mock('../../lib/worktree-paths.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/worktree-paths.js')>()),
+  validateWorkingDirectory: () => state.projectRoot,
+}));
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type Cell = { cell_type: string; source: string; outputs: Array<Record<string, unknown>>; metadata: Record<string, unknown> };
+
+let stateDir: string;
+const savedEnv = { OMC_STATE_DIR: process.env.OMC_STATE_DIR, OMC_SECURITY: process.env.OMC_SECURITY };
+
+beforeEach(() => {
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-research-notebook-state-'));
+  state.projectRoot = mkdtempSync(join(tmpdir(), 'omc-research-notebook-project-'));
+  process.env.OMC_STATE_DIR = stateDir;
+  delete process.env.OMC_SECURITY;
+  clearSecurityConfigCache();
+});
+
+afterEach(async () => {
+  await stopAllResearchRunners();
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  clearSecurityConfigCache();
+  rmSync(stateDir, { recursive: true, force: true });
+  rmSync(state.projectRoot, { recursive: true, force: true });
+});
+
+const textOf = (result: ToolResult): string => result.content[0].text;
+const start = async (run: string, extra: Record<string, unknown> = {}): Promise<ToolResult> =>
+  (await researchStartTool.handler({ researchSessionID: run, title: 'Title', goal: 'Goal', ...extra })) as ToolResult;
+const exec = async (code: string, run = 'run-1', extra: Record<string, unknown> = {}): Promise<ToolResult> =>
+  (await researchExecTool.handler({ researchSessionID: run, code, ...extra })) as ToolResult;
+const readNotebook = (run = 'run-1') =>
+  JSON.parse(readFileSync(join(researchRunDir(run), 'notebook.ipynb'), 'utf-8')) as {
+    nbformat: number;
+    cells: Cell[];
+  };
+const readRun = (run = 'run-1') => JSON.parse(readFileSync(join(researchRunDir(run), 'run.json'), 'utf-8'));
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const pidOf = (result: ToolResult): number => Number(textOf(result).trim());
+
+describe('research_start', () => {
+  it('creates the run folder with an empty notebook and run.json in status active', async () => {
+    const result = await start('run-1');
+    expect(result.isError).toBeUndefined();
+    expect(readdirSync(researchRunDir('run-1')).sort()).toEqual(['notebook.ipynb', 'run.json']);
+    expect(readNotebook().nbformat).toBe(4);
+    expect(readNotebook().cells).toEqual([]);
+    expect(readRun()).toMatchObject({ researchSessionID: 'run-1', title: 'Title', goal: 'Goal', dataPath: null, status: 'active' });
+  });
+
+  it('refuses a second start with the same researchSessionID', async () => {
+    await start('run-1');
+    const again = await start('run-1');
+    expect(again.isError).toBe(true);
+  });
+
+  it('refuses a researchSessionID that is not a safe path segment', async () => {
+    const result = await start('../escape');
+    expect(result.isError).toBe(true);
+  });
+
+  it('keeps a dataPath inside the project and refuses one outside it', async () => {
+    writeFileSync(join(state.projectRoot, 'data.csv'), 'a,b\n1,2\n');
+    expect((await start('run-1', { dataPath: 'data.csv' })).isError).toBeUndefined();
+    expect(readRun().dataPath).toBe(realpathSync(join(state.projectRoot, 'data.csv')));
+
+    const outside = mkdtempSync(join(tmpdir(), 'omc-research-outside-'));
+    writeFileSync(join(outside, 'x.csv'), 'x');
+    try {
+      expect((await start('run-2', { dataPath: join(outside, 'x.csv') })).isError).toBe(true);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('research_exec', () => {
+  it('writes one stdout cell and an nbformat 4 notebook', async () => {
+    await start('run-1');
+    const result = await exec('import json; print(json.dumps({"a": 1}))');
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('{"a": 1}');
+    const cells = readNotebook().cells;
+    expect(cells).toHaveLength(1);
+    expect(cells[0].cell_type).toBe('code');
+    expect(cells[0].outputs).toEqual([
+      expect.objectContaining({ output_type: 'stream', name: 'stdout', text: '{"a": 1}\n' }),
+    ]);
+  });
+
+  it('reads a file from dataPath with open()', async () => {
+    const file = join(state.projectRoot, 'data.txt');
+    writeFileSync(file, 'hello from the project');
+    await start('run-1', { dataPath: 'data.txt' });
+    const result = await exec(`print(open(${JSON.stringify(file)}).read())`);
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('hello from the project');
+  });
+
+  it('keeps a variable between two calls', async () => {
+    await start('run-1');
+    await exec('value = 41');
+    const result = await exec('print(value + 1)');
+    expect(textOf(result)).toContain('42');
+  });
+
+  it('records an exception as an error output and returns isError', async () => {
+    await start('run-1');
+    const result = await exec('raise ValueError("boom")');
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('ValueError');
+    expect(readNotebook().cells[0].outputs).toEqual([
+      expect.objectContaining({ output_type: 'error', ename: 'ValueError', evalue: 'boom' }),
+    ]);
+  });
+
+  it('keeps stderr of a successful run out of the stream outputs', async () => {
+    await start('run-1');
+    const result = await exec('import sys\nprint("warn", file=sys.stderr)\nprint("ok")');
+    expect(result.isError).toBeUndefined();
+    const cell = readNotebook().cells[0];
+    expect(cell.outputs.some((o) => o.output_type === 'stream' && o.name === 'stderr')).toBe(false);
+    expect(cell.metadata).toEqual({ omc: expect.objectContaining({ stderr: 'warn\n' }) });
+  });
+
+  it('refuses while the Python sandbox setting is on, and names the setting', async () => {
+    await start('run-1');
+    process.env.OMC_SECURITY = 'strict';
+    clearSecurityConfigCache();
+    const result = await exec('print(1)');
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('pythonSandbox');
+    expect(readNotebook().cells).toEqual([]);
+  });
+
+  it('refuses a run that was never started', async () => {
+    const result = await exec('print(1)', 'never-started');
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses with advice when no Python interpreter can be started', async () => {
+    await start('run-1');
+    const savedPath = process.env.PATH;
+    process.env.PATH = '';
+    try {
+      const result = await exec('print(1)');
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('Python interpreter');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  it('kills the interpreter at the time limit, records an error cell and says its state is lost', async () => {
+    await start('run-1');
+    const pid = pidOf(await exec('import os\nprint(os.getpid())'));
+    expect(alive(pid)).toBe(true);
+    const result = await exec('import time\ntime.sleep(30)', 'run-1', { timeout: 1 });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('interpreter state');
+    expect(alive(pid)).toBe(false);
+    expect(readNotebook().cells.at(-1)?.outputs).toEqual([
+      expect.objectContaining({ output_type: 'error', ename: 'ExecutionTimeout' }),
+    ]);
+  });
+
+  it('keeps ten cells when two processes append five cells each to one run', async () => {
+    await start('run-1');
+    const runDir = researchRunDir('run-1');
+    const appendScript = (tag: string) => `
+      (async () => {
+        const { withLock } = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, 'src/tools/python-repl/session-lock.ts')).href)});
+        const { appendCell } = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, 'src/lib/research-notebook.ts')).href)});
+        for (let i = 0; i < 5; i++) {
+          await withLock('run-1', () => appendCell(${JSON.stringify(runDir)}, {
+            cell_type: 'code', id: '${tag}-' + i, execution_count: null, metadata: {}, source: '${tag}', outputs: [],
+          }));
+        }
+      })().catch((error) => { console.error(error); process.exit(1); });
+    `;
+    const children = ['a', 'b'].map((tag) =>
+      execFileAsync(process.execPath, ['--import', 'tsx', '-e', appendScript(tag)], {
+        cwd: PROJECT_ROOT,
+        env: { ...process.env },
+      }),
+    );
+    await Promise.all(children);
+    expect(readNotebook().cells).toHaveLength(10);
+  }, 60_000);
+});
+
+describe('research runner shutdown', () => {
+  it('leaves no interpreter process after stopAllResearchRunners', async () => {
+    await start('run-1');
+    const pid = pidOf(await exec('import os\nprint(os.getpid())'));
+    expect(alive(pid)).toBe(true);
+    await stopAllResearchRunners();
+    expect(alive(pid)).toBe(false);
+  });
+});
+
