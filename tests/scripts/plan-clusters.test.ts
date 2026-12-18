@@ -63,7 +63,7 @@ function comment(body: string) {
 }
 
 interface Fixture {
-  items: ReturnType<typeof issue>[];
+  items: (ReturnType<typeof issue> & { pull_request?: object })[];
   total_count?: number;
   comments: Record<string, ReturnType<typeof comment>[]>;
 }
