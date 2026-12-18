@@ -123,7 +123,8 @@ describe('hudTodos', () => {
 
     const fromTranscript = [{ content: 'From transcript', status: 'in_progress' as const }];
     expect(await hudTodos(fromTranscript, CWD, sid, null, processEnv)).toEqual(fromTranscript);
-    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'pending' }]);
+    // task_list auto-starts the first pending task (normalizeInProgress).
+    expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'in_progress' }]);
     expect(await hudTodos([], CWD, null, null, processEnv)).toEqual([]);
   });
 });
