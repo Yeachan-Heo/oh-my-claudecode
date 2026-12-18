@@ -974,6 +974,22 @@ function readRoutingForceInheritFromConfig(directory) {
   return false;
 }
 
+// The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
+// http://127.0.0.1:<that port>. The same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs.
+function isAccountPoolGateway(baseUrl) {
+  if (process.env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const raw = process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  try {
+    const url = new URL(String(baseUrl).trim());
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+  } catch {
+    return false;
+  }
+}
+
 function shouldEmitModelRoutingOverride(directory) {
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'true') return true;
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'false') return false;
@@ -985,7 +1001,7 @@ function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com')) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
 
   return false;
 }
@@ -2216,6 +2232,23 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
+    // is fitted after the handoff block and before the advisories. It is claimed once the final context carries it.
+    let planClaim = null;
+    if ((data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { preparePlanReminder } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        planClaim = preparePlanReminder({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The plan reminder is advisory: never break session start on a plan error.
+      }
+    }
+    const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
+    if (planDelivered.length > 0) {
+      messages = [...messages, ...planDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below).
     let overlayBlock = null;
@@ -2255,6 +2288,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
+    }
+    if (planDelivered.length > 0) {
+      commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
