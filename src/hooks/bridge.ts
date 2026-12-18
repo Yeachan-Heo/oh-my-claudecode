@@ -3250,6 +3250,7 @@ async function processHookImpl(
           agent_id: normalizedStop.agent_id as string,
           agent_type: normalizedStop.agent_type as string,
           transcript_path: normalizedStop.transcript_path as string,
+          agent_transcript_path: normalizedStop.agent_transcript_path as string | undefined,
           permission_mode: normalizedStop.permission_mode as string,
           hook_event_name: "SubagentStop",
           output: normalizedStop.output as string | undefined,
