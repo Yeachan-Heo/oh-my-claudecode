@@ -4,7 +4,7 @@
  */
 import { PassThrough } from 'node:stream';
 import { expect } from 'vitest';
-import { runAcpAgent } from '../../protocol.js';
+import { type AcpAgentIo, runAcpAgent } from '../../protocol.js';
 
 export type Message = Record<string, any>;
 
@@ -18,9 +18,9 @@ export class AgentHarness {
   private nextId = 100;
   private readonly handlers = new Map<string, (params: any) => unknown>();
 
-  constructor(env: NodeJS.ProcessEnv = {}) {
+  constructor(env: NodeJS.ProcessEnv = {}, settings: Pick<AcpAgentIo, 'profile' | 'graph'> = {}) {
     this.output.on('data', (chunk: Buffer) => this.onChunk(chunk));
-    this.done = runAcpAgent({ input: this.input, output: this.output, env });
+    this.done = runAcpAgent({ input: this.input, output: this.output, env, ...settings });
     this.done.catch(() => undefined);
   }
 

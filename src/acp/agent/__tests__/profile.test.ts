@@ -1,0 +1,108 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getAgentDefinitions } from '../../../agents/definitions.js';
+import { loadConfig } from '../../../config/loader.js';
+import { runAcpAgentCommand } from '../command.js';
+import { resolveSessionProfile } from '../profile.js';
+import {
+  AgentHarness,
+  expectNoError,
+  makeQuery,
+  type Responder,
+  queryControls,
+  resultMessage,
+} from './helpers/agent-harness.js';
+
+vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>()),
+  query: vi.fn(),
+}));
+
+const ENV = { OMC_ACP_AGENT: '1' };
+
+let respond: Responder;
+let tempDir: string;
+let savedConfigHome: string | undefined;
+
+beforeEach(() => {
+  queryControls.length = 0;
+  respond = async function* () {
+    yield resultMessage('p1');
+  };
+  vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
+    makeQuery(params as never, (text, control) => respond(text, control))) as typeof query);
+
+  tempDir = mkdtempSync(join(tmpdir(), 'omc-acp-profile-'));
+  savedConfigHome = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = join(tempDir, 'config');
+});
+
+afterEach(() => {
+  if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedConfigHome;
+  rmSync(tempDir, { recursive: true, force: true });
+});
+
+function writeProjectProfiles(profiles: object): void {
+  mkdirSync(join(tempDir, '.claude'), { recursive: true });
+  writeFileSync(join(tempDir, '.claude', 'omc.jsonc'), JSON.stringify({ modelProfiles: profiles }));
+}
+
+describe('profile of the ACP agent (E26b-07 step 7)', () => {
+  it('resolves the main model, the permission mode and the prompt of the role agent', () => {
+    writeProjectProfiles({ eco: { main: 'haiku', permissionMode: 'plan', role: 'executor' } });
+    const config = loadConfig(tempDir);
+
+    expect(resolveSessionProfile(config, 'eco')).toEqual({
+      model: 'haiku',
+      permissionMode: 'plan',
+      rolePrompt: getAgentDefinitions({ config }).executor.prompt,
+    });
+  });
+
+  it('refuses an unknown profile, and a role that is not an OMC agent', () => {
+    writeProjectProfiles({ eco: { role: 'nope-agent' } });
+    const config = loadConfig(tempDir);
+
+    expect(() => resolveSessionProfile(config, 'brak')).toThrow(/brak[\s\S]*eco/);
+    expect(() => resolveSessionProfile(config, 'eco')).toThrow(/nope-agent/);
+  });
+
+  it('session/new applies the profile to the SDK query', async () => {
+    const agent = new AgentHarness(ENV, { profile: { model: 'haiku', permissionMode: 'plan', rolePrompt: 'Role text' } });
+    expectNoError(await agent.request('session/new', { cwd: tempDir, mcpServers: [] }));
+
+    const options = queryControls[0].options;
+    expect(options.model).toBe('haiku');
+    expect(options.permissionMode).toBe('plan');
+    expect(options.systemPrompt).toContain('## Role');
+    expect(options.systemPrompt.endsWith('Role text')).toBe(true);
+    await agent.close();
+  });
+
+  it('without a profile the session keeps the default permission mode and no model override', async () => {
+    const agent = new AgentHarness(ENV);
+    expectNoError(await agent.request('session/new', { cwd: tempDir, mcpServers: [] }));
+
+    const options = queryControls[0].options;
+    expect(options.permissionMode).toBe('acceptEdits');
+    expect(options.model).toBeUndefined();
+    expect(options.systemPrompt).not.toContain('## Role');
+    await agent.close();
+  });
+
+  it('refuses an unknown --profile before the agent serves the editor', async () => {
+    writeProjectProfiles({ eco: { main: 'haiku' } });
+
+    await expect(runAcpAgentCommand({ profile: 'brak' }, { env: ENV, cwd: tempDir })).rejects.toThrow(/brak/);
+  });
+
+  it('refuses --profile while the ACP agent is off', async () => {
+    writeProjectProfiles({ eco: { main: 'haiku' } });
+
+    await expect(runAcpAgentCommand({ profile: 'eco' }, { env: {}, cwd: tempDir })).rejects.toThrow(/OMC_ACP_AGENT/);
+  });
+});
