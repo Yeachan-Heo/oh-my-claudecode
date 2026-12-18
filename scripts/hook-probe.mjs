@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process */
+/* global process, setTimeout, clearTimeout */
 /**
  * Hook probe: runs one hook command with a sample event on stdin and prints one JSON report, so a hook can be checked before
  * it is registered. Local only: no network, no state files; the hook runs with this process's environment.
