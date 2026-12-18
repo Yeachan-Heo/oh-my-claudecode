@@ -198,6 +198,7 @@ export function s3Provider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined
         if (!kept.has(old)) await s3Request(config, credentials, 'DELETE', objectKey(request.id, old));
       }
       return {
+        status: 'published',
         url: `${config.publicBaseUrl}/${urlPath(config.prefix, request.id, request.entry)}`,
         objects: request.files.map((file) => file.path),
         state: null,
