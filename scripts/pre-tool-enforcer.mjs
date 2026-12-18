@@ -3339,6 +3339,37 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
   } catch { return null; }
 }
 
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
+// directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash command that names it or runs `omc consent
+// grant`, is denied. The log path is resolved as the kernel reaches it (walkKernelPath).
+const CONSENT_LOG_NAME = 'consents.jsonl';
+function evaluateConsentLogGuard(toolName, data, directory) {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
+  try {
+    const logPath = walkKernelPath(join(getClaudeConfigDir(), CONSENT_LOG_NAME), directory);
+    if (logPath === null) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    let hit = false;
+    if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const target = writeTargetPath(toolName, data, directory);
+      hit = target !== null && walkKernelPath(target, cwd) === logPath;
+    } else if (toolName === 'Bash') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && (command.includes(CONSENT_LOG_NAME) || /\bomc\s+consent\s+grant\b/.test(command));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[CONSENT] The standing consent log is written only by the user, through omc consent grant in a terminal. This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3419,6 +3450,14 @@ async function main() {
           return;
         }
       }
+    }
+
+    // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the model cannot write the consent log or grant a consent.
+    const consentLogDeny = evaluateConsentLogGuard(toolName, data, directory);
+    if (consentLogDeny) {
+      consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(consentLogDeny, data);
+      return;
     }
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
