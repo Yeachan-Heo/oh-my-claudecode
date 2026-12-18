@@ -13,12 +13,15 @@ export interface ValidationPlan {
   paths: string[];
 }
 
+/** Every validation lane, in the order the high level runs them. A finalize command names one of these in its `lane` field. */
+export const VALIDATION_LANES: readonly ValidationLane[] = ['unit', 'types-lint', 'qa', 'code-review', 'architect-review'];
+
 const LEVELS: readonly ValidationLevel[] = ['low', 'medium', 'high'];
 
 const LANES_BY_LEVEL: Record<ValidationLevel, readonly ValidationLane[]> = {
   low: ['qa'],
   medium: ['unit', 'types-lint', 'qa', 'code-review'],
-  high: ['unit', 'types-lint', 'qa', 'code-review', 'architect-review'],
+  high: VALIDATION_LANES,
 };
 
 // High-risk signals, as listed for the ralplan high-risk gate: auth and security, migrations, destructive changes,
