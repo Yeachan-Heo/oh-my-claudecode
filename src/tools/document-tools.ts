@@ -22,12 +22,12 @@ export const documentReadTool: ToolDefinition<{
 }> = {
   name: 'document_read',
   description:
-    'Reads the text of a docx, xlsx, pptx, odt, ods, odp, epub, rtf, doc, xls or ppt file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes, each epub chapter a section in reading order. A doc, xls or ppt file is converted by LibreOffice (soffice on PATH) first. The text is read in units (paragraphs, table rows, slides, chapters): offset is the first unit, limit the most units. A page holds at most 40 KB and names the offset of the next one.',
+    'Reads docx, xlsx, pptx, odt, ods, odp, epub, rtf, doc, xls or ppt files as Markdown; the last three need soffice on PATH. 40 KB pages: offset, limit, next_offset.',
   annotations: { readOnlyHint: true },
   schema: {
-    path: z.string().describe(`Document file path (${DOCUMENT_EXTENSIONS})`),
-    offset: z.number().int().min(0).optional().describe('First unit to read (0-based, default 0)'),
-    limit: z.number().int().min(1).optional().describe('Most units to read (default: as many as fit in a page)'),
+    path: z.string().describe('Document file path'),
+    offset: z.number().int().min(0).optional().describe('First unit (0-based)'),
+    limit: z.number().int().min(1).optional().describe('Most units to read'),
   },
   handler: async (args) => {
     try {
