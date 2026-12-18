@@ -19,7 +19,9 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 export const PLAN_SCHEMA_VERSION = 'omc_integration_branch_plan_v0';
 const PLAN_FILE_NAME = 'integration-branch.json';
+const STATUS_SCHEMA_VERSION = 'omc_integration_branch_status_v0';
 const GIT_TIMEOUT_MS = 60_000;
+const GIT_FETCH_TIMEOUT_MS = 300_000;
 const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 export class IntegrationBranchError extends Error {
@@ -103,6 +105,15 @@ function runGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS
     throw new IntegrationBranchError(`git ${args[0]} did not complete: ${result.error.message}`);
   }
   return { status: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+}
+
+/** Run git and return trimmed stdout; a non-zero exit becomes an error with git's own message. */
+function git(cwd: string, args: readonly string[], timeoutMs?: number): string {
+  const run = runGit(cwd, args, timeoutMs);
+  if (run.status !== 0) {
+    throw new IntegrationBranchError(run.stderr.trim() || run.stdout.trim() || `git ${args[0]} failed`);
+  }
+  return run.stdout.trim();
 }
 
 function repositoryRoot(repoPath: string): string {
@@ -277,7 +288,10 @@ function writePlan(planPath: string, plan: IntegrationPlan): void {
 }
 
 /** The configured upstream of the integration branch, or null when it has none (or is local-only). */
-function integrationUpstream(repo: string, branch: string): { remote: string; trackingRef: string } | null {
+function integrationUpstream(
+  repo: string,
+  branch: string,
+): { remote: string; trackingRef: string; refspec: string } | null {
   const remote = runGit(repo, ['config', '--get', `branch.${branch}.remote`]);
   const merge = runGit(repo, ['config', '--get', `branch.${branch}.merge`]);
   const remoteName = remote.stdout.trim();
@@ -292,7 +306,8 @@ function integrationUpstream(repo: string, branch: string): { remote: string; tr
     return null;
   }
   const remoteBranch = sourceRef.slice('refs/heads/'.length);
-  return { remote: remoteName, trackingRef: `refs/remotes/${remoteName}/${remoteBranch}` };
+  const trackingRef = `refs/remotes/${remoteName}/${remoteBranch}`;
+  return { remote: remoteName, trackingRef, refspec: `+${sourceRef}:${trackingRef}` };
 }
 
 function resolvedState(repo: string, plan: IntegrationPlan): ResolvedState {
@@ -363,5 +378,163 @@ export function configureIntegrationBranch(options: ConfigureOptions): Configure
     plan,
     resolved,
     write_boundary: 'local ignored plan only; no branch, source ref, remote, or PR write',
+  };
+}
+
+export interface DriftReason {
+  kind: string;
+  [field: string]: unknown;
+}
+
+export interface RemoteRefresh {
+  requested: boolean;
+  remotes: string[];
+}
+
+export interface StatusPayload {
+  ok: true;
+  schema_version: string;
+  status: 'in_sync' | 'drifted';
+  sync_required: boolean;
+  plan_file: string;
+  plan: IntegrationPlan;
+  resolved: ResolvedState;
+  drift_reasons: DriftReason[];
+  remote_refresh: RemoteRefresh;
+  write_boundary: string;
+}
+
+export interface StatusOptions {
+  repoPath: string;
+  refreshRemotes?: boolean;
+}
+
+function isAncestor(repo: string, ancestor: string, descendant: string): boolean {
+  return runGit(repo, ['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
+}
+
+/**
+ * The fetch refspecs for `--refresh-remotes`, grouped by remote: the remote-tracking
+ * refs behind the base and the sources, plus the integration upstream. Nothing else
+ * is fetched.
+ */
+function configuredRefspecs(repo: string, plan: IntegrationPlan): Map<string, string[]> {
+  const knownRemotes = git(repo, ['remote'])
+    .split('\n')
+    .map((name) => name.trim())
+    .filter((name) => name !== '')
+    .sort((a, b) => b.length - a.length);
+  const refspecsByRemote = new Map<string, string[]>();
+  const addRefspec = (remote: string, refspec: string): void => {
+    const refspecs = refspecsByRemote.get(remote) ?? [];
+    if (!refspecs.includes(refspec)) {
+      refspecs.push(refspec);
+    }
+    refspecsByRemote.set(remote, refspecs);
+  };
+
+  for (const ref of [plan.base_ref, ...plan.source_refs]) {
+    const symbolic = git(repo, ['rev-parse', '--symbolic-full-name', ref]);
+    if (!symbolic.startsWith('refs/remotes/')) {
+      continue;
+    }
+    const link = runGit(repo, ['symbolic-ref', '--quiet', symbolic]);
+    const target = link.status === 0 && link.stdout.trim() !== '' ? link.stdout.trim() : symbolic;
+    const remote = knownRemotes.find((name) => target.startsWith(`refs/remotes/${name}/`));
+    if (remote === undefined) {
+      continue;
+    }
+    const branch = target.slice(`refs/remotes/${remote}/`.length);
+    addRefspec(remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`);
+  }
+
+  const upstream = integrationUpstream(repo, plan.integration_branch);
+  if (upstream !== null) {
+    addRefspec(upstream.remote, upstream.refspec);
+  }
+  return refspecsByRemote;
+}
+
+function refreshConfiguredRemotes(repo: string, plan: IntegrationPlan): RemoteRefresh {
+  const refspecsByRemote = configuredRefspecs(repo, plan);
+  for (const [remote, refspecs] of refspecsByRemote) {
+    git(repo, ['fetch', '--no-tags', '--no-write-fetch-head', remote, ...refspecs], GIT_FETCH_TIMEOUT_MS);
+  }
+  return { requested: true, remotes: [...refspecsByRemote.keys()] };
+}
+
+/** Why the integration branch no longer matches its receipt; empty when it is in sync. */
+function driftReasons(repo: string, plan: IntegrationPlan, resolved: ResolvedState): DriftReason[] {
+  const receipt = plan.last_sync;
+  if (receipt === null) {
+    return [{ kind: 'never_synced' }];
+  }
+  const reasons: DriftReason[] = [];
+  const { base, integration } = resolved;
+  if (receipt.base_sha !== base.sha) {
+    reasons.push({ kind: 'base_ref_moved', ref: base.ref, previous_sha: receipt.base_sha, current_sha: base.sha });
+  }
+  if (integration.sha === null) {
+    reasons.push({ kind: 'integration_branch_missing', branch: integration.branch });
+  } else if (receipt.integration_sha !== integration.sha) {
+    reasons.push({
+      kind: 'integration_head_changed',
+      branch: integration.branch,
+      previous_sha: receipt.integration_sha,
+      current_sha: integration.sha,
+    });
+  }
+  const upstream = integration.upstream;
+  if (upstream !== null && upstream.sha !== null && integration.sha !== null && !isAncestor(repo, upstream.sha, integration.sha)) {
+    reasons.push({
+      kind: 'integration_remote_head_moved',
+      branch: integration.branch,
+      remote_ref: upstream.ref,
+      local_sha: integration.sha,
+      remote_sha: upstream.sha,
+      relation: isAncestor(repo, integration.sha, upstream.sha) ? 'remote_ahead' : 'diverged',
+    });
+  }
+  const currentRefs = resolved.sources.map((source) => source.ref);
+  const receiptRefs = receipt.sources.map((source) => source.ref);
+  if (!isDeepStrictEqual(receiptRefs, currentRefs)) {
+    reasons.push({ kind: 'source_set_changed', previous_refs: receiptRefs, current_refs: currentRefs });
+  }
+  for (const source of resolved.sources) {
+    const previous = receipt.sources.find((item) => item.ref === source.ref);
+    const previousSha = previous === undefined ? null : previous.sha;
+    if (previousSha !== source.sha) {
+      reasons.push({ kind: 'source_ref_moved', ref: source.ref, previous_sha: previousSha, current_sha: source.sha });
+    }
+  }
+  return reasons;
+}
+
+/**
+ * Compare the base, the sources and the integration head with the last sync receipt.
+ *
+ * `refreshRemotes` fetches only the configured remote-tracking refs before resolving.
+ */
+export function integrationBranchStatus(options: StatusOptions): StatusPayload {
+  const repo = repositoryRoot(options.repoPath);
+  const planPath = planPathFor(repo);
+  assertIgnoredPlan(repo, planPath);
+  const plan = readPlan(repo, planPath);
+  const remoteRefresh: RemoteRefresh =
+    options.refreshRemotes === true ? refreshConfiguredRemotes(repo, plan) : { requested: false, remotes: [] };
+  const resolved = resolvedState(repo, plan);
+  const reasons = driftReasons(repo, plan, resolved);
+  return {
+    ok: true,
+    schema_version: STATUS_SCHEMA_VERSION,
+    status: reasons.length === 0 ? 'in_sync' : 'drifted',
+    sync_required: reasons.length > 0,
+    plan_file: planPath,
+    plan,
+    resolved,
+    drift_reasons: reasons,
+    remote_refresh: remoteRefresh,
+    write_boundary:
+      'remote-read-only integration inputs; optional refresh updates only configured local remote-tracking refs',
   };
 }
