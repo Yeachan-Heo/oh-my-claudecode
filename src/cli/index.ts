@@ -54,7 +54,13 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
-import { backupExportCommand, backupReceiptCommand, backupRestoreCommand, backupVerifyCommand } from './commands/backup.js';
+import {
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1420,6 +1426,13 @@ backupCmd
   .description('Print whether a restore into a directory is verified, incomplete or absent (exit 0 only when verified)')
   .action(async (dir) => {
     process.exit(await backupReceiptCommand(dir));
+  });
+
+backupCmd
+  .command('compare <a> <b>')
+  .description('Compare two archives or restored directories by SHA-256 and print added, removed and changed paths as JSON')
+  .action(async (a, b) => {
+    process.exit(await backupCompareCommand(a, b));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).

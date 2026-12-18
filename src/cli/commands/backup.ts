@@ -5,12 +5,15 @@
  * and prints the results.
  */
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getConfigPaths } from '../../config/loader.js';
 import {
   checkRestoreDestination,
   collectBackupFiles,
+  diffDigests,
+  digestsOfArchive,
+  digestsOfDirectory,
   encodeBackup,
   parseBackup,
   restoreBackupFiles,
@@ -122,6 +125,27 @@ export async function backupRestoreCommand(file: string, options: BackupRestoreO
     return 0;
   } catch (error) {
     console.error(`backup restore failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** The digests of one side of a comparison: an archive (checked first) or a restored directory. */
+function digestsOf(source: string): Map<string, string> {
+  const path = resolve(source);
+  if (statSync(path).isDirectory()) return digestsOfDirectory(path);
+  return digestsOfArchive(parseBackup(readFileSync(path, 'utf8')));
+}
+
+/**
+ * `omc backup compare <a> <b>`: each side is an archive or a restored directory. Prints the paths
+ * that are added (only in b), removed (only in a) or changed (SHA-256 differs), as JSON.
+ */
+export async function backupCompareCommand(left: string, right: string): Promise<number> {
+  try {
+    console.log(JSON.stringify(diffDigests(digestsOf(left), digestsOf(right))));
+    return 0;
+  } catch (error) {
+    console.error(`backup compare failed: ${errorMessage(error)}`);
     return 1;
   }
 }

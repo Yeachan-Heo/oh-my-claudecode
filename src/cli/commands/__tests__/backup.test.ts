@@ -8,6 +8,7 @@ import { PART_BYTES } from '../../../features/backup/constants.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
   type BackupExportOptions,
+  backupCompareCommand,
   backupExportCommand,
   backupReceiptCommand,
   backupRestoreCommand,
@@ -307,6 +308,46 @@ describe('omc backup', () => {
       write(join(dir, 'restore-intent.json'), '{}\n');
       expect(await backupReceiptCommand(dir)).toBe(1);
       expect(logged).toContain('incomplete');
+    });
+  });
+
+  describe('compare', () => {
+    const lastLog = (): string => logged[logged.length - 1] ?? '';
+
+    it('lists what changed between an archive and a restored copy', async () => {
+      const { file } = await exportTo('cmp.ndjson');
+      const destination = join(root, 'cmp-restored');
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(0);
+
+      expect(await backupCompareCommand(file, destination)).toBe(0);
+      expect(JSON.parse(lastLog())).toEqual({ added: [], removed: [], changed: [] });
+
+      writeFileSync(join(destination, 'notepad.md'), 'edited\n');
+      writeFileSync(join(destination, 'extra.md'), 'new\n');
+      rmSync(join(destination, 'plans', 'p.md'));
+      expect(await backupCompareCommand(file, destination)).toBe(0);
+      expect(JSON.parse(lastLog())).toEqual({
+        added: ['extra.md'],
+        removed: ['plans/p.md'],
+        changed: ['notepad.md'],
+      });
+    });
+
+    it('compares two archives by their content', async () => {
+      const first = await exportTo('first.ndjson');
+      writeFileSync(join(omcRoot, 'notepad.md'), 'edited\n');
+      const second = await exportTo('second.ndjson');
+
+      expect(await backupCompareCommand(first.file, second.file)).toBe(0);
+      expect(JSON.parse(lastLog())).toEqual({ added: [], removed: [], changed: ['notepad.md'] });
+    });
+
+    it('refuses an archive that fails verification', async () => {
+      const bad = join(root, 'bad.ndjson');
+      writeFileSync(bad, 'not an archive\n');
+
+      expect(await backupCompareCommand(bad, bad)).toBe(1);
+      expect(errored.join('\n')).toMatch(/backup compare failed/);
     });
   });
 });
