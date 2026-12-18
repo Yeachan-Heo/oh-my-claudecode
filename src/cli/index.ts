@@ -57,6 +57,7 @@ import { sessionFrictionReportCommand } from './commands/session-friction-report
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import {
   backupCompareCommand,
   backupExportCommand,
@@ -1307,6 +1308,7 @@ memorySkillsCmd
   });
 
 registerMemoryCorpusCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')
