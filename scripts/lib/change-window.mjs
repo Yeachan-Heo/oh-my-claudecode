@@ -4,7 +4,8 @@
 // This module is hook-safe: it has no top-level await and imports only Node built-ins and the atomic writer.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -201,7 +202,9 @@ const LOCATOR_NAME = 'locator.json';
 const HOOKS_NAME = 'hooks';
 const ENTRY_NAME = 'change-window-hook.mjs';
 const WRAPPER_NAME = 'wrapper.sh';
+const LEDGER_NAME = 'ledger.jsonl';
 const GIT_TIMEOUT_MS = 10_000;
+const ZERO_OID = /^0+$/;
 
 /** The package root that holds scripts/: found from this module in the source tree, dist/ and the CJS bundle alike. */
 function packageRoot() {
@@ -266,6 +269,21 @@ function locatorOf(root) {
 
 function configOf(root) {
   return join(root, CONFIG_PATH);
+}
+
+function ledgerOf(root) {
+  return join(stateDirOf(root), LEDGER_NAME);
+}
+
+/** The pending-change ledger of `root`: one JSON object per line, oldest first. */
+export function readLedger(root) {
+  const path = ledgerOf(root);
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8').split('\n').filter((line) => line !== '').map((line) => JSON.parse(line));
+}
+
+function digest(text) {
+  return createHash('sha256').update(text).digest('hex');
 }
 
 function readLocator(root) {
@@ -380,7 +398,88 @@ function runPreviousHook(name, previousDir, args, input) {
   return result.status ?? 1;
 }
 
-/** The git hook wrapper: runs the replaced hook, then the window check. Returns the exit code of git's hook. */
+// The hooks that check the window. reference-transaction checks only in strict mode.
+const GUARDED_HOOKS = ['pre-commit', 'pre-push', 'reference-transaction'];
+
+// The stdin of a hook that git feeds with ref lines ("<old> <new> <ref>"): pre-push and reference-transaction.
+const READS_STDIN = ['pre-push', 'reference-transaction'];
+
+// The change that a blocked git operation would deliver, or null when the operation delivers none. A ref update delivers a
+// commit when its new value is a commit that no local branch or remote-tracking branch holds yet.
+function changeKind(name, config, args, input, root) {
+  if (name === 'pre-commit') return 'commit';
+  if (name === 'pre-push') return 'push';
+  if (config.mode === 'strict' && args[0] === 'prepared' && introducesCommit(root, input)) return 'commit';
+  return null;
+}
+
+function introducesCommit(root, input) {
+  for (const line of input.split('\n')) {
+    const [, next, ref] = line.trim().split(' ');
+    if (!ref || !(ref === 'HEAD' || ref.startsWith('refs/heads/')) || ZERO_OID.test(next)) continue;
+    const holders = gitOptional(root, ['for-each-ref', '--contains', next, '--format=%(refname)', 'refs/heads', 'refs/remotes']);
+    // A commit that no branch holds is new. When git cannot tell, the update is treated as new: the window fails closed.
+    if (holders === null || holders.trim() === '') return true;
+  }
+  return false;
+}
+
+// The identity of a commit: the parent, the branch, the tree of the index and the staged diff. A commit blocked by
+// pre-commit and by reference-transaction has the same identity, so it is one ledger entry.
+function commitIdentity(root) {
+  return {
+    head: gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null,
+    branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
+    indexTree: gitOptional(root, ['write-tree'])?.trim() ?? null,
+    diffSha256: digest(gitOptional(root, ['diff', '--cached', '--binary']) ?? ''),
+  };
+}
+
+// The identity of a push: the HEAD commit and its tree, and the ref lines that git sends to pre-push.
+function pushIdentity(root, input) {
+  return {
+    head: gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null,
+    branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
+    indexTree: gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD^{tree}'])?.trim() ?? null,
+    diffSha256: digest(input),
+  };
+}
+
+/** Records the change in the ledger once: the same checkout, heads, trees and diff is one entry, whatever its state. */
+function recordChange(root, kind, identity, now) {
+  const checkout = realpathSync(root);
+  const changeId = digest(JSON.stringify([kind, checkout, identity.head, identity.branch, identity.indexTree, identity.diffSha256]));
+  const existing = readLedger(root).find((entry) => entry.change_id === changeId);
+  if (existing) return existing;
+  const entry = { change_id: changeId, kind, ...identity, checkout, at: formatInstant(now), state: 'pending' };
+  mkdirSync(stateDirOf(root), { recursive: true });
+  appendFileSync(ledgerOf(root), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  return entry;
+}
+
+/** Refuses the git operation: records the change and prints where the window ends. Exit code 1 refuses git's hook. */
+function refuse(root, kind, identity, next, now) {
+  const entry = recordChange(root, kind, identity, now);
+  const until = next === null ? 'no end date' : formatInstant(next);
+  process.stderr.write(`change window: ${kind} blocked until ${until}, change ${entry.change_id} recorded\n`);
+  return 1;
+}
+
+/**
+ * The git hook wrapper: runs the replaced hook first and returns its exit code when it fails. Then, for a guarded hook and
+ * an active window, the operation is refused and its change is recorded. A config that cannot be read refuses the operation.
+ */
 export function runClientHook({ name, previousDir, args }) {
-  return runPreviousHook(name, previousDir, args);
+  const input = READS_STDIN.includes(name) ? readFileSync(0, 'utf8') : undefined;
+  const previous = runPreviousHook(name, previousDir, args, input);
+  if (previous !== 0 || !GUARDED_HOOKS.includes(name)) return previous;
+  const root = repoRoot(process.cwd());
+  const config = readConfig(root);
+  if (config === null) return 0;
+  const kind = changeKind(name, config, args, input, root);
+  if (kind === null) return 0;
+  const now = changeWindowNow();
+  if (!isBlocked(now, config)) return 0;
+  const identity = kind === 'push' ? pushIdentity(root, input) : commitIdentity(root);
+  return refuse(root, kind, identity, nextEligibleAt(now, config), now);
 }
