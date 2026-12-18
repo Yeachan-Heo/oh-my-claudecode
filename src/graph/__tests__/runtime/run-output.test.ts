@@ -34,7 +34,11 @@ class FinalAnswerExecutor implements NodeExecutor {
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const summary = context.node.id === "term" ? "final answer" : `ok:${context.node.id}`;
-    return { outcome: "succeeded", output_summary: summary, evidence_refs: [] };
+    return {
+      outcome: "succeeded",
+      output_summary: summary,
+      evidence_refs: [{ kind: "command", ref: `cmd:${context.node.id}` }],
+    };
   }
 }
 
