@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { refreshCodeIndex, openCodeIndex } from '../lib/code-index/refresh.js';
 import { enclosingAt, searchCode, SEMANTIC_OFF_MESSAGE } from '../lib/code-index/graph.js';
-import { callersOf, calleesOf, impactOf, testGate, testsFor } from '../lib/code-index/edges.js';
+import { callersOf, calleesOf, diagramOf, historyOf, impactOf, testGate, testsFor } from '../lib/code-index/edges.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -24,10 +24,10 @@ function fail(text: string): CodeToolResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
-/** The answer as JSON, capped to OUTPUT_MAX_BYTES with the frame included. */
+/** The answer capped to OUTPUT_MAX_BYTES with the frame included. A string is sent as it is; anything else as JSON. */
 function answer(tool: string, payload: unknown): CodeToolResult {
   const meta = { tool, source: 'code-index' };
-  const text = JSON.stringify(payload, null, 2);
+  const text = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
   const overhead = Buffer.byteLength(frameUntrusted('', meta));
   return { content: [{ type: 'text', text: frameUntrusted(capToolText(text, OUTPUT_MAX_BYTES - overhead), meta) }] };
 }
@@ -159,6 +159,24 @@ const codeTestGateTool = defineCodeTool({
   run: (input, root, db) => testGate(root, db, input.files),
 });
 
+const codeHistoryTool = defineCodeTool({
+  name: 'code_history',
+  description: 'Commits that changed the lines of a definition, newest first (git log -L). The definition must be in the index.',
+  shape: symbolShape,
+  run: (input, root, db) => historyOf(root, db, input.symbol),
+});
+
+const codeDiagramTool = defineCodeTool({
+  name: 'code_diagram',
+  description:
+    'Mermaid source (graph LR) of a symbol with its callers up to depth steps and the definitions it calls. Pass the text to render_mermaid.',
+  shape: {
+    ...symbolShape,
+    depth: z.number().int().min(1).max(3).optional().describe('Caller steps, 1 to 3, default 1'),
+  },
+  run: (input, _root, db) => diagramOf(db, input.symbol, input.depth ?? 1),
+});
+
 export const codeIndexTools = [
   codeSearchTool,
   codeEnclosingTool,
@@ -167,4 +185,6 @@ export const codeIndexTools = [
   codeImpactTool,
   codeTestsForTool,
   codeTestGateTool,
+  codeHistoryTool,
+  codeDiagramTool,
 ];

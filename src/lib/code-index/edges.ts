@@ -301,3 +301,88 @@ export function testGate(root: string, db: Database, files?: string[]): GraphAns
     epistemic: 'name-match',
   };
 }
+
+/** Commits that changed the lines of the first definition named `name`, newest first, from git log -L. */
+export function historyOf(root: string, db: Database, name: string): GraphAnswer<{
+  commits: Array<{ hash: string; date: string; subject: string }>;
+}> {
+  const def = defsNamed(db, name)[0];
+  if (def === undefined) throw new Error(`No definition named ${name} in the index`);
+  const output = execFileSync(
+    'git',
+    ['-C', root, 'log', `-L:${name}:${def.path}`, '--no-color', '--date=short', '--format=OMC_COMMIT%x09%h%x09%ad%x09%s'],
+    { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const commits = output
+    .split('\n')
+    .filter((line) => line.startsWith('OMC_COMMIT\t'))
+    .map((line) => {
+      const [, hash, date, ...subject] = line.split('\t');
+      return { hash, date, subject: subject.join('\t') };
+    });
+  return {
+    op: 'code_history',
+    scope: { symbol: name, path: def.path, line: def.startLine },
+    data: { commits },
+    epistemic: 'name-match',
+  };
+}
+
+const MAX_DIAGRAM_EDGES = 40;
+
+/**
+ * Mermaid source (graph LR) of a symbol: its callers up to `depth` steps, and the definitions it calls, one step.
+ * The text is for render_mermaid; the header stands alone on its line.
+ */
+export function diagramOf(db: Database, name: string, depth: number): string {
+  const maxDepth = Math.min(Math.max(Math.trunc(depth), 1), 3);
+  const edges: Array<[string, string]> = [];
+  const edgeKeys = new Set<string>();
+  const addEdge = (from: string, to: string): void => {
+    const key = `${from}>${to}`;
+    if (edgeKeys.has(key) || edges.length >= MAX_DIAGRAM_EDGES) return;
+    edgeKeys.add(key);
+    edges.push([from, to]);
+  };
+
+  const visited = new Set<string>([name]);
+  let frontier = [name];
+  for (let level = 1; level <= maxDepth && frontier.length > 0; level++) {
+    const next: string[] = [];
+    for (const symbol of frontier) {
+      const sites = definitionSites(defsNamed(db, symbol));
+      for (const ref of refsNamed(db, symbol)) {
+        if (sites.has(`${ref.path}:${ref.line}`)) continue;
+        const owner = enclosingDef(db, ref.path, ref.line);
+        if (owner === null || owner.name === null || owner.name === symbol) continue;
+        addEdge(owner.name, symbol);
+        if (!visited.has(owner.name)) {
+          visited.add(owner.name);
+          next.push(owner.name);
+        }
+      }
+    }
+    frontier = next;
+  }
+  for (const def of defsNamed(db, name)) {
+    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
+      if (ref.name === name) continue;
+      for (const target of defsNamed(db, ref.name)) {
+        if (target.name !== null) addEdge(name, target.name);
+      }
+    }
+  }
+
+  const ids = new Map<string, string>();
+  const idOf = (node: string): string => {
+    const known = ids.get(node);
+    if (known !== undefined) return known;
+    const id = `n${ids.size}`;
+    ids.set(node, id);
+    return id;
+  };
+  const lines = ['graph LR'];
+  if (edges.length === 0) lines.push(`  ${idOf(name)}["${name}"]`);
+  for (const [from, to] of edges) lines.push(`  ${idOf(from)}["${from}"] --> ${idOf(to)}["${to}"]`);
+  return lines.join('\n');
+}
