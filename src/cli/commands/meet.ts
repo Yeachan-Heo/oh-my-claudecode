@@ -1,12 +1,14 @@
 /**
  * `omc meet` - meetings. Off unless OMC_MEETINGS=1 is set. `transcript` keeps a meeting's spoken lines and writes its
- * notes every few minutes (an isolated `claude -p` run per pass). Errors go to stderr with exit code 1.
+ * notes every few minutes (an isolated `claude -p` run per pass). `join` and `slack-huddle` open the meeting in a browser
+ * profile. Errors go to stderr with exit code 1.
  */
 
 import { join } from 'path';
 import type { Command } from 'commander';
 import { openProfilePage } from '../../meetings/browser.js';
 import { joinAsGuest } from '../../meetings/guest-join.js';
+import { joinSlackHuddle } from '../../meetings/slack-huddle.js';
 import {
   appendUtterance,
   isEnded,
@@ -107,6 +109,23 @@ export function registerMeetCommand(program: Command): void {
         try {
           const result = await joinAsGuest(page, provider, { url, name: options.name, mic: options.mic });
           console.log(JSON.stringify(result));
+        } catch (error) {
+          await page.close();
+          throw error;
+        }
+      }),
+    );
+
+  meet
+    .command('slack-huddle <url>')
+    .description('Join a Slack huddle muted, in the profile of the dedicated account; the browser stays open in the huddle')
+    .action((url: string) =>
+      runAction(async () => {
+        requireEnabled();
+        if (!/^https:\/\//.test(url)) throw new Error('huddle url must start with https://');
+        const page = await openProfilePage(join(meetingsDir(), 'browser-profile', 'slack'));
+        try {
+          console.log(JSON.stringify(await joinSlackHuddle(page, url)));
         } catch (error) {
           await page.close();
           throw error;
