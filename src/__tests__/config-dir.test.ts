@@ -28,6 +28,26 @@ describe('getClaudeConfigDir', () => {
     expect(getClaudeConfigDir()).toBe(normalize(join(homedir(), '.claude')));
   });
 
+  it('reads OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is empty (a worker whose scrubbed environment dropped it)', () => {
+    process.env.CLAUDE_CONFIG_DIR = '';
+    process.env.OMC_CLAUDE_CONFIG_DIR = join(tmpdir(), 'lead-claude-config');
+    try {
+      expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'lead-claude-config')));
+    } finally {
+      delete process.env.OMC_CLAUDE_CONFIG_DIR;
+    }
+  });
+
+  it('CLAUDE_CONFIG_DIR wins over OMC_CLAUDE_CONFIG_DIR', () => {
+    process.env.CLAUDE_CONFIG_DIR = join(tmpdir(), 'own-claude-config');
+    process.env.OMC_CLAUDE_CONFIG_DIR = join(tmpdir(), 'lead-claude-config');
+    try {
+      expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'own-claude-config')));
+    } finally {
+      delete process.env.OMC_CLAUDE_CONFIG_DIR;
+    }
+  });
+
   it('returns an absolute custom path unchanged aside from normalization', () => {
     process.env.CLAUDE_CONFIG_DIR = join(tmpdir(), 'custom-claude-config', '..', 'custom-claude-config');
     expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'custom-claude-config', '..', 'custom-claude-config')));

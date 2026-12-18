@@ -117,6 +117,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
+  { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },
@@ -127,6 +128,10 @@ const SCENARIOS: Scenario[] = [
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
+  { id: 'an-stop', script: 'accounts-notice.mjs', payload: stop('Done.') },
+  { id: 'an-prompt', script: 'accounts-notice.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
+  { id: 'an-failure', script: 'accounts-notice.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.

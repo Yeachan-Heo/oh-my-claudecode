@@ -184,17 +184,34 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
 }
 
 // The config directory the host loads user settings, transcripts and the user instruction file from, for a process that runs with
-// `env`: CLAUDE_CONFIG_DIR, otherwise .claude under home. This is the one rule for it: the wrapper judges the environment it builds
-// for the child with it (not its own), so the pre-read of the user rules and the child see the same directory, whichever way the
-// variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all: the default directory).
+// `env`: CLAUDE_CONFIG_DIR, otherwise OMC_CLAUDE_CONFIG_DIR, otherwise .claude under home (the same rule as scripts/lib/config-dir.mjs). This is the one rule
+// for it: the wrapper judges the environment it builds for the child with it (not its own), so the pre-read of the user rules and the child see
+// the same directory, whichever way the variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all).
 function configDirOf(env, home) {
-  return env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+  return env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || join(home, '.claude');
+}
+
+// The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
+// OMC_ALLOW_LOOPBACK_PROXY_PORT, and ANTHROPIC_BASE_URL is http://127.0.0.1:<that port>. The same rule is in src/config/models.ts and the hook scripts.
+function isAccountPoolGateway(env) {
+  if (env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  try {
+    const url = new URL(env.ANTHROPIC_BASE_URL);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+  } catch {
+    return false;
+  }
 }
 
 // True when ANTHROPIC_BASE_URL points outside Anthropic. An unparsable URL counts as foreign.
 function isForeignProvider(env) {
   const base = env.ANTHROPIC_BASE_URL;
   if (!base) return false;
+  if (isAccountPoolGateway(env)) return false;
   try {
     const host = new URL(base).hostname;
     return !(host === 'api.anthropic.com' || host.endsWith('.anthropic.com'));
@@ -217,5 +234,6 @@ module.exports = {
   stripOverrides,
   executorEnv,
   configDirOf,
+  isAccountPoolGateway,
   isForeignProvider,
 };

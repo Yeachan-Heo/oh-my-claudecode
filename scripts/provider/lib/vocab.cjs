@@ -62,6 +62,17 @@ const GATE_REASONS = Object.freeze({
   QUOTA: 'quota',
 });
 
+// Reasons of the account gate's response class (responseClass); the class itself is a FAILURE_CLASSES value.
+const ACCOUNT_REASONS = Object.freeze({
+  RETRY_AFTER: 'retry_after',
+  BODY_PATTERN: 'body_pattern',
+  UNIFIED_REJECTED: 'unified_rejected',
+  BILLING: 'billing',
+  FORBIDDEN: 'forbidden',
+  THROTTLE_LIMIT: 'throttle_limit',
+  AUTH_REJECTED: 'auth_rejected',
+});
+
 // Quota levels: PAUSE stops new starts, STOP also aborts running workers, WORK means below both thresholds.
 const QUOTA_LEVELS = Object.freeze({
   PAUSE: 'PAUSE',
@@ -92,6 +103,7 @@ const WORKER_EVENT_RESULTS = Object.freeze({
   ABORTED_BAD_CONFIG: 'aborted-bad-config',
   ABORTED_NO_ROLE: 'aborted-no-role',
   ABORTED_NO_SLOT: 'aborted-no-slot',
+  ABORTED_NO_ACCOUNT: 'aborted-no-account',
   END: 'end',
   INTEGRITY: 'integrity',
 });
@@ -190,6 +202,7 @@ module.exports = {
   FAILURE_CLASSES,
   DONE_CLAIM_KEYS,
   GATE_REASONS,
+  ACCOUNT_REASONS,
   QUOTA_LEVELS,
   EXIT,
   signalExitCode,
