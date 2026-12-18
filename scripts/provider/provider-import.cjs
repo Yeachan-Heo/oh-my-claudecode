@@ -1,3 +1,4 @@
+/* global AbortSignal, Buffer, URL, __dirname, module, process, require */
 'use strict';
 // Provider import: a deep link (omc:// or ccr://), a manifest (https URL) or a local manifest file becomes a profile in
 // providers.jsonc, or an openai-chat endpoint in endpoints.jsonc. The link, payload and manifest fields and the protocol
