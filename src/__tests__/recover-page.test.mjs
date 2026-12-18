@@ -116,7 +116,7 @@ describe('recoverPage', () => {
     const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0 });
 
     expect(web.urls().some((url) => url.startsWith('https://r.jina.ai/'))).toBe(false);
-    expect(result.tried.some((entry) => entry.startsWith('jina:'))).toBe(false);
+    expect(result.tried.some((entry) => entry.route === 'jina')).toBe(false);
   });
 
   it('uses Jina with a Bearer key when JINA_API_KEY is set', async () => {
