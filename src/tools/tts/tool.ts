@@ -45,11 +45,13 @@ export const ttsTool: ToolDef = {
           sampleRate: input.data.sample_rate,
           bitRate: input.data.bit_rate,
           persona,
+          withTimestamps: input.data.with_timestamps === true,
         },
         chain,
       );
       const lines = [`Saved ${outcome.bytes} bytes to ${outcome.file} (provider=${outcome.provider}, codec=${outcome.codec}).`];
       if (outcome.note) lines.push(outcome.note);
+      if (outcome.timingFile) lines.push(`Word timings: ${outcome.timingFile}.`);
       lines.push(`Candidates: ${outcome.attempts.join('; ')}.`);
       return ok(lines.join('\n'));
     } catch (error) {

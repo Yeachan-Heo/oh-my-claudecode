@@ -6,20 +6,22 @@
  */
 
 import { basename, extname } from 'node:path';
+import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { openAiSpeechConfig } from './config.js';
 import type { Persona, PersonaBinding } from './persona.js';
 import { maskSecrets } from './http.js';
-import { outputFile, writeAudio, type SpeechCodec } from './output.js';
+import { outputFile, writeAudio, writeSidecar, type SpeechCodec } from './output.js';
+import { LETTA_SPEECH_MODEL, synthesizeLetta, type LettaWordTiming } from './providers/letta.js';
 import { synthesizeLocal } from './providers/local.js';
 import { synthesizeOpenAi } from './providers/openai.js';
 import { synthesizeXai, xaiApiKey, type XaiSpeechRequest } from './providers/xai.js';
 
-export const TTS_PROVIDERS = ['openai', 'xai', 'local'] as const;
+export const TTS_PROVIDERS = ['openai', 'xai', 'letta', 'local'] as const;
 export type TtsProviderName = (typeof TTS_PROVIDERS)[number];
 export const DEFAULT_TTS_CHAIN: readonly TtsProviderName[] = ['openai', 'xai', 'local'];
 
-const CLOUD_PROVIDERS: readonly TtsProviderName[] = ['openai', 'xai'];
+const CLOUD_PROVIDERS: readonly TtsProviderName[] = ['openai', 'xai', 'letta'];
 
 /** The chain from OMC_TTS_CHAIN, or the default when it is unset. A name that is not a provider is an error. */
 export function ttsChain(raw: string | undefined = process.env.OMC_TTS_CHAIN): TtsProviderName[] {
@@ -67,6 +69,8 @@ export interface SpeechJob {
   bitRate?: number;
   /** The persona of the call: its voice and model per provider, and its preferred provider. */
   persona?: Persona;
+  /** Letta only: also write the word timings to a .json file beside the audio. */
+  withTimestamps?: boolean;
 }
 
 export interface SpeechOutcome {
@@ -79,22 +83,51 @@ export interface SpeechOutcome {
   attempts: string[];
   /** A note for the caller when the file differs from the request (a local WAV for an MP3 request). */
   note?: string;
+  /** The word-timing file, when the request asked for timings and the provider returned them. */
+  timingFile?: string;
 }
 
 /** A candidate that is not used for this request: it is not configured or cannot honour the request. */
 class Skip extends Error {}
 
+interface SpeechReply {
+  audio: Buffer;
+  timing?: LettaWordTiming;
+}
+
 interface CloudCall {
   detail: string;
   /** The key to mask in the error text of this call. */
   secret: string;
-  send(): Promise<Buffer>;
+  send(): Promise<SpeechReply>;
 }
 
 /** Checks a cloud candidate's settings and the request before any network call. A setting problem is a Skip. */
-function cloudCall(provider: 'openai' | 'xai', job: SpeechJob, binding: PersonaBinding): CloudCall {
+function cloudCall(provider: Exclude<TtsProviderName, 'local'>, job: SpeechJob, binding: PersonaBinding): CloudCall {
   try {
     const voice = job.voice ?? binding.voice;
+    if (job.withTimestamps && provider !== 'letta') throw new Skip('it does not take with_timestamps');
+    if (provider === 'letta') {
+      if (job.sampleRate !== undefined || job.bitRate !== undefined) {
+        throw new Skip('it does not take sample_rate or bit_rate');
+      }
+      if (voice === undefined) throw new Skip('it needs voice_id');
+      const settings = lettaSettings();
+      const model = binding.model ?? LETTA_SPEECH_MODEL;
+      const request = {
+        text: job.text,
+        codec: job.codec,
+        voice,
+        model,
+        language: job.language,
+        withTimestamps: job.withTimestamps === true,
+      };
+      return {
+        detail: `model=${model}`,
+        secret: settings.apiKey,
+        send: () => synthesizeLetta(settings, request),
+      };
+    }
     if (provider === 'openai') {
       if (job.sampleRate !== undefined || job.bitRate !== undefined) {
         throw new Skip('it does not take sample_rate or bit_rate');
@@ -103,7 +136,7 @@ function cloudCall(provider: 'openai' | 'xai', job: SpeechJob, binding: PersonaB
       return {
         detail: `model=${config.model}`,
         secret: config.apiKey,
-        send: () => synthesizeOpenAi(config, { text: job.text, codec: job.codec, voice }),
+        send: async () => ({ audio: await synthesizeOpenAi(config, { text: job.text, codec: job.codec, voice }) }),
       };
     }
     const apiKey = xaiApiKey();
@@ -115,7 +148,11 @@ function cloudCall(provider: 'openai' | 'xai', job: SpeechJob, binding: PersonaB
       sampleRate: job.sampleRate,
       bitRate: job.bitRate,
     };
-    return { detail: `voice=${voice ?? 'eve'}`, secret: apiKey, send: () => synthesizeXai(apiKey, request) };
+    return {
+      detail: `voice=${voice ?? 'eve'}`,
+      secret: apiKey,
+      send: async () => ({ audio: await synthesizeXai(apiKey, request) }),
+    };
   } catch (error) {
     if (error instanceof Skip) throw error;
     throw new Skip(error instanceof Error ? error.message : String(error));
@@ -132,6 +169,12 @@ export function wavSiblingOf(outputPath: string): string {
   return ext === '' ? `${outputPath}.wav` : `${outputPath.slice(0, -ext.length)}.wav`;
 }
 
+/** The word-timing file beside an audio file: a.mp3 becomes a.json. */
+export function timingSiblingOf(file: string): string {
+  const ext = extname(file);
+  return ext === '' ? `${file}.json` : `${file.slice(0, -ext.length)}.json`;
+}
+
 async function localSpeech(job: SpeechJob, binding: PersonaBinding, attempts: string[]): Promise<SpeechOutcome> {
   const target = job.codec === 'wav' ? job.file : outputFile(wavSiblingOf(job.outputPath));
   let bytes: number;
@@ -140,7 +183,11 @@ async function localSpeech(job: SpeechJob, binding: PersonaBinding, attempts: st
   } catch (error) {
     throw new Error([...attempts, `local: failed: ${messageOf(error)}`].join('; '));
   }
-  attempts.push('local: saved (the voice engine of the voice module)');
+  attempts.push(
+    job.withTimestamps
+      ? 'local: saved (the voice engine of the voice module; it writes no word timings)'
+      : 'local: saved (the voice engine of the voice module)',
+  );
   const note =
     job.codec === 'mp3'
       ? `Note: the local engine writes WAV only, so ${basename(job.outputPath)} was replaced by ${basename(target)}.`
@@ -170,10 +217,15 @@ export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProvider
       throw error;
     }
     try {
-      const bytes = await call.send();
-      const size = writeAudio(job.file, bytes);
+      const reply = await call.send();
+      const size = writeAudio(job.file, reply.audio);
+      let timingFile: string | undefined;
+      if (reply.timing) {
+        timingFile = timingSiblingOf(job.file);
+        writeSidecar(timingFile, `${JSON.stringify(reply.timing, null, 2)}\n`);
+      }
       attempts.push(`${provider}: saved (${call.detail})`);
-      return { file: job.file, bytes: size, provider, codec: job.codec, attempts };
+      return { file: job.file, bytes: size, provider, codec: job.codec, attempts, timingFile };
     } catch (error) {
       attempts.push(`${provider}: failed: ${maskSecrets(messageOf(error), call.secret)}`);
     }

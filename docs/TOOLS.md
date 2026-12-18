@@ -951,7 +951,9 @@ Speech audio for a text, written to a file in the project. It is registered only
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_TTS_CHAIN` | `openai,xai,local` | Providers in the order they are tried: `openai`, `xai`, `local`. For an MP3 request the cloud providers go before `local`; for WAV the order is kept. |
+| `OMC_TTS_CHAIN` | `openai,xai,local` | Providers in the order they are tried: `openai`, `xai`, `letta`, `local`. For an MP3 request the cloud providers go before `local`; for WAV the order is kept. |
+| `LETTA_BASE_URL` | none | Base URL of Letta Cloud for `letta` (https, or a loopback http address). Not read unless `letta` is in the chain. |
+| `LETTA_API_KEY` | none | Letta Cloud key for `letta`. Masked in error text. Without it and `LETTA_BASE_URL` the candidate is skipped with a sign-in message. |
 | `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
 | `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
 | `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
@@ -967,6 +969,7 @@ Speaks `text` (1 to 15000 characters). `output_path` is resolved from the projec
 
 - `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set.
 - `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+- `letta`: `POST <LETTA_BASE_URL>/v1/audio/speech` with the voice, the model (`eleven_v4` unless the persona names one), `output_format` (`mp3_44100_128` or `wav_44100`) and `language` as `language_code`. Letta Cloud charges the organization's credits. `with_timestamps` calls `/v1/audio/speech/with-timestamps` and writes the word timings to a `.json` file beside the audio. A 402 reply names the credits and is not retried; a 500 reply is retried once. `voice_id` is required. The candidate needs a voice and `LETTA_API_KEY`; without them it is skipped with a sign-in message.
 - `local`: the voice engine writes a WAV file. For an MP3 request the file is named after the request with the `.wav` suffix, and the reply says so. The engine's own voice is used; `voice_id`, `language`, `sample_rate` and `bit_rate` are not passed to it.
 
 Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters. A failing `local` engine ends the chain with the call's error.
