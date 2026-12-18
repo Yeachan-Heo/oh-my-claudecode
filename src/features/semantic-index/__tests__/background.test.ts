@@ -14,10 +14,14 @@ vi.mock('../../../lib/worktree-paths.js', async () => {
 });
 
 let dir = '';
+let savedStateDir: string | undefined;
 let server: FakeEmbeddingServer;
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'omc-semantic-background-'));
+  // A project outside git keeps its state in the home directory unless OMC_STATE_DIR is set, so the tests pin it.
+  savedStateDir = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = join(dir, 'omc-state');
   projectRoot = join(dir, 'project');
   mkdirSync(join(projectRoot, 'src'), { recursive: true });
   writeFileSync(join(projectRoot, 'src', 'auth.ts'), 'export function login(user: string) {\n  return user;\n}\n');
@@ -26,6 +30,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server.close();
+  if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = savedStateDir;
   rmSync(dir, { recursive: true, force: true });
 });
 

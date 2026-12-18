@@ -7,10 +7,16 @@ import { semanticIndexDbPath } from '../../features/semantic-index/store.js';
 import { startFakeEmbeddingServer, type FakeEmbeddingServer } from '../../features/semantic-index/__tests__/fake-embedding-server.js';
 
 let root = '';
+let stateDir = '';
+let savedStateDir: string | undefined;
 let server: FakeEmbeddingServer;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'omc-semantic-cli-'));
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-semantic-cli-state-'));
+  // A project outside git keeps its state in the home directory unless OMC_STATE_DIR is set, so the tests pin it.
+  savedStateDir = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = stateDir;
   mkdirSync(join(root, 'src'));
   writeFileSync(join(root, 'src', 'auth.ts'), 'export function login(user: string) {\n  return user;\n}\n');
   server = await startFakeEmbeddingServer(64);
@@ -18,7 +24,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server.close();
+  if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = savedStateDir;
   rmSync(root, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
 });
 
 const ON = { OMC_SEMANTIC_INDEX: '1', OMC_SEMANTIC_MODEL: 'fake-embed' };
