@@ -179,7 +179,7 @@ describe("irc inbound", () => {
       sleep,
     });
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/^WARN: irc connection failed/));
-    expect(sleep.mock.calls[0][0]).toBe(2000);
+    expect(sleep).toHaveBeenCalledWith(2000, expect.anything());
   });
 });
 
