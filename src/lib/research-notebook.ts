@@ -176,6 +176,15 @@ export function synthesizeResearchReport(input: ResearchReportInput): string {
   return `${lines.join('\n').trimEnd()}\n`;
 }
 
+/**
+ * Cells that did not fail. A cell with an error output failed; a cell without outputs (nothing printed) succeeded.
+ * Port of gajae-code countSuccessfulNotebookRuns (MIT licence), packages/coding-agent/src/rlm/complete-research-tool.ts,
+ * with the stderr stream rule dropped: stderr is never a stream output here.
+ */
+export function countSuccessfulNotebookRuns(notebook: NotebookDocument): number {
+  return notebook.cells.filter((cell) => !cell.outputs.some((out) => out.output_type === 'error')).length;
+}
+
 /** Writes the run.json and an empty notebook of a new run. */
 export async function createRunFiles(runDir: string, run: ResearchRun): Promise<void> {
   await atomicWriteJson(notebookFilePath(runDir), emptyNotebook());

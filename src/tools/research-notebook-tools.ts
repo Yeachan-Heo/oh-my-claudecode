@@ -1,6 +1,6 @@
 /**
- * research_start and research_exec: a research run with a notebook. research_exec runs Python code in a persistent
- * interpreter outside the python_repl sandbox (see lib/research-runner.ts). Each run is one folder under
+ * research_start, research_exec and research_complete: a research run with a notebook. research_exec runs Python code in
+ * a persistent interpreter outside the python_repl sandbox (see lib/research-runner.ts). Each run is one folder under
  * .omc/research/runs/<researchSessionID>/ (lib/research-notebook.ts). Registered with the research group
  * (OMC_ENABLE_TOOLS=research), in buildOptInTools.
  */
@@ -14,6 +14,7 @@ import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import {
   appendCell,
+  countSuccessfulNotebookRuns,
   createRunFiles,
   executionCell,
   readNotebook,
@@ -33,8 +34,10 @@ import {
   type RunnerReply,
 } from '../lib/research-runner.js';
 import { LockTimeoutError, withLock } from './python-repl/session-lock.js';
+import { uncertainClaimIds } from './research-ledger-tools.js';
 
 const QUEUE_TIMEOUT_MS = 30_000;
+const DEFAULT_MIN_SUCCESSFUL_RUNS = 1;
 const DEFAULT_TIMEOUT_SECONDS = 60;
 // The result of research_exec is capped at this many bytes, the frame of the untrusted text included.
 const EXEC_RESULT_MAX_BYTES = 16 * 1024;
@@ -192,6 +195,14 @@ async function runExec(input: ExecInput): Promise<ToolResult> {
   );
 }
 
+/** OMC_RESEARCH_MIN_RUNS: the successful cells that final=true needs. Default 1; 0 turns the check off. */
+function minSuccessfulRuns(): number {
+  const raw = process.env.OMC_RESEARCH_MIN_RUNS?.trim();
+  if (raw === undefined || raw === '') return DEFAULT_MIN_SUCCESSFUL_RUNS;
+  if (!/^\d+$/.test(raw)) throw new Error(`OMC_RESEARCH_MIN_RUNS must be a whole number, got "${raw}"`);
+  return Number(raw);
+}
+
 async function runComplete(input: CompleteInput): Promise<ToolResult> {
   const runId = input.researchSessionID;
   const runDir = researchRunDir(runId);
@@ -201,11 +212,29 @@ async function runComplete(input: CompleteInput): Promise<ToolResult> {
       const run = await readRun(runDir);
       if (run === null) return fail(`research_complete: no research run ${runId}; call research_start first`);
       if (run.status === 'closed') return fail(`research_complete: run ${runId} is already closed`);
+      const notebook = await readNotebook(runDir);
+      if (input.final) {
+        const minRuns = minSuccessfulRuns();
+        const successful = countSuccessfulNotebookRuns(notebook);
+        if (successful < minRuns) {
+          return fail(
+            `research_complete: final=true needs at least ${minRuns} successful run(s) in the notebook; ` +
+              `it has ${successful}. Use final=false for a draft.`,
+          );
+        }
+        const uncertain = await uncertainClaimIds(runId);
+        if (uncertain.length > 0) {
+          return fail(
+            'research_complete: final=true needs an accepted or rejected verdict for every claim; ' +
+              `uncertain: ${uncertain.join(', ')}. Add evidence with research_ledger, or use final=false.`,
+          );
+        }
+      }
       const now = new Date().toISOString();
       const report = synthesizeResearchReport({
         title: run.title,
         summary: input.summary,
-        notebook: await readNotebook(runDir),
+        notebook,
         dataPath: run.dataPath,
         generatedAt: now,
       });
