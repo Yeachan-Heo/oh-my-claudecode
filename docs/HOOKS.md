@@ -369,7 +369,7 @@ Enforces continuation when an execution mode is active. This is the hook that ke
 
 #### accounts-notice (`accounts-notice.mjs`)
 
-Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows). See `docs/PROVIDER-WORKERS.md`.
+Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows); the row's `worker_id` is `OMC_ACCOUNTS_WORKER_ID`, which a Claude worker of the account pool gets for each start. See `docs/PROVIDER-WORKERS.md`.
 
 #### budget-guard (`budget-guard.mjs`)
 

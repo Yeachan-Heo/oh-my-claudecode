@@ -3,7 +3,8 @@
 //   Stop, UserPromptSubmit: systemMessage with the account changes of this session that were not shown yet (cursor per session in
 //     accounts/cursors/<session>, so each change is shown once). UserPromptSubmit also restarts the account gateway when it is down
 //     (OMC_ACCOUNT_POOL set; the port is fixed, so the address in the session stays valid) and says so.
-//   StopFailure: appends one row to accounts/failures.jsonl under the pool lock and returns only terminalSequence (a desktop notification
+//   StopFailure: appends one row to accounts/failures.jsonl under the pool lock (worker_id from OMC_ACCOUNTS_WORKER_ID, set for a Claude
+//     worker of the pool) and returns only terminalSequence (a desktop notification
 //     and a bell, OSC 777 and OSC 9). Claude Code drops every other output of this event.
 // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the script ends at once with no output. Only ids, reasons, error codes and times
 // are written or printed: no token, key, key path or label.
@@ -66,7 +67,7 @@ function failureRow(data, env, session, now) {
     error: code,
     error_details: mask(String(data.error_details ?? '')).slice(0, FAILURE_DETAIL_MAX),
   };
-  const worker = nonEmpty(env.OMC_TEAM_WORKER);
+  const worker = nonEmpty(env.OMC_ACCOUNTS_WORKER_ID);
   if (worker) row.worker_id = worker.slice(0, WORKER_ID_MAX);
   return row;
 }

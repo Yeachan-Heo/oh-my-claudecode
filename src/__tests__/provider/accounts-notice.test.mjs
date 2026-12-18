@@ -247,6 +247,7 @@ describe('accounts-view', () => {
       'account changed from b to a (back to the pinned account)',
     );
     expect(view.causeWord('auth_rejected')).toBe('auth rejected');
+    expect(view.causeWord('rate_limit')).toBe('limit');
     expect(view.causeWord('something_new')).toBe('something_new');
   });
 

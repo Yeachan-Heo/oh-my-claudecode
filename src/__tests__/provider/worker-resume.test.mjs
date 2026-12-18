@@ -38,6 +38,7 @@ const FAKE_CLAUDE = [
   "const at = (name) => { const k = argv.indexOf(name); return k < 0 ? null : argv[k + 1]; };",
   "const sessionId = at('--session-id') || at('--resume');",
   "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
+  "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
   "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
@@ -169,6 +170,14 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '0' });
     expect(r.status, r.stderr).toBe(0);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+
+  it('a failure row of another start (another worker id) does not resume this child', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ALIEN: '1' });
+    expect(r.status, r.stderr).toBe(1);
     expect(f.runs()).toHaveLength(1);
     expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
   }, 60_000);
