@@ -7,6 +7,12 @@ export interface CompressChainItem {
   prepared: unknown;
 }
 
+export interface RuleTest {
+  name: string;
+  input: string;
+  expected: string;
+}
+
 export interface CompressRule {
   id: string;
   file: string;
@@ -14,6 +20,7 @@ export interface CompressRule {
   command: RegExp | null;
   passthrough: boolean;
   chain: CompressChainItem[];
+  tests: RuleTest[];
 }
 
 export interface RuleFilePaths {
@@ -41,3 +48,4 @@ export function applyCompressRules(
   input: { tool: string; command: string | null; text: string },
 ): AppliedRule | null;
 export function claimCompressNotice(stateRoot: string, session: string): boolean;
+export function applyChain(chain: CompressChainItem[], text: string): string;

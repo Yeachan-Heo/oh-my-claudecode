@@ -17,13 +17,16 @@ import {
   compressToolOutput,
 } from '../../../scripts/lib/tool-output-compress.mjs';
 import {
+  applyChain,
   findCompressRule,
   loadCompressRules,
   readRulesFile,
   ruleFilePaths,
   trustRuleFile,
   type RuleFilePaths,
+  type RuleTest,
 } from '../../../scripts/lib/compress-rules.mjs';
+import { RTK_RULES } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The savings log keeps 30 days of rows, so a window cannot reach further back. */
@@ -257,4 +260,52 @@ export function compressTrustCommand(options: CompressCommandOptions = {}): numb
     console.error(`[omc compress] ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   }
+}
+
+export interface CompressRulesTestOptions extends CompressCommandOptions {
+  /** Runs the tests of this rule only. */
+  rule?: string;
+}
+
+/**
+ * `omc compress rules test [--rule <id>]`: runs the tests of the built-in rules (ported from rtk), the user rules and the
+ * trusted project rules. Each failing test prints its rule id, its name and both texts. Returns 1 when a test fails or the
+ * named rule does not exist; 0 otherwise.
+ */
+export function compressRulesTestCommand(options: CompressRulesTestOptions = {}): number {
+  const suites: Array<{ id: string; tests: RuleTest[]; run: (input: string) => string }> = RTK_RULES.map((rule) => ({
+    id: rule.id,
+    tests: rule.tests,
+    run: (input: string) => applyChain(rule.chain, input),
+  }));
+  const { rules, notices } = loadCompressRules(pathsFor(options));
+  for (const notice of notices) console.log(notice);
+  for (const rule of rules) {
+    suites.push({
+      id: rule.id,
+      tests: rule.tests,
+      run: (input: string) => (rule.passthrough ? input : applyChain(rule.chain, input)),
+    });
+  }
+  const chosen = suites.filter((suite) => options.rule === undefined || suite.id === options.rule);
+  if (options.rule !== undefined && chosen.length === 0) {
+    console.error(`[omc compress] no rule named ${options.rule}`);
+    return 1;
+  }
+  let passed = 0;
+  let failed = 0;
+  for (const suite of chosen) {
+    for (const test of suite.tests) {
+      const actual = suite.run(test.input);
+      if (actual === test.expected) {
+        passed++;
+        continue;
+      }
+      failed++;
+      console.error(`[omc compress] ${suite.id}: test "${test.name}" failed: expected ${JSON.stringify(test.expected)}, got ${JSON.stringify(actual)}`);
+    }
+  }
+  if (failed > 0) return 1;
+  console.log(`${passed} rule test(s) passed`);
+  return 0;
 }

@@ -125,11 +125,17 @@ describe('stage order of the rtk methods', () => {
 
 describe('omc compress rules test', () => {
   it('passes with the built-in rules alone', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-rules-builtin-'));
+    const saved = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(dir, 'config');
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
-      expect(compressRulesTestCommand({ cwd: process.cwd() })).toBe(0);
+      expect(compressRulesTestCommand({ cwd: dir })).toBe(0);
     } finally {
       log.mockRestore();
+      if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = saved;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

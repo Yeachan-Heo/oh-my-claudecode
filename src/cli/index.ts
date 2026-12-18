@@ -53,6 +53,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import {
   compressRulesExplainCommand,
+  compressRulesTestCommand,
   compressRulesValidateCommand,
   compressSimulateCommand,
   compressStatsCommand,
@@ -1436,6 +1437,18 @@ Examples:
   $ omc compress rules explain "make test"       Show the rule for make test`)
   .action((command: string) => {
     process.exit(compressRulesExplainCommand(command));
+  });
+
+compressRulesCmd
+  .command('test')
+  .description('Run the tests of the built-in, user and trusted project rules (exit 1 when one fails)')
+  .option('--rule <id>', 'run the tests of this rule only')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules test                     Run every rule test
+  $ omc compress rules test --rule uv-sync      Run the tests of uv-sync`)
+  .action((options) => {
+    process.exit(compressRulesTestCommand(options));
   });
 
 compressCmd
