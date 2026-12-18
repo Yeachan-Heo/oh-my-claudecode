@@ -343,6 +343,8 @@ Events go to `<stateDir>/workers.jsonl`: a start row (role, name, team, provider
 - Claude: `--permission-mode acceptEdits`, `--settings '{"permissions":{"denyInsteadOfPrompting":true}}'` (a tool that needs consent is denied, not asked), `--add-dir <team state root>`, and `--allowedTools` with `Bash(omc team api:*)` plus the rules in `team.workerAllow` of `.omc-config.json`. Auto mode is not used until the host probe (`scripts/probe-team-worker-permissions.sh`) confirms it on a logged-in host.
 - Codex: `-s workspace-write -a never --add-dir <team state root>`.
 
+A role whose agent definition denies both `Write` and `Edit` (today analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer; the list is read from the agent files) gets a read profile on Claude: `--permission-mode dontAsk` with `Read`, `Grep`, `Glob` and `Bash(omc team api:*)` only. The verdict roles (critic, code-reviewer, security-reviewer) may also edit their own verdict file. Codex keeps `workspace-write` for these roles. Without `omc` on the `PATH` the team API runs through the plugin bridge, which the read profile does not allow, so those roles keep the guarded profile.
+
 Gemini, cursor, grok and antigravity workers keep their bypass. Under a profile the caller's `extraFlags` lose the flags that widen permissions (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`).
 
 ## Advisor consultations
