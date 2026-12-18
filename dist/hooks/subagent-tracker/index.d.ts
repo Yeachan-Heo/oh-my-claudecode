@@ -29,6 +29,8 @@ export interface SubagentInfo {
     output_summary?: string;
     tool_usage?: ToolUsageEntry[];
     token_usage?: TokenUsage;
+    /** Set on stop when the transcript total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+    token_limit_exceeded?: boolean;
     model?: string;
     synthetic?: boolean;
     telemetry_status?: "unmatched_stop";
@@ -60,7 +62,12 @@ export interface TokenUsage {
     input_tokens: number;
     output_tokens: number;
     cache_read_tokens: number;
+    /** Written by the transcript total; absent on records from older state. */
+    cache_creation_tokens?: number;
     cost_usd: number;
+    /** The total is a lower bound: a budget, size cap or missing usage cut the transcript read short. */
+    partial?: boolean;
+    partial_reason?: "deadline" | "size-cap" | "no-usage-records";
 }
 export interface SubagentTrackingState {
     agents: SubagentInfo[];
@@ -95,6 +102,14 @@ export interface SubagentStopInput {
     output?: string;
     /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
     success?: boolean;
+    /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
+    agent_transcript_path?: string;
+    last_assistant_message?: string;
+    stop_hook_active?: boolean;
+}
+export interface SubagentStopOptions {
+    /** Clock in ms (test seam). Defaults to Date.now. */
+    now?: () => number;
 }
 export interface HookOutput {
     continue: boolean;
@@ -105,6 +120,7 @@ export interface HookOutput {
         stale_agents?: string[];
     };
     suppressOutput?: boolean;
+    systemMessage?: string;
 }
 export interface AgentIntervention {
     type: "timeout" | "deadlock" | "excessive_cost" | "file_conflict";
@@ -189,7 +205,7 @@ export declare function processSubagentStart(input: SubagentStartInput): HookOut
 /**
  * Process SubagentStop event
  */
-export declare function processSubagentStop(input: SubagentStopInput): HookOutput;
+export declare function processSubagentStop(input: SubagentStopInput, options?: SubagentStopOptions): HookOutput;
 /**
  * Cleanup stale agents (mark as failed)
  */

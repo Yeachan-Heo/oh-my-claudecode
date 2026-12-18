@@ -120,6 +120,7 @@ NON_ASK_PREFIXES = (
     "Caveat:",
     "[OMC: work state from before the compaction",
     "[compaction checkpoint, written by a model",
+    "[OMC: instructions of the user from before the compaction",
 )
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 WORD_RE = re.compile(r"\w{4,}")

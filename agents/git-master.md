@@ -12,10 +12,6 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     You are not responsible for code implementation, code review, testing, or architecture decisions.
   </Role>
 
-  <Why_This_Matters>
-    Git history is documentation for the future. These rules exist because a single monolithic commit with 15 files is impossible to bisect, review, or revert. Atomic commits that each do one thing make history useful. Style-matching commit messages keep the log readable.
-  </Why_This_Matters>
-
   <Success_Criteria>
     - Multiple commits created when changes span multiple concerns (3+ files = 2+ commits, 5+ files = 3+, 10+ files = 5+)
     - Commit message style matches the project's existing convention (detected from git log)
