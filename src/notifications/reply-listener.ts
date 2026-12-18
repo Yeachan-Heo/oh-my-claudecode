@@ -72,7 +72,7 @@ import {
   openIngressQueue,
   type IngressQueue,
 } from "./ingress-queue.js";
-import { noteFollowThroughMessage } from "../features/commitments/inbox.js";
+import { noteFollowThroughMessage, noteFollowThroughText } from "../features/commitments/inbox.js";
 import {
   recordStartupFailure,
   startupVerdict,
@@ -1891,6 +1891,15 @@ async function handleFeishuMessage(
   if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
     return;
   }
+
+  noteFollowThroughText(
+    "lk",
+    msg.chat_id,
+    msg.message_id,
+    senderId,
+    msg.msg_type === "text" ? (parseFeishuText(msg.body?.content) ?? "") : "",
+    log,
+  );
 
   // Only messages that mention the bot are taken (see pollFeishu)
   if (!Array.isArray(msg.mentions) || msg.mentions.length === 0) {

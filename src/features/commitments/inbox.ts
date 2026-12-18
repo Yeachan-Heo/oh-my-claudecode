@@ -148,16 +148,29 @@ export function openSharedInbox(): Inbox {
  * OMC_FOLLOW_THROUGH=1. A failure is reported and never stops the reply path.
  */
 export function noteFollowThroughMessage(message: InboundMessage, report: (line: string) => void): void {
+  noteFollowThroughText(
+    CHANNEL_BY_PLATFORM[message.platform],
+    message.chat,
+    message.messageId,
+    message.senderId,
+    message.text,
+    report,
+  );
+}
+
+/** The same capture for a platform whose listener does not build an InboundMessage (Lark). */
+export function noteFollowThroughText(
+  channel: SourceChannel,
+  chat: string,
+  messageId: string,
+  senderId: string,
+  text: string,
+  report: (line: string) => void,
+): void {
   if (!followThroughEnabled()) return;
   try {
     captureMessage(
-      {
-        channel: CHANNEL_BY_PLATFORM[message.platform],
-        chat: message.chat,
-        messageId: message.messageId,
-        senderId: message.senderId,
-        text: message.text,
-      },
+      { channel, chat, messageId, senderId, text },
       getFollowThroughConfig().sources,
       openSharedInbox(),
       new Date(),

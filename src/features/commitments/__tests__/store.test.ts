@@ -30,6 +30,7 @@ describe("commitment store", () => {
   it("parses a source reference into channel, chat and message id", () => {
     expect(parseSourceRef("tg:1:42")).toEqual({ channel: "tg", chat: "1", messageId: "42" });
     expect(parseSourceRef("tg:-100123:7")).toEqual({ channel: "tg", chat: "-100123", messageId: "7" });
+    expect(parseSourceRef("lk:oc_1:om_2")).toEqual({ channel: "lk", chat: "oc_1", messageId: "om_2" });
     expect(() => parseSourceRef("xx:1:42")).toThrow(CommitmentError);
     expect(() => parseSourceRef("tg:1")).toThrow(CommitmentError);
   });

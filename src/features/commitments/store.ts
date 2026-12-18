@@ -18,7 +18,7 @@ export const EXIT_INTAKE_PAUSED = 3;
 /** The change was saved, but the confirmation to the source chat did not reach it. */
 export const EXIT_REPLY_NOT_DELIVERED = 4;
 
-export const SOURCE_CHANNELS = ["tg", "dc", "sl"] as const;
+export const SOURCE_CHANNELS = ["tg", "dc", "sl", "lk"] as const;
 export type SourceChannel = (typeof SOURCE_CHANNELS)[number];
 
 export type CommitmentStatus = "proposed" | "open" | "done" | "rejected" | "paused";
@@ -73,8 +73,8 @@ export class CommitmentError extends Error {
 }
 
 const MAX_TEXT_CHARS = 500;
-const SOURCE_PATTERN = /^(tg|dc|sl):([^:\s]+):([^:\s]+)$/;
-const CHAT_PATTERN = /^(tg|dc|sl):[^:\s]+$/;
+const SOURCE_PATTERN = /^(tg|dc|sl|lk):([^:\s]+):([^:\s]+)$/;
+const CHAT_PATTERN = /^(tg|dc|sl|lk):[^:\s]+$/;
 
 /** True only when OMC_FOLLOW_THROUGH is exactly "1". Default off. */
 export function followThroughEnabled(): boolean {

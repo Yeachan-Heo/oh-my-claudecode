@@ -4,7 +4,7 @@
  */
 
 import { getNotificationConfig, getReplyListenerPlatformConfig } from "../../notifications/config.js";
-import { sendDiscordBot, sendSlackBot, sendTelegram } from "../../notifications/dispatcher.js";
+import { sendDiscordBot, sendFeishu, sendSlackBot, sendTelegram } from "../../notifications/dispatcher.js";
 import type { NotificationPayload } from "../../notifications/types.js";
 import type { Commitment } from "./store.js";
 
@@ -64,6 +64,19 @@ export async function sendToChatRef(chatRef: string, text: string): Promise<bool
     case "sl": {
       if (!platform.slackBotToken) return false;
       const result = await sendSlackBot({ enabled: true, botToken: platform.slackBotToken, channelId: chat }, payload);
+      return result.success;
+    }
+    case "lk": {
+      const result = await sendFeishu(
+        {
+          enabled: true,
+          appId: platform.feishuAppId,
+          appSecret: platform.feishuAppSecret,
+          chatId: chat,
+          domain: platform.feishuDomain,
+        },
+        payload,
+      );
       return result.success;
     }
     default:

@@ -28,6 +28,15 @@ describe("follow-through batch", () => {
     inbox.close();
   });
 
+  it("stores a Lark group message as a source with its chat id and message id", () => {
+    const inbox = openInbox(":memory:");
+    const now = new Date("2026-12-19T10:00:00Z");
+    expect(captureMessage({ channel: "lk", chat: "oc_1", messageId: "om_2", senderId: "ou_42", text: "wyśleć" }, ["lk:oc_1"], inbox, now)).toBe(true);
+    const batch = readBatch(inbox, { ownerId: "ou_42", sources: ["lk:oc_1"] }, 0);
+    expect(batch.messages).toEqual([{ source: "lk:oc_1:om_2", sender: "ou_42", fromOwner: true, text: "wyśleć", ts: now.toISOString() }]);
+    inbox.close();
+  });
+
   it("keeps the cursor when nothing is new", () => {
     const inbox = openInbox(":memory:");
     const batch = readBatch(inbox, { sources: [] }, 17);
