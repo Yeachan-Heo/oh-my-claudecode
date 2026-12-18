@@ -135,6 +135,40 @@ describe('allocation-policy', () => {
       });
     });
 
+    describe('worker profiles', () => {
+      it('routes by handled keywords in a uniform pool when profiles exist', () => {
+        const workers: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, profile: { handles: ['css'] } },
+          { name: 'w2', role: 'executor', currentLoad: 0, profile: { handles: ['sql'] } },
+        ];
+
+        const sql = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'fix sql migration', description: 'fix sql migration' }],
+          workers,
+        );
+        expect(sql[0].workerName).toBe('w2');
+
+        const css = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'css grid', description: 'css grid' }],
+          workers,
+        );
+        expect(css[0].workerName).toBe('w1');
+      });
+
+      it('penalises a worker whose does_not_handle matches the task', () => {
+        const workers: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, profile: { does_not_handle: ['sql'] } },
+          { name: 'w2', role: 'executor', currentLoad: 0 },
+        ];
+
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'fix sql migration', description: 'fix sql migration' }],
+          workers,
+        );
+        expect(results[0].workerName).toBe('w2');
+      });
+    });
+
     it('includes reason string in all results', () => {
       const tasks = [makeTask('t1'), makeTask('t2', 'executor')];
       const workers = [makeWorker('w1', 'executor'), makeWorker('w2', 'test-engineer')];
