@@ -1,0 +1,84 @@
+/* global performance */
+/**
+ * maskHighConfidenceSecrets (scripts/lib/jev-mask.mjs): the narrow profile. Each credential shape it covers is masked, and
+ * the ordinary text that the wide profile (maskSecrets) would damage is returned byte for byte.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
+
+const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
+
+describe('maskHighConfidenceSecrets: shapes it masks', () => {
+  it('masks the value of an environment assignment whose name ends in KEY', () => {
+    expect(AWS_SECRET).toHaveLength(40);
+    const masked = maskHighConfidenceSecrets(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\nok`);
+    expect(masked).not.toContain(AWS_SECRET);
+    expect(masked).toBe('AWS_SECRET_ACCESS_KEY=***\nok');
+  });
+
+  it('masks a GitHub token of 36 characters after its prefix', () => {
+    expect(GITHUB_TOKEN).toHaveLength(40);
+    const masked = maskHighConfidenceSecrets(`token found: ${GITHUB_TOKEN}`);
+    expect(masked).not.toContain(GITHUB_TOKEN);
+    expect(masked).toContain('ghp_***');
+  });
+
+  it('masks the password of a URL with credentials', () => {
+    expect(maskHighConfidenceSecrets('clone https://deploy:hunter2zz@example.com/repo.git')).toBe('clone https://deploy:***@example.com/repo.git');
+  });
+
+  it('masks Authorization and Cookie header values and bearer tokens', () => {
+    expect(maskHighConfidenceSecrets('Authorization: Bearer abcdefghijklmnop')).toBe('Authorization: Bearer ***');
+    expect(maskHighConfidenceSecrets('Cookie: session=abc123; other=1')).toBe('Cookie: ***');
+    expect(maskHighConfidenceSecrets('curl -H "x" bearer abcdefghijklmnop')).toBe('curl -H "x" bearer ***');
+  });
+
+  it('masks the password of a command flag', () => {
+    expect(maskHighConfidenceSecrets('app --password hunter2zz --verbose')).toBe('app --password *** --verbose');
+    expect(maskHighConfidenceSecrets('sshpass -p hunter2zz ssh host')).toBe('sshpass -p *** ssh host');
+  });
+
+  it('masks a token prefix, an AWS access key id and a JWT', () => {
+    expect(maskHighConfidenceSecrets('key sk-abcdefghijklmnopqrstuvwx')).toBe('key sk-***');
+    expect(maskHighConfidenceSecrets('id AKIAIOSFODNN7EXAMPLE end')).toBe('id AKIA*** end');
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+    expect(maskHighConfidenceSecrets(`jwt ${jwt}`)).toBe('jwt eyJ***');
+  });
+
+  it('masks the body of a private key block', () => {
+    const block = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----';
+    const masked = maskHighConfidenceSecrets(`before\n${block}\nafter`);
+    expect(masked).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEFAASC');
+    expect(masked).toContain('after');
+  });
+
+  it('reads a long run of name characters with many keywords in linear time', () => {
+    const run = 'KEY'.repeat(50_000);
+    const started = performance.now();
+    expect(maskHighConfidenceSecrets(run)).toBe(run);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  it('is idempotent on its own output', () => {
+    const text = `AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\n${GITHUB_TOKEN}\nhttps://u:p4ss@h.example`;
+    const once = maskHighConfidenceSecrets(text);
+    expect(maskHighConfidenceSecrets(once)).toBe(once);
+  });
+});
+
+describe('maskHighConfidenceSecrets: ordinary text stays byte for byte', () => {
+  it.each([
+    ['a const with a token name', 'const maxTokens = 4096'],
+    ['a lower case token field', 'max_tokens: 4096'],
+    ['a call result assigned to a token', 'const token = getToken()'],
+    ['a JSON count', '"passed": 12'],
+    ['a TypeScript field', 'interface Options {\n  token: string;\n  secretary: number;\n}'],
+    ['a git commit hash', '0123456789abcdef0123456789abcdef01234567'],
+    ['a UUID', '123e4567-e89b-12d3-a456-426614174000'],
+  ])('%s', (_label, text) => {
+    expect(maskHighConfidenceSecrets(text)).toBe(text);
+  });
+});
