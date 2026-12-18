@@ -10,7 +10,7 @@ echo "$*" >> "$OMC_FAKE_DOCKER_LOG"
 case "$1" in
   inspect)
     case "$*" in
-      *Config.Env*) echo '["PATH=/usr/bin","API_TOKEN=do-not-copy","HOME=/root"]' ;;
+      *Config.Env*) echo '["PATH=/usr/bin","API_TOKEN=do-not-copy","HOME=/home/owner"]' ;;
       *State.Status*) echo running ;;
     esac ;;
   commit) echo "sha256:${FAKE_IMAGE}" ;;
