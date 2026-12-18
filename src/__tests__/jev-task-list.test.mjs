@@ -1973,4 +1973,23 @@ describe('task list: the open tasks line of SessionStart', () => {
     const out = await sessionStart(sid, 'compact', env, join(TMP, sid, 'subagents', 'agent-a1b2.jsonl'));
     expect(contextOf(out)).toContain('Open tasks: [in progress] Sub task'); // the only pending task of the list starts by itself
   });
+
+  it('a resume shows the open tasks of the list instead of the pending todos.json message; startup keeps that message', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items });
+    const project = join(TMP, 'project-todos');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'todos.json'), JSON.stringify([{ content: 'Old one', status: 'pending' }, { content: 'Old two', status: 'pending' }]));
+    const home = join(TMP, 'home-open-tasks-todos');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home });
+    const input = (source) => ({ session_id: sid, cwd: project, source, transcript_path: TRANSCRIPT(), hook_event_name: 'SessionStart' });
+    const resume = await hook('session-start.mjs', input('resume'), env);
+    expect(openLines(resume)).toBe(1);
+    expect(contextOf(resume)).not.toContain('[PENDING TASKS DETECTED]');
+    const startup = await hook('session-start.mjs', input('startup'), env);
+    expect(contextOf(startup)).toContain('[PENDING TASKS DETECTED]');
+    expect(contextOf(startup)).not.toContain('Open tasks: ');
+  });
 });
