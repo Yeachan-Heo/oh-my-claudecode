@@ -6,7 +6,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ITERATIONS_FILE, loadRun, readRows, type RunRecord } from './ledger.js';
-import type { JudgePairAssessment } from './judges.js';
+import type { JudgeAssessment, JudgePairAssessment } from './judges.js';
 
 interface IterationRow {
   round: number;
@@ -28,7 +28,7 @@ function criterionTable(dir: string, pairId: string): string[] {
   const path = join(dir, 'assessments', `${pairId}.json`);
   if (!existsSync(path)) return ['(assessment file not found)'];
   const assessment = JSON.parse(readFileSync(path, 'utf8')) as JudgePairAssessment;
-  const judges = assessment.judges.filter((judge): judge is Extract<typeof judge, { ok: true }> => judge.ok);
+  const judges = assessment.judges.filter((judge): judge is Extract<JudgeAssessment, { ok: true }> => judge.ok);
   if (judges.length === 0) return ['(no judge returned a score)'];
   const names = judges[0]?.criteria.map((criterion) => criterion.id) ?? [];
   const header = `| criterion | ${judges.map((judge) => judge.provider).join(' | ')} |`;
