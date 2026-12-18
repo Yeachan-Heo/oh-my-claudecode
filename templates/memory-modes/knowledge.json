@@ -1,0 +1,5 @@
+{
+  "role": "The observer keeps the knowledge of this project: what its parts are for, who decides what, how the parts connect and which questions are still open. Leave out the step-by-step actions of the session.",
+  "types": ["fact", "decision", "idea"],
+  "concepts": ["what-it-is", "who-decides", "how-it-connects", "open-question"]
+}
