@@ -141,6 +141,7 @@ describe('Builtin Skills', () => {
         'cancel',
         'cancel-ralph',
         'configure-notifications',
+        'contribute-fix',
         'correct',
         'create-formal-verification-skill',
         'create-verification-skill',
