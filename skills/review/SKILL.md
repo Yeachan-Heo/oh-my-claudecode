@@ -49,6 +49,13 @@ For a change too large for one reader, run `omc review plan --base <ref> --json`
 - Advisory by default — review informs, it does not gate. Hard gates (release,
   security, destructive operations) stay separate and fail closed.
 
+## Rounds
+Only when `omc review rounds status --pr <n>` does not print `disabled` (needs `OMC_REVIEW_ROUNDS=1`):
+1. After `report_findings`, run `omc review rounds record --pr <n> --artifact <review-id> --src-lines <n>`; `--src-lines` counts changed source lines, tests excluded.
+2. Publish only `publish`. List `deferred` with its tags. Add `approachNote`, when present, as an advisory paragraph and name it in the verdict line.
+3. For `omc review submit`, take `round` from `omc review rounds status --pr <n> --json`.
+4. When `omc review rounds classify --diff <file>` prints `docs-nav`, run one reviewer and one independent verification instead of two axes. A clean result is COMMENT, never APPROVE.
+
 ## Output
 - Findings, most-severe first, each with file, line, and concrete failure scenario
 - What was checked and found clean
