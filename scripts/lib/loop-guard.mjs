@@ -21,6 +21,7 @@ import { withStateFileLockAtPathSync } from './state-lock.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 import { judgeRule } from './content-rule-judge.mjs';
 import { callSignature, isExempt, loopWarningConfig } from '../tool-loop-warning.mjs';
+import { reportStuckHint } from './report-stuck-hint.mjs';
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/; // the pattern of the canonical session path helper
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch']);
@@ -145,16 +146,19 @@ function spiralNote(file, count, verdict) {
   return `loop guard: ${count} edits to ${file} in this prompt without a check run. Run the tests or the linter before editing again.`;
 }
 
-function countDeny(tool, count) {
+// The report_stuck pointer (empty unless OMC_REPORT_STUCK=1) ends the refusal reason.
+const withHint = (text, hint) => (hint ? `${text} ${hint}` : text);
+
+function countDeny(tool, count, hint) {
   return {
-    reason: `Loop guard: ${tool} was called ${count} times in a row with the same input. Change the approach or end the turn.`,
+    reason: withHint(`Loop guard: ${tool} was called ${count} times in a row with the same input. Change the approach or end the turn.`, hint),
     stopReason: `Loop guard stopped ${tool} after ${count} identical calls.`,
   };
 }
 
-function stoppedDeny(tool) {
+function stoppedDeny(tool, hint) {
   return {
-    reason: `Loop guard: ${tool} with this input failed in a series and stays refused until the prompt changes. Change the approach.`,
+    reason: withHint(`Loop guard: ${tool} with this input failed in a series and stays refused until the prompt changes. Change the approach.`, hint),
     stopReason: `Loop guard stopped ${tool} after a failure series.`,
   };
 }
@@ -182,6 +186,7 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
   const path = await statePathOf(data, directory);
   if (!path) return null;
   const promptId = typeof data.prompt_id === 'string' ? data.prompt_id : '';
+  const hint = reportStuckHint(env);
 
   if (isExempt(tool, input, loopWarningConfig(env).mcpSuffixes)) {
     updateState(path, promptId, (state) => {
@@ -226,8 +231,8 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
     }
 
     if (config.mode === 'stop') {
-      if (state.stoppedSig && sig === state.stoppedSig) result.deny = stoppedDeny(tool);
-      else if (state.count >= config.stopAt) result.deny = countDeny(tool, state.count);
+      if (state.stoppedSig && sig === state.stoppedSig) result.deny = stoppedDeny(tool, hint);
+      else if (state.count >= config.stopAt) result.deny = countDeny(tool, state.count, hint);
     }
     return result;
   });

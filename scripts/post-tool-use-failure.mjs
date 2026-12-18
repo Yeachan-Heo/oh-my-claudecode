@@ -13,6 +13,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { reportStuckHint } from './lib/report-stuck-hint.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -501,7 +502,8 @@ async function main() {
         : { nudge: existingState.nudge_sent === 1, end: existingState.end_sent === 1 };
       if (series.newAttempt) { // a package member fires nothing (one attempt per model response)
         if (series.n >= finalThreshold() && !previous.end) { // final state fires once per series
-          steeringText = seriesEndStateText(toolName, series.n);
+          const stuckHint = reportStuckHint(); // a pointer to report_stuck, only with OMC_REPORT_STUCK=1
+          steeringText = seriesEndStateText(toolName, series.n) + (stuckHint ? `\n${stuckHint}` : '');
           seriesFlags = { nudge: true, end: true };
         } else if (series.n >= nudgeThreshold() && !previous.nudge && !previous.end) { // nudge fires once per series
           steeringText = seriesNudgeText(toolName, series.n);
