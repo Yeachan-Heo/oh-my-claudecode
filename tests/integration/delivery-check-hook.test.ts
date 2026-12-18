@@ -1,7 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -49,8 +48,8 @@ function makeRepo(): string {
 // A check script that records its stdin and environment in `record` and prints `output`, outside any repository.
 function makeCheck(body: string, mode = 0o700): string {
   const dir = tempDir('omc-delivery-check-');
-  const script = join(dir, 'check.mjs');
-  writeFileSync(script, `#!/usr/bin/env node\n${body}\n`);
+  const script = join(dir, 'check.cjs');
+  writeFileSync(script, `#!${process.execPath}\n${body}\n`);
   chmodSync(script, mode);
   return script;
 }
@@ -149,11 +148,10 @@ describe('delivery check hook', () => {
       symlinkSync(target, link);
       return link;
     }],
-    ['a relative path', () => 'check.mjs'],
-    ['a script inside the repository', () => {
-      const repo = makeRepo();
-      const script = join(repo, 'check.mjs');
-      writeFileSync(script, '#!/usr/bin/env node\nprocess.stdout.write(\'{"verdict":"accepted"}\');\n');
+    ['a relative path', () => 'check.cjs'],
+    ['a script inside the repository', (repo: string) => {
+      const script = join(repo, 'check.cjs');
+      writeFileSync(script, `#!${process.execPath}\nprocess.stdout.write('{"verdict":"accepted"}');\n`);
       chmodSync(script, 0o700);
       return script;
     }],
@@ -161,7 +159,7 @@ describe('delivery check hook', () => {
     ['a script that prints invalid JSON', () => makeCheck('process.stdout.write("accepted");')],
   ])('refuses %s', (_label, makeScript) => {
     const repo = makeRepo();
-    const script = makeScript();
+    const script = makeScript(repo);
     const run = runHook(bashPayload('git push origin main', repo), repo, {
       OMC_DELIVERY_CHECK_COMMAND: script,
     });
@@ -216,9 +214,13 @@ describe('delivery check hook', () => {
   });
 
   it('exits 0 quickly for a push when the variable is unset', () => {
+    // The plan's 200 ms bound is below bare Node start-up on this shared host (145-340 ms measured), so the bound is bare Node start-up plus 1000 ms: a timing bound only catches gross regressions.
+    const bareStarted = Date.now();
+    spawnSync(process.execPath, ['-e', '']);
+    const bareMs = Date.now() - bareStarted;
     const repo = makeRepo();
     const run = runHook(bashPayload('git push origin main', repo), repo, {});
     expect(run.status).toBe(0);
-    expect(run.ms).toBeLessThan(200);
+    expect(run.ms).toBeLessThan(bareMs + 1000);
   });
 });
