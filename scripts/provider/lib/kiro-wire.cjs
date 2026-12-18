@@ -18,6 +18,8 @@ const KIRO_CODEWHISPERER_OPTOUT = 'true';
 // The request is posted to the runtime host root; the operation name travels in x-amz-target.
 const RUNTIME_PATH = '/';
 const MAX_FRAME_BYTES = 24 * 1024 * 1024;
+// The body text of Kiro's context-window rejection (the Kiro CLI treats any error body with it as an overflow).
+const INPUT_TOO_LONG = 'Input is too long.';
 // Kiro's HTTP-equivalent status of in-stream exception shapes (stream.ts STREAM_EXCEPTION_STATUS).
 const EXCEPTION_STATUS = Object.freeze({
   accessdeniedexception: 403,
@@ -167,8 +169,11 @@ function exceptionOf(frame) {
   const code = frame.headers[':exception-type'] ?? frame.headers[':error-code'] ?? (payload && (payload.__type || payload.code)) ?? 'KIRO_EVENTSTREAM_ERROR';
   const detail = (payload && typeof payload.message === 'string' && payload.message) || frame.headers[':error-message'];
   const reason = payload && payload.reason;
+  const message = `${code}${detail ? `: ${detail}` : ''}`;
+  // The context-window rejection is final whatever the frame type: the client must shorten its request, not retry it.
+  if (message.includes(INPUT_TOO_LONG)) return { status: 400, message };
   const status = EXCEPTION_STATUS[String(code).toLowerCase()] ?? (reason === 'INSUFFICIENT_MODEL_CAPACITY' ? 429 : 502);
-  return { status, message: `${code}${detail ? `: ${detail}` : ''}` };
+  return { status, message };
 }
 
 function parsePayload(bytes) {
