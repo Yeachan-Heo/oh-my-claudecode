@@ -89,7 +89,7 @@ export interface WikiLogEntry {
   /** ISO timestamp */
   timestamp: string;
   /** Type of operation */
-  operation: 'ingest' | 'query' | 'lint' | 'add' | 'delete';
+  operation: 'ingest' | 'query' | 'lint' | 'add' | 'delete' | 'audit';
   /** Filenames of pages affected */
   pagesAffected: string[];
   /** Human-readable summary */

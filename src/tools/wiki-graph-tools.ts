@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { runWikiGraph } from '../hooks/wiki/graph.js';
+import { runWikiRelationAudit } from '../hooks/wiki/audit.js';
 import type { ToolDefinition } from './types.js';
 import { resolveWikiRoot } from './wiki-tools.js';
 
@@ -69,5 +70,45 @@ export const wikiGraphTool: ToolDefinition<{
   },
 };
 
+// ============================================================================
+// wiki_relation_audit
+// ============================================================================
+
+export const wikiRelationAuditTool: ToolDefinition<{
+  verdicts: z.ZodOptional<z.ZodArray<z.ZodObject<{ id: z.ZodString; correct: z.ZodBoolean }>>>;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'wiki_relation_audit',
+  description: 'Audit typed relations (graph mode). Without verdicts: returns a deterministic sample of up to 50 relations with their evidence quotes, for judging. With verdicts (one per sampled id, correct true or false): records precision in log.md and warns below 90%.',
+  schema: {
+    verdicts: z.array(z.object({
+      id: z.string().describe('Sample id from the previous call'),
+      correct: z.boolean().describe('Whether the relation is right'),
+    })).optional().describe('Verdicts for the whole sample'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text' as const, text: `Error auditing wiki relations: ${resolved.error.message}` }],
+          isError: true,
+        };
+      }
+      const text = runWikiRelationAudit(resolved.root, { verdicts: args.verdicts });
+      return { content: [{ type: 'text' as const, text }] };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error auditing wiki relations: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
 /** Graph-mode tools, registered next to the wiki tools when OMC_WIKI_GRAPH=1. */
-export const wikiGraphTools = [wikiGraphTool];
+export const wikiGraphTools = [wikiGraphTool, wikiRelationAuditTool];

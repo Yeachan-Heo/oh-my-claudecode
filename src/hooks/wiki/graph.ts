@@ -36,7 +36,7 @@ export interface WikiGraphQuery {
   includeStale?: boolean;
 }
 
-interface GraphEdge {
+export interface GraphEdge {
   from: string;
   to: string;
   rel: string;
@@ -54,6 +54,11 @@ interface WikiGraph {
   pages: Map<string, WikiPage>;
   edges: GraphEdge[];
   links: GraphLink[];
+}
+
+/** Live relations of a wiki root: the edges a graph query sees by default. */
+export function liveRelations(root: string): GraphEdge[] {
+  return buildGraph(readAllPages(root), false).edges;
 }
 
 /** Build the graph from pages: typed relations as edges, [[wikilinks]] kept apart for backlinks. */
@@ -135,7 +140,7 @@ function requireArg(value: string | undefined, name: string): string {
   return value;
 }
 
-function edgeLine(edge: GraphEdge): string {
+export function edgeLine(edge: GraphEdge): string {
   return `${edge.from} -[${edge.rel}]-> ${edge.to} | source: ${edge.source} | evidence: "${edge.evidence}"`;
 }
 
