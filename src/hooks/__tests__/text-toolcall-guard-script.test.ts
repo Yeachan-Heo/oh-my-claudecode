@@ -13,7 +13,7 @@ interface GuardResult {
 }
 
 function runGuard(input: string | Record<string, unknown>, env: Record<string, string> = {}): GuardResult {
-  const cleanEnv = { ...process.env, [FLAG]: '1' };
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env, [FLAG]: '1' };
   delete cleanEnv.DISABLE_OMC;
   delete cleanEnv.OMC_SKIP_HOOKS;
   const output = execFileSync(process.execPath, [SCRIPT], {
