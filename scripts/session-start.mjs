@@ -1669,7 +1669,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const [wiki, summary] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
-    projectMemory ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+    projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
   ]);
   return [wiki, summary, escalation, ...(await runs)].filter(Boolean);
 }
