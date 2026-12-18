@@ -21,6 +21,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'deepinit-manifest': 'deepinit',
   'wiki': 'wiki',
   'task-list': 'task-list',
+  'output': 'output',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -33,6 +34,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'custom': 'custom',
+  'sandbox': 'sandbox',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -49,6 +51,7 @@ const OPT_IN_GROUPS = [
   'ssh',
   'image',
   'custom',
+  'sandbox',
 ];
 
 function parseGroupList(value) {

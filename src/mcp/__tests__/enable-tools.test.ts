@@ -84,6 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   // The group's built-in entries only (custom_tools_reload): the user's tools are read at start-up and are not part of the fixed budget.
   custom: 400,
+  sandbox: 2400,
 };
 
 let savedHome: string | undefined;

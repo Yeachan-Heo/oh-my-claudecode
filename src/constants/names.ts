@@ -20,6 +20,7 @@ export const TOOL_CATEGORIES = {
   DEEPINIT: 'deepinit',
   WIKI: 'wiki',
   TASK_LIST: 'task-list',
+  OUTPUT: 'output',
   SQLITE: 'sqlite',
   MERMAID: 'mermaid',
   ARCHIVE: 'archive',
@@ -32,6 +33,7 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   IMAGE: 'image',
   CUSTOM: 'custom',
+  SANDBOX: 'sandbox',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

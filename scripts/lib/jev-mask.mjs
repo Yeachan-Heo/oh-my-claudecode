@@ -347,3 +347,35 @@ function pairParts(source) {
   }
   return parts;
 }
+
+// The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
+// field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
+// across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
+const HIGH_CONFIDENCE_RULES = [
+  [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
+  [/((?:authorization|proxy-authorization)[ \t]*:[ \t]*(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
+  [/((?:set-)?cookie[ \t]*:[ \t]*)[^\r\n"']+/gi],
+  [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
+  [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)[^\s"']+/g],
+  [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)[^\s"']+/gi],
+  [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
+  [/(\bsshpass[ \t]+-p[ \t]*["']?)[^\s"']+/g],
+  [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
+  [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
+  [/\b((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
+  [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4],
+  [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
+  // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
+  // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
+  [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
+];
+
+/**
+ * The narrow masking profile for tool results: private key blocks, URL credentials, Authorization and Cookie headers,
+ * bearer tokens, password flags in commands, token prefixes, AWS access key ids, JWTs and environment assignments of a
+ * credential name. Returns the text with each such value replaced; ordinary text comes back unchanged.
+ */
+export function maskHighConfidenceSecrets(text) {
+  return maskParts(maskPrivateKeys(String(text ?? '')), HIGH_CONFIDENCE_RULES, () => []);
+}
