@@ -14,6 +14,7 @@ import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { checkInstructionBytes, chooseInstructionTarget, InstructionsError } from '../../lib/instructions/file.js';
 import { planInstructionFile } from '../../lib/instructions/plan.js';
 import { proposeInstructions } from '../../lib/instructions/propose.js';
+import { syncInstructionDecisions } from '../../lib/instructions/sync.js';
 import { collectRules, type InstructionRule } from '../../lib/instructions/rules.js';
 
 export interface InstructionsOptions {
@@ -55,8 +56,10 @@ function readTarget(root: string, target: string): string {
   return checkInstructionBytes(readFileSync(path));
 }
 
-async function activeRules(root: string): Promise<InstructionRule[]> {
-  return collectRules(await loadProjectMemory(root), Date.now());
+/** The rules for `target` that no reviewer declined. Syncs the decisions from the PR first. */
+async function activeRules(root: string, target: string): Promise<InstructionRule[]> {
+  const { declined } = syncInstructionDecisions(root, target);
+  return collectRules(await loadProjectMemory(root), Date.now()).filter((rule) => !declined.includes(rule.id));
 }
 
 /**
@@ -68,7 +71,7 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
     const root = repositoryRoot(options.cwd);
     const target = chooseInstructionTarget(root, options.target);
     const current = readTarget(root, target);
-    const plan = planInstructionFile(current, await activeRules(root));
+    const plan = planInstructionFile(current, await activeRules(root, target));
     if (plan.after === current) {
       logger.log(`No change to ${target}.`);
       return 0;
@@ -91,7 +94,7 @@ export async function instructionsProposeCommand(options: InstructionsOptions, l
   try {
     const root = repositoryRoot(options.cwd);
     const target = chooseInstructionTarget(root, options.target);
-    logger.log(proposeInstructions(root, target, await activeRules(root)).message);
+    logger.log(proposeInstructions(root, target, await activeRules(root, target)).message);
     return 0;
   } catch (error) {
     return reportError(error, logger);
