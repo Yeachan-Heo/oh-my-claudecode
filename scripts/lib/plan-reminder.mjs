@@ -22,16 +22,21 @@ function configuredPlansDirectory(directory) {
   return null;
 }
 
+// The project-local plans directory, relative to the project directory (the same relative form pre-tool-enforcer uses).
+const PROJECT_PLANS_DIR = join('.omc', 'plans');
+
 /**
- * The directories that hold plan files for a project: `<omcRoot>/plans`, the plansDirectory setting when it is set
- * (relative values are resolved against the project directory), and the shared Claude plans directory.
+ * The directories that hold plan files for a project: `<omcRoot>/plans` (the project's `.omc/plans` when no state root is
+ * given), the plansDirectory setting when it is set (relative values are resolved against the project directory), and the
+ * shared Claude plans directory.
  *
  * @param {string} directory - Project directory
- * @param {string} omcRoot - Canonical OMC state root of the project (resolveOmcStateRoot)
+ * @param {string} [omcRoot] - Canonical OMC state root of the project (resolveOmcStateRoot)
  * @returns {Array<{path: string, shared: boolean}>}
  */
 export function planDirectories(directory, omcRoot) {
-  const dirs = [{ path: join(omcRoot, 'plans'), shared: false }];
+  const projectPlans = omcRoot === undefined ? join(directory, PROJECT_PLANS_DIR) : join(omcRoot, 'plans');
+  const dirs = [{ path: projectPlans, shared: false }];
   const configured = configuredPlansDirectory(directory);
   if (configured !== null) {
     dirs.push({ path: isAbsolute(configured) ? configured : resolve(directory, configured), shared: false });
