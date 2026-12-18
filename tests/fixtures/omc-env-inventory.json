@@ -506,6 +506,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_PUBLISH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PUBLISH_CREATE_PROJECT",
+      "class": "public"
+    },
+    {
       "name": "OMC_PYTHON_LSP",
       "class": "internal"
     },
