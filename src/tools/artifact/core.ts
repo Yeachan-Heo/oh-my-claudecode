@@ -192,6 +192,8 @@ export function requiredCapabilities(manifest: ArtifactManifest): ArtifactCapabi
 /** What a publish saved: where it went, and the provider's own state for the next update or delete. */
 export const artifactReceiptSchema = z.object({
   id: z.string(),
+  /** `published` when the provider sent the files; `local` when no credentials let it send anything. */
+  status: z.enum(['published', 'local']),
   provider: z.string(),
   /** The pinned destination. An update or delete against another destination is refused. */
   target: z.string(),
@@ -217,6 +219,7 @@ export interface ArtifactPublishRequest {
 }
 
 export interface ArtifactPublishResult {
+  readonly status: 'published' | 'local';
   readonly url: string;
   readonly objects: readonly string[];
   readonly state: unknown;
@@ -362,7 +365,8 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   }
   const target = await provider.target();
   const previous = readReceipt(deps.root, id);
-  if (previous !== undefined) {
+  // A local record was never sent anywhere, so it pins no destination.
+  if (previous !== undefined && previous.status === 'published') {
     if (previous.provider !== provider.id) {
       throw new Error(`Artifact ${id} was published to ${previous.provider}, not ${provider.id}.`);
     }
@@ -375,6 +379,7 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous });
   writeReceipt(deps.root, {
     id,
+    status: result.status,
     provider: provider.id,
     target,
     url: result.url,
@@ -382,6 +387,9 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
     state: result.state,
     updated: new Date().toISOString(),
   });
+  if (result.status === 'local') {
+    return `Recorded ${id} locally for ${provider.name}; no credentials, so nothing was sent. Receipt .omc/artifacts/${id}.json`;
+  }
   return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json`;
 }
 
@@ -404,6 +412,10 @@ export function listArtifacts(deps: ArtifactDeps): string {
 export async function deleteArtifact(id: string, deps: ArtifactDeps): Promise<string> {
   const receipt = readReceipt(deps.root, id);
   if (receipt === undefined) throw new Error(`No artifact ${id} is recorded under .omc/artifacts.`);
+  if (receipt.status === 'local') {
+    unlinkSync(receiptPath(deps.root, id));
+    return `Deleted the local record ${id}; nothing was sent, so nothing remote is removed.`;
+  }
   const provider = deps.providers[receipt.provider];
   if (!provider) {
     throw new Error(`Provider ${receipt.provider} is not configured, so ${id} cannot be deleted from here.`);
