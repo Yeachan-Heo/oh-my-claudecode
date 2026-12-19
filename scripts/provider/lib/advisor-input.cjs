@@ -55,9 +55,10 @@ const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 const UNDER_DIRECTORY = (path, directory) => { const s = String(path).replace(/\/+$/, ''); const k = String(directory).replace(/\/+$/, ''); return s === k || s.startsWith(`${k}/`); };
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
-// OMC state under the worktree (.omc/) is never part of a task's diff: the gate writes its round records there while a
-// review is running, and those writes must not make the diff hash stale or enter the reviewed input.
-const OMC_STATE_EXCLUDE = [':(exclude).omc'];
+// OMC state under the worktree is never part of a task's diff: the gate writes its round records under .omc/state and the
+// provider answers under .omc/artifacts while a review is running, and those writes must not make the diff hash stale or
+// enter the reviewed input. Other .omc paths (committed project skills under .omc/skills) stay in the diff.
+const OMC_STATE_EXCLUDE = [':(exclude).omc/state', ':(exclude).omc/artifacts'];
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
@@ -138,6 +139,25 @@ function rangesFromNumbers(nums) {
   return result;
 }
 
+// A path as git prints it in a diff header: a name containing a space is followed by a TAB, and a name with a quote, a
+// backslash, a control character or a non-ASCII byte is C-quoted (octal escapes are UTF-8 bytes). Returns the plain name.
+function gitPathName(raw) {
+  const s = String(raw).replace(/\t$/, '');
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  const inner = s.slice(1, -1);
+  const simple = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== '\\') { bytes.push(...Buffer.from(c, 'utf8')); continue; }
+    const next = inner[i + 1] ?? '';
+    if (/^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) { bytes.push(parseInt(inner.slice(i + 1, i + 4), 8)); i += 3; }
+    else if (Object.hasOwn(simple, next)) { bytes.push(simple[next]); i += 1; }
+    else { bytes.push(...Buffer.from(next, 'utf8')); i += 1; }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 // Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
 // The `+++` headers are recognised only outside a hunk (a diff row `+++ ...` as the content of an added line does not
 // replace the file name and does not vanish from the hunk), and lines starting with `\` (the no-newline marker) are
@@ -156,9 +176,10 @@ function parseDiff(text) {
       continue;
     }
     if (!current) continue;
-    if (hunk === null && line.startsWith('+++ b/')) { current.file = line.slice(6); continue; }
+    if (hunk === null && line.startsWith('--- a/') && !current.file) { current.file = gitPathName(line.slice(6)); continue; }
+    if (hunk === null && line.startsWith('+++ b/')) { current.file = gitPathName(line.slice(6)); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
-    if (hunk === null && line.startsWith('+++ ')) { current.file = line.slice(4); continue; }
+    if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)); continue; }
     if (line.startsWith('Binary files ') && line.endsWith(' differ')) { current.binary = true; continue; }
     const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (h) { hunk = { header: line, newStart: Number(h[1]), lines: [] }; current.hunks.push(hunk); continue; }

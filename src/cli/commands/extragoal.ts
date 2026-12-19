@@ -33,6 +33,9 @@ const SAME_FAMILY_PROVIDER = 'claude';
 const READONLY_PROVIDERS: readonly string[] = ['codex', 'gemini'];
 const CONCERN_WEIGHTS: ReadonlySet<string> = new Set(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']);
 const ROLE_TEMPLATE = join('templates', 'extragoal', 'reviewer-role.md');
+// The gate's round records (.omc/state) and the provider answers (.omc/artifacts) are not part of the reviewed branch; other
+// .omc paths, such as committed project skills under .omc/skills, are reviewed like any file.
+const OMC_STATE_EXCLUDES = [':(exclude).omc/state', ':(exclude).omc/artifacts'];
 
 export const EXTRAGOAL_HELP = `omc extragoal - external review gate for a finished branch
 
@@ -144,9 +147,13 @@ function defaultBranch(root: string): string | null {
   return null;
 }
 
-function statePath(root: string, branch: string): string {
-  const safe = branch.replace(/[^A-Za-z0-9._-]/g, '_');
-  return join(getOmcRoot(root), 'state', 'extragoal', `${safe}.json`);
+// One state file per repository and branch. The repository's top level and the raw branch name are hashed into the path,
+// so two repositories under one .omc-workspace marker and the branches feat/a and feat_a keep separate rounds.
+export function statePath(root: string, branch: string): string {
+  const repo = createHash('sha256').update(root).digest('hex').slice(0, 16);
+  const name = createHash('sha256').update(branch).digest('hex').slice(0, 16);
+  const readable = branch.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
+  return join(getOmcRoot(root), 'state', 'extragoal', repo, `${readable}-${name}.json`);
 }
 
 function loadState(path: string, branch: string, base: string): GateState {
@@ -214,8 +221,8 @@ interface Judgment {
 
 // The changed files of the task: the merge-base diff names and the untracked files, the set the reviewer input is built from.
 function changedFiles(root: string, mergeBase: string): string[] {
-  const tracked = git(root, ['diff', '--name-only', '-z', mergeBase, '--', '.', ':(exclude).omc']);
-  const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.', ':(exclude).omc']);
+  const tracked = git(root, ['diff', '--name-only', '-z', mergeBase, '--', '.', ...OMC_STATE_EXCLUDES]);
+  const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.', ...OMC_STATE_EXCLUDES]);
   if (tracked.status !== 0 || untracked.status !== 0) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'cannot list the changed files');
   return [...tracked.stdout.split('\0'), ...untracked.stdout.split('\0')].filter((name) => name.length > 0);
 }
@@ -287,8 +294,8 @@ function runReview(args: readonly string[]): number {
   if (!options.base) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, '--base is required');
   const base = options.base;
   gitText(root, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], `base not found: ${base}`);
-  // The state directory under .omc/ is excluded from the dirty check, like from the diff.
-  if (gitText(root, ['status', '--porcelain', '--', '.', ':(exclude).omc'], 'cannot read the working tree status').length > 0) {
+  // The gate's own state and the provider artifacts under .omc/ are excluded from the dirty check, like from the diff.
+  if (gitText(root, ['status', '--porcelain', '--', '.', ...OMC_STATE_EXCLUDES], 'cannot read the working tree status').length > 0) {
     throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'uncommitted changes: commit the work before the review');
   }
   const mergeBase = gitText(root, ['merge-base', base, 'HEAD'], `no merge-base between ${base} and HEAD`);

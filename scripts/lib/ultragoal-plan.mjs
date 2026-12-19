@@ -2,7 +2,7 @@
 // Mirrors src/ultragoal/artifacts.ts (ultragoalDir, lastBlockerClassification): the two must agree on the layout and on
 // which ledger events end a classification.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const PLAN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
@@ -34,11 +34,23 @@ const RESUMING_AFTER_CAPPED_REFUSAL = new Set([
   "steering_accepted",
 ]);
 
-// Directory of the plan: .omc/ultragoal/plans/<planId> for a multi-plan, the legacy .omc/ultragoal otherwise.
+// Directory of the plan. A valid planId (the state's plan_id) names .omc/ultragoal/plans/<planId>. Without one, the same
+// order as resolveActivePlanId in src/ultragoal/artifacts.ts: the legacy .omc/ultragoal when its goals.json exists, else
+// the only plan under plans/. Several plans with no planId fall back to the legacy directory, which holds no plan.
 export function ultragoalPlanDir(omcRoot, planId) {
-  return typeof planId === "string" && PLAN_ID_PATTERN.test(planId)
-    ? join(omcRoot, "ultragoal", "plans", planId)
-    : join(omcRoot, "ultragoal");
+  if (typeof planId === "string" && PLAN_ID_PATTERN.test(planId)) return join(omcRoot, "ultragoal", "plans", planId);
+  const legacy = join(omcRoot, "ultragoal");
+  if (existsSync(join(legacy, "goals.json"))) return legacy;
+  const plansDir = join(legacy, "plans");
+  let plans = [];
+  try {
+    plans = readdirSync(plansDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && PLAN_ID_PATTERN.test(entry.name))
+      .map((entry) => entry.name);
+  } catch {
+    plans = [];
+  }
+  return plans.length === 1 ? join(plansDir, plans[0]) : legacy;
 }
 
 // True while the last final_review_failed row of the plan ledger is the capped refusal (the ceiling refused the round, so the
