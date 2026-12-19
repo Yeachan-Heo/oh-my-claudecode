@@ -482,6 +482,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PLANS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PLUGIN_ROOT",
       "class": "public"
     },
