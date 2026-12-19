@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { createServer } from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -101,6 +102,73 @@ describe('omc memory subcommands', () => {
 
     expect(readPage(root, 'only-s1.md')).toBeNull();
     expect(readPage(root, 's1-and-s2.md')).not.toBeNull();
+  });
+
+  it('forget writes a delete entry to log.md for each page it removes', async () => {
+    page('only-s1.md', ['s1']);
+    const out = capture();
+
+    await memoryForgetCommand(root, { session: 's1' }, out.logger);
+
+    expect(readFileSync(join(root, '.omc', 'wiki', 'log.md'), 'utf-8')).toContain('Deleted page "only-s1.md"');
+  });
+
+  it('index returns 1 with a pointer to diagnose, and does not throw, when FTS5 is missing', async () => {
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+    page('a-page.md', []);
+    const out = capture();
+
+    const code = await memoryIndexCommand(root, {}, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('omc memory diagnose');
+  });
+
+  it('search rejects an unknown kind with exit code 2, naming the valid kinds', async () => {
+    const out = capture();
+
+    const code = await memorySearchCommand(root, 'deploy', { kinds: ['notes'] }, out.logger);
+
+    expect(code).toBe(2);
+    expect(out.errors.join('\n')).toContain('wiki, note, directive, notepad');
+    expect(out.lines.join('\n')).not.toContain('No memory matches');
+  });
+
+  it('search rejects a limit that is not a positive integer, with exit code 2', async () => {
+    const out = capture();
+
+    expect(await memorySearchCommand(root, 'deploy', { limit: Number.NaN }, out.logger)).toBe(2);
+    expect(await memorySearchCommand(root, 'deploy', { limit: 0 }, out.logger)).toBe(2);
+    expect(out.errors.join('\n')).toContain('--limit');
+  });
+
+  it('index without --force fills the vectors that a build made without the endpoint left out', async () => {
+    page('a-page.md', []);
+    const out = capture();
+    await memoryIndexCommand(root, {}, out.logger);
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    try {
+      process.env.OMC_EMBED_URL = `http://127.0.0.1:${port}`;
+      process.env.OMC_EMBED_MODEL = 'model-one';
+
+      await memoryIndexCommand(root, {}, out.logger);
+      await memoryStatusCommand(root, out.logger);
+
+      expect(out.lines[out.lines.length - 1]).toBe('vectors: model-one');
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 
   it('reset removes the memory index database and leaves the wiki pages in place', async () => {

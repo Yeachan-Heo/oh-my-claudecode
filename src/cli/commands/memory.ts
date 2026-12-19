@@ -4,7 +4,7 @@
  */
 
 import { existsSync, rmSync } from 'fs';
-import { deletePage, getWikiDir, listPages, readPage } from '../../hooks/wiki/storage.js';
+import { appendLog, deletePage, getWikiDir, listPages, readPage } from '../../hooks/wiki/storage.js';
 import { historyEnabled } from '../../hooks/wiki/history.js';
 import { formatPageHistory, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
@@ -17,6 +17,7 @@ import {
   searchMemoryWiki,
   type MemoryKind,
 } from '../../hooks/wiki/memory-index.js';
+import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
 
 interface LoggerLike {
   log: (message?: unknown) => void;
@@ -46,7 +47,15 @@ export async function memoryIndexCommand(
   options: { force?: boolean },
   logger: LoggerLike = console,
 ): Promise<number> {
-  const store = await openMemoryIndex(root, { force: options.force === true });
+  let store: FtsDatabase;
+  try {
+    store = await openMemoryIndex(root, { force: options.force === true });
+  } catch (error) {
+    if (!(error instanceof FtsUnavailableError)) throw error;
+    logger.error(`memory index unavailable: ${error.message}`);
+    logger.error('run `omc memory diagnose` to see which part is missing');
+    return 1;
+  }
   try {
     const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
     logger.log(`indexed ${count.n} documents at ${memoryIndexPath(root)}`);
@@ -74,8 +83,19 @@ export async function memorySearchCommand(
   options: { kinds?: string[]; limit?: number; json?: boolean },
   logger: LoggerLike = console,
 ): Promise<number> {
-  const kinds = (options.kinds ?? KINDS as string[]).filter((k): k is MemoryKind => KINDS.includes(k as MemoryKind));
-  const search = await searchMemoryWiki(root, query, { kinds, limit: options.limit ?? 10 });
+  const requested: string[] = options.kinds ?? KINDS;
+  const kinds = requested.map(kind => kind.trim());
+  const unknown = kinds.filter(kind => !KINDS.includes(kind as MemoryKind));
+  if (unknown.length > 0) {
+    logger.error(`unknown kind: ${unknown.join(', ')}; use ${KINDS.join(', ')}`);
+    return 2;
+  }
+  const limit = options.limit ?? 10;
+  if (!Number.isInteger(limit) || limit < 1) {
+    logger.error('--limit must be a positive whole number');
+    return 2;
+  }
+  const search = await searchMemoryWiki(root, query, { kinds: kinds as MemoryKind[], limit });
   if (search === null) {
     logger.error('memory index is unavailable; run `omc memory diagnose`');
     return 1;
@@ -119,10 +139,19 @@ export async function memoryForgetCommand(
   for (const filename of doomed) {
     if (options.dryRun) {
       logger.log(`would delete ${filename}`);
-    } else {
-      deletePage(root, filename);
-      logger.log(`deleted ${filename}`);
+      continue;
     }
+    if (!deletePage(root, filename)) {
+      logger.log(`already gone: ${filename}`);
+      continue;
+    }
+    appendLog(root, {
+      timestamp: new Date().toISOString(),
+      operation: 'delete',
+      pagesAffected: [filename],
+      summary: `Deleted page "${filename}"`,
+    });
+    logger.log(`deleted ${filename}`);
   }
   return 0;
 }

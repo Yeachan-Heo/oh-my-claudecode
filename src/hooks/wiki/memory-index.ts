@@ -4,9 +4,10 @@
  * OMC_EMBED_URL set, it also keeps one vector per text.
  *
  * The index is read only when OMC_MEMORY_INDEX=1. It is rebuilt when the source
- * files change (count and newest mtime), into a temporary file that then
- * replaces the old one. Nothing runs in the background, and reads never write
- * to log.md.
+ * files change (name, size and mtime of each file), into a temporary file that
+ * then replaces the old one. Vectors are filled on every open, so a missing vector
+ * is retried, not only at a rebuild. Nothing runs in the background, and reads
+ * never write to log.md.
  */
 
 import { createHash, randomBytes } from 'crypto';
@@ -22,7 +23,7 @@ import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPage
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 2;
+export const MEMORY_INDEX_SCHEMA_VERSION = 3;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -89,6 +90,8 @@ export interface MemoryDoc {
   path: string;
   lineStart: number;
   updatedAt: number;
+  /** Epoch milliseconds after which a directive no longer applies; null when it never expires. */
+  expiresAt: number | null;
 }
 
 /** A window of the content around the first hit, at most 500 characters. */
@@ -146,7 +149,14 @@ export function memoryVectorState(root: string): MemoryVectorState {
   const dbPath = memoryIndexPath(root);
   if (!config) return { state: 'off', model: null, configuredModel: null };
   if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
-  const store = openFtsDatabase(dbPath);
+  let store: FtsDatabase;
+  try {
+    store = openIndexDatabase(dbPath);
+  } catch (error) {
+    // A file that is not a database is reported as empty; the next search rebuilds it.
+    if (error instanceof FtsUnavailableError) throw error;
+    return { state: 'empty', model: null, configuredModel: config.model };
+  }
   try {
     const stored = metaValue(store.db, 'embed_model');
     if (stored === null) return { state: 'empty', model: null, configuredModel: config.model };
@@ -282,6 +292,7 @@ function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
     path,
     lineStart: frontmatterLineCount(bytes.toString('utf-8')) + 1,
     updatedAt: Date.parse(fm.updated) || statSync(path).mtimeMs,
+    expiresAt: null,
   };
 }
 
@@ -305,6 +316,7 @@ function notepadDoc(root: string): MemoryDoc[] {
     path,
     lineStart: 1,
     updatedAt: statSync(path).mtimeMs,
+    expiresAt: null,
   }];
 }
 
@@ -331,6 +343,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       path,
       lineStart: 1,
       updatedAt: note.timestamp,
+      expiresAt: null,
     });
   });
   memory.userDirectives.forEach((directive, index) => {
@@ -350,6 +363,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       path,
       lineStart: 1,
       updatedAt: directive.timestamp,
+      expiresAt: directive.expiresAt ?? null,
     });
   });
   return docs;
@@ -387,11 +401,16 @@ function sourceFiles(root: string): string[] {
   ].filter(file => existsSync(file));
 }
 
-/** Count of source files and newest mtime, so both removals and edits change it. */
+/**
+ * Hash of each source file's path, size and mtime, in path order. Removals, additions, edits and a copy
+ * restored with an older mtime all change it, which a count and the newest mtime do not.
+ */
 function fingerprintOf(root: string): string {
-  const files = sourceFiles(root);
-  const newest = files.reduce((max, file) => Math.max(max, statSync(file).mtimeMs), 0);
-  return `${files.length}:${newest}`;
+  const parts = sourceFiles(root).sort().map((file) => {
+    const stat = statSync(file);
+    return `${file}\n${stat.size}\n${stat.mtimeMs}`;
+  });
+  return sha256Hex(parts.join('\n'));
 }
 
 /** Weight of an origin: the default, or the OMC_MEMORY_WEIGHT_<ORIGIN> value when it is a finite number >= 0. */
@@ -436,8 +455,8 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return normA > 0 && normB > 0 ? dot / Math.sqrt(normA * normB) : 0;
 }
 
-/** The text a document is embedded from. */
-function textOf(doc: MemoryDoc): string {
+/** The text a document is embedded from; built from a stored row too, so a fill needs no source file. */
+function embeddingText(doc: { title: string; aliases: string[]; tags: string[]; content: string }): string {
   return [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n');
 }
 
@@ -446,7 +465,8 @@ const SCHEMA_STATEMENTS = [
      key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL,
      aliases TEXT NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL,
      category TEXT, confidence TEXT, origin TEXT NOT NULL, sha256 TEXT NOT NULL,
-     text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL
+     text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL,
+     expires_at REAL
    )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
      title, aliases, tags, content, doc_key UNINDEXED, tokenize = 'unicode61'
@@ -463,9 +483,21 @@ interface IndexState {
   fingerprint: string | null;
 }
 
+/** Open the derived index in rollback-journal mode: one file, no -wal or -shm to pair with a replaced file. */
+function openIndexDatabase(path: string): FtsDatabase {
+  return openFtsDatabase(path, 'DELETE');
+}
+
+/** The stored version and fingerprint, or null when there is no index or the file is not a usable database. */
 function readState(dbPath: string): IndexState | null {
   if (!existsSync(dbPath)) return null;
-  const store = openFtsDatabase(dbPath);
+  let store: FtsDatabase;
+  try {
+    store = openIndexDatabase(dbPath);
+  } catch (error) {
+    if (error instanceof FtsUnavailableError) throw error;
+    return null;
+  }
   try {
     const version = Number(store.db.pragma('user_version', { simple: true }));
     const row = store.db.prepare("SELECT value FROM meta WHERE key = 'fingerprint'").get() as
@@ -490,8 +522,8 @@ function setMeta(db: FtsDatabase['db'], key: string, value: string): void {
 
 function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   const insertDoc = db.prepare(`INSERT INTO documents
-    (key, id, kind, scope, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at)
-    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt)`);
+    (key, id, kind, scope, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at, expires_at)
+    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt, @expiresAt)`);
   const insertFts = db.prepare(
     'INSERT INTO memory_fts (title, aliases, tags, content, doc_key) VALUES (?, ?, ?, ?, ?)',
   );
@@ -510,10 +542,11 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         confidence: doc.confidence,
         origin: doc.origin,
         sha256: doc.sha256,
-        textSha256: sha256Hex(textOf(doc)),
+        textSha256: sha256Hex(embeddingText(doc)),
         path: doc.path,
         lineStart: doc.lineStart,
         updatedAt: doc.updatedAt,
+        expiresAt: doc.expiresAt,
       });
       insertFts.run(
         foldText(doc.title),
@@ -547,25 +580,32 @@ function configuredEmbedding(): EmbedConfig | null {
 }
 
 /**
- * Embed the documents that have no vector yet for the configured model. A stored
- * model that differs from the configured one is not re-embedded here: a model
- * change waits for `omc memory index --force`. This rule follows openclaw
- * docs/concepts/memory-builtin.md (MIT).
+ * Embed the documents in the index that have no vector yet for the configured model. It runs on every
+ * open, so a vector missing after a failed or skipped fill, or after the endpoint was configured later,
+ * is filled by the next query or `omc memory index`. A stored model that differs from the configured one
+ * is not re-embedded here: a model change waits for `omc memory index --force`. This rule follows
+ * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db: FtsDatabase['db'], docs: MemoryDoc[]): Promise<void> {
+async function fillVectors(db: FtsDatabase['db']): Promise<void> {
   const config = configuredEmbedding();
   if (!config) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
 
-  const cached = new Set(
-    (db.prepare('SELECT text_sha256 FROM vectors WHERE model = ?').all(config.model) as Array<{ text_sha256: string }>)
-      .map(row => row.text_sha256),
-  );
+  const rows = db.prepare(`
+    SELECT d.text_sha256 AS sha, d.title AS title, d.aliases AS aliases, d.tags AS tags, d.content AS content
+    FROM documents d
+    WHERE NOT EXISTS (SELECT 1 FROM vectors v WHERE v.text_sha256 = d.text_sha256 AND v.model = ?)
+  `).all(config.model) as Array<{ sha: string; title: string; aliases: string; tags: string; content: string }>;
   const pending = new Map<string, string>();
-  for (const doc of docs) {
-    const sha = sha256Hex(textOf(doc));
-    if (!cached.has(sha) && !pending.has(sha)) pending.set(sha, textOf(doc));
+  for (const row of rows) {
+    if (pending.has(row.sha)) continue;
+    pending.set(row.sha, embeddingText({
+      title: row.title,
+      aliases: JSON.parse(row.aliases) as string[],
+      tags: JSON.parse(row.tags) as string[],
+      content: row.content,
+    }));
   }
   const entries = [...pending.entries()];
   const insert = db.prepare('INSERT OR REPLACE INTO vectors (text_sha256, model, dim, vec) VALUES (?, ?, ?, ?)');
@@ -593,42 +633,56 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Remove a temporary index file and its journal sidecars. */
+function removeIndexFiles(path: string): void {
+  for (const file of [path, `${path}-journal`, `${path}-wal`, `${path}-shm`]) rmSync(file, { force: true });
+}
+
 /**
- * Build the index into a temporary file and move it over the old one.
- * A same-version index is copied first, so its vector cache survives a rebuild.
- * A forced build starts from nothing, which also drops the vectors.
+ * Build the index into a temporary file and move it over the old one. A same-version index is copied
+ * first, so its vector cache survives a rebuild; a forced build starts from nothing, which also drops the
+ * vectors. When the old file cannot be replaced (another process has it open, as on Windows), the old
+ * index stays in use, with one warning.
  */
 async function buildIndex(root: string, fingerprint: string, force: boolean): Promise<void> {
   const dbPath = memoryIndexPath(root);
   const docs = await collectMemoryDocs(root);
   const previous = force ? null : readState(dbPath);
+  const reusable = previous !== null && previous.version === MEMORY_INDEX_SCHEMA_VERSION;
   const tmp = `${dbPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  if (previous && previous.version === MEMORY_INDEX_SCHEMA_VERSION) copyFileSync(dbPath, tmp);
-  const store = openFtsDatabase(tmp);
   try {
-    const db = store.db;
-    if (!previous || previous.version !== MEMORY_INDEX_SCHEMA_VERSION) {
-      db.exec('DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors;');
-    } else {
-      db.exec('DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts;');
+    if (reusable) copyFileSync(dbPath, tmp);
+    const store = openIndexDatabase(tmp);
+    try {
+      const db = store.db;
+      db.exec(reusable
+        ? 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts;'
+        : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors;');
+      for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
+      insertDocs(db, docs);
+      await fillVectors(db);
+      setMeta(db, 'fingerprint', fingerprint);
+      db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
+    } finally {
+      store.close();
     }
-    for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
-    insertDocs(db, docs);
-    await fillVectors(db, docs);
-    setMeta(db, 'fingerprint', fingerprint);
-    db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
   } catch (error) {
-    store.close();
-    rmSync(tmp, { force: true });
+    removeIndexFiles(tmp);
     throw error;
   }
-  store.close();
-  renameSync(tmp, dbPath);
+  try {
+    renameSync(tmp, dbPath);
+  } catch (error) {
+    removeIndexFiles(tmp);
+    if (!reusable) throw error;
+    warnOnce('index-replace', `[omc] memory index was not replaced, the previous one is used: ${errorText(error)}`);
+  }
 }
 
 /**
  * Open the index for a root, rebuilding it first when the sources changed or
- * `force` is set. Throws FtsUnavailableError when better-sqlite3 or FTS5 is missing.
+ * `force` is set, and fill any vectors still missing. Throws FtsUnavailableError
+ * when better-sqlite3 or FTS5 is missing.
  */
 export async function openMemoryIndex(root: string, options: { force?: boolean } = {}): Promise<FtsDatabase> {
   const dbPath = memoryIndexPath(root);
@@ -636,11 +690,18 @@ export async function openMemoryIndex(root: string, options: { force?: boolean }
   if (!options.force) {
     const state = readState(dbPath);
     if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
-      return openFtsDatabase(dbPath);
+      const store = openIndexDatabase(dbPath);
+      try {
+        await fillVectors(store.db);
+      } catch (error) {
+        store.close();
+        throw error;
+      }
+      return store;
     }
   }
   await buildIndex(root, fingerprint, options.force === true);
-  return openFtsDatabase(dbPath);
+  return openIndexDatabase(dbPath);
 }
 
 /** FTS MATCH expression for folded query tokens. Tokens are letters and digits, so quoting is safe. */
@@ -667,6 +728,7 @@ interface DocumentRow {
   path: string;
   line_start: number;
   updated_at: number;
+  expires_at: number | null;
 }
 
 function docFromRow(row: DocumentRow): MemoryDoc {
@@ -686,6 +748,7 @@ function docFromRow(row: DocumentRow): MemoryDoc {
     path: row.path,
     lineStart: row.line_start,
     updatedAt: row.updated_at,
+    expiresAt: row.expires_at ?? null,
   };
 }
 
@@ -787,10 +850,11 @@ function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
   };
 }
 
-/** The document with this public id (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `notepad:main`), or null. */
+/** The live document with this public id (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `notepad:main`), or null. An expired directive is not live. */
 export async function findMemoryDoc(root: string, id: string): Promise<MemoryDoc | null> {
+  const now = Date.now();
   const docs = await collectMemoryDocs(root);
-  return docs.find(doc => doc.id === id) ?? null;
+  return docs.find(doc => doc.id === id && (doc.expiresAt === null || doc.expiresAt > now)) ?? null;
 }
 
 interface QueryVector {
@@ -824,19 +888,50 @@ async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<Que
   return { vector: Float32Array.from(vector), paused: false, model: config.model };
 }
 
-/** Vectors stored for a model and kinds, with their cosine to the query. */
+/** What a search may return: kinds, scopes, the category and tags filters, and the expiry of directives at `now`. */
+interface SearchFilter {
+  kinds: MemoryKind[];
+  scopes: MemoryScope[];
+  category?: string;
+  tags?: string[];
+  now: number;
+}
+
+/**
+ * SQL conditions over `documents d` for a filter. The FTS and vector candidates both take them, so the
+ * limit is applied to documents that already pass the filter, not before it.
+ */
+function filterSql(filter: SearchFilter): { sql: string; params: unknown[] } {
+  const conditions = [
+    `d.kind IN (${filter.kinds.map(() => '?').join(', ')})`,
+    `d.scope IN (${filter.scopes.map(() => '?').join(', ')})`,
+    '(d.expires_at IS NULL OR d.expires_at > ?)',
+  ];
+  const params: unknown[] = [...filter.kinds, ...filter.scopes, filter.now];
+  if (filter.category) {
+    conditions.push('d.category = ?');
+    params.push(filter.category);
+  }
+  if (filter.tags && filter.tags.length > 0) {
+    conditions.push(`EXISTS (SELECT 1 FROM json_each(d.tags) WHERE json_each.value IN (${filter.tags.map(() => '?').join(', ')}))`);
+    params.push(...filter.tags);
+  }
+  return { sql: conditions.join(' AND '), params };
+}
+
+/** Vectors stored for a model that pass the filter, with their cosine to the query. */
 function vectorsFor(
   db: FtsDatabase['db'],
   model: string,
   query: Float32Array,
-  kinds: MemoryKind[],
-  scopes: MemoryScope[],
+  filter: SearchFilter,
 ): Map<string, { cos: number; vector: Float32Array }> {
+  const where = filterSql(filter);
   const rows = db.prepare(`
     SELECT d.key AS key, v.vec AS vec
     FROM documents d JOIN vectors v ON v.text_sha256 = d.text_sha256 AND v.model = ?
-    WHERE d.kind IN (${kinds.map(() => '?').join(', ')}) AND d.scope IN (${scopes.map(() => '?').join(', ')})
-  `).all(model, ...kinds, ...scopes) as Array<{ key: string; vec: Buffer }>;
+    WHERE ${where.sql}
+  `).all(model, ...where.params) as Array<{ key: string; vec: Buffer }>;
   const result = new Map<string, { cos: number; vector: Float32Array }>();
   for (const row of rows) {
     const vector = decodeVector(row.vec);
@@ -872,20 +967,25 @@ export async function searchMemoryWiki(
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
     const query = await embedQuery(store.db, queryText);
 
-    const kinds: MemoryKind[] = options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'];
-    const scopes = options.scopes ?? memoryScopes();
+    const now = Date.now();
+    const filter: SearchFilter = {
+      kinds: options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'],
+      scopes: options.scopes ?? memoryScopes(),
+      category: options.category,
+      tags: options.tags,
+      now,
+    };
+    const where = filterSql(filter);
     const rows = match === null ? [] : store.db.prepare(`
       SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
       FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
-      WHERE memory_fts MATCH ?
-        AND d.kind IN (${kinds.map(() => '?').join(', ')})
-        AND d.scope IN (${scopes.map(() => '?').join(', ')})
+      WHERE memory_fts MATCH ? AND ${where.sql}
       ORDER BY relevance DESC
       LIMIT ?
-    `).all(match, ...kinds, ...scopes, poolSize) as Array<DocumentRow & { relevance: number }>;
+    `).all(match, ...where.params, poolSize) as Array<DocumentRow & { relevance: number }>;
 
     const vectors = query.vector && query.model
-      ? vectorsFor(store.db, query.model, query.vector, kinds, scopes)
+      ? vectorsFor(store.db, query.model, query.vector, filter)
       : null;
     const relevanceByKey = new Map<string, { doc: MemoryDoc; relevance: number }>();
     if (vectors === null) {
@@ -914,8 +1014,6 @@ export async function searchMemoryWiki(
 
     const candidates: RankCandidate[] = [];
     for (const { doc, relevance } of relevanceByKey.values()) {
-      if (options.category && doc.category !== options.category) continue;
-      if (options.tags && options.tags.length > 0 && !options.tags.some(tag => doc.tags.includes(tag))) continue;
       candidates.push({
         doc,
         relevance,
@@ -925,7 +1023,7 @@ export async function searchMemoryWiki(
     }
     const matches = rankMatches(candidates, {
       limit: options.limit,
-      now: Date.now(),
+      now,
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
     });
