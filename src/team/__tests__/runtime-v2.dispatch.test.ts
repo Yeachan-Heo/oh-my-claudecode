@@ -6243,6 +6243,59 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('stops the pane its split proved when the marker naming it cannot be written', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('split-marker-write-fails');
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          // The marker written before the split is the one the second write (naming the proven pane) must replace.
+          const [marker] = await splitMarkers(fixture.teamName, fixture.recoveryId);
+          atomicWriteControl.failCanonicalPath = join(
+            absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId)),
+            marker,
+          );
+          return splitDefault(...args);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        // No marker names the proven pane, so no retry could stop it: the pane is stopped now and its marker is cleared.
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        atomicWriteControl.failCanonicalPath = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('clears the marker of a leftover pane that is dead and can no longer be adopted, so the retry ends the refusal', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('leftover-pane-gone');
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          // The binary passes the pre-split check, then changes while the pane is split.
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        mocks.killOwnedWorkerPane.mockRejectedValue(new Error('owned_pane_tmux_server_identity_unknown'));
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toHaveLength(1);
+
+        // The provider has exited, so the pane is gone and no longer in the team's target: it cannot be adopted.
+        deadPanes.add('%2');
+        mocks.adoptWorkerPaneOwnership.mockResolvedValue({ ok: false, reason: 'pane_membership_unavailable' });
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('reports a live worker as already_running when its binary was replaced, without splitting, spawning or stopping its pane', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
