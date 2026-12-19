@@ -107,6 +107,7 @@
     "./skills/teach/",
     "./skills/team/",
     "./skills/tech-debt-audit/",
+    "./skills/test-audit/",
     "./skills/technical-writing/",
     "./skills/trace/",
     "./skills/typescript-best-practices/",

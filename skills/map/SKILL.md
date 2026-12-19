@@ -55,6 +55,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
 | Roles should run on chosen models | `models` |
 | Tests should drive the implementation | `tdd` |
+| A test lane is redundant, weak, or unbreakable and needs pruning | `test-audit` |
 | The codebase is getting harder to change | `architecture-survey` |
 | Runnable behavior needs hostile end-to-end QA before it ships | `adversarial-qa` |
 | The repo has accumulated debt and needs a ranked, cited audit | `tech-debt-audit`; run `/oh-my-claudecode:tech-debt-audit` manually |

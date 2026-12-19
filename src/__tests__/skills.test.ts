@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (103 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (104 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 105 entries: 103 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(105);
+      // 106 entries: 104 canonical skills + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(106);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -217,6 +217,7 @@ describe('Builtin Skills', () => {
         'teach',
         'team',
         'tech-debt-audit',
+        'test-audit',
         'technical-writing',
         'trace',
         'typescript-best-practices',
@@ -974,7 +975,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(103);
+      expect(names).toHaveLength(104);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1016,7 +1017,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(105);
+      expect(names).toHaveLength(106);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
