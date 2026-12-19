@@ -213,6 +213,13 @@ async function main() {
 
     const input = await readStdin();
     const data = JSON.parse(input);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { graceLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = graceLease(data.session_id, 90);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the stop hook */ }
+    }
 
     // CRITICAL: Never block context-limit stops (compaction deadlock)
     if (isContextLimitStop(data)) {
