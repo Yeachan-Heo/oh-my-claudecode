@@ -11,6 +11,7 @@ import { debugTool } from '../tool.js';
 import { shutdownDebugSessions } from '../session.js';
 import { loadAdapterConfig } from '../adapters.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
+import { WORKSPACE_MARKER } from '../../../lib/worktree-paths.js';
 
 type Result = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -328,6 +329,31 @@ describe('debug tool inputs and errors', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('reads the project dap.json at <project>/.omc/dap.json even when OMC_STATE_DIR is set', () => {
+    const projectRoot = join(work, 'project-state-dir');
+    mkdirSync(join(projectRoot, '.omc'), { recursive: true });
+    writeFileSync(join(projectRoot, '.omc', 'dap.json'), JSON.stringify({ adapters: {} }));
+    const previous = process.env.OMC_STATE_DIR;
+    setEnv('OMC_STATE_DIR', join(work, 'state-dir'));
+    try {
+      const config = loadAdapterConfig(projectRoot, join(work, 'no-user-file'));
+      expect(config.warnings.some((line) => line.includes('.omc/dap.json'))).toBe(true);
+    } finally {
+      setEnv('OMC_STATE_DIR', previous);
+    }
+  });
+
+  it('does not read a dap.json of a parent workspace for a project in a subdirectory', () => {
+    const workspace = join(work, 'workspace-climb');
+    const appDir = join(workspace, 'packages', 'app');
+    mkdirSync(join(workspace, '.omc'), { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(join(workspace, WORKSPACE_MARKER), '');
+    writeFileSync(join(workspace, '.omc', 'dap.json'), JSON.stringify({ adapters: {} }));
+    const config = loadAdapterConfig(appDir, join(work, 'no-user-file'));
+    expect(config.warnings.some((line) => line.includes('.omc/dap.json'))).toBe(false);
   });
 });
 
