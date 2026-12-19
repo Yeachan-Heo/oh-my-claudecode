@@ -10,7 +10,7 @@
  */
 
 import { lookup } from 'node:dns/promises';
-import { BlockList, isIP } from 'node:net';
+import { isIP } from 'node:net';
 
 export interface SSRFValidationResult {
   allowed: boolean;
@@ -66,15 +66,68 @@ const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
   ['fe80::', 10], // link-local
   ['ff00::', 8], // multicast
 ];
-const NON_PUBLIC_ADDRESSES = new BlockList();
-for (const [network, prefix] of NON_PUBLIC_IPV4_RANGES) NON_PUBLIC_ADDRESSES.addSubnet(network, prefix, 'ipv4');
-for (const [network, prefix] of NON_PUBLIC_IPV6_RANGES) NON_PUBLIC_ADDRESSES.addSubnet(network, prefix, 'ipv6');
+/** The dotted IPv4 text as a number, for a value that isIP has already accepted as IPv4. */
+function ipv4ToNumber(address: string): number {
+  return address.split('.').reduce((value, octet) => value * 256 + Number(octet), 0);
+}
+
+/**
+ * The eight 16-bit groups of an IPv6 address, or null when the text is not one. An embedded dotted IPv4 tail is
+ * converted to its two groups first.
+ */
+function ipv6Groups(address: string): number[] | null {
+  let text = address.toLowerCase();
+  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (tail) {
+    const value = ipv4ToNumber(tail[1]);
+    const high = Math.floor(value / 65536).toString(16);
+    const low = (value % 65536).toString(16);
+    text = `${text.slice(0, text.length - tail[1].length)}${high}:${low}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0) return null;
+  const parts = [...head, ...new Array<string>(fill).fill('0'), ...rest];
+  if (parts.length !== 8) return null;
+  return parts.map((part) => Number.parseInt(part, 16));
+}
+
+const NON_PUBLIC_IPV4 = NON_PUBLIC_IPV4_RANGES.map(([network, prefix]) => ({
+  base: ipv4ToNumber(network),
+  size: 2 ** (32 - prefix),
+}));
+const NON_PUBLIC_IPV6 = NON_PUBLIC_IPV6_RANGES.map(([network, prefix]) => ({
+  base: ipv6Groups(network) ?? [],
+  prefix,
+}));
+
+function inIpv6Range(groups: number[], base: number[], prefix: number): boolean {
+  let remaining = prefix;
+  for (let index = 0; index < 8 && remaining > 0; index += 1) {
+    const bits = Math.min(16, remaining);
+    const size = 2 ** (16 - bits);
+    if (Math.floor(groups[index] / size) !== Math.floor(base[index] / size)) return false;
+    remaining -= bits;
+  }
+  return true;
+}
 
 /** True for an address outside the public internet, or for a value that is not an IP address at all. */
 function isNonPublicAddress(address: string): boolean {
   const family = isIP(address);
-  if (family === 0) return true;
-  return NON_PUBLIC_ADDRESSES.check(address, family === 4 ? 'ipv4' : 'ipv6');
+  if (family === 4) {
+    const value = ipv4ToNumber(address);
+    return NON_PUBLIC_IPV4.some((range) => Math.floor(value / range.size) === Math.floor(range.base / range.size));
+  }
+  if (family === 6) {
+    const groups = ipv6Groups(address);
+    if (!groups) return true;
+    return NON_PUBLIC_IPV6.some((range) => inIpv6Range(groups, range.base, range.prefix));
+  }
+  return true;
 }
 
 // Blocked URL schemes
