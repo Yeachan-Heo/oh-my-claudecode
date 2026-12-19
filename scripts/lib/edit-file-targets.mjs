@@ -27,7 +27,8 @@ export function editFileTargets(text) {
       if (path) paths.push(path);
       continue;
     }
-    if (format !== 'find' && line.startsWith('[')) {
+    // The same rule as parseInput: inside a find section only a [ row with a # is a header.
+    if (line.startsWith('[') && (format !== 'find' || line.includes('#'))) {
       format = 'hashline';
       const close = line.lastIndexOf(']');
       const inner = line.slice(1, close > 0 ? close : undefined);
