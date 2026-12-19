@@ -101,6 +101,8 @@ class ServeApp {
   private readonly named = new Map<string, AgentSession>();
   /** Answers of requests with an Idempotency-Key, by scope and key. */
   private readonly replies = new Map<string, Promise<Json>>();
+  /** The session that produced each response, so previous_response_id can continue it. */
+  private readonly responses = new Map<string, AgentSession>();
 
   constructor(
     private readonly token: string,
@@ -122,6 +124,7 @@ class ServeApp {
       if (method === 'GET' && url.pathname === '/v1/models') return send(res, 200, models());
       if (method === 'POST' && url.pathname === '/v1/runs') return await this.createRun(req, res);
       if (method === 'POST' && url.pathname === '/v1/chat/completions') return await this.chatCompletion(req, res);
+      if (method === 'POST' && url.pathname === '/v1/responses') return await this.responsesCompletion(req, res);
       if (parts.length === 4 && parts[0] === 'v1' && parts[1] === 'runs') {
         const run = this.runs.get(parts[2]);
         if (run) {
@@ -146,6 +149,7 @@ class ServeApp {
   /** Ends the sessions and the listening socket, and drops the open connections. */
   async close(server: Server): Promise<void> {
     for (const session of this.named.values()) session.close();
+    for (const session of this.responses.values()) session.close();
     for (const run of this.runs.values()) if (run.ownsSession) run.session.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -272,6 +276,56 @@ class ServeApp {
         return { id, object: 'chat.completion', created, model, choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] };
       }),
     );
+  }
+
+  /**
+   * POST /v1/responses. previous_response_id continues the session that answered it, and `conversation` names
+   * a session as X-OMC-Session-Id does. A session that answered stays open for later requests.
+   */
+  private async responsesCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    if (body.stream === true) throw new HttpError(400, 'unsupported_stream', 'stream is not supported on /v1/responses');
+    const previous = optionalString(body, 'previous_response_id');
+    const conversation = optionalString(body, 'conversation');
+    if (previous !== undefined && conversation !== undefined) {
+      throw new HttpError(400, 'conflicting_session', 'name either previous_response_id or conversation, not both');
+    }
+    const prompt = responsesPrompt(body.input, previous !== undefined || conversation !== undefined);
+    const model = typeof body.model === 'string' ? body.model : MODEL_ID;
+    const created = Math.floor(Date.now() / 1000);
+    return this.idempotent(req, res, 'responses', async () => {
+      const fresh = previous === undefined && conversation === undefined;
+      const session = previous !== undefined ? this.answeredBy(previous) : conversation !== undefined ? this.namedSession(conversation) : new AgentSession({ cwd: this.cwd });
+      if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
+      let text = '';
+      try {
+        await this.runPrompt(session, prompt, (event) => {
+          if (event.type === 'text') text += event.text;
+        });
+      } catch (error) {
+        if (fresh) session.close();
+        throw error;
+      }
+      const id = `resp_${randomUUID()}`;
+      this.responses.set(id, session);
+      return {
+        id,
+        object: 'response',
+        created_at: created,
+        status: 'completed',
+        model,
+        output: [
+          { id: `msg_${randomUUID()}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] },
+        ],
+        output_text: text,
+      };
+    });
+  }
+
+  private answeredBy(responseId: string): AgentSession {
+    const session = this.responses.get(responseId);
+    if (!session) throw new HttpError(404, 'previous_response_not_found', `no response ${responseId}`);
+    return session;
   }
 
   /** Runs `work` in the named session, or in a fresh session that is closed afterwards. */
@@ -416,6 +470,13 @@ function contentText(content: unknown): string | undefined {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return undefined;
   return content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
+}
+
+/** The prompt for a responses request: a string input is the prompt, a list of messages goes through chatPrompt. */
+function responsesPrompt(input: unknown, continuing: boolean): string {
+  if (typeof input === 'string' && input !== '') return input;
+  if (Array.isArray(input)) return chatPrompt(input, continuing);
+  throw new HttpError(400, 'invalid_input', 'input must be a non-empty string or a list of messages');
 }
 
 /** The session a request names with X-OMC-Session-Id, or undefined when it names none. */
