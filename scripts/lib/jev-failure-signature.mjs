@@ -7,8 +7,8 @@
 // retry loop share a signature; line numbers, timestamps and temp paths do not change it.
 //
 // errorSeriesKey: the series key of the repeated-failure counter. A plain error keys
-// (tool, signature hash); a bare `Exit code N` of a shell command keys (tool, signature hash,
-// command head hash), because the exit code alone does not tell which command failed; a mutating
+// (tool, signature hash); an `Exit code N` failure of a shell command keys (tool, signature hash,
+// command hash), because the exit code and the output do not tell which command failed; a mutating
 // shell command (rm, mv, sed -i, tee, git apply) with a recognized target path keys (tool, path
 // hash) instead, so the same file caught in a retry loop by different methods is one series.
 // Hashes are 16 hex characters of sha256; neither the error text nor the path ever reaches the
@@ -25,16 +25,17 @@ const EXIT_CODE_LINE = /^(?:Error: )?Exit code (\d+)$/i; // a failed shell call:
 
 const nonEmptyLines = (error) => String(error ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l);
 
-const isBareExitCode = (error) => {
-  const lines = nonEmptyLines(error);
-  return lines.length === 1 && EXIT_CODE_LINE.test(lines[0]);
-};
+const isExitCodeError = (error) => EXIT_CODE_LINE.test(nonEmptyLines(error)[0] ?? '');
 
 // The text of a shell tool input: a string, or the {command} of a Bash/PowerShell input.
 const commandText = (toolInput) => {
   if (typeof toolInput === 'string') return toolInput;
   return toolInput && typeof toolInput === 'object' && typeof toolInput.command === 'string' ? toolInput.command : '';
 };
+
+// The whole command with its whitespace collapsed: `cd x && grep a` and `grep b` differ, and so
+// do two `python -m` or `bash -c` calls to different tools. Only its hash reaches the state file.
+const commandHash = (toolInput) => hash16(commandText(toolInput).trim().split(/\s+/).join(' '));
 
 // Positive-integer threshold override from the environment, or the default.
 function thresholdFromEnv(value, fallback) {
@@ -102,21 +103,22 @@ export function mutatedFilePath(toolName, toolInput) {
 }
 
 /**
- * The series key of the repeated-failure counter: a plain error keys (tool, signature hash); a
- * mutating command with a recognized path keys (tool, path hash) instead, so one file ground in
- * a circle by different methods is one series. Returns { signature, hash, path, pathHash, key }.
+ * The series key of the repeated-failure counter: a plain error keys (tool, signature hash); an
+ * `Exit code N` failure of a shell command also keys its command hash, so different commands with
+ * the same exit code and output are different series; a mutating command with a recognized path
+ * keys (tool, path hash) instead, so one file ground in a circle by different methods is one
+ * series. Returns { signature, hash, path, pathHash, key }.
  */
 export function errorSeriesKey(toolName, toolInput, error) {
   const signature = failureSignature(error);
   const hash = hashSignature(signature);
   const path = mutatedFilePath(toolName, toolInput);
   const pathHash = path ? hash16(path) : null;
-  // A bare exit code of a shell command names no command: its first two tokens tell them apart.
-  const bare = (toolName === 'Bash' || toolName === 'PowerShell') && isBareExitCode(error);
+  const shellExit = (toolName === 'Bash' || toolName === 'PowerShell') && isExitCodeError(error);
   const key = pathHash
     ? `mut|${toolName}|${pathHash}` // the path replaces the signature for a mutating command
-    : bare
-      ? `${toolName}|${hash}|${hash16(commandText(toolInput).trim().split(/\s+/).slice(0, 2).join(' '))}`
+    : shellExit
+      ? `${toolName}|${hash}|${commandHash(toolInput)}`
       : `${toolName}|${hash}`;
   return { signature, hash, path, pathHash, key };
 }

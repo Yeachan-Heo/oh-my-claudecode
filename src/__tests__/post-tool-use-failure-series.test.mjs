@@ -217,6 +217,18 @@ describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
     expect(readState(cwd, sid).retry_count).toBe(1); // the last command starts its own series
   });
 
+  it('does not form a series from different commands behind a shared cd prefix (bare Exit code 1)', () => {
+    const cwd = makeTempDir();
+    const sid = 'exit-code-cd-prefix';
+    const bash = (command, messageCount) => runHook(
+      failingInput(cwd, sid, { tool_input: { command: `cd /repo && ${command}` }, error: 'Exit code 1', transcript_path: writeTranscript(cwd, 'cd.jsonl', messageCount) }),
+      { OMC_JEV_FAILURE_SERIES: '1' },
+    );
+    const outputs = [bash('grep -q foo x', 1), bash('test -f y', 2), bash('git diff --exit-code', 3)];
+    for (const out of outputs) expect(String(out.hookSpecificOutput?.additionalContext ?? '')).not.toContain('OMC FAILURE SERIES');
+    expect(readState(cwd, sid).retry_count).toBe(1); // the last command starts its own series
+  });
+
   it('still fires the nudge for one Bash command that keeps failing with a bare Exit code 1', () => {
     const cwd = makeTempDir();
     const sid = 'exit-code-loop';

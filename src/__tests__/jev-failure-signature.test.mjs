@@ -96,20 +96,53 @@ describe('errorSeriesKey', () => {
     expect(a.pathHash).toBeNull();
   });
 
-  it('keys bare Exit code failures of Bash by the command head, so unrelated commands do not share a series', () => {
+  it('keys Exit code failures of a shell command by the command, so unrelated commands do not share a series', () => {
     const grep = errorSeriesKey('Bash', { command: 'grep foo x' }, 'Exit code 1');
     const diff = errorSeriesKey('Bash', { command: 'git diff --exit-code' }, 'Exit code 1');
     expect(grep.key).not.toBe(diff.key);
     expect(grep.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
-    expect(grep.key).toBe(errorSeriesKey('Bash', { command: 'grep foo y' }, 'Exit code 1').key); // same command head, same series
+    expect(grep.key).toBe(errorSeriesKey('Bash', { command: 'grep foo x' }, 'Exit code 1').key); // same command, same series
     // Different output after the exit code: different series, whatever the command.
     const npm = errorSeriesKey('Bash', { command: 'npm test' }, 'Exit code 1\nnpm ERR! test failed');
     const tsc = errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x');
     expect(npm.key).not.toBe(tsc.key);
-    expect(npm.key).toMatch(/^Bash\|[0-9a-f]{16}$/);
+    expect(npm.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
     // Same command and error with other line numbers: one series.
     expect(errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x at a.ts:4').key)
       .toBe(errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x at a.ts:9').key);
+  });
+
+  it('keys commands behind a shared prefix apart (cd, env assignments, wrappers, bash -c)', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const cdGrep = exit('cd /repo && grep -q foo x');
+    const cdTest = exit('cd /repo && test -f y');
+    const cdDiff = exit('cd /repo && git diff --exit-code');
+    expect(new Set([cdGrep, cdTest, cdDiff]).size).toBe(3);
+    expect(exit('VAR=1 grep foo x')).not.toBe(exit('VAR=1 test -f y'));
+    expect(exit('python -m pytest tests/a')).not.toBe(exit('python -m mypy src'));
+    expect(exit("bash -c 'npm test'")).not.toBe(exit("bash -c 'npm run lint'"));
+    expect(exit('sudo apt update')).not.toBe(exit('sudo systemctl restart x'));
+    // Whitespace does not split a command.
+    expect(exit('cd /repo   &&  grep -q foo x')).toBe(cdGrep);
+    // The same command with the same bare exit code is still one series.
+    expect(exit('cd /repo && grep -q foo x')).toBe(cdGrep);
+  });
+
+  it('keys a non-bare Exit code failure by the command too, so a shared banner does not join commands', () => {
+    // pytest prints the same first line for every run; the command tells the runs apart.
+    const banner = 'Exit code 1\n============ test session starts ============';
+    expect(errorSeriesKey('Bash', { command: 'pytest tests/a' }, banner).key)
+      .not.toBe(errorSeriesKey('Bash', { command: 'pytest tests/b' }, banner).key);
+    expect(errorSeriesKey('Bash', { command: 'pytest tests/b' }, banner).key)
+      .not.toBe(errorSeriesKey('Bash', { command: 'pytest tests/c' }, banner).key);
+    // Known limit (intended): one command rerun after each fix keeps its banner-only signature,
+    // so its reruns share a series; the signature sees the first output line only.
+    expect(errorSeriesKey('Bash', { command: 'pytest tests/a' }, `${banner}\nFAILED test_one`).key)
+      .toBe(errorSeriesKey('Bash', { command: 'pytest tests/a' }, `${banner}\nFAILED test_two`).key);
+  });
+
+  it('keys Exit code errors of other tools by the signature alone', () => {
+    expect(errorSeriesKey('Read', { file_path: 'a' }, 'Exit code 1').key).toMatch(/^Read\|[0-9a-f]{16}$/);
   });
 
   it('keys mutating commands on the same file by (tool, path)', () => {
