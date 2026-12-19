@@ -27,9 +27,14 @@ export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force
   const backupPath = `${settingsPath}.bak`;
   const current = existsSync(settingsPath) ? currentEnvValue(settingsPath, entry.env) : undefined;
   if (current !== undefined && current !== entry.value && options.force !== true) {
+    // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
+    const listNote =
+      typeof current === 'string' && current.includes(',')
+        ? ` It lists other points; to keep them, edit ${entry.env} in settings.json to add ${entry.value} instead of using --force.`
+        : '';
     throw new SwitchConflictError(
       `${entry.env} is already ${JSON.stringify(current)} in settings.json; it was not changed. ` +
-        `To set it to ${JSON.stringify(entry.value)}, run: omc whats-new record ${entry.id} on --force`,
+        `To set it to ${JSON.stringify(entry.value)}, run: omc whats-new record ${entry.id} on --force.${listNote}`,
     );
   }
 

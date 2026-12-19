@@ -86,10 +86,11 @@ export function whatsNewRecord(
   }
 
   try {
-    // Settings first: a failed write leaves the ledger unanswered, so the switch is offered again.
-    if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
+    // The ledger is read first, so a corrupt ledger fails before settings.json changes. Then the settings write, and the
+    // ledger write last: a failed settings write leaves the ledger unanswered, so the switch is offered again.
     const path = ledgerPath();
     const ledger = readLedger(path);
+    if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
     ledger.answered[id] = decision as WhatsNewAnswer;
     ledger.seenVersion = options.currentVersion ?? getRuntimePackageVersion();
     writeLedger(path, ledger);

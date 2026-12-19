@@ -983,7 +983,7 @@
     },
     {
       "name": "OMC_WHATS_NEW_NOTICE",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

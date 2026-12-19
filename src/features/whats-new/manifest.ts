@@ -36,15 +36,7 @@ export const WHATS_NEW_MANIFEST: readonly WhatsNewEntry[] = [
     env: 'OMC_JEV',
     value: 'compaction',
     since: '5.13.0',
-    summary: 'Jev judgment point for context compaction.',
-    decision: 'required',
-  },
-  {
-    id: 'OMC_JEV_GUARD',
-    env: 'OMC_JEV_GUARD',
-    value: '1',
-    since: '5.13.0',
-    summary: 'Jev delivery guard: warns at session start when the hook timeout is too short for Jev. Works only while OMC_JEV has model-routing active.',
+    summary: 'Jev judgment point for context compaction. Sends the compaction context to the Jev endpoint; needs TYPESAFE_API_KEY or a loopback OMC_JEV_ENDPOINT.',
     decision: 'required',
   },
 ];
