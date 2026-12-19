@@ -992,7 +992,7 @@ export class LspClient {
         await this.ensureDocumentOpen(filePath);
         return await operation();
       } finally {
-        if (this.connectionGeneration === connectionGeneration) {
+        if (this.connectionGeneration === connectionGeneration && !this.persistentDocuments.has(key)) {
           await this.closeTransientDocument(filePath);
         }
       }
