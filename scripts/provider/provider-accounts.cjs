@@ -32,7 +32,7 @@ hardenWindowsExeSearch();
 const NAME = 'provider-accounts';
 const USAGE = [
   'usage: provider-accounts.cjs <command> [options]',
-  '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins)',
+  '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins, the global pin and the last failures of each account)',
   '  pin <id> [--session <id> | --global] [--strict]   pin a session, or every session without a pin (--global, terminal only)',
   '  auto [--session <id> | --global]     remove the pin of a session, or the global pin',
   '  reset <id>                            clear the benches of an account',
@@ -92,7 +92,7 @@ function listing(command, flags, profile, env, inSession) {
     return row;
   });
   if (flags.json) {
-    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin } : { accounts: rows })}\n`);
+    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin, failures: status.failures } : { accounts: rows })}\n`);
     return EXIT.OK;
   }
   const columns = [
@@ -109,6 +109,8 @@ function listing(command, flags, profile, env, inSession) {
     const pins = status.pins.map((pin) => ({ session: pin.session, account: pin.account, mode: mode(pin) }));
     out(pins.length === 0 ? 'pins: none\n' : `pins:\n${table(pins, [{ key: 'session', title: 'SESSION' }, { key: 'account', title: 'ACCOUNT' }, { key: 'mode', title: 'MODE' }])}`);
     out(status.globalPin ? `global pin: ${status.globalPin.account} (${mode(status.globalPin)})\n` : 'global pin: none\n');
+    const failures = status.failures.map((f) => ({ account: f.account, time: f.t, error: f.error, session: f.session }));
+    out(failures.length === 0 ? 'failures: none\n' : `failures:\n${table(failures, [{ key: 'account', title: 'ACCOUNT' }, { key: 'time', title: 'TIME' }, { key: 'error', title: 'ERROR' }, { key: 'session', title: 'SESSION' }])}\n`);
   }
   return EXIT.OK;
 }

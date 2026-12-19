@@ -9,8 +9,8 @@
 // are written or printed: no token, key, key path or label.
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeText, changesOf, cursorAfter, readJournal, unseenChanges } from './lib/accounts-view.mjs';
 
@@ -21,6 +21,8 @@ const GATEWAY_START_MS = 25_000;
 // After a failed restart the hook does not start the gateway again for this long: each prompt would otherwise wait for GATEWAY_START_MS.
 const GATEWAY_RETRY_MS = 60_000;
 const GATEWAY_RESTART_FAILED = 'gateway-restart-failed';
+// A cursor write removes the cursors of sessions untouched for this long: their sessions have ended.
+const CURSOR_MAX_AGE_MS = 30 * 86_400_000;
 const FAILURE_DETAIL_MAX = 500;
 const WORKER_ID_MAX = 200;
 const ERROR_CODE_RE = /^[a-z_]{1,40}$/;
@@ -47,6 +49,17 @@ function writeCursor(dir, file, cursor) {
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(cursor)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
+  sweepCursors(dir, basename(file));
+}
+
+// Removes the cursors (and cursor temporaries) older than CURSOR_MAX_AGE_MS, except the one just written.
+function sweepCursors(dir, keep) {
+  for (const name of readdirSync(dir)) {
+    if (name === keep) continue;
+    try {
+      if (Date.now() - statSync(join(dir, name)).mtimeMs > CURSOR_MAX_AGE_MS) rmSync(join(dir, name), { force: true });
+    } catch { /* raced with another session */ }
+  }
 }
 
 const GATEWAY_DOWN_TEXT = 'The account gateway is not running and could not be restarted.';
@@ -108,7 +121,7 @@ function main() {
     process.stdout.write(`${JSON.stringify({ terminalSequence: terminalSequence() })}\n`);
     try {
       accounts.withAccountsLock(accountsDir, () => {
-        appendFileSync(join(accountsDir, 'failures.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 });
+        accounts.appendFailure(accountsDir, row);
         return true;
       });
     } catch {

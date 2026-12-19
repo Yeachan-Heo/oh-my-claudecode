@@ -170,8 +170,12 @@ function addProvider(settings, opts) {
   return next;
 }
 
-// The env keys of an account session: the launcher writes them, the disable of a settings copy removes them.
+// The env keys of an account session: the launcher writes them, the disable of a settings copy removes them. ANTHROPIC_CUSTOM_HEADERS is handled
+// by its own rule (the token header is one newline-separated line of the header block, the user's lines stay).
 const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
+const TOKEN_HEADER = 'x-omc-accounts-token:';
+// The header lines of an env value without the account token line.
+const userHeaderLines = (value) => (typeof value === 'string' ? value.split('\n').filter((line) => line.trim() !== '' && !line.trim().startsWith(TOKEN_HEADER)) : []);
 // The guard script of this package. A copy written from another install path names the same script, so the entries are matched by its name.
 const GUARD_SCRIPT = 'provider-bash-guard.cjs';
 // True when a PreToolUse entry runs the guard of this package.
@@ -189,13 +193,14 @@ function addAccountsSession(settings, opts) {
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
   next.env = {
     ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    // The gateway address replaces the user's ANTHROPIC_BASE_URL (the session must reach the gateway); the user's header lines stay in front of the token line.
     ANTHROPIC_BASE_URL: baseUrl,
-    ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${token}`,
+    ANTHROPIC_CUSTOM_HEADERS: [...userHeaderLines(next.env?.ANTHROPIC_CUSTOM_HEADERS), `${TOKEN_HEADER} ${token}`].join('\n'),
     OMC_ACCOUNT_POOL: 'anthropic',
     OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
     OMC_ACCOUNTS_STATE_DIR: accountsDir,
     OMC_ACCOUNTS_PROFILE: profile.name,
-    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir), [proxyDir], { accountSession: true }),
+    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true }),
   };
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   const command = guardCommand(guardPath);
@@ -221,7 +226,11 @@ function writeSettingsCopy(file, data) {
 // The inverse of addAccountsSession: the seven account keys and the guard hook are removed; the rest of the object stays. A hook list left empty is dropped.
 function removeAccountsSession(settings) {
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
-  if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];
+  if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) {
+    const kept = userHeaderLines(next.env.ANTHROPIC_CUSTOM_HEADERS);
+    for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];
+    if (kept.length > 0) next.env.ANTHROPIC_CUSTOM_HEADERS = kept.join('\n');
+  }
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : null;
   if (hooks && Array.isArray(hooks.PreToolUse)) {
     hooks.PreToolUse = hooks.PreToolUse.filter((entry) => !isGuardEntry(entry));
@@ -628,19 +637,28 @@ function dirPatterns(dir) {
   return forms;
 }
 
-// The extra patterns of an account session's guard: the gateway client token (in the proxy directory, by its absolute and home forms and by its bare
-// name, so `cd <dir>; cat client-token` is covered too) and the settings copies (which carry the same token) by their relative name.
-function accountGuardPatterns(proxyDir) {
-  return [...dirPatterns(proxyDir), '(^|[^A-Za-z0-9_])client-token', '(^|[^A-Za-z0-9_])accounts/settings/'];
+// The extra patterns of an account session's guard. The gateway client token and the settings copies (which carry the same token) are named by their
+// directories, in the absolute and home forms (the copies are under the accounts directory, which the guard also covers by path). A relative name is
+// matched only after a `cd` to the state directory or to the accounts directory, so a project file such as src/app/accounts/settings/page.tsx or a word
+// like x-client-token is ordinary work.
+function accountGuardPatterns(accountsDir, proxyDir) {
+  const cdTo = (dir) => `cd\\s+(?:${dirPatterns(dir).join('|')})\\s*(?:&&|;)\\s*[^;&|\\n]*?`;
+  const name = '(?<![A-Za-z0-9_./-])';
+  return [
+    ...dirPatterns(proxyDir),
+    `${cdTo(dirname(accountsDir))}${name}(?:accounts/settings/|proxy/client-token)`,
+    `${cdTo(accountsDir)}${name}settings/`,
+  ];
 }
 
-// The relative name of the directory of a key file (keys/<profile>/<id>, where accounts-edit.cjs writes the key): a command that cd's there or names it
-// is refused. The name is not matched by a basename: a key file called `token` must not refuse `grep token src` in an account session.
-// The patterns of a key file in an account session: its key directory (absolute and home forms, and the relative name keys/<profile>/<id>, so a command that
-// cd's there or names it is refused). A file outside such a directory gets its absolute forms only.
+// The patterns of a key file in an account session: its key directory (absolute and home forms, and the relative name keys/<profile>/<id>, so a command
+// that cd's there or names it is refused). The name is not matched by a basename: a key file called `token` must not refuse `grep token src`. A key file
+// directly under a keys directory names no directory below it, so its relative name would be the bare word `keys`: it gets its absolute forms only.
 const keyFilePatterns = (file) => {
-  const at = file.indexOf('/keys/');
+  const at = file.lastIndexOf('/keys/');
   if (at < 0) return dirPatterns(file);
+  const below = file.slice(at + '/keys/'.length, file.lastIndexOf('/'));
+  if (below === '') return dirPatterns(file);
   const dir = file.slice(0, file.lastIndexOf('/'));
   return [...dirPatterns(dir), `(^|[^A-Za-z0-9_./-])${escapeRegExp(file.slice(at + 1, file.lastIndexOf('/')))}(?![A-Za-z0-9_-])`];
 };
