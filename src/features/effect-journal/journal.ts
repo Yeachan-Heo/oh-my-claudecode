@@ -46,6 +46,18 @@ export interface TransitionResult {
 
 const LOCK_TIMEOUT_MS = 10_000;
 
+// Which states a record may move to. A terminal state has no entry: once reached, the record is never changed.
+const TRANSITIONS: Record<EffectState, readonly EffectState[]> = {
+  intent: ['dispatched'],
+  dispatched: ['accepted', 'rejected', 'no_change', 'outcome_unknown'],
+  outcome_unknown: ['accepted', 'rejected', 'no_change'],
+  accepted: [],
+  rejected: [],
+  no_change: [],
+};
+
+const SCOPE_PATTERN = /^[A-Za-z0-9._-]+$/;
+
 export function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
@@ -56,6 +68,9 @@ export function isTerminalState(state: EffectState): boolean {
 
 /** Path of the record of one key in one scope: state/effects/<scope>/<sha256(key)>.json. */
 export function effectRecordPath(stateDir: string, scope: string, key: string): string {
+  if (!SCOPE_PATTERN.test(scope) || scope === '.' || scope === '..') {
+    throw new Error(`invalid effect scope: ${JSON.stringify(scope)}`);
+  }
   return join(stateDir, 'effects', scope, `${sha256Hex(key)}.json`);
 }
 
@@ -105,6 +120,8 @@ export function beginEffect(input: { stateDir: string; scope: string; key: strin
 /**
  * Move a record to a new state under the lock. A terminal record is never changed. When bindingSha256 is given, a record
  * with another binding is left alone and reported as binding_conflict. The owner command omits the binding.
+ * A move follows TRANSITIONS; `intent` is set only by beginEffect. A terminal state needs a receipt whose decision is that
+ * state, and a non-terminal state takes no receipt.
  */
 export function transitionEffect(input: {
   stateDir: string;
@@ -122,6 +139,14 @@ export function transitionEffect(input: {
       return { status: 'binding_conflict', changed: false, record };
     }
     if (isTerminalState(record.state)) return { status: 'unchanged', changed: false, record };
+    const terminal = isTerminalState(input.to);
+    if (terminal && input.receipt?.decision !== input.to) {
+      throw new Error(`terminal state ${input.to} needs a receipt with decision ${input.to}`);
+    }
+    if (!terminal && input.receipt) throw new Error(`state ${input.to} takes no receipt`);
+    if (!TRANSITIONS[record.state].includes(input.to)) {
+      throw new Error(`no transition from ${record.state} to ${input.to}`);
+    }
     const next: EffectRecord = {
       ...record,
       state: input.to,
