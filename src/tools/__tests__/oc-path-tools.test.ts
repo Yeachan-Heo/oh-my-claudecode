@@ -7,6 +7,7 @@ import { join } from 'path';
 import { ocPathTool } from '../oc-path-tools.js';
 import { buildAllTools } from '../../mcp/tool-registry.js';
 import { clearSecurityConfigCache } from '../../lib/security-config.js';
+import { parse as parseYaml } from 'yaml';
 
 const CONFIG_JSONC = `{ // komentarz
   "plugins": {
@@ -172,6 +173,38 @@ describe('oc_path tool', () => {
     const result = await call({ action: 'set', address: 'oc://plan.yaml/service/name', value: 'new' });
     expect(result.isError).toBeUndefined();
     expect(readFileSync(join(root, 'plan.yaml'), 'utf8')).toBe(yaml.replace('name: old', 'name: new'));
+  });
+
+  it('set on a YAML block scalar re-serialises the file and keeps the other keys', async () => {
+    writeFileSync(join(root, 'script.yaml'), 'script: |\n  echo one\n  echo two\nname: keep\n');
+    const result = await call({ action: 'set', address: 'oc://script.yaml/script', value: 'run' });
+    expect(result.isError).toBeUndefined();
+    expect(parseYaml(readFileSync(join(root, 'script.yaml'), 'utf8'))).toEqual({ script: 'run', name: 'keep' });
+  });
+
+  it('refuses a file that is not valid UTF-8 and leaves its bytes unchanged', async () => {
+    const bytes = Buffer.from('{ "a": 1, "note": "\xB1" }\n', 'latin1');
+    writeFileSync(join(root, 'latin.json'), bytes);
+    const result = await call({ action: 'set', address: 'oc://latin.json/a', value: '2' });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(root, 'latin.json')).equals(bytes)).toBe(true);
+  });
+
+  it.each([
+    ['config.json', '{ "a": 1 }\n}\n'],
+    ['numbers.json', '1 2\n'],
+  ])('validate reports content after the JSON value in %s as an error', async (file, content) => {
+    writeFileSync(join(root, file), content);
+    const result = await call({ action: 'validate', address: `oc://${file}` });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(root, file), 'utf8')).toBe(content);
+  });
+
+  it('validate reports a JSONL line with content after its JSON value as an error', async () => {
+    writeFileSync(join(root, 'tail.jsonl'), '{"a":1}\n{"a":1} x\n');
+    const result = await call({ action: 'validate', address: 'oc://tail.jsonl' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('line 2');
   });
 
   it('validate reports a YAML parse error', async () => {

@@ -51,12 +51,16 @@ describe("parseJsonc — soft errors", () => {
     expect(ast.root).toBeNull();
   });
 
-  it.each(["1 garbage", "1 2"])("retains a valid value before trailing input: %s", (raw) => {
-    expect(parseJsonc(raw)).toEqual({
-      kind: "jsonc",
-      raw,
-      root: { kind: "number", value: 1, line: 1 },
-    });
+  it.each([
+    ["1 garbage", { kind: "number", value: 1, line: 1 }],
+    ["1 2", { kind: "number", value: 1, line: 1 }],
+    ['{"a":1}}', { kind: "object", line: 1, entries: [{ key: "a", line: 1, value: { kind: "number", value: 1, line: 1 } }] }],
+  ])("retains a valid value before trailing input and flags it: %s", (raw, root) => {
+    expect(parseJsonc(raw)).toEqual({ kind: "jsonc", raw, root, trailingInput: true });
+  });
+
+  it("does not flag a value with no trailing input", () => {
+    expect(parseJsonc('{"a":1}\n').trailingInput).toBeUndefined();
   });
 
   it("measures the input cap in UTF-8 bytes", () => {

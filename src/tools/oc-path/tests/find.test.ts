@@ -415,6 +415,24 @@ describe("findOcPaths — Markdown", () => {
     expect(leafValues(out)).toEqual(["a", "b"]);
   });
 
+  it("addresses duplicate and non-Latin Markdown sections by ordinal and edits the intended one", () => {
+    const raw = "## 工具\n- enabled: true\n## 规则\n- enabled: true\n## Notes\n- enabled: true\n## Notes\n- enabled: true\n";
+    const ast = parseMd(raw);
+    const out = find(ast, "oc://rules.md/*/*/enabled");
+    expect(formattedPaths(out)).toEqual([
+      "oc://rules.md/#0/enabled/enabled",
+      "oc://rules.md/#1/enabled/enabled",
+      "oc://rules.md/#2/enabled/enabled",
+      "oc://rules.md/#3/enabled/enabled",
+    ]);
+    expect(setOcPath(ast, parseOcPath("oc://rules.md/#1/enabled/enabled"), "off").raw).toBe(
+      "## 工具\n- enabled: true\n## 规则\n- enabled: off\n## Notes\n- enabled: true\n## Notes\n- enabled: true\n",
+    );
+    expect(setOcPath(ast, parseOcPath("oc://rules.md/#3/enabled/enabled"), "off").raw).toBe(
+      "## 工具\n- enabled: true\n## 规则\n- enabled: true\n## Notes\n- enabled: true\n## Notes\n- enabled: off\n",
+    );
+  });
+
   it.each([
     [["{absent,*}", "{absent,[name=value]}", "{absent,{name,other}}"], true],
     [["{absent,**}.name", "name.{absent,**}"], true],
