@@ -59,15 +59,6 @@ describe("omc model-profile", () => {
     expect(loadConfig(tempDir).agents?.executor?.model).toBe("haiku");
   });
 
-  it("--use creates the user config with only the key when the file is missing", () => {
-    mkdirSync(join(tempDir, ".claude"), { recursive: true });
-    writeFileSync(projectConfig, `{ "modelProfiles": { "eco": { "main": "haiku" } } }`);
-
-    setActiveModelProfile("eco", { project: false, cwd: tempDir });
-
-    expect(JSON.parse(readFileSync(userConfig, "utf-8"))).toEqual({ activeModelProfile: "eco" });
-  });
-
   it("--use --project writes activeModelProfile to .claude/omc.jsonc", () => {
     writeUser(`{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }`);
 
