@@ -482,7 +482,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
   });
 
   // The same profile file with a second profile "backup" as the fallback: its own provider, its own account "gamma".
-  function withBackup(c, backupFake) {
+  function withBackup(c, backupFake, accountId = 'gamma') {
     const file = join(c.dir, 'providers.jsonc');
     const doc = JSON.parse(readFileSync(file, 'utf8'));
     doc.profiles.backup = {
@@ -490,7 +490,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
       shimNames: [],
       stateDir: join(c.dir, 'state-backup'),
       models: { opus: { id: 'beta-large' }, sonnet: { id: 'beta-large' }, haiku: { id: 'beta-small' }, default: 'sonnet' },
-      accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+      accounts: [{ id: accountId, label: `${accountId} label`, type: 'api-key', key: { file: c.keyFile(accountId) } }],
       accountPool: { enabled: true },
     };
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
@@ -566,5 +566,80 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(back.status).toBe(200);
     expect(fake.seen.at(-1).account).toBe('alpha');
     expect(backup.seen).toHaveLength(1);
+  });
+
+  // Reviewer finding: a strict pin answers pinned_exhausted; the request must not move to the fallback profile.
+  it('(22) a strict pin with its account benched gets the pin answer and no request reaches the fallback profile, although another account is free', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'strict-fallback', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    fake.answer = () => OK;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    const profile = loadProfile(c.env).profile;
+    accounts.pin(profile, c.env, { session: 'strict-fb', account: 'alpha', strict: true });
+    accounts.markFailure(profile, c.env, { session: 'strict-fb', account: 'alpha', reason: 'quota', resetAt: Date.now() + HOUR });
+    const answer = await call(c, { session: 'strict-fb', body: FALLBACK_BODY });
+    expect(answer.status).toBe(429);
+    expect(answer.text).toContain('pinned to alpha');
+    expect(fake.seen).toHaveLength(0);
+    expect(backup.seen).toHaveLength(0);
+    expect(benchRows(c, 'fallback_profile')).toHaveLength(0);
+  });
+
+  // Reviewer finding: OMC_PROVIDER_STATE_DIR in the gateway environment must not give the fallback pool the main pool's state.
+  it('(23) with OMC_PROVIDER_STATE_DIR set for the gateway, the fallback pool keeps its own state: the main pool bench does not reach it', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-state', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup, 'alpha');
+    c.env.OMC_PROVIDER_STATE_DIR = c.stateDir;
+    fake.answer = () => RATE_LIMIT('251000');
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    const answer = await call(c, { body: FALLBACK_BODY });
+    expect(answer.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(backup.seen[0].account).toBe('alpha');
+    expect(existsSync(join(c.dir, 'state-backup', 'accounts', 'state.json'))).toBe(true);
+    expect(benchRows(c, 'retry_after')).toHaveLength(2);
+  });
+
+  // Reviewer finding: two profiles that name one state directory are refused at start, before any server is spawned.
+  it('(24) start refuses a fallback profile that names the state directory of the profile, with exit 2', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-same-dir', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.stateDir = c.stateDir;
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const result = await start(c);
+    expect(result.code).toBe(2);
+    expect(result.err).toContain('state directory');
+    expect(existsSync(join(c.proxyDir, 'proxy.pid'))).toBe(false);
+  });
+
+  // Reviewer finding: the role of a subagent comes from its hook row; a header id with no row takes the session account.
+  it('(25) a role row under another agent id is not used: the request takes the session account', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'role-mismatch');
+    c.roles = { beta: ['critic'] };
+    c.writeProfile();
+    writeAgentRole(c.accountsDir, 'sess-1', 'agent-hook-id', 'critic');
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { agent: 'agent-header-id' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+  });
+
+  // Reviewer finding: the probe reads the gateway recording; a pool gateway must write it too.
+  it('(26) a pool gateway writes its provider answers to --record-headers-file with the agent id of the request', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'record-pool');
+    const recording = join(c.dir, 'record.jsonl');
+    const args = ['start', '--profile', 'acme', '--port', '0', '--client-token', 'none', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20', '--record-headers-file', recording];
+    expect((await run(c, args)).code).toBe(0);
+    expect((await call(c, { agent: 'agent-rec' })).status).toBe(200);
+    const rows = readFileSync(recording, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows).toEqual([expect.objectContaining({ status: 200, agentId: 'agent-rec' })]);
   });
 });
