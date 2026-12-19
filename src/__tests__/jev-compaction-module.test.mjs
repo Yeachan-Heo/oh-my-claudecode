@@ -2962,7 +2962,8 @@ describe('jev-compaction module: mirrors and mods API', () => {
 
   it('is listed in hooks/hooks.json and has the shape the host loads: top-level hook functions, literal env names, only plugin-local imports', () => {
     const hooks = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'));
-    expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
+    expect(hooks.modules).toEqual(['./index.mjs']);
+    expect(readFileSync(join(root, 'hooks', 'index.mjs'), 'utf8')).toMatch(/^import \{ register as registerJevCompaction \} from '\.\/jev-compaction\.mjs';$/m);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
     const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*([A-Za-z_$][\w$]*)\s*\)/g)];
     expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start']);
