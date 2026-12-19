@@ -4,7 +4,7 @@
 // launcher exit codes (2 configuration, 6 service not ready).
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,18 +26,27 @@ function freePort() {
 
 // Model server stub: answers 200 on /models after start (mode ok); mode never listens and writes a stderr line that carries a key.
 // Every start appends "start <pid>" to the spawn log, so the test counts the starts and finds the pid of the server.
+// While a file named fail-next (or fail-forever) sits next to the spawn log, /models answers 500: fail-next is removed by the
+// first answer that fails, fail-forever stays.
 function stubServer(dir) {
   const file = join(dir, 'stub-llm.mjs');
   writeFileSync(file, [
-    "import { appendFileSync } from 'node:fs';",
+    "import { appendFileSync, existsSync, unlinkSync } from 'node:fs';",
     "import { createServer } from 'node:http';",
+    "import { dirname, join } from 'node:path';",
     'const [port, spawnLog, mode] = process.argv.slice(2);',
     'appendFileSync(spawnLog, `start ${process.pid}\\n`);',
     "if (mode === 'never') {",
     "  process.stderr.write('stub: refusing to start, api_key=sk-test123456\\n');",
     '  setInterval(() => {}, 1000);',
     '} else {',
-    "  createServer((req, res) => { res.writeHead(req.url === '/models' ? 200 : 404, { 'content-type': 'application/json' }); res.end('{}'); }).listen(Number(port), '127.0.0.1');",
+    '  const failNext = join(dirname(spawnLog), \'fail-next\');',
+    '  const failForever = join(dirname(spawnLog), \'fail-forever\');',
+    "  createServer((req, res) => {",
+    "    if (req.url === '/models' && existsSync(failForever)) { res.writeHead(500); res.end('{}'); return; }",
+    "    if (req.url === '/models' && existsSync(failNext)) { unlinkSync(failNext); res.writeHead(500); res.end('{}'); return; }",
+    "    res.writeHead(req.url === '/models' ? 200 : 404, { 'content-type': 'application/json' }); res.end('{}');",
+    '  }).listen(Number(port), \'127.0.0.1\');',
     "  process.stderr.write('stub: listening\\n');",
     '}',
     '',
@@ -79,7 +88,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   };
 
   // Starts the launcher with a --settings file; resolves with its exit status and stderr.
-  const launch = (f, { args = ['--bg', '--name', 'x', '--settings', f.original, 'prompt'], env = {} } = {}) => new Promise((done) => {
+  const launch = (f, { args = ['--name', 'x', '--settings', f.original, 'prompt'], env = {} } = {}) => new Promise((done) => {
     const child = spawn(process.execPath, [LAUNCH, ...args], {
       env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: f.claude, ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -105,7 +114,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   const starts = (f) => (existsSync(f.spawnLog) ? readFileSync(f.spawnLog, 'utf8').trim().split('\n').filter(Boolean) : []);
   const serverPid = (f) => Number(starts(f)[0].replace('start ', ''));
 
-  it('(1) a start with a service that is not running: the service starts, the child runs, the settings copy carries the endpoint, and the service stops within 4 s after the child ended (idleStopMs 1000)', async () => {
+  it('(1) a foreground start with a service that is not running: the service starts, the child runs, the settings copy carries the endpoint, and the service stops within 4 s after the child ended (idleStopMs 1000)', async () => {
     const f = await fixture();
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
@@ -134,9 +143,9 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
   });
 
-  it('(4) idleStopMs 0: the service lives after the child ended; status reports it healthy; the stop command ends it and the logs keep the server output', async () => {
+  it('(4) --bg with idleStopMs 0: the service lives after the child ended; status reports it healthy; the stop command ends it and the logs keep the server output', async () => {
     const f = await fixture({ idleStopMs: 0 });
-    const r = await launch(f);
+    const r = await launch(f, { args: ['--bg', '--name', 'x', '--settings', f.original, 'prompt'] });
     expect(r.status, r.stderr).toBe(0);
     await new Promise((done) => setTimeout(done, 1500));
     expect(processAlive(serverPid(f))).toBe(true);
@@ -175,4 +184,35 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.called).toBe(false);
     expect(starts(f)).toHaveLength(0);
   });
+
+  it('(8) --bg with idleStopMs above 0: exit 2 before any start, because the background session outlives the lease', async () => {
+    const f = await fixture({ idleStopMs: 1000 });
+    const r = await launch(f, { args: ['--bg', '--name', 'x', '--settings', f.original, 'prompt'] });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/--bg.*idleStopMs/);
+    expect(r.called).toBe(false);
+    expect(starts(f)).toHaveLength(0);
+  });
+
+  it('(9) a ready service whose health probe fails once is not restarted: the second start uses the same server and succeeds', async () => {
+    const f = await fixture({ idleStopMs: 0 });
+    expect((await launch(f)).status).toBe(0);
+    writeFileSync(join(f.dir, 'fail-next'), '');
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(starts(f)).toHaveLength(1);
+    expect(processAlive(serverPid(f))).toBe(true);
+  }, 30000);
+
+  it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 1500 });
+    expect((await launch(f)).status).toBe(0);
+    writeFileSync(join(f.dir, 'fail-forever'), '');
+    expect(await waitProcessGone(serverPid(f), 8000)).toBe(true);
+    rmSync(join(f.dir, 'fail-forever'));
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(starts(f)).toHaveLength(2);
+  }, 30000);
 });

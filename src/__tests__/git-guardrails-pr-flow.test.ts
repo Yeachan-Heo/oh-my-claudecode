@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const GUARD = resolve(__dirname, '..', '..', 'scripts', 'git-guardrails.mjs');
+const RUN_CJS = resolve(__dirname, '..', '..', 'scripts', 'run.cjs');
+const REPO_ROOT = resolve(__dirname, '..', '..');
 const WORKER_BRANCH = 'omc-team/t/w1';
 
 let root: string;
@@ -24,6 +26,23 @@ function runGuard(command: string, extraEnv: Record<string, string> = {}): numbe
   Object.assign(env, extraEnv);
   const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo });
   const result = spawnSync(process.execPath, [GUARD], {
+    input: payload,
+    env: env as NodeJS.ProcessEnv,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+  return result.status;
+}
+
+// The guard as Claude Code starts it: through run.cjs, with the plugin root set so that run.cjs runs it as a trusted worker hook.
+function runGuardThroughRunCjs(command: string, extraEnv: Record<string, string> = {}): number | null {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+  delete env.OMC_GIT_GUARDRAILS;
+  delete env.OMC_TEAM_WORKER;
+  delete env.OMC_TEAM_PR_FLOW;
+  Object.assign(env, extraEnv);
+  const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo });
+  const result = spawnSync(process.execPath, [RUN_CJS, GUARD], {
     input: payload,
     env: env as NodeJS.ProcessEnv,
     encoding: 'utf8',
@@ -90,6 +109,39 @@ describe('git guardrails under the PR flow', () => {
   it('is not switched off by OMC_GIT_GUARDRAILS=0', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('gh pr merge 12', { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '0' })).toBe(2);
+  });
+
+  it('is not switched off by OMC_GIT_GUARDRAILS=0 on the hook path through run.cjs', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuardThroughRunCjs('gh pr merge 12', { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '0' })).toBe(2);
+    expect(runGuardThroughRunCjs('git push -u origin HEAD', { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '0' })).toBe(0);
+  });
+
+  it('pushes only to origin, with one refspec that is the worker branch', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git push upstream HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push https://example.com/repo.git HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push origin', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --repo origin main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --repo=origin HEAD', PR_FLOW_WORKER)).toBe(2);
+  });
+
+  it('refuses a push that depends on the directory or the repository environment', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('cd .. && git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('GIT_DIR=/tmp/elsewhere git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git -c remote.origin.pushurl=/tmp/elsewhere push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+  });
+
+  it('checks the command behind a shell reserved word or a wrapper option', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('for n in 1 2; do gh pr merge $n; done', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('if gh pr checks 1; then gh pr merge 1; fi', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('{ gh pr merge 1; }', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('! git push origin main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('sudo -u root git push origin main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('nice -n 5 gh pr merge 1', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("env -S 'gh pr merge 1'", PR_FLOW_WORKER)).toBe(2);
   });
 });
 

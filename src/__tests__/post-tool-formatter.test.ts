@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -45,6 +45,8 @@ beforeEach(() => {
   configDir = join(base, 'claude-config');
   binDir = join(base, 'bin');
   for (const dir of [proj, home, configDir, binDir]) mkdirSync(dir, { recursive: true });
+  // A git repository: the project config lives in the state root of its git root.
+  execFileSync('git', ['init', '-q', proj]);
 });
 
 afterEach(() => {
@@ -189,11 +191,11 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     write(join(proj, 'node_modules', 'dep', 'index.ts'), 'const  x=1');
     writeConfig({ prettier: { disabled: true } });
 
-    runHook(editPayload('readme.md'));
+    runHook(editPayload('readme.md'), { OMC_FORMATTER: '1' });
     expect(existsRan()).toBe(false);
 
     writeConfig({});
-    runHook(editPayload('readme.md'));
+    runHook(editPayload('readme.md'), { OMC_FORMATTER: '1' });
     expect(existsRan()).toBe(true);
 
     writeConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
@@ -221,6 +223,29 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
 
     expect(runHook(editPayload('a.go'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
     expect(readFileSync(join(proj, 'a.go'), 'utf8')).toBe('package  main\n');
+  });
+
+  it('reads no formatter from the project config without OMC_FORMATTER=1', () => {
+    writeConfig({ mark: { command: [process.execPath, 'mark-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'mark-fmt.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('ran.txt', 'yes');\n");
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    expect(runHook(editPayload('a.ts'))).toEqual({ continue: true });
+    expect(existsRan()).toBe(false);
+
+    runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' });
+    expect(existsRan()).toBe(true);
+  });
+
+  it('reads the project config from the git root when the edit runs in a subdirectory', () => {
+    writeConfig({ stub: { command: [process.execPath, join(proj, 'stub-fmt.mjs'), '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'src', 'a.ts'), 'const  x=1');
+
+    const out = runHook({ ...editPayload('a.ts'), cwd: join(proj, 'src') }, { OMC_FORMATTER: '1' });
+
+    expect(readFileSync(join(proj, 'src', 'a.ts'), 'utf8')).toBe('const x = 1;\n');
+    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
   });
 
   it('keeps the model context within 160 bytes', () => {
