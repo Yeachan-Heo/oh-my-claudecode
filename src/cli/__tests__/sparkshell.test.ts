@@ -143,6 +143,7 @@ describe('omc sparkshell', () => {
 
     expect(Date.now() - started).toBeLessThan(2000);
     expect(result.stdout.startsWith('exit 0\n')).toBe(true);
-    expect(result.stdout).toContain('started');
+    // The output that was read in the grace period is what the model is given.
+    expect(readFileSync(join(dir, 'stdin.txt'), 'utf8')).toContain('started');
   });
 });
