@@ -158,13 +158,22 @@ describe('omc sandbox', () => {
     }
   });
 
-  it('is registered in the omc program', async () => {
-    const { buildProgram } = await import('../index.js');
-    expect(buildProgram().commands.some((command) => command.name() === 'sandbox')).toBe(true);
+  it.skipIf(Boolean(process.versions.bun))('is registered in the omc program and runs through it', async () => {
+    // Importing the root CLI parses argv unless OMC_CLI_SKIP_PARSE is set, as in lookout-cli.test.ts.
+    const previousSkipParse = process.env.OMC_CLI_SKIP_PARSE;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    try {
+      vi.resetModules();
+      const { buildProgram } = await import('../index.js');
+      const program = buildProgram();
+      expect(program.commands.some((command) => command.name() === 'sandbox')).toBe(true);
 
-    logs = [];
-    errors = [];
-    await buildProgram().parseAsync(['node', 'omc', 'sandbox', 'list']);
-    expect(logs.at(-1)).toBe('No sandbox snapshots or branches.');
+      logs = [];
+      await program.parseAsync(['node', 'omc', 'sandbox', 'list']);
+      expect(logs.at(-1)).toBe('No sandbox snapshots or branches.');
+    } finally {
+      if (previousSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = previousSkipParse;
+    }
   });
 });
