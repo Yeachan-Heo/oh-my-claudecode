@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  herdrSeqPath,
+  nextSeq,
   reportHerdrHook,
   reportHerdrLifecycle,
   rollupTeamState,
@@ -31,8 +33,17 @@ function writeFakeBin() {
   chmodSync(bin, 0o755);
 }
 
-function readArgv() {
+function readRawArgv() {
   return existsSync(argvLog) ? readFileSync(argvLog, 'utf8').trim().split('\n').filter(Boolean) : [];
+}
+
+// The seq value is a timestamp-scale number, so readArgv shows it as N; readSeqs returns the values.
+function readArgv() {
+  return readRawArgv().map((line) => line.replace(/--seq \d+/, '--seq N'));
+}
+
+function readSeqs() {
+  return readRawArgv().map((line) => Number(/--seq (\d+)/.exec(line)?.[1]));
 }
 
 function listenSocket(onRequest) {
@@ -73,9 +84,9 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     await reportHerdrLifecycle('Stop', { cwd: dir, blocking: false }, env, { stateRoot });
     await reportHerdrLifecycle('SessionEnd', { cwd: dir }, env, { stateRoot });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 2',
-      'pane release-agent w1:p1 --source omc:runtime --seq 3',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
+      'pane release-agent w1:p1 --source omc:runtime --seq N',
     ]);
   });
 
@@ -101,10 +112,11 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     const failing = join(dir, 'failing-herdr');
     writeFileSync(failing, '#!/bin/sh\nexit 1\n');
     chmodSync(failing, 0o755);
+    const started = Date.now();
     const outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: failing }, { stateRoot });
     expect(outcome.ok).toBe(false);
     const persisted = JSON.parse(readFileSync(join(stateRoot, 'adapters', 'herdr', 'seq', 'omc-runtime.json'), 'utf8'));
-    expect(persisted.seq).toBe(1);
+    expect(persisted.seq).toBeGreaterThanOrEqual(started);
   });
 
   it('gives 20 concurrent hook processes 20 distinct seq values', async () => {
@@ -126,7 +138,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
       if (previous === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous;
     }
-    const seqs = readArgv().map((line) => Number(/--seq (\d+)/.exec(line)?.[1]));
+    const seqs = readSeqs();
     expect(seqs).toHaveLength(20);
     expect(new Set(seqs).size).toBe(20);
   }, 60_000);
@@ -136,8 +148,22 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));
     await reportHerdrLifecycle('SessionEnd', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
+  });
+});
+
+describe('herdr lifecycle bridge: seq store', () => {
+  it('gives a seq above the last one after a lock-contention fallback', () => {
+    // A directory where the lock file goes: the lock is never acquired, so nextSeq takes its fallback.
+    const lockPath = `${herdrSeqPath(stateRoot)}.mutation.lock`;
+    mkdirSync(lockPath, { recursive: true });
+    const started = Date.now();
+    const fallback = nextSeq(stateRoot);
+    rmSync(lockPath, { recursive: true, force: true });
+    const next = nextSeq(stateRoot);
+    expect(fallback).toBeGreaterThanOrEqual(started);
+    expect(next).toBeGreaterThan(fallback);
   });
 });
 
@@ -159,7 +185,7 @@ describe('herdr lifecycle bridge: socket transport', () => {
       source: 'omc:runtime',
       agent: 'claude',
       state: 'working',
-      seq: 1,
+      seq: expect.any(Number),
     });
     expect(existsSync(argvLog)).toBe(false);
   });
@@ -169,7 +195,7 @@ describe('herdr lifecycle bridge: socket transport', () => {
     const outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, env, { stateRoot });
     expect(outcome.ok).toBe(true);
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
   });
 
@@ -273,7 +299,7 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
   it('keyword-detector reports working on UserPromptSubmit', async () => {
     await runHookScript('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's1', prompt: 'plain request' });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
@@ -285,21 +311,21 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
       tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false },
     });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('session-start reports idle on a startup, which waits for the first prompt', async () => {
     await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('session-start reports working on a compaction, which runs mid-turn', async () => {
     await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'compact' });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
@@ -319,7 +345,7 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
 
   it('session-end releases the pane on SessionEnd when no workflow is active', async () => {
     await runHookScript('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' });
-    expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq 1']);
+    expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq N']);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('persistent-mode reports working when its Stop output blocks the stop', async () => {
@@ -338,7 +364,7 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     const { stdout } = await runHookScript('persistent-mode.mjs', { hook_event_name: 'Stop' });
     expect(hookOutput(stdout).decision).toBe('block');
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
@@ -346,25 +372,35 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     const { stdout } = await runHookScript('persistent-mode.mjs', { hook_event_name: 'Stop' });
     expect(hookOutput(stdout).decision).toBeUndefined();
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
-  it('permission-handler reports blocked on PermissionRequest', async () => {
+  it('permission-handler reports blocked for a Bash permission the user decides', async () => {
     await runHookScript('permission-handler.mjs', {
       hook_event_name: 'PermissionRequest',
       tool_name: 'Bash',
-      tool_input: { command: 'git status' },
+      tool_input: { command: 'npm test' },
     });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state blocked --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state blocked --seq N',
     ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('permission-handler reports nothing for a command it auto-allows', async () => {
+    const { stdout } = await runHookScript('permission-handler.mjs', {
+      hook_event_name: 'PermissionRequest',
+      tool_name: 'Bash',
+      tool_input: { command: 'gh pr view 12' },
+    });
+    expect(hookOutput(stdout).hookSpecificOutput?.decision?.behavior).toBe('allow');
+    expect(readArgv()).toEqual([]);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('herdr-report reports idle on an idle Notification when the user registers it', async () => {
     await runHookScript('herdr-report.mjs', { hook_event_name: 'Notification', notification_type: 'idle_prompt' });
     expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 });

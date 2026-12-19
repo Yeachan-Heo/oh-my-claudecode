@@ -13,7 +13,9 @@ const ASSET_ID = 'ASSET-1';
 const ASSET_TOKEN = 'ASSET-TOKEN-QQQ';
 const ASSET_URL = 'https://github.com/user-attachments/assets/0f8e1c2a-7b3d-4e5f-9a1b-2c3d4e5f6a7b';
 const TOKEN = 'ghp_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5';
-const PAGE_WITH_SESSION = `<html><head><meta name="octolytics-dimension-repository_id" content="${REPOSITORY_ID}"></head>` +
+const FETCH_NONCE = 'FETCH-NONCE-ABC';
+const SESSION_PART = 'user_session=SESSION-SECRET-VALUE';
+const PAGE_WITH_SESSION = `<html><head><meta name="octolytics-dimension-repository_id" content="${REPOSITORY_ID}"><meta name="fetch-nonce" content="${FETCH_NONCE}"></head>` +
   `<body><form><input type="hidden" name="authenticity_token" value="${CSRF}"></form></body></html>`;
 
 interface Seen { method: string; path: string; cookie: string | undefined; body: string }
@@ -33,9 +35,15 @@ let statePath: string;
 let leakPath: string;
 let page: string;
 let seen: Seen[];
+// The asset id the policy answers with: GitHub's public description of the endpoint gives a number.
+let assetId: string | number;
+// When set, the upload calls must carry the fetch nonce, the Sec-Fetch headers and the newest _gh_sess value, as GitHub's upload endpoint needs.
+let enforceWebHeaders: boolean;
+// The _gh_sess value the server expects next; each answer rotates it.
+let rotation: number;
 
-function json(res: ServerResponse, status: number, value: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json' });
+function json(res: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void {
+  res.writeHead(status, { 'content-type': 'application/json', ...headers });
   res.end(JSON.stringify(value));
 }
 
@@ -51,34 +59,45 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
       res.writeHead(204).end();
       return;
     }
-    if (req.headers.cookie !== COOKIE) {
+    if (!req.headers.cookie?.includes(SESSION_PART)) {
       res.writeHead(403).end();
       return;
     }
+    const upload = req.method !== 'GET';
+    if (enforceWebHeaders && upload) {
+      const headers = req.headers['x-fetch-nonce'] === FETCH_NONCE && req.headers['sec-fetch-site'] === 'same-origin' &&
+        req.headers['sec-fetch-mode'] === 'cors' && req.headers['sec-fetch-dest'] === 'empty';
+      if (!headers || !req.headers.cookie.includes(`_gh_sess=R${rotation}`)) {
+        res.writeHead(403).end();
+        return;
+      }
+    }
+    rotation += 1;
+    const rotated = { 'set-cookie': `_gh_sess=R${rotation}; path=/; secure; httponly` };
     if (req.method === 'GET' && path === '/o/r/pull/1') {
-      res.writeHead(200, { 'content-type': 'text/html' }).end(page);
+      res.writeHead(200, { 'content-type': 'text/html', ...rotated }).end(page);
       return;
     }
     if (req.method === 'POST' && path === '/upload/policies/assets') {
       const form = new URLSearchParams(body);
       if (form.get('authenticity_token') !== CSRF || form.get('repository_id') !== REPOSITORY_ID) {
-        json(res, 422, {});
+        json(res, 422, {}, rotated);
         return;
       }
       json(res, 200, {
         upload_url: `http://${req.headers.host}/s3`,
         form: { key: 'uploads/evidence', policy: 'POLICY' },
-        asset: { id: ASSET_ID },
+        asset: { id: assetId },
         asset_upload_authenticity_token: ASSET_TOKEN,
-      });
+      }, rotated);
       return;
     }
-    if (req.method === 'PUT' && path === `/upload/assets/${ASSET_ID}`) {
+    if (req.method === 'PUT' && path === `/upload/assets/${assetId}`) {
       if (JSON.parse(body).authenticity_token !== ASSET_TOKEN) {
-        json(res, 422, {});
+        json(res, 422, {}, rotated);
         return;
       }
-      json(res, 200, { href: ASSET_URL });
+      json(res, 200, { href: ASSET_URL }, rotated);
       return;
     }
     res.writeHead(404).end();
@@ -139,6 +158,9 @@ afterAll(async () => {
 beforeEach(() => {
   seen = [];
   page = PAGE_WITH_SESSION;
+  assetId = ASSET_ID;
+  enforceWebHeaders = false;
+  rotation = 0;
 });
 
 describe('pr evidence upload', () => {
@@ -147,6 +169,20 @@ describe('pr evidence upload', () => {
     expect(result).toEqual({ code: 0, stdout: `${ASSET_URL}\ta.png\t12\timage/png\n`, stderr: '' });
     expect(seen.find((s) => s.path === '/s3')?.cookie).toBeUndefined();
     expect(seen.find((s) => s.path === `/upload/assets/${ASSET_ID}`)?.body).toContain(ASSET_TOKEN);
+  });
+
+  it('accepts a numeric asset id in the upload policy', async () => {
+    assetId = 567411350;
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result).toEqual({ code: 0, stdout: `${ASSET_URL}\ta.png\t12\timage/png\n`, stderr: '' });
+    expect(seen.some((s) => s.path === '/upload/assets/567411350')).toBe(true);
+  });
+
+  it('sends the page fetch nonce, the Sec-Fetch headers and the rotated session cookie on the upload calls', async () => {
+    enforceWebHeaders = true;
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
   });
 
   it('keeps the session cookie, the upload token and the asset token out of stdout and stderr', async () => {
