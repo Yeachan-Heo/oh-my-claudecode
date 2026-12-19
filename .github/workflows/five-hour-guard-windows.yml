@@ -1,8 +1,9 @@
 name: Five-hour guard Windows tests
 
 # The tool tests on Windows. The job runs only when the tool, its test files, the provider slot scripts the tests
-# run, the test runner configuration or this workflow change, so the Windows runner is not used for the other pull
-# requests and pushes; a dependency update alone (package-lock.json) does not start it. The tests of POSIX-only behavior are skipped here (tools/five-hour-guard/README.md).
+# run, the package manifest, the TypeScript configuration, the test runner configuration or this workflow change, so the
+# Windows runner is not used for the other pull requests and pushes. package-lock.json is left out on purpose: a dependency
+# update alone does not start it (the review thread of 2026-12-13). The tests of POSIX-only behavior are skipped here (tools/five-hour-guard/README.md).
 on:
   push:
     branches: [main, dev]
@@ -15,6 +16,8 @@ on:
       - 'scripts/provider/lib/slots.cjs'
       - 'scripts/provider/lib/profile.cjs'
       - 'scripts/provider/lib/redact.cjs'
+      - 'package.json'
+      - 'tsconfig.json'
       - 'vitest.config.ts'
       - '.github/workflows/five-hour-guard-windows.yml'
   pull_request:
@@ -28,6 +31,8 @@ on:
       - 'scripts/provider/lib/slots.cjs'
       - 'scripts/provider/lib/profile.cjs'
       - 'scripts/provider/lib/redact.cjs'
+      - 'package.json'
+      - 'tsconfig.json'
       - 'vitest.config.ts'
       - '.github/workflows/five-hour-guard-windows.yml'
   workflow_dispatch:

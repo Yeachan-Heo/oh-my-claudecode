@@ -8,7 +8,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, join, native, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, shStdout, sleep,
-  writePause, type Fixture,
+  WAIT_MS, writePause, type Fixture,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
@@ -173,7 +173,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const cmd: string = readJson(f.settings).hooks.PreToolUse.at(-1).hooks[0].command;
     const silentExit0 = async (command: string, what: string) => {
       const p = runCommand(command, 'other0001');
-      await Promise.race([p.done, sleep(20000)]);
+      await Promise.race([p.done, sleep(WAIT_MS)]);
       expect(p.exited && p.code === 0 && p.out === '' && p.err === '', what).toBe(true);
       await p.stop();
     };
@@ -186,7 +186,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(c.exited, 'held').toBe(false);
     expect(readText(f.hookLog)).toMatch(/hold-start other000 Bash/);
     unlinkSync(f.pause);
-    await Promise.race([c.done, sleep(20000)]);
+    await Promise.race([c.done, sleep(WAIT_MS)]);
     expect(c.exited && c.code === 0).toBe(true);
     expect(readText(f.hookLog)).toMatch(/hold-end other000 Bash waited=\d+s/);
   });
@@ -1028,7 +1028,7 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     expect(g.stdout, 'the entry that add wrote').not.toMatch(/WARNING/);
   });
 
-  it('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8, whatever the locale of the process: add, check and remove work', () => {
+  it('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8: add, check and remove work (on Windows also where the code page is not UTF-8)', () => {
     const f = fixture('settings-cfg-utf8');
     const dir = join(f.dir, 'za\u017c\u00f3\u0142\u0107');   // a directory named with non-ASCII letters
     mkdirSync(dir, { recursive: true });
@@ -1037,7 +1037,9 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     writeFileSync(settings, JSON.stringify(base(), null, 2) + '\n', 'utf8');
     writeFileSync(cfg, JSON.stringify({ pause_file: f.pause, settings_file: settings, hook_log_file: f.hookLog }), 'utf8');
     // -X utf8=0 keeps the locale encoding for files and the standard streams even where UTF-8 mode would be the default (Python 3.15+,
-    // the C locale), as on a Windows machine whose locale is not UTF-8; -I keeps PYTHON* variables of the environment out
+    // the C locale), as on a Windows machine whose locale is not UTF-8; -I keeps PYTHON* variables of the environment out.
+    // The premise (a non-UTF-8 locale) is checked on Windows only. On the other systems this test checks the round trip of the non-ASCII
+    // paths; it does not check the locale, which there is UTF-8 or may be coerced to UTF-8 (PEP 538).
     const env: NodeJS.ProcessEnv = { ...ENV };
     const py = (args: string[]) => spawnSync(PYBIN, ['-X', 'utf8=0', '-I', SETTINGS_TOOL, ...args], { encoding: 'utf8', env, timeout: 60000 });
     if (IS_WINDOWS) {
@@ -1055,7 +1057,7 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     const removed = py(['remove', ...args]);
     expect(removed.status, `${removed.stdout}${removed.stderr}`).toBe(0);
     expect(removed.stdout).toMatch(/remove: done/);
-    expect(readJson(settings).hooks.PreToolUse, 'nothing of ours is left').toEqual(base().hooks.PreToolUse);
+    expect(readJson(settings), 'nothing of ours is left, and the other keys (note, model) are as they were').toEqual(base());
   });
 
   it('add refuses a timeout that does not cover a pause (21600 s): Claude Code cancels the hook when it runs longer and the tool call goes on', () => {

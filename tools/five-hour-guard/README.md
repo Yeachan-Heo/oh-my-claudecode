@@ -168,14 +168,14 @@ has no execute bit. Each test that is skipped there is skipped whole, except whe
 reason is in the test's skip line or in the comment above it.
 
 The counts below are lines of the source at this commit; they change with the tests. To count them again, run
-`git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"` and `git grep -c "if (!IS_WINDOWS)"` in `tests/tools`.
+`git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"`, `git grep -c "if (!IS_WINDOWS)"` and `git grep -c "process.platform === 'win32'"` in `tests/tools`.
 
-- `five-hour-guard.test.ts`: 62 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
-  15 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
+- `five-hour-guard.test.ts`: 60 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each of its 2 rows),
+  9 `it.skipIf(process.platform === 'win32')` tests (listed below), 15 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
 - `five-hour-guard-settings.test.ts`: 8 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
-The 62 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the groups sum to 62; the `.each` is not one of the 62):
+The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the groups sum to 60; the `.each` is not one of the 60):
 
 - **Stop by SIGTERM** (6 lines): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another process. The tests
   check the removal of the pause file at a stop, and their titles start: "an orderly stop releases the sessions", "SIGTERM removes the pause
@@ -201,14 +201,17 @@ The 62 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the g
   parameter, a redirection or a split word. Their fixtures put a PATH with a directory of the test in front of a program, and that PATH
   also names `/usr/bin` or other POSIX directories with no meaning on Windows; those fixtures are not rewritten for Windows yet, which is a
   known gap of the test fixtures, not a behavior of the tool.
-- **Reason not recorded** (2 lines: "keeps an absolute Python hook protected as log_file when speculative relative joins would exceed
-  MAX_COMMAND_PROGRAMS", and "a number is a word unless a descriptor is glued to the operator after it"): the test body and this README do
-  not state why Windows is skipped there. The reason is not established here; it is recorded as open, not guessed.
 - **Tests added with the merge of the tool's changes from the other branch** (3 lines: a program path with `..` after a name, a PATH with an entry the scan does not know, and an assignment in the list of a loop): not run on Windows yet.
 - **A relative name after a `cd` to the test directory, with no state file** (1 line): the directory is written as the test has it, a drive path on Windows. The same check with the Git Bash form of that path is the `it.skipIf(!IS_WINDOWS)` test "on Windows a relative name after a cd to a Git Bash drive path".
 
-The groups above are the 62 lines. The following are not in them.
+The groups above are the 60 lines. The following are not in them.
 
+- The 9 `it.skipIf(process.platform === 'win32')` tests of the guard file, at the lines 6308, 6333, 6355, 6384, 6402, 6458, 6511, 6534 and 6616
+  (the line numbers change with the tests; `git grep -n "process.platform === 'win32'" tests/tools` lists them). Eight of them look a program up on
+  the default search path of the system: `command -p`, or an `env` that clears PATH (`-i`, `-iu PATH`, `-u PATH`, `--ignore-e...`, `-u` with a name
+  that a parameter gives). The tests replace that path in the process of the guard through `os.confstr('CS_PATH')`, a POSIX call, so the
+  lookup on the default path is not tested on Windows by these tests. The ninth (the pattern through a link, the line 6616) names a symbolic link made with `symlinkSync`, as the
+  "Symbolic links" group does. None of the nine states a reason in its skip line; this list is the reason.
 - The 15 `it.skipIf(!IS_WINDOWS)` tests run only on Windows: the drive letter, the Git Bash form (in a PATH, in a word of a command and after a `cd`), the `;` separator of a PATH, the name `Path` of the PATH in settings.json, the Git Bash `/tmp` path and the colon of an NTFS stream.
 - Inside tests that run on every system, some words of a loop are left out on Windows: `|audit` and `>audit` (NTFS forbids `|` and `>` in a file name; the test "a quoted word that starts with an operator character"), and in the test "a Bash quote $'...' (and $"...")" the `\u` escape (1 word), which Bash makes in its own locale (not UTF-8 on the Windows runner, so the byte escape of the same word runs), and a newline and a backslash (2 words), which NTFS does not take in a file name and where a backslash is a separator.
 - One test that runs on Windows failed on one Windows run and passed on the next, with no change to it between the two runs: "a bucket pause is not stored when the pause path cannot be published over". On the run that failed the guard did not write its tick error within the wait budget. The cause is not established, so the test is left as it is.
@@ -218,7 +221,8 @@ Not skipped, with a Windows behavior of its own: the variable test of a command 
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-Totals of the CI run 49142711118 (a temporary copy of the job in the CI workflow, which runs the three test files, with the code of this change): Windows, 496 tests, 416 passed, 80 skipped, 0 failed.
+By source, the tests that are skipped on Windows at this commit are 79: 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, the 2 rows of its `.each`, the 8 of the settings file and the 9 `it.skipIf(process.platform === 'win32')` tests.
+Totals of one past CI run 49142711118 (a temporary copy of the job in the CI workflow, which runs the three test files, with the code of this change before the fixes of review round 4): Windows, 496 tests, 416 passed, 80 skipped, 0 failed. Those totals are not the counts of this commit.
 
 The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode

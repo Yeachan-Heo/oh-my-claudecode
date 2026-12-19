@@ -239,7 +239,7 @@ export async function hookHeld(f: Fixture, sid: string, opts?: { env?: NodeJS.Pr
   const h = startHook(f, sid, opts);
   let held = false;
   try {
-    await waitFor(() => /hold-start/.test(readText(h.log)) || h.exited, 20000, 'hold-start');
+    await waitFor(() => /hold-start/.test(readText(h.log)) || h.exited, WAIT_MS, 'hold-start');
     await sleep(400);
     held = !h.exited && /hold-start/.test(readText(h.log));
   } catch {
@@ -252,7 +252,7 @@ export async function hookHeld(f: Fixture, sid: string, opts?: { env?: NodeJS.Pr
 /** The hook passes when it exits 0 without output. */
 export async function hookPasses(f: Fixture, sid: string, opts?: { env?: NodeJS.ProcessEnv; args?: string[]; input?: string }): Promise<boolean> {
   const h = startHook(f, sid, opts);
-  await Promise.race([h.done, sleep(20000)]);
+  await Promise.race([h.done, sleep(WAIT_MS)]);
   const passed = h.exited && h.code === 0 && h.out === '';
   await h.stop();
   return passed;
