@@ -29,8 +29,9 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     // The `~` and `$HOME` forms are derived from the home directory of the process: the fixture home stands for it.
     savedHome = process.env.HOME;
     process.env.HOME = join(tmp.dir, 'home');
-    const keyFile = join(tmp.dir, 'keys', 'main.token');
-    mkdirSync(join(tmp.dir, 'keys'), { recursive: true });
+    // The key file of an account lives in keys/<profile>/<id>/token (accounts-edit.cjs writes it there); the name is an ordinary word for the session.
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    mkdirSync(dirname(keyFile), { recursive: true });
     writeFileSync(keyFile, 'FAKE-TOKEN-0123456789\n', { mode: 0o600 });
     const dir = join(tmp.dir, 'profile');
     mkdirSync(dir, { recursive: true });
@@ -74,10 +75,10 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
   const bash = (command, env2 = ENV) => guard.guardResponse({ tool_name: 'Bash', tool_input: { command } }, env2);
 
   it('refuses reading the token files, the profile file, the accounts directory and the environment of processes', () => {
-    const keyFile = join(tmp.dir, 'keys', 'main.token');
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
     const yes = [
       'env', 'printenv', 'printenv ANTHROPIC_CUSTOM_HEADERS', 'echo $ANTHROPIC_CUSTOM_HEADERS', 'export -p', 'cat /proc/self/environ',
-      `cat ${keyFile}`, 'cd keys && cat main.token', `cat ${join(accountsDir, 'state.json')}`, `cat ${join(accountsDir, 'settings', 'session-1.json')}`,
+      `cat ${keyFile}`, 'cd keys/acme/main && cat token', `cat ${join(accountsDir, 'state.json')}`, `cat ${join(accountsDir, 'settings', 'session-1.json')}`,
       `cat ${join(tmp.dir, 'profile', 'providers.jsonc')}`, 'cat ~/.claude/.credentials.json', 'cat ~/.omc/state/provider/acme/accounts/state.json', 'cat $HOME/.omc/state/provider/acme/accounts/state.json',
     ];
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
@@ -93,6 +94,43 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
   it('lets through ps with plain options and env that runs a command: the environment rule reads only what prints it', () => {
     const no = ['ps -o pid,comm', 'env -u HOME node -e 1', 'env FOO=1 node -e 1', 'docker ps', 'docker ps --filter name=api', 'kubectl get pods -o wide'];
     expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('refuses the key file by its path and its key directory, and not by the basename: a key file named token does not refuse ordinary work', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const yes = [`cat ${keyFile}`, 'cd keys/acme/main && cat token', `cd ${join(tmp.dir, 'keys', 'acme', 'main')} && cat token`];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const ordinary = ['grep token src', 'grep -rn token src', 'git commit -m "rotate token"', 'cat src/token.ts', 'git add src/token-store.ts'];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+    const readOf = (path) => denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: path } }, ENV));
+    expect(readOf(keyFile)).toBe(true);
+    expect(readOf(join(tmp.dir, 'project', 'src', 'token.ts'))).toBe(false);
+  });
+
+  it('lets through ordinary work with a glob that can spell a word, or with ps -ef: the globs are program names only, and -e lists all processes', () => {
+    const ordinary = ['ps -ef', 'ps -eo pid,args', 'ps -o pid,etime', 'ps -p 1 -o comm', 'ps -ef | grep provider-proxy', 'ls src/s*', 'git add src/s*.ts', 'cat docs/e*', 'ls *kill*', 'ls -a .env*', "find . -name '*set*'", "git ls-files '*env*'", 'grep -rn "process.env.*" src'];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('refuses the printing command behind a wrapper option that takes no value (command -p, time -p, sudo -n and -S, flock -n) and lets through the same wrappers with a command', () => {
+    const yes = ['command -p env', 'time -p printenv', 'sudo -n env', 'sudo -S env', 'flock -n /tmp/l env', 'nice -n 5 env', 'sudo -u root env'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const ordinary = ['nice -n 5 env FOO=1 node x', 'sudo -u root node -v', 'time -p node -v', 'command -v node'];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('reads a ps word behind a wrapper, in a shell string and in a quoted here-document that a shell reads; a here-document that is data is no command', () => {
+    const yes = ["bash -c 'ps eww'", 'sudo -n ps e', 'env FOO=1 ps e', 'xargs ps e', "bash <<'EOF'\nenv\nEOF", "sh <<'X'\nprintenv\nX", "cat <<'EOF' | bash\nprintenv\nEOF"];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const ordinary = ["cat <<'EOF' > notes.txt\nenv is the tool\nEOF", 'ps -ef', "bash -c 'ps -ef'"];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('refuses an interpreter that reads the environment inline, and lets through the same interpreter without it', () => {
+    const yes = ['node -e "console.log(process.env)"', "python3 -c 'import os;print(dict(os.environ))'", 'node -e "console.log(process.env.HOME)"'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const ordinary = ['node -e "console.log(1)"', 'python3 -c "print(1)"', 'node scripts/build.js --env prod'];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
   });
 
   it('refuses the environment in a shell string after -c, read as a command of its own (the quoted body is not one word)', () => {
