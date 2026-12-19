@@ -99,7 +99,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     mkdirSync(bin);
     writeFileSync(join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
     logPath = join(root, 'gh-calls.log');
-    cacheDir = join(root, 'plugin-data', 'github-cache');
+    cacheDir = join(root, 'plugin-data', 'view-cache');
     const ghConfig = join(root, 'gh-config');
     mkdirSync(ghConfig);
     writeFileSync(join(ghConfig, 'hosts.yml'), 'github.com:\n  user: tester\n');
@@ -218,11 +218,10 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     await tool.handler(issue1);
     expect(firstLine(await tool.handler(issue1))).toBe('Cached: 0s ago');
     expect(callsOf('issue')).toHaveLength(1);
-    const stateDir = join(omcHome, 'state', 'github-cache');
+    const stateDir = join(omcHome, 'state', 'view-cache');
     expect(readdirSync(stateDir).filter((file) => file.endsWith('.json'))).toHaveLength(1);
     expect(existsSync(cacheDir)).toBe(false);
   });
-
   it('removes the stored views past the hard TTL on the next call', async () => {
     await tool.handler(issue1);
     expect(cachedFiles()).toHaveLength(1);

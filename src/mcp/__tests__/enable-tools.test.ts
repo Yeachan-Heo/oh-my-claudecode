@@ -85,6 +85,7 @@ const BUDGET_BYTES: Record<string, number> = {
   binary: 2500,
   artifact: 1800,
   x: 700,
+  gitlab: 3400,
 };
 
 let savedHome: string | undefined;
