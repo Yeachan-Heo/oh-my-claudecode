@@ -176,6 +176,59 @@ describe('unified MCP registry sync', () => {
     });
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a registry file that is not valid JSON and keeps its bytes', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '{ "keep": ';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' })).toThrow(/is not valid JSON/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it('keeps registry entries the sync cannot use, byte for byte in value', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({ odd: { foo: 1 }, plain: { command: 'plain-cmd' } }));
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' });
+
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
+      odd: { foo: 1 },
+      plain: { command: 'plain-cmd' },
+      'acme-plain': { command: 'acme-cmd' },
+    });
+  });
+
+  it('bootstraps the registry from the Claude config when no registry file exists yet', () => {
+    process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'omc-config', 'mcp-registry.json');
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { 'claude-old': { command: 'old-cmd' } } }));
+
+    addUnifiedMcpRegistryEntry('acme-new', { command: 'acme-cmd' });
+
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf-8'))).toEqual({
+      'claude-old': { command: 'old-cmd' },
+      'acme-new': { command: 'acme-cmd' },
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('reads the legacy ~/.omc registry when no registry path is set', () => {
+    delete process.env.OMC_HOME;
+    delete process.env.OMC_MCP_REGISTRY_PATH;
+    process.env.HOME = testRoot;
+    process.env.XDG_CONFIG_HOME = join(testRoot, 'xdg');
+    writeFileSync(join(omcDir, 'mcp-registry.json'), JSON.stringify({ legacy: { command: 'legacy-cmd' } }));
+
+    addUnifiedMcpRegistryEntry('acme-new', { command: 'acme-cmd' });
+
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf-8'))).toEqual({
+      legacy: { command: 'legacy-cmd' },
+      'acme-new': { command: 'acme-cmd' },
+    });
+  });
+
   it('drops retired team MCP runtime entries while syncing legacy configs', () => {
     const settings = {
       theme: 'dark',
