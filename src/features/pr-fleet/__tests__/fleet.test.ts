@@ -294,7 +294,7 @@ describe('PR fleet list', () => {
   });
 
   function ctxWith(gh: GhRunner): FleetContext {
-    return { stateDir, gh, settings: SETTINGS, now: Date.now() };
+    return { stateDir, gh, settings: SETTINGS, now: Date.now(), enabled: true };
   }
 
   function writeRegistry(prs: Record<string, { lastVerdict: string }>): void {
@@ -559,7 +559,7 @@ describe('PR fleet registry under concurrent writers', () => {
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
     state.prs['o/r#9'] = {
       repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
-      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null,
+      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null, releasedAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(path, JSON.stringify(state));
