@@ -16,6 +16,7 @@ import {
   listUltragoalPlanIds,
   readUltragoalPlan,
   recordFinalReviewBlockers,
+  resolveActivePlanId,
   recordSessionPlanId,
   recordUserBlocker,
   resolveSessionPlanId,
@@ -218,7 +219,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         planId: readValue(rest, '--plan-id'),
         autoPlanId: hasFlag(rest, '--auto-plan-id'),
       });
-      if (plan.planId) recordSessionPlanId(cwd, plan.planId);
+      recordSessionPlanId(cwd, plan.planId);
       if (json) printJson({ ok: true, plan, planId: plan.planId, summary: summarizeUltragoalPlan(plan) });
       else {
         console.log(`ultragoal plan created: ${plan.goals.length} goal(s)`);
@@ -243,7 +244,8 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
     }
 
     if (command === 'status') {
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      // Read-only: the session's plan_id is not changed by a status call.
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const plan = await readUltragoalPlan(cwd, planId);
       const snapshot = await readClaudeGoalSnapshotInput(readValue(rest, '--claude-goal-json'), cwd);
       const activeGoal = plan.goals.find((goal) => goal.id === plan.activeGoalId || goal.status === 'in_progress');

@@ -329,18 +329,25 @@ export async function resolveActivePlanId(cwd: string, explicitPlanId?: string):
  * the plan when several exist (scripts/lib/ultragoal-plan.mjs). Nothing is written without a session id or without an
  * active ultragoal state of that session.
  */
-export function recordSessionPlanId(cwd: string, planId: string): void {
+export function recordSessionPlanId(cwd: string, planId: string | undefined): void {
   const sessionId = resolveSessionId({ context: 'cli' });
   if (!sessionId) return;
   const state = readModeState('ultragoal', cwd, sessionId);
-  if (!state?.active || state.plan_id === planId) return;
-  writeModeState('ultragoal', { ...state, plan_id: planId }, cwd, sessionId);
+  if (!state?.active) return;
+  // Only a plan directory that exists is recorded. The legacy plan (no id) clears the field, so the Stop hook never reads a
+  // plan that is no longer the one the command worked on.
+  const recorded = planId && existsSync(join(getOmcRoot(cwd), 'ultragoal', 'plans', planId)) ? planId : undefined;
+  if (state.plan_id === recorded) return;
+  writeModeState('ultragoal', { ...state, plan_id: recorded }, cwd, sessionId);
 }
 
-/** resolveActivePlanId that also records the resolved plan in the session's state (see recordSessionPlanId). */
+/**
+ * resolveActivePlanId that also records the resolved plan in the session's state (see recordSessionPlanId). Only the commands
+ * that start or change a plan call it; read-only commands (status, list-plans) call resolveActivePlanId.
+ */
 export async function resolveSessionPlanId(cwd: string, explicitPlanId?: string): Promise<string | undefined> {
   const planId = await resolveActivePlanId(cwd, explicitPlanId);
-  if (planId) recordSessionPlanId(cwd, planId);
+  recordSessionPlanId(cwd, planId);
   return planId;
 }
 
@@ -1166,7 +1173,10 @@ export async function steerUltragoal(cwd: string, options: SteerUltragoalOptions
   const ceiling = maxSteerGoals();
   const steered = plan.goals.filter((goal) => goal.createdBySteer).length;
   if (addedGoals > 0 && ceiling > 0 && steered + addedGoals > ceiling) {
-    throw new UltragoalError(`Cannot add ${addedGoals} steering goal(s): ${steered} goals were already created by steering and the ceiling is ${ULTRAGOAL_MAX_STEER_GOALS_ENV}=${ceiling}. Hand the remaining decision to the user instead of steering further.`);
+    const reason = `Cannot add ${addedGoals} steering goal(s): ${steered} goals were already created by steering and the ceiling is ${ULTRAGOAL_MAX_STEER_GOALS_ENV}=${ceiling}. Hand the remaining decision to the user instead of steering further.`;
+    // Refused like every other steer: the plan is unchanged and the ledger keeps the steering_rejected row.
+    await appendLedger(cwd, { ts: now, event: 'steering_rejected', steeringKind: kind, evidence: options.evidence, message: reason }, plan.planId);
+    return { plan, accepted: false, reasons: [reason] };
   }
   let goal: UltragoalItem | undefined;
   // annotate_ledger only records a note, so the plan is not written.

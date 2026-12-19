@@ -276,8 +276,11 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
 
   await mkdir(artifactDir, { recursive: true });
   await writeFile(artifactPath, body, 'utf8');
-  // Same name with .json: the provider's own stdout and stderr, unwrapped, for callers that parse the answer.
-  await writeFile(artifactPath.replace(/\.md$/, '.json'), JSON.stringify({ provider, exitCode, stdout, stderr }), 'utf8');
+  // Same name with .json: the provider's own stdout and stderr, unwrapped, for callers that parse the answer. Written only
+  // when the caller asks for it (the extragoal gate sets OMC_ASK_ARTIFACT_JSON=1); plain `omc ask` runs leave no sidecar.
+  if (process.env.OMC_ASK_ARTIFACT_JSON === '1') {
+    await writeFile(artifactPath.replace(/\.md$/, '.json'), JSON.stringify({ provider, exitCode, stdout, stderr }), 'utf8');
+  }
   return artifactPath;
 }
 

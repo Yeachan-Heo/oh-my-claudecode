@@ -15,5 +15,5 @@
 Rules:
 - Only a pending goal can be split, superseded, revised or reordered. A goal in progress or complete is refused.
 - A superseded goal is resolved when all its replacements are resolved. A blocked goal without a replacement keeps the plan open until `unblock_goal` runs on it.
-- `OMC_ULTRAGOAL_MAX_STEER_GOALS` (opt-in: unset or 0 means no ceiling) limits the goals that steering creates: `add_subgoal`, split children and mark-blocked replacements. Past the ceiling the command fails: hand the decision to the user instead of steering further.
+- `OMC_ULTRAGOAL_MAX_STEER_GOALS` (opt-in: unset or 0 means no ceiling) limits the goals that steering creates: `add_subgoal`, split children and mark-blocked replacements. Past the ceiling the steer is refused (`accepted` false, exit 1): the plan is unchanged and the ledger keeps a `steering_rejected` row. Hand the decision to the user instead of steering further.
 - Steering does not weaken completion: tests, reviews and the quality gate apply to every goal, replacements included.

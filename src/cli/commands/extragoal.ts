@@ -31,7 +31,10 @@ const PROMPT_BYTES = 100_000;
 const SAME_FAMILY_PROVIDER = 'claude';
 // Providers whose read-only mode is wired in run-provider-advisor.js.
 const READONLY_PROVIDERS: readonly string[] = ['codex', 'gemini'];
-const CONCERN_WEIGHTS: ReadonlySet<string> = new Set(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']);
+// The weight leads the concern line. Punctuation and case are tolerated (`HIGH:`, `[HIGH]`, `High`), so a labelled concern is never read as unweighted.
+const CONCERN_WEIGHT = /^\W*(CRITICAL|HIGH|MEDIUM|LOW)\b/i;
+// The provider call may run for minutes; a hung provider ends the round as no-advice instead of blocking the gate.
+const ASK_TIMEOUT_MS = 15 * 60 * 1000;
 const ROLE_TEMPLATE = join('templates', 'extragoal', 'reviewer-role.md');
 // The gate's round records (.omc/state) and the provider answers (.omc/artifacts) are not part of the reviewed branch; other
 // .omc paths, such as committed project skills under .omc/skills, are reviewed like any file.
@@ -41,7 +44,7 @@ export const EXTRAGOAL_HELP = `omc extragoal - external review gate for a finish
 
 Usage:
   omc extragoal review --base <branch> --provider <codex|gemini> [--dispositions <file.json>]
-                       [--allow-same-family] [--allow-unverified-provider] [--waive-secrets]
+                       [--allow-same-family]
   omc extragoal status
 
 Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need --dispositions with an entry per earlier
@@ -70,8 +73,6 @@ interface Options {
   provider?: string;
   dispositions?: string;
   allowSameFamily: boolean;
-  allowUnverified: boolean;
-  waiveSecrets: boolean;
 }
 
 interface Concern {
@@ -95,7 +96,6 @@ interface GateState {
   branch: string;
   base: string;
   round: number;
-  waivedSecrets: number;
   rounds: GateRound[];
 }
 
@@ -110,7 +110,7 @@ function gitText(root: string, args: string[], message: string): string {
 }
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { allowSameFamily: false, allowUnverified: false, waiveSecrets: false };
+  const options: Options = { allowSameFamily: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const takeValue = (): string => {
@@ -123,8 +123,6 @@ function parseOptions(args: readonly string[]): Options {
     else if (arg === '--provider') options.provider = takeValue().toLowerCase();
     else if (arg === '--dispositions') options.dispositions = takeValue();
     else if (arg === '--allow-same-family') options.allowSameFamily = true;
-    else if (arg === '--allow-unverified-provider') options.allowUnverified = true;
-    else if (arg === '--waive-secrets') options.waiveSecrets = true;
     else throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `unknown argument ${arg}`);
   }
   return options;
@@ -156,13 +154,14 @@ function statePath(root: string, branch: string): string {
   return join(getOmcRoot(root), 'state', 'extragoal', repo, `${readable}-${name}.json`);
 }
 
+// Rounds count per repository and branch. A different spelling of the base (main, origin/main) names the same review, so
+// it does not reset the rounds; the base of the latest round is kept in the state.
 function loadState(path: string, branch: string, base: string): GateState {
   if (existsSync(path)) {
     const state = JSON.parse(readFileSync(path, 'utf8')) as GateState;
-    // A review of another base is a different diff: its rounds do not count against this one.
-    if (state.base === base) return state;
+    return { ...state, base };
   }
-  return { branch, base, round: 0, waivedSecrets: 0, rounds: [] };
+  return { branch, base, round: 0, rounds: [] };
 }
 
 function saveState(path: string, state: GateState): void {
@@ -209,8 +208,8 @@ function dispositionLines(root: string, state: GateState, file: string): string[
 }
 
 function weightOf(text: string): string {
-  const first = text.trim().split(/\s+/)[0] ?? '';
-  return CONCERN_WEIGHTS.has(first) ? first : 'UNSPECIFIED';
+  const match = CONCERN_WEIGHT.exec(text.trim());
+  return match ? match[1].toUpperCase() : 'UNSPECIFIED';
 }
 
 interface Judgment {
@@ -255,6 +254,10 @@ function judge(parsed: ParsedAnswer, validation: CitationValidation, stale: bool
   if (concerns.some((c) => c.weight === 'CRITICAL' || c.weight === 'HIGH')) {
     return { status: 'high-concern-with-go', code: EXTRAGOAL_EXIT.NO_VERDICT, concerns: [] };
   }
+  // A GO with a concern whose weight cannot be read is not a pass: the gate cannot tell whether it is blocking.
+  if (concerns.some((c) => c.weight === 'UNSPECIFIED')) {
+    return { status: 'unweighted-concern-with-go', code: EXTRAGOAL_EXIT.NO_VERDICT, concerns: [] };
+  }
   return { status: 'ok', code: EXTRAGOAL_EXIT.APPROVED, concerns };
 }
 
@@ -274,8 +277,8 @@ function checkProvider(provider: string | undefined, options: Options): string {
     if (!options.allowSameFamily) {
       throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `provider ${provider} is the authoring family; use another provider or --allow-same-family`);
     }
-  } else if (!READONLY_PROVIDERS.includes(provider) && !options.allowUnverified) {
-    throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `provider ${provider} has no verified read-only mode; use ${READONLY_PROVIDERS.join(' or ')} or --allow-unverified-provider`);
+  } else if (!READONLY_PROVIDERS.includes(provider)) {
+    throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `provider ${provider} has no read-only mode in omc ask; use ${READONLY_PROVIDERS.join(' or ')}`);
   }
   return provider;
 }
@@ -315,10 +318,9 @@ function runReview(args: readonly string[]): number {
   const diff = advisorInput.collectTaskDiff(root, mergeBase);
   if (!diff.ok) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'cannot read the task diff');
   const hits = advisorInput.secretsInText(diff.text);
-  if (hits.length > 0 && !options.waiveSecrets) {
+  if (hits.length > 0) {
     throw new GateExit(EXTRAGOAL_EXIT.SECRET, `secret-like text in the diff (${hits.length} match(es)); the provider was not called`);
   }
-  if (hits.length > 0) state.waivedSecrets += 1;
 
   const roundNumber = state.round + 1;
   const lastHead = [...state.rounds].reverse().find((r) => r.round !== null)?.head ?? null;
@@ -366,9 +368,14 @@ function runReview(args: readonly string[]): number {
   const ask = spawnSync(
     process.execPath,
     [...process.execArgv, cli, 'ask', provider, '--read-only', '--prompt', prompt],
-    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, env: process.env },
+    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' }, timeout: ASK_TIMEOUT_MS },
   );
   const artifact = (ask.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => line.endsWith('.md')).at(-1) ?? null;
+  if (!artifact) {
+    // The reason the provider gave is on its stderr; without it a config problem and a bad answer look the same.
+    const reason = ask.error ? ask.error.message : `exit status ${ask.status ?? ask.signal}`;
+    process.stderr.write(`[extragoal] provider ${provider} produced no answer (${reason}).\n${ask.stderr ?? ''}`);
+  }
   const answer = readProviderAnswer(artifact);
 
   // Any change of the diff while the reviewer ran (a file written by the reviewer, a new commit) makes the verdict stale.
@@ -402,7 +409,7 @@ function runStatus(): number {
   const path = statePath(root, branch);
   const state: GateState = existsSync(path)
     ? (JSON.parse(readFileSync(path, 'utf8')) as GateState)
-    : { branch, base: '', round: 0, waivedSecrets: 0, rounds: [] };
+    : { branch, base: '', round: 0, rounds: [] };
   console.log(JSON.stringify(state, null, 2));
   return EXTRAGOAL_EXIT.APPROVED;
 }
