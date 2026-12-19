@@ -992,6 +992,43 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(rows.map((row) => [row.status, row.agentId])).toEqual([[200, 'agent-env']]);
   });
 
+  it('a running server is replaced when extraBody, extraHeaders, the affinity header or the key mode changes; the same values leave it alone', async () => {
+    const dir = join(tmp.dir, 'values-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const keyFile = fakeKeyFile(dir);
+    const models = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const write = (extra) => writeFileSync(file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models, proxy: { clientToken: 'none' }, apiKey: { file: keyFile }, ...extra } } })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+    const values = { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' }, sessionAffinityHeader: 'x-affinity' };
+
+    write(values);
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write(values);
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    write({ ...values, extraBody: { think: false } });
+    expect((await boot()).out).not.toContain('already running');
+    const second = await pidNow();
+    expect(second).not.toBe(first);
+
+    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {} });
+    expect((await boot()).out).not.toContain('already running');
+    const third = await pidNow();
+    expect(third).not.toBe(second);
+
+    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {}, apiKey: { none: true } });
+    expect((await boot()).out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(third);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
   it('(37) the owner probe script parses, and the proxy accepts the option set its start line passes', async () => {
     const c = newCase('t37');
     const script = fileURLToPath(new URL('../../../scripts/provider/probe-foreign-token.sh', import.meta.url));

@@ -237,6 +237,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
     expect(r.stderr).toContain('wireApi');
+    expect(r.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
   });
 
   it('(N3) the probe switch lets a main session start with a translated wire format: the starter is called', async () => {
