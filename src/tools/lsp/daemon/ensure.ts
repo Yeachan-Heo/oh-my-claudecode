@@ -3,14 +3,15 @@
  */
 
 import * as childProcess from 'child_process';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import type { OutputContext } from '../../grouped-file-output.js';
 import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
-import { LspDaemonConnection, LspDaemonUnavailableError } from './client.js';
+import { LspDaemonConnection, LspDaemonUnavailableError, isLspDaemonEnabled } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
 
 /** How long a client waits for another client's start to finish. */
@@ -22,6 +23,7 @@ const START_POLL_MS = 50;
 export interface LspDaemonPaths {
   /** Private directory that holds the socket and the pid file. */
   dir: string;
+  /** The socket on POSIX. Windows listens on a named pipe whose name the pid file records, so this path is not used there. */
   socketPath: string;
   pidPath: string;
 }
@@ -35,14 +37,23 @@ export interface LspDaemonStatus {
 interface PidRecord {
   pid: number;
   startTime?: number;
+  /** The endpoint the daemon listens on, as the daemon recorded it when it started. */
+  socketPath?: string;
 }
 
 export interface EnsureOptions {
   paths: LspDaemonPaths;
   /** The bundled daemon entry, bridge/lsp-daemon.cjs. */
   entryPath: string;
-  /** Starts the daemon. Defaults to a detached node process that runs entryPath. */
-  spawnDaemon?: () => void;
+  /** Starts the daemon listening at endpoint. Defaults to a detached node process that runs entryPath. */
+  spawnDaemon?: (endpoint: string) => void;
+  /** Checks an existing socket before any attach to it. Defaults to assertSocketOwner. */
+  checkSocketOwner?: (socketPath: string) => void;
+  /**
+   * Names the pipe of each daemon start. Set when the endpoint is a named pipe, so clients read the name from the pid file before
+   * they attach. Defaults to newPipeName on Windows and to the socket path elsewhere.
+   */
+  nextPipeName?: () => string;
 }
 
 function messageOf(error: unknown): string {
@@ -69,10 +80,12 @@ export function resolveLspDaemonPaths(): LspDaemonPaths {
   const hash = createHash('sha256').update(JSON.stringify([owner, settings])).digest('hex').slice(0, 8);
   const dir = path.join(getRuntimeDir(), `lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
   const pidPath = path.join(dir, `${hash}.pid`);
-  if (process.platform === 'win32') {
-    return { dir, socketPath: `\\\\.\\pipe\\omc-lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}-${hash}`, pidPath };
-  }
   return { dir, socketPath: path.join(dir, `${hash}.sock`), pidPath };
+}
+
+/** A named pipe for one daemon start. The random name keeps another local user from creating the pipe before the daemon does. */
+export function newPipeName(): string {
+  return `\\\\.\\pipe\\omc-lsp-daemon-${randomBytes(16).toString('hex')}`;
 }
 
 /** Throws unless the socket belongs to the current uid. Only checked on POSIX systems. */
@@ -106,16 +119,24 @@ function readPidRecord(pidPath: string): PidRecord | null {
     return null;
   }
   if (typeof value !== 'object' || value === null) return null;
-  const { pid, startTime } = value as { pid?: unknown; startTime?: unknown };
+  const { pid, startTime, socketPath } = value as { pid?: unknown; startTime?: unknown; socketPath?: unknown };
   if (typeof pid !== 'number') return null;
-  return { pid, startTime: typeof startTime === 'number' ? startTime : undefined };
+  return {
+    pid,
+    startTime: typeof startTime === 'number' ? startTime : undefined,
+    socketPath: typeof socketPath === 'string' ? socketPath : undefined,
+  };
 }
 
-/** Attaches to the daemon at socketPath. Returns null when nothing answers there. */
-async function tryAttach(socketPath: string): Promise<LspDaemonConnection | null> {
-  if (process.platform !== 'win32' && fs.existsSync(socketPath)) assertSocketOwner(socketPath);
+/** Attaches to the daemon at endpoint. Returns null when nothing answers there. A socket path is checked for its owner first. */
+async function tryAttach(
+  endpoint: string,
+  checkSocketOwner: (socketPath: string) => void,
+  pipe: boolean,
+): Promise<LspDaemonConnection | null> {
+  if (!pipe && fs.existsSync(endpoint)) checkSocketOwner(endpoint);
   try {
-    return await LspDaemonConnection.attach(socketPath);
+    return await LspDaemonConnection.attach(endpoint);
   } catch (error) {
     if (error instanceof LspDaemonUnavailableError) return null;
     throw error;
@@ -126,19 +147,19 @@ async function tryAttach(socketPath: string): Promise<LspDaemonConnection | null
  * Removes the files of a daemon that is gone. A live pid that does not answer on its socket is left alone:
  * starting a second daemon next to it would split the language servers again.
  */
-async function removeStaleDaemon(paths: LspDaemonPaths): Promise<void> {
+async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<void> {
   const record = readPidRecord(paths.pidPath);
   if (record && (await isProcessAlive(record.pid, record.startTime))) {
     throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
   }
-  if (process.platform !== 'win32') fs.rmSync(paths.socketPath, { force: true });
+  if (!pipe) fs.rmSync(paths.socketPath, { force: true });
   fs.rmSync(paths.pidPath, { force: true });
 }
 
-function spawnDetachedDaemon(entryPath: string, paths: LspDaemonPaths): void {
+function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {
   const child = childProcess.spawn(
     process.execPath,
-    [entryPath, '--socket', paths.socketPath, '--pid', paths.pidPath],
+    [entryPath, '--socket', endpoint, '--pid', pidPath],
     { detached: true, stdio: 'ignore', windowsHide: true },
   );
   // A failed spawn shows up as the start timeout in waitForDaemon; the listener keeps the error from crashing this process.
@@ -146,10 +167,14 @@ function spawnDetachedDaemon(entryPath: string, paths: LspDaemonPaths): void {
   child.unref();
 }
 
-async function waitForDaemon(socketPath: string): Promise<LspDaemonConnection> {
+async function waitForDaemon(
+  endpoint: string,
+  checkSocketOwner: (socketPath: string) => void,
+  pipe: boolean,
+): Promise<LspDaemonConnection> {
   const deadline = Date.now() + START_TIMEOUT_MS;
   for (;;) {
-    const connection = await tryAttach(socketPath);
+    const connection = await tryAttach(endpoint, checkSocketOwner, pipe);
     if (connection) return connection;
     if (Date.now() >= deadline) {
       throw new LspDaemonUnavailableError(`LSP daemon did not accept connections within ${START_TIMEOUT_MS} ms`);
@@ -162,7 +187,7 @@ async function waitForDaemon(socketPath: string): Promise<LspDaemonConnection> {
  * Attaches to the running daemon, or starts one under a lock shared by all clients of this user.
  * Throws LspDaemonUnavailableError when the daemon cannot be reached or started. Every other failure on the way (a foreign
  * socket, a directory this user cannot use, a broken attach) is reported as LspDaemonUnavailableError too, so the caller falls
- * back to the local tools.
+ * back to the local tools. The OMC_LSP_DAEMON switch is not read here: the caller checks it before it calls this.
  */
 export async function ensureLspDaemonConnection(options: EnsureOptions): Promise<LspDaemonConnection> {
   try {
@@ -175,10 +200,18 @@ export async function ensureLspDaemonConnection(options: EnsureOptions): Promise
 
 async function attachOrStart(options: EnsureOptions): Promise<LspDaemonConnection> {
   const { paths } = options;
+  const nextPipeName = options.nextPipeName ?? (process.platform === 'win32' ? newPipeName : undefined);
+  const pipe = nextPipeName !== undefined;
+  const checkSocketOwner = options.checkSocketOwner ?? ((socketPath: string) => assertSocketOwner(socketPath));
   if (!fs.existsSync(options.entryPath)) {
     throw new LspDaemonUnavailableError(`LSP daemon bundle not found at ${options.entryPath}; run npm run build`);
   }
-  const attached = await tryAttach(paths.socketPath);
+  // With a pipe, the running daemon's endpoint is in its pid file. A missing or stale file means there is nothing to attach to.
+  const attachRunning = async (): Promise<LspDaemonConnection | null> => {
+    const endpoint = pipe ? readPidRecord(paths.pidPath)?.socketPath : paths.socketPath;
+    return endpoint ? tryAttach(endpoint, checkSocketOwner, pipe) : null;
+  };
+  const attached = await attachRunning();
   if (attached) return attached;
 
   const lock = new SessionLock(`lsp-daemon-${path.basename(paths.socketPath)}`);
@@ -189,12 +222,13 @@ async function attachOrStart(options: EnsureOptions): Promise<LspDaemonConnectio
   }
   try {
     // Another client may have started the daemon while this one waited for the lock.
-    const raced = await tryAttach(paths.socketPath);
+    const raced = await attachRunning();
     if (raced) return raced;
-    await removeStaleDaemon(paths);
+    await removeStaleDaemon(paths, pipe);
     ensurePrivateDir(paths.dir);
-    (options.spawnDaemon ?? (() => spawnDetachedDaemon(options.entryPath, paths)))();
-    return await waitForDaemon(paths.socketPath);
+    const endpoint = nextPipeName ? nextPipeName() : paths.socketPath;
+    (options.spawnDaemon ?? ((started: string) => spawnDetachedDaemon(options.entryPath, started, paths.pidPath)))(endpoint);
+    return await waitForDaemon(endpoint, checkSocketOwner, pipe);
   } finally {
     await lock.release();
   }
@@ -231,8 +265,15 @@ export class SharedLspDaemon {
   private connect(): Promise<LspDaemonConnection> {
     if (this.sharedConnection && !this.sharedConnection.isClosed) return Promise.resolve(this.sharedConnection);
     if (this.failure && this.now() < this.retryAt) return Promise.reject(this.failure);
-    this.connecting ??= this.open();
-    return this.connecting;
+    if (this.connecting) return this.connecting;
+    const attempt = this.open();
+    this.connecting = attempt;
+    // Clears only its own attempt: close() or a newer connect() may have replaced it while it ran.
+    const clear = (): void => {
+      if (this.connecting === attempt) this.connecting = null;
+    };
+    void attempt.then(clear, clear);
+    return attempt;
   }
 
   private async open(): Promise<LspDaemonConnection> {
@@ -246,15 +287,18 @@ export class SharedLspDaemon {
       this.failure = unavailable;
       this.retryAt = this.now() + RETRY_AFTER_FAILURE_MS;
       throw unavailable;
-    } finally {
-      this.connecting = null;
     }
   }
 
   /** Runs one LSP tool on the daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-  async call(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
+  async call(
+    tool: string,
+    args: Record<string, unknown>,
+    context: OutputContext,
+    timeoutMs?: number,
+  ): Promise<LspToolResult> {
     const connection = await this.connect();
-    return connection.call(tool, args, { cwd });
+    return connection.call(tool, args, { context, timeoutMs });
   }
 
   /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
@@ -273,9 +317,20 @@ export class SharedLspDaemon {
 
 const sharedDaemon = new SharedLspDaemon(() => ({ paths: resolveLspDaemonPaths(), entryPath: resolveDaemonEntry() }));
 
-/** Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-export function callLspDaemon(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
-  return sharedDaemon.call(tool, args, cwd);
+/**
+ * Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when OMC_LSP_DAEMON is not 1 or the daemon cannot be
+ * used. timeoutMs bounds the call on this side; without it the client default applies.
+ */
+export function callLspDaemon(
+  tool: string,
+  args: Record<string, unknown>,
+  context: OutputContext,
+  timeoutMs?: number,
+): Promise<LspToolResult> {
+  if (!isLspDaemonEnabled()) {
+    return Promise.reject(new LspDaemonUnavailableError('the shared LSP daemon is off: OMC_LSP_DAEMON is not 1'));
+  }
+  return sharedDaemon.call(tool, args, context, timeoutMs);
 }
 
 /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
@@ -283,16 +338,23 @@ export function closeLspDaemonConnection(): Promise<void> {
   return sharedDaemon.close();
 }
 
-/** Reports whether the daemon at these paths answers, and which pid it runs as. Used by omc-doctor. */
+/**
+ * Reports whether the daemon at these paths answers, and which pid it runs as. No caller in this PR: the bundled daemon's
+ * --status command uses it, and that command arrives with the daemon wiring.
+ */
 export async function readLspDaemonStatus(paths: LspDaemonPaths): Promise<LspDaemonStatus> {
+  const record = readPidRecord(paths.pidPath);
   let connection: LspDaemonConnection | null = null;
   try {
-    connection = await tryAttach(paths.socketPath);
+    connection = await tryAttach(
+      record?.socketPath ?? paths.socketPath,
+      (socketPath) => assertSocketOwner(socketPath),
+      process.platform === 'win32',
+    );
   } catch {
     // The socket exists but is not usable, for example because another user owns it.
     connection = null;
   }
-  const record = readPidRecord(paths.pidPath);
   const pidAlive = record ? await isProcessAlive(record.pid, record.startTime) : false;
   const status: LspDaemonStatus = {
     reachable: connection !== null,

@@ -7,10 +7,12 @@
 
 import * as esbuild from 'esbuild';
 import { mkdir } from 'fs/promises';
+import { dirname } from 'path';
 
-const outfile = 'bridge/lsp-daemon.cjs';
+// The output path is an argument so a test can build into a scratch location; the default is the path the runtime reads.
+const outfile = process.argv[2] ?? 'bridge/lsp-daemon.cjs';
 
-await mkdir('bridge', { recursive: true });
+await mkdir(dirname(outfile), { recursive: true });
 
 const banner = `
 const importMetaUrl = require("url").pathToFileURL(__filename);

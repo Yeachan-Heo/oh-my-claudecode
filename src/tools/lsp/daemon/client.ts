@@ -5,6 +5,7 @@
 import * as net from 'net';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+import type { OutputContext } from '../../grouped-file-output.js';
 import {
   LineReader,
   encodeMessage,
@@ -40,8 +41,8 @@ export class LspDaemonUnavailableError extends Error {
 }
 
 export interface LspDaemonCallOptions {
-  /** Directory that relative `file` and `directory` arguments are resolved against. */
-  cwd: string;
+  /** The caller's output settings: the daemon formats the result with them, and relative path arguments resolve against cwd. */
+  context: OutputContext;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -187,7 +188,7 @@ export class LspDaemonConnection {
 
       this.pending.set(id, settle);
       options.signal?.addEventListener('abort', onAbort, { once: true });
-      this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+      this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.context.cwd), context: options.context });
     });
   }
 
