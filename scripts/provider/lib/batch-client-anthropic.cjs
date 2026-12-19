@@ -1,0 +1,207 @@
+'use strict';
+// Anthropic Message Batches wire of the batch engine. Requests travel in the create body, so no file is uploaded.
+// The engine names an item request <item>#<attempt>; this wire sends <item>__<attempt>, because a Message Batches
+// custom_id is limited to [a-zA-Z0-9_-] and 64 characters. The request, status and result fields follow the
+// Message Batches reference. The list endpoint's paging fields are not checked against a live account.
+//
+// Client seam (the engine calls only these): name, defaultBaseUrl, defaultKeyEnv, customIdMax, customIdOf(engineId),
+// submit, status, results, list, probe, cancel. Every call throws WireError; `definite` is true only when the provider
+// refused the request (a 4xx answer), so nothing was created and a resubmission is safe.
+
+const { mask } = require('./redact.cjs');
+
+const NAME = 'anthropic-batches';
+const DEFAULT_BASE_URL = 'https://api.anthropic.com';
+const DEFAULT_KEY_ENV = 'ANTHROPIC_API_KEY';
+const API_VERSION = '2023-06-01';
+const CUSTOM_ID_MAX = 64;
+const TIMEOUT_MS = 60000;
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 20;
+const BATCHES = '/v1/messages/batches';
+const OUTCOMES = Object.freeze(['errored', 'canceled', 'expired']);
+
+class WireError extends Error {
+  constructor(message, definite) {
+    super(message);
+    this.name = 'WireError';
+    this.definite = definite;
+  }
+}
+
+// Engine id <item>#<attempt> to the wire form <item>__<attempt>. Items cannot contain "#" (the plan validates ids).
+function customIdOf(engineId) {
+  const at = engineId.lastIndexOf('#');
+  return `${engineId.slice(0, at)}__${engineId.slice(at + 1)}`;
+}
+
+// Wire form back to the engine id; the attempt is after the last "__". Returns null for any other shape.
+function engineIdOf(wireId) {
+  const at = wireId.lastIndexOf('__');
+  if (at < 1 || !/^[0-9]+$/.test(wireId.slice(at + 2))) return null;
+  return `${wireId.slice(0, at)}#${wireId.slice(at + 2)}`;
+}
+
+async function request(method, url, apiKey, body) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: { 'x-api-key': apiKey, 'anthropic-version': API_VERSION, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new WireError(`network error (${error.cause?.code ?? error.name}); the request may or may not have been accepted`, false);
+  }
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const failure = await response.json();
+      detail = failure?.error?.message ?? failure?.error?.type ?? '';
+    } catch {
+      detail = '';
+    }
+    const text = `HTTP ${response.status}${detail ? `: ${String(detail).slice(0, 200)}` : ''}`;
+    // A 4xx answer is a refusal; a 5xx answer or a dropped connection leaves the outcome unknown.
+    throw new WireError(mask(text), response.status >= 400 && response.status < 500);
+  }
+  return response;
+}
+
+async function json(response) {
+  try {
+    return await response.json();
+  } catch {
+    throw new WireError('the answer is not JSON', false);
+  }
+}
+
+function paramsOf(request) {
+  return {
+    model: request.model,
+    max_tokens: request.maxTokens,
+    ...(request.system === null ? {} : { system: request.system }),
+    messages: [{ role: 'user', content: request.text }],
+  };
+}
+
+// One result line normalized for the engine. Unknown shapes are reported as errored, never as delivered.
+function normalize(line) {
+  let row;
+  try {
+    row = JSON.parse(line);
+  } catch {
+    throw new WireError('a results line is not JSON', false);
+  }
+  const customId = typeof row.custom_id === 'string' ? engineIdOf(row.custom_id) : null;
+  const result = row.result ?? {};
+  if (result.type === 'succeeded') {
+    const message = result.message ?? {};
+    const content = Array.isArray(message.content) ? message.content : [];
+    return {
+      customId,
+      status: 'succeeded',
+      text: content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join(''),
+      truncated: message.stop_reason === 'max_tokens',
+      toolUse: content.some((block) => block?.type === 'tool_use'),
+      error: null,
+    };
+  }
+  const status = OUTCOMES.includes(result.type) ? result.type : 'errored';
+  const error = result.error?.message ?? result.error?.type ?? result.type ?? 'unknown outcome';
+  return { customId, status, text: '', truncated: false, toolUse: false, error: mask(String(error)).slice(0, 200) };
+}
+
+function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+// Creates one batch. requests: [{ customId, model, maxTokens, system, text }]. Returns { remoteId }.
+async function submit({ baseUrl, apiKey, requests }) {
+  const body = { requests: requests.map((r) => ({ custom_id: customIdOf(r.customId), params: paramsOf(r) })) };
+  const batch = await json(await request('POST', `${baseUrl}${BATCHES}`, apiKey, body));
+  if (typeof batch?.id !== 'string' || batch.id === '') throw new WireError('the create answer names no batch id', false);
+  return { remoteId: batch.id };
+}
+
+async function status({ baseUrl, apiKey, remoteId }) {
+  const batch = await json(await request('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey));
+  return {
+    processingStatus: batch.processing_status ?? null,
+    requestCounts: batch.request_counts ?? {},
+    resultsUrl: batch.results_url ?? null,
+  };
+}
+
+// Streams the results file line by line. The results URL must be on the endpoint's origin, so the key never travels elsewhere.
+async function results({ baseUrl, apiKey, resultsUrl }) {
+  if (!sameOrigin(baseUrl, resultsUrl)) throw new WireError('results_url is not on the endpoint origin', false);
+  const response = await request('GET', resultsUrl, apiKey);
+  const out = [];
+  const decoder = new TextDecoder();
+  let pending = '';
+  if (response.body) {
+    for await (const chunk of response.body) {
+      pending += decoder.decode(chunk, { stream: true });
+      let at = pending.indexOf('\n');
+      while (at >= 0) {
+        const line = pending.slice(0, at);
+        pending = pending.slice(at + 1);
+        if (line.trim() !== '') out.push(normalize(line));
+        at = pending.indexOf('\n');
+      }
+    }
+  }
+  pending += decoder.decode();
+  if (pending.trim() !== '') out.push(normalize(pending));
+  return out;
+}
+
+// Lists batches, newest first, up to MAX_PAGES pages. Throws when the list is incomplete: a partial list cannot prove a match.
+async function list({ baseUrl, apiKey }) {
+  const out = [];
+  let afterId = null;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
+    if (afterId !== null) query.set('after_id', afterId);
+    const body = await json(await request('GET', `${baseUrl}${BATCHES}?${query}`, apiKey));
+    if (!Array.isArray(body?.data)) throw new WireError('the list answer has no data array', false);
+    for (const batch of body.data) {
+      out.push({ remoteId: batch.id, createdAt: batch.created_at, requestCounts: batch.request_counts ?? {} });
+    }
+    if (body.has_more !== true || body.data.length === 0) return out;
+    afterId = body.data[body.data.length - 1].id;
+  }
+  throw new WireError(`the list has more than ${MAX_PAGES} pages; nothing can be matched`, false);
+}
+
+// One list call, no billing: verifies the key and the endpoint for `check`.
+async function probe({ baseUrl, apiKey }) {
+  await json(await request('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey));
+}
+
+async function cancel({ baseUrl, apiKey, remoteId }) {
+  const batch = await json(await request('POST', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}/cancel`, apiKey, {}));
+  return { processingStatus: batch.processing_status ?? null };
+}
+
+module.exports = {
+  name: NAME,
+  defaultBaseUrl: DEFAULT_BASE_URL,
+  defaultKeyEnv: DEFAULT_KEY_ENV,
+  customIdMax: CUSTOM_ID_MAX,
+  customIdOf,
+  WireError,
+  submit,
+  status,
+  results,
+  list,
+  probe,
+  cancel,
+};

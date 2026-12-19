@@ -107,6 +107,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -337,6 +338,12 @@ const SCHEMA = {
     journalMaxBytes: rule.int(1, 2 ** 40),
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
+  },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
   },
 };
 
