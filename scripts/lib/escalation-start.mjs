@@ -1,3 +1,4 @@
+/* global process, Buffer */
 // SessionStart view of the open escalations (omc escalate; the store is src/notifications/escalation.ts).
 //
 // The view reads the state file and the escalation routes directly, so it needs no build. Re-escalating the stale entries needs the

@@ -1,3 +1,4 @@
+/* global process */
 'use strict';
 // Mixture-of-agents presets for the provider proxy. A model id `claude-moa-<preset>` makes the proxy
 // ask several reference models for advice, without tools, and then lets an aggregator model answer
