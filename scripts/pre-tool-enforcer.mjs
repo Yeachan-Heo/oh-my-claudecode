@@ -7,7 +7,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -28,6 +28,7 @@ import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
@@ -2257,25 +2258,8 @@ function extractClaudeGoalSnapshot(data, sessionId, cwd) {
   return extractGoalFromTranscript(data.transcript_path ?? data.transcriptPath, sessionId, cwd);
 }
 
-
-// A bootstrap/exit bypass must apply to one indivisible command only. Reject shell
-// chaining/expansion so a recognized token cannot smuggle other commands past the guard
-// (e.g. `omc ultragoal checkpoint ... && npm test`). See PR review on #3465.
-function isSingleShellCommand(command) {
-  return typeof command === 'string'
-    && command.trim().length > 0
-    && !/[\n\r;&|`]|\$\(|<\(|>\(/.test(command);
-}
-
-const OMC_CLI_PREFIX_PATTERN = /^(?:(?:node|nodejs)\s+(?:"[^"\n]*[/\\]oh-my-claudecode\.js"|'[^'\n]*[/\\]oh-my-claudecode\.js'|[^\s;|&`]*[/\\]oh-my-claudecode\.js)|(?:omc|oh-my-claudecode|oh-my-claudecode\.js|gjc))\s+/;
 const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
-const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|add-goal|list-plans)(?:\s|$)/;
-
-function matchesOmcCliSubcommand(command, subcommandPattern) {
-  if (!isSingleShellCommand(command)) return false;
-  const commandArgs = command.trim().replace(OMC_CLI_PREFIX_PATTERN, '');
-  return commandArgs !== command.trim() && subcommandPattern.test(commandArgs);
-}
+const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans)(?:\s|$)/;
 
 function isCancelSkillBootstrapTool(toolName, toolInput) {
   const skillName = extractSkillName(toolInput);
@@ -2309,6 +2293,18 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
   return matchesOmcCliSubcommand(command, ULTRAGOAL_CLI_SUBCOMMAND_PATTERN);
 }
 
+// The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
+// confirmation is not an active run.
+function activeUltragoalState(stateDir, directory, sessionId) {
+  const state = readSessionModeState(stateDir, 'ultragoal', sessionId).state;
+  if (!state?.active) return null;
+  if (isStaleModeState(state)) return null;
+  if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
+  if (isUltragoalTerminalState(state, directory)) return null;
+  if (isAwaitingConfirmation(state)) return null;
+  return state;
+}
+
 function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data) {
   transcriptOverLimit = false; // set again by readBoundedTranscript when the transcript is over the bound
   if (process.env.ALLOW_ULTRAGOAL_WITHOUT_GOAL === '1') return null;
@@ -2316,13 +2312,8 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
   const toolInput = data.toolInput || data.tool_input || {};
   if (isUltragoalBootstrapTool(toolName, toolInput)) return null;
   if (isCancelSkillBootstrapTool(toolName, toolInput)) return null;
-  const loaded = readSessionModeState(stateDir, 'ultragoal', sessionId);
-  const state = loaded.state;
-  if (!state?.active) return null;
-  if (isStaleModeState(state)) return null;
-  if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
-  if (isUltragoalTerminalState(state, directory)) return null;
-  if (isAwaitingConfirmation(state)) return null;
+  const state = activeUltragoalState(stateDir, directory, sessionId);
+  if (!state) return null;
 
   const expected = getExpectedUltragoalObjective(state, directory);
   const actual = extractClaudeGoalSnapshot(data, sessionId, directory);
@@ -2354,6 +2345,41 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
     return `[ULTRAGOAL /GOAL REQUIRED] Active ultragoal state requires the matching Claude /goal before tools run; ${mismatch} Activate /goal with the ultragoal objective, or set ALLOW_ULTRAGOAL_WITHOUT_GOAL=1 to bypass this guard intentionally. Expected objective: ${expectedText || '<record one in ultragoal-state.json or .omc/ultragoal/goals.json>'}`;
   }
   return `[ULTRAGOAL /GOAL REQUIRED] Active ultragoal state requires the matching Claude /goal before tools run; ${mismatch} Expected objective: ${expectedText || '<record one in ultragoal-state.json or .omc/ultragoal/goals.json>'}. End this step without the call: end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`.`;
+}
+
+const ULTRAGOAL_ASK_GUARD_MARK = 'ultragoal-ask-guard.json';
+
+// Opt-in (OMC_ULTRAGOAL_ASK_GUARD=1): during an active ultragoal run the main session does not ask the user. A question passes when
+// the state awaits confirmation (activeUltragoalState gives no state then), or when a recorded blocker admits it: the
+// `omc ultragoal record-user-blocker` call leaves the mark (post-tool-verifier.mjs), which admits one question and is then removed.
+// A refusal happens only with OMC_JEV_STOP_PROGRESS=1 (the Stop release it is paired with). Without it the question passes and
+// the refusal is logged as `would-deny` in the journal.
+function evaluateUltragoalAskGuard(stateDir, directory, sessionId, data) {
+  if (!isDenialSwitchOn('OMC_ULTRAGOAL_ASK_GUARD')) return null;
+  const toolName = data.tool_name || data.toolName || '';
+  if (toolName !== 'AskUserQuestion') return null;
+  if (!isValidSessionId(sessionId)) return null;
+  if (data.agent_id || data.agentId) return null; // a subagent passes
+  if (!activeUltragoalState(stateDir, directory, sessionId)) return null;
+
+  const toolInput = data.toolInput || data.tool_input || {};
+  const questionCount = Array.isArray(toolInput.questions) ? toolInput.questions.length : 0;
+  const markPath = join(stateDir, 'sessions', sessionId, ULTRAGOAL_ASK_GUARD_MARK);
+  if (readJsonFile(markPath)?.pending) {
+    if (questionCount === 1) {
+      // The mark is spent by the one question it admits. If it cannot be removed the mark stays, and one more question passes.
+      try { unlinkSync(markPath); } catch { /* see above */ }
+      return null;
+    }
+    return ultragoalAskGuardRefusal(stateDir, data, 'not-one-question', '[ULTRAGOAL ASK GUARD] A recorded blocker admits exactly one question.');
+  }
+  return ultragoalAskGuardRefusal(stateDir, data, 'no-blocker', '[ULTRAGOAL ASK GUARD] An ultragoal run is active for this session. Do not ask the user. Decide and continue. If only the user can unblock you: run `omc ultragoal record-user-blocker --goal-id <id> --evidence "<what you need>"` and then ask exactly one question, or end your turn with a line `BLOCKED: <reason, at least 20 characters>`. For a final review that is not clean use `omc ultragoal record-review-blockers`.');
+}
+
+function ultragoalAskGuardRefusal(stateDir, data, code, text) {
+  if (isDenialSwitchOn('OMC_JEV_STOP_PROGRESS')) return text;
+  appendGuardLogRow(data, 'AskUserQuestion', stateDir, 'ultragoal-ask-guard', { decision: 'would-deny', reason: code });
+  return null;
 }
 
 function hasActiveJsonMode(stateDir, { allowSessionTagged = false } = {}) {
@@ -3724,6 +3750,27 @@ async function main() {
           const agentSessionDir = sessionDirFor(await resolveOmcStateRoot(directory), data.session_id || data.sessionId || '');
           if (agentSessionDir && agentModel) rememberAgentCallModel(agentSessionDir, toolInput.subagent_type, agentModel);
         } catch { /* best-effort */ }
+      }
+    }
+
+    // Opt-in ultragoal question guard (OMC_ULTRAGOAL_ASK_GUARD=1). It runs before the question contract below, so a refused question
+    // leaves no notice behind.
+    if (toolName === 'AskUserQuestion') {
+      const askGuardRefusal = evaluateUltragoalAskGuard(stateDir, directory, sessionId, data);
+      if (askGuardRefusal) {
+        const askGuardReason = denialReasonWithCounter('ultragoal-ask', askGuardRefusal, data, stateDir);
+        // A null reason is a release by the denial counter: the question goes on to the user.
+        if (askGuardReason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: askGuardReason,
+            },
+          }, data);
+          return;
+        }
       }
     }
 
