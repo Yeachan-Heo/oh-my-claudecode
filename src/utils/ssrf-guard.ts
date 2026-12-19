@@ -294,9 +294,23 @@ export interface PublicHttpUrlResult {
   addresses: string[];
 }
 
+/** How long a name lookup may take before the guard gives up. dns.lookup has no timeout of its own. */
+const DNS_LOOKUP_TIMEOUT_MS = 5_000;
+
 async function resolveHostnameAddresses(hostname: string): Promise<string[]> {
-  const records = await lookup(hostname, { all: true, verbatim: true });
-  return records.map((record) => record.address);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`lookup of ${hostname} took longer than ${DNS_LOOKUP_TIMEOUT_MS} ms`)),
+      DNS_LOOKUP_TIMEOUT_MS,
+    );
+  });
+  try {
+    const records = await Promise.race([lookup(hostname, { all: true, verbatim: true }), timedOut]);
+    return records.map((record) => record.address);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
