@@ -187,6 +187,45 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     await Promise.all([omc('run', '--name', 'a', '--', 'x'), omc('run', '--name', 'b', '--', 'y')]);
     expect(Object.keys(sessions()).sort()).toEqual(['a', 'b']);
   });
+
+  it('passes a prompt that starts with a dash after the -- separator', async () => {
+    await omc('run', '--name', 'dash', '--', '-la shows hidden files, why?');
+    const argv = calls()[0].argv;
+    expect(argv.at(-2)).toBe('--');
+    expect(argv.at(-1)).toBe('-la shows hidden files, why?');
+  });
+
+  it('refuses to resume when the recorded directory no longer exists, without starting claude', async () => {
+    await omc('run', '--name', 'gone', '--', 'why?');
+    const file = join(root, 'state', 'term', 'sessions.json');
+    const saved = sessions();
+    saved.gone.cwd = join(root, 'deleted-dir');
+    writeFileSync(file, JSON.stringify(saved));
+    await omc('run', '--name', 'gone', '--', 'and now?');
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toContain('no longer exists');
+    expect(calls()).toHaveLength(1);
+  });
+
+  it('refuses a recorded entry without a valid session id instead of starting a random one', async () => {
+    mkdirSync(join(root, 'state', 'term'), { recursive: true });
+    writeFileSync(join(root, 'state', 'term', 'sessions.json'), JSON.stringify({ hand: { cwd: root } }));
+    await omc('run', '--name', 'hand', '--', 'x');
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toContain('invalid entry for "hand"');
+    expect(calls()).toEqual([]);
+  });
+
+  it('warns when a concurrent first run already recorded the name, and keeps the recorded id', async () => {
+    vi.stubEnv('TERM_TEST_CLAUDE_DELAY_MS', '300');
+    await Promise.all([omc('run', '--name', 'same', '--', 'x'), omc('run', '--name', 'same', '--', 'y')]);
+    expect(process.exitCode).toBeUndefined();
+    expect(stdout).toBe('ok\nok\n');
+    expect(stderr).toContain('was also started by another run');
+    const ids = calls().map((call) => call.argv[call.argv.indexOf('--session-id') + 1]);
+    expect(ids).toHaveLength(2);
+    expect(ids).toContain(sessions().same.id);
+  });
 });
 
 describe('renderTermSegment', () => {
@@ -225,6 +264,60 @@ describe('omc term init', () => {
   it.skipIf(!hasShell('bash'))('bash --default parses with bash -n', () => {
     checkSyntax('bash', termInitScript('bash', { name: 'rev', default: true }));
   });
+
+  it.skipIf(!hasShell('pwsh'))('pwsh --default parses as a PowerShell script block', () => {
+    const file = join(root, 'init.ps1');
+    writeFileSync(file, termInitScript('pwsh', { name: 'rev', default: true }));
+    const result = spawnSync(
+      'pwsh',
+      ['-NoProfile', '-Command', `$null = [scriptblock]::Create((Get-Content -Raw -LiteralPath '${file}'))`],
+      { encoding: 'utf8' },
+    );
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it.skipIf(!hasShell('nu'))('nu --default parses and sources', () => {
+    const file = join(root, 'init.nu');
+    writeFileSync(file, termInitScript('nu', { name: 'rev', default: true }));
+    const result = spawnSync('nu', ['--no-config-file', '-c', `source '${file}'`], { encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it.each([
+    ['bash', 'command_not_found_handle'],
+    ['zsh', 'command_not_found_handler'],
+    ['fish', 'function fish_command_not_found'],
+    ['pwsh', 'CommandNotFoundAction'],
+    ['nu', 'command_not_found'],
+  ] as const)('%s --default defines its handler and checks that omc is on PATH', (shell, handler) => {
+    const script = termInitScript(shell, { name: 'rev', default: true });
+    expect(script).toContain(handler);
+    expect(script).toMatch(/command -v omc|type -q omc|Get-Command omc|which omc/);
+  });
+
+  // Runs the handler with a fake omc on PATH (the handler must call it) and without omc (the handler must return 127).
+  for (const shell of ['bash', 'zsh'] as const) {
+    it.skipIf(!hasShell(shell))(`${shell} --default answers through omc, and fails with 127 when omc is not on PATH`, () => {
+      const shellPath = spawnSync('sh', ['-c', `command -v ${shell}`], { encoding: 'utf8' }).stdout.trim();
+      const init = termInitScript(shell, { name: 'rev', default: true });
+      const script = `${init}\nmissing-cmd-x arg\n`;
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'omc'), '#!/bin/sh\necho "omc $*"\n');
+      chmodSync(join(bin, 'omc'), 0o755);
+      const answered = spawnSync(shellPath, ['-c', script], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` },
+      });
+      expect(answered.stdout).toContain('omc term run -- missing-cmd-x arg');
+
+      const absent = join(root, 'nobin');
+      mkdirSync(absent);
+      const missing = spawnSync(shellPath, ['-c', script], { encoding: 'utf8', env: { ...process.env, PATH: absent } });
+      expect(missing.status).toBe(127);
+      expect(missing.stderr).toContain('missing-cmd-x: command not found');
+      expect(missing.stderr).not.toContain('sending to model');
+    });
+  }
 
   it.skipIf(!hasShell('zsh'))('zsh --default parses with zsh -n', () => {
     checkSyntax('zsh', termInitScript('zsh', { name: 'rev', default: true }));
