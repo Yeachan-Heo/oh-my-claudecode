@@ -19,6 +19,11 @@ type LineEquals = (fileLine: string, patchLine: string) => boolean;
 
 const exactly: LineEquals = (fileLine, patchLine) => fileLine === patchLine;
 
+// A line of a CRLF file keeps its carriage return, except the last line of a file without a final newline. The exact
+// phase compares without it, so every occurrence is found and the ambiguity check sees them all.
+const exactlyIgnoringCr: LineEquals = (fileLine, patchLine) =>
+  exactly(fileLine.endsWith('\r') ? fileLine.slice(0, -1) : fileLine, patchLine);
+
 const foldedContext: LineEquals = (fileLine, patchLine) => fold(fileLine) === fold(patchLine);
 
 const foldedHeader: LineEquals = (fileLine, patchLine) => fold(fileLine).trim() === fold(patchLine).trim();
@@ -61,8 +66,9 @@ function locateContext(
   label: string,
   from: number,
   pickByHeader: boolean,
+  crlf: boolean,
 ): number {
-  for (const equals of [exactly, foldedContext]) {
+  for (const equals of [crlf ? exactlyIgnoringCr : exactly, foldedContext]) {
     const found: number[] = [];
     for (let at = from; at + old.length <= lines.length; at++) {
       if (occursAt(lines, old, at, equals) && (!eof || at + old.length === lines.length)) {
@@ -137,7 +143,7 @@ export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, c
     const old = hunk.lines.filter((line) => line.kind !== 'add').map((line) => line.text);
     let at: number;
     if (old.length > 0) {
-      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined);
+      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined, crlf);
     } else {
       at = anchor !== undefined ? anchor + 1 : out.length;
     }

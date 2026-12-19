@@ -8,10 +8,14 @@ import { dominantNewline } from '../encoding/detect.js';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
 
-/** A path of the patch resolved to the file it names: `path` is where the file is read and written. */
+/**
+ * A path of the patch resolved to the file it names: `path` is where the file is read and written. `symlink` is set when
+ * the path itself is a symbolic link: `path` then is the file the link points to, which a delete or a move must not touch.
+ */
 export interface PatchTarget {
   path: string;
   exists: boolean;
+  symlink?: boolean;
 }
 
 /** Resolves a path of the patch. `mustExist` is set for Delete File and Update File. */
@@ -55,11 +59,16 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
       if (state.current !== null) throw new PatchError(`Add File: ${op.path} already exists`);
       state.current = op.lines.length === 0 ? '' : `${op.lines.join('\n')}\n`;
     } else if (op.kind === 'delete') {
-      const state = stateOf(resolve(op.path, true), op.path);
+      const target = resolve(op.path, true);
+      if (target.symlink) throw new PatchError(`Delete File: ${op.path} is a symbolic link; a patch does not delete the file it points to`);
+      const state = stateOf(target, op.path);
       if (state.current === null) throw new PatchError(`Delete File: ${op.path} does not exist`);
       state.current = null;
     } else {
       const source = resolve(op.path, true);
+      if (op.moveTo !== undefined && source.symlink) {
+        throw new PatchError(`Move to: ${op.path} is a symbolic link; a patch does not move the file it points to`);
+      }
       const state = stateOf(source, op.path);
       if (state.current === null) throw new PatchError(`Update File: ${op.path} does not exist`);
       const { lines, keepEnd } = splitText(state.current);

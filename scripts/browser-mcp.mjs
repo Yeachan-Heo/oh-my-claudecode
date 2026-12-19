@@ -28,7 +28,7 @@ import {
   browserDataDir,
 } from './lib/browser-profiles.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
-import { loadBrowserPackage } from './lib/browser-packages.mjs';
+import { loadBrowserPackage, missingPackages } from './lib/browser-packages.mjs';
 import {
   acquireBrowser,
   managedState,
@@ -99,19 +99,23 @@ async function runSession({ profile, env }) {
   return code;
 }
 
-function registerServer(env) {
+// Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which
+// can be a checked-in or local entry this launcher did not add, and refuses when the name sits in several scopes.
+function registerServer(env, profile) {
   // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
   // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
-  const previous = spawnSync('claude', ['mcp', 'remove', SERVER_NAME], { stdio: 'ignore', env });
+  const previous = spawnSync('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'ignore', env });
   if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
-  return spawnSync('claude', ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, 'run'], {
+  // The registered command carries the profile, so every session the server starts uses the profile named at enable.
+  const runArgs = profile === undefined ? ['run'] : ['run', '--profile', profile];
+  return spawnSync('claude', ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs], {
     stdio: 'inherit',
     env,
   });
 }
 
 function unregisterServer(env) {
-  return spawnSync('claude', ['mcp', 'remove', SERVER_NAME], { stdio: 'inherit', env });
+  return spawnSync('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'inherit', env });
 }
 
 async function deepCheck({ profile, env, out, npx }) {
@@ -191,8 +195,13 @@ async function doctor({ profile, deep, env, out }) {
 export async function main(argv, { env = process.env, cwd = process.cwd(), out = (line) => console.log(line) } = {}) {
   const options = parseArgs(argv);
   if (options.command === 'enable') {
-    const result = registerServer(env);
+    const result = registerServer(env, options.profile);
     if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
+    // The server registers even without npm packages, but a run needs ws and jsonc-parser: say so now, not on every start.
+    const missing = await missingPackages(['ws', 'jsonc-parser']);
+    if (missing.length > 0) {
+      console.error(`omc-browser: npm packages ${missing.join(', ')} are not installed here; run and doctor need them`);
+    }
     return result.status ?? 1;
   }
   if (options.command === 'disable') {

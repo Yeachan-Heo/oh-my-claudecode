@@ -183,9 +183,11 @@ describe('applyPatch', () => {
     const result = applyPatch(patch(['*** Update File: src/app.py', '@@', '-import os', '+import sys']), options());
     const recordDir = join(undoDir, result.id ?? '');
     const manifest = JSON.parse(readFileSync(join(recordDir, 'manifest.json'), 'utf8')) as {
-      files: Array<{ path: string; copy: string | null; mode?: number }>;
+      files: Array<{ path: string; copy: string | null; mode?: number; after: string | null }>;
     };
-    expect(manifest.files).toEqual([{ path: join('src', 'app.py'), copy: '0.bin', mode }]);
+    expect(manifest.files).toEqual([
+      { path: join('src', 'app.py'), copy: '0.bin', mode, after: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    ]);
     expect(readFileSync(join(recordDir, '0.bin'), 'utf8')).toBe('import os\nprint("Hi")\n');
   });
 

@@ -1394,7 +1394,7 @@ async function main() {
     }
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
-    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, toolOutput) : null;
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const composed = composeToolOutput(
       data,
       combineMessages(

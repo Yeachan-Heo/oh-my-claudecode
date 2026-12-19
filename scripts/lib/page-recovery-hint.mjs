@@ -22,11 +22,26 @@ const WALL_MARKERS_RE = /cf-chl|enable javascript and cookies to continue|captch
 const WALL_TITLE_RE = /just a moment|attention required/i;
 const ERROR_BLOCK_RE = /\b(403|429)\b|forbidden|too many requests|cloudflare|captcha|paywall/i;
 
-function looksBlocked(text) {
+/**
+ * Whether a result text looks blocked. A numeric status code (WebFetch's `code`) decides the status words: a 403 or 429 is
+ * blocked whatever the text says, and the words 403, 429 and forbidden are then not read from the text.
+ */
+function looksBlocked(text, status) {
   const title = TITLE_RE.exec(text.slice(0, TITLE_SCAN_CHARS))?.[1] ?? '';
   if (WALL_TITLE_RE.test(title)) return true;
+  if (status === 403 || status === 429) return true;
   if (Buffer.byteLength(text) >= SHORT_BODY_BYTES) return false;
-  return BLOCK_WORDS_RE.test(text) || WALL_MARKERS_RE.test(text) || WALL_TITLE_RE.test(text);
+  const words = status === undefined ? BLOCK_WORDS_RE.test(text) : false;
+  return words || WALL_MARKERS_RE.test(text) || WALL_TITLE_RE.test(text);
+}
+
+/** The result text and the status code of a tool response: a string, or an object with `result` and `code`. */
+function responseParts(response) {
+  if (typeof response === 'string') return { text: response, status: undefined };
+  if (response === null || typeof response !== 'object') return { text: '', status: undefined };
+  const text = typeof response.result === 'string' ? response.result : '';
+  const status = Number.isInteger(response.code) ? response.code : undefined;
+  return { text, status };
 }
 
 function targetHost(toolInput) {
@@ -44,16 +59,20 @@ function recoveryHint(host) {
   return (
     'Blocked page: the WebFetch of ' + host + ' was refused or walled. Archive copies may exist. ' +
     'Read ' + RECOVERY_SKILL + ', then run node "' + RECOVER_SCRIPT + '" <url> --json. ' +
-    'The page address goes to archive.org and archive.today (and Jina with JINA_API_KEY). ' +
+    'Ask the user first: the page address goes to archive.org and archive.today (and Jina with JINA_API_KEY). ' +
     'Cite archived copies with their date.'
   );
 }
 
-/** PostToolUse: the hint for a WebFetch whose result text looks blocked, else null. */
-export function blockedOutputHint(toolName, toolInput, output) {
-  if (toolName !== 'WebFetch' || typeof output !== 'string') return null;
+/**
+ * PostToolUse: the hint for a WebFetch whose response looks blocked, else null. `response` is the tool_response: the
+ * result text and status code are judged, never the JSON envelope around them.
+ */
+export function blockedOutputHint(toolName, toolInput, response) {
+  if (toolName !== 'WebFetch') return null;
+  const { text, status } = responseParts(response);
   const host = targetHost(toolInput);
-  return host && looksBlocked(output) ? recoveryHint(host) : null;
+  return host && looksBlocked(text, status) ? recoveryHint(host) : null;
 }
 
 /** PostToolUseFailure: the hint for a WebFetch error that names a block, else null. */

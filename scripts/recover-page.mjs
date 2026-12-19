@@ -8,8 +8,8 @@
  * fake-success rules follow that file. Additions here: the API-first pivot
  * (discoverFeeds) and a time budget across routes.
  *
- * Usage: node scripts/recover-page.mjs <http(s) url> [--json]
- * Exit codes: 0 recovered, 2 bad invocation, 3 no route produced a usable body.
+ * Usage: node scripts/recover-page.mjs <http(s) url> [--json] [--allow-private]
+ * Exit codes: 0 recovered, 2 bad invocation or a URL refused by refusalReason, 3 no route produced a usable body.
  *
  * Google Cache and AMP caches are never queried: they answer 200 with stubs or
  * interstitials that look like success.
@@ -46,6 +46,11 @@ const BUDGET_MS = 90_000;
 const NEXT_AFTER_MISS = ['api-pivot', 'browser'];
 const FEED_CANDIDATES = ['/feed', '/rss', '/sitemap.xml'];
 const FEED_TYPES = ['application/rss+xml', 'application/atom+xml'];
+// The body printed or returned is cut here, so a long page cannot push the feeds list out of the output.
+const TEXT_MAX_CHARS = 100_000;
+// Wayback rewrites a link inside a copy to /web/<timestamp>/<original url>.
+const WAYBACK_LINK_PATH = /^\/web\/\d{14}[a-z_]*\/(https?:\/\/.*)$/i;
+const PRIVATE_HOST = /^(localhost|.*\.localhost|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|\[::1\]|\[f[cd][0-9a-f]{2}:.*\]|\[fe80:.*\])$/i;
 const decoder = new TextDecoder();
 
 function isHttpUrl(value) {
@@ -55,6 +60,25 @@ function isHttpUrl(value) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Why a URL must not be sent to the archive services, or null when it may be. `allowPrivate` lifts every refusal. The
+ * checks read the URL itself and run before any request.
+ */
+export function refusalReason(url, { allowPrivate = false } = {}) {
+  if (allowPrivate) return null;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'refused: not a URL';
+  }
+  if (parsed.username !== '' || parsed.password !== '') return 'refused: the URL carries credentials';
+  if (parsed.search !== '') return 'refused: the URL has a query string, which may carry a token or a signature';
+  if (PRIVATE_HOST.test(parsed.hostname)) return 'refused: the host is private or local';
+  if (!parsed.hostname.includes('.')) return 'refused: the host has no dot, so it is an intranet name';
+  return null;
 }
 
 async function get(fetchImpl, url, headers = {}) {
@@ -213,7 +237,9 @@ export function discoverFeeds(html, baseUrl) {
     const href = attribute(tag, 'href');
     if (!rel || !/\balternate\b/i.test(rel) || !href || !FEED_TYPES.includes(type?.toLowerCase())) continue;
     try {
-      found.add(new URL(href, baseUrl).href);
+      const resolved = new URL(href, baseUrl);
+      const wayback = WAYBACK_LINK_PATH.exec(resolved.pathname + resolved.search);
+      found.add(wayback ? new URL(wayback[1]).href : resolved.href);
     } catch {
       // A malformed href is not a feed address.
     }
@@ -228,20 +254,41 @@ function provenanceNote(result) {
   return `NOTE: archived snapshot${date}, not the live page. Cite it with its date.\n`;
 }
 
+/**
+ * The --json output. The status, the routes tried and the feeds come before the body, and the body comes last, cut at
+ * TEXT_MAX_CHARS with `truncated` set when it was.
+ */
+export function renderJson(result, feeds) {
+  const { text, ...meta } = result;
+  const truncated = text.length > TEXT_MAX_CHARS;
+  const body = truncated ? text.slice(0, TEXT_MAX_CHARS) : text;
+  return `${JSON.stringify({ ...meta, feeds, truncated, text: body }, null, 2)}\n`;
+}
+
 async function main(argv) {
   const json = argv.includes('--json');
-  const positional = argv.filter((arg) => arg !== '--json');
+  const allowPrivate = argv.includes('--allow-private');
+  const positional = argv.filter((arg) => arg !== '--json' && arg !== '--allow-private');
   const [url] = positional;
   if (!url || positional.length > 1 || !isHttpUrl(url)) {
-    process.stderr.write('usage: node scripts/recover-page.mjs <http(s) url> [--json]\n');
+    process.stderr.write('usage: node scripts/recover-page.mjs <http(s) url> [--json] [--allow-private]\n');
+    return 2;
+  }
+  const refusal = refusalReason(url, { allowPrivate });
+  if (refusal) {
+    process.stderr.write(`recover-page: ${refusal}; pass --allow-private only if the URL may go to archive services\n`);
     return 2;
   }
   const result = await recoverPage(url);
   const feeds = discoverFeeds(result.text, url);
   if (json) {
-    process.stdout.write(`${JSON.stringify({ ...result, feeds }, null, 2)}\n`);
+    process.stdout.write(renderJson(result, feeds));
   } else if (result.ok) {
-    process.stdout.write(result.text);
+    const shown = result.text.slice(0, TEXT_MAX_CHARS);
+    process.stdout.write(shown);
+    if (shown.length < result.text.length) {
+      process.stderr.write(`recover-page: output cut at ${TEXT_MAX_CHARS} characters; use --json for the flags\n`);
+    }
     process.stderr.write(provenanceNote(result));
   } else {
     process.stderr.write(`No archive copy found (${result.tried.join(', ') || 'no route tried'}). Next: ${result.next.join(', ')}.\n`);

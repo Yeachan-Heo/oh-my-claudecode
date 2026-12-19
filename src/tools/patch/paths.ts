@@ -22,10 +22,11 @@ export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarge
   const root = realpathSync(validateWorkingDirectory());
   const lexical = resolve(root, file);
   checkInside(file, root, lexical);
-  if (lstatOrNull(lexical) !== null) {
+  const lexicalStats = lstatOrNull(lexical);
+  if (lexicalStats !== null) {
     const real = resolveToolFile(lexical, { insideProject: true });
     checkInside(file, root, real);
-    return { path: real, exists: true };
+    return lexicalStats.isSymbolicLink() ? { path: real, exists: true, symlink: true } : { path: real, exists: true };
   }
   if (mustExist) throw new PatchError(`No such file: ${file}`);
   let ancestor = dirname(lexical);

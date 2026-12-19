@@ -12,6 +12,9 @@ import { capToolText, resolveToolFile } from './tool-output.js';
 
 const TEXT_READ_MAX_LINES = 2000;
 const TEXT_READ_MAX_BYTES = 100_000;
+// The whole file is decoded in memory, and the server process shares it with the other tools: larger files are refused
+// before they are read.
+const TEXT_FILE_MAX_BYTES = 16 * 1024 * 1024;
 
 const fail = (text: string) => ({ content: [{ type: 'text' as const, text: `Error: ${text}` }], isError: true });
 
@@ -42,7 +45,9 @@ export const textReadTool = {
     const { path, offset = 1, limit = TEXT_READ_MAX_LINES, encoding } = parsed.data;
     try {
       const real = resolveToolFile(path, { insideProject: false });
-      if (!statSync(real).isFile()) return fail(`not a regular file: ${path}`);
+      const info = statSync(real);
+      if (!info.isFile()) return fail(`not a regular file: ${path}`);
+      if (info.size > TEXT_FILE_MAX_BYTES) return fail(`file is larger than 16 MiB; text_read reads at most 16 MiB: ${path}`);
       const file = decodeTextFile(readFileSync(real), encoding);
       const lines = file.text === '' ? [] : file.text.replace(/\r?\n$/, '').split(/\r?\n/);
       if (offset > lines.length && offset > 1) return fail(`offset ${offset} is past the last line (${lines.length}).`);
@@ -81,7 +86,9 @@ export const textEditTool = {
     const { path, old_string, new_string, replace_all = false, encoding } = parsed.data;
     try {
       const real = resolveToolFile(path, { insideProject: true });
-      if (!statSync(real).isFile()) return fail(`not a regular file: ${path}`);
+      const info = statSync(real);
+      if (!info.isFile()) return fail(`not a regular file: ${path}`);
+      if (info.size > TEXT_FILE_MAX_BYTES) return fail(`file is larger than 16 MiB; text_edit edits at most 16 MiB: ${path}`);
       // Read through a descriptor: the identity and mtime taken here are what the write checks the file against.
       const fd = openSync(real, 'r');
       let bytes: Buffer;

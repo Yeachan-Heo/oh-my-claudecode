@@ -46,6 +46,12 @@ export interface SyncReceipt {
   integration_sha: string;
   candidate_tree_sha: string;
   candidate_source: CandidateSource;
+  /**
+   * Whether the integration head holds commits that a rebuild from the base, the upstream and the sources would not
+   * reproduce: those of a supplied candidate, and of a sync that started from such a head. Only a head without them is
+   * rebuilt freely. A receipt without the field counts as true.
+   */
+  carries_supplied: boolean;
   sources: ResolvedRef[];
 }
 
@@ -131,12 +137,26 @@ function planPathFor(repo: string): string {
   return join(getOmcRoot(repo), PLAN_FILE_NAME);
 }
 
-/** The plan must be untracked, git-ignored state inside the repository, so it can never be committed. */
+/** Whether `path` lies inside `root`, both resolved lexically. */
+function isInside(root: string, path: string): boolean {
+  const relativePath = relative(resolve(root), resolve(path));
+  return relativePath !== '' && !isAbsolute(relativePath) && relativePath !== '..' && !relativePath.startsWith(`..${sep}`);
+}
+
+/**
+ * The plan must be untracked, git-ignored state, so it can never be committed. A plan outside the repository cannot be
+ * committed either, so it needs no ignore rule; it is accepted only under OMC_STATE_DIR, the state root the user chose.
+ * A plan under another root, such as a workspace marker above the repositories, would be shared by several repositories.
+ */
 function assertIgnoredPlan(repo: string, planPath: string): void {
-  const relativePath = relative(repo, planPath);
-  if (relativePath === '' || isAbsolute(relativePath) || relativePath === '..' || relativePath.startsWith(`..${sep}`)) {
-    throw new IntegrationBranchError('integration branch plan must live inside the repository state root');
+  if (!isInside(repo, planPath)) {
+    const stateDir = process.env.OMC_STATE_DIR;
+    if (stateDir && isInside(stateDir, planPath)) return;
+    throw new IntegrationBranchError(
+      'integration branch plan must live inside the repository, or under OMC_STATE_DIR (set it to a directory of its own)',
+    );
   }
+  const relativePath = relative(repo, planPath);
   const posixPath = relativePath.split(sep).join('/');
   if (runGit(repo, ['ls-files', '--error-unmatch', '--', posixPath]).status === 0) {
     throw new IntegrationBranchError('integration branch plan must be local ignored state, not a tracked file');
@@ -235,6 +255,7 @@ function parseReceipt(value: unknown): SyncReceipt | null {
     integration_sha: stringField(value, 'integration_sha'),
     candidate_tree_sha: stringField(value, 'candidate_tree_sha'),
     candidate_source: source,
+    carries_supplied: typeof value.carries_supplied === 'boolean' ? value.carries_supplied : true,
     sources: parseResolvedRefs(value.sources),
   };
 }
@@ -642,8 +663,10 @@ function candidatePlan(repo: string, plan: IntegrationPlan, resolved: ResolvedSt
   if (incremental !== null) {
     return incremental;
   }
+  // With a local head, an upstream that is an ancestor of it is not merged in again: a rewritten source would keep its old
+  // commits through that merge. Without a local branch the upstream is the only copy of the branch's commits.
   const upstreamInputs: ResolvedRef[] =
-    upstream !== null && upstreamSha !== null ? [{ ref: upstream.ref, sha: upstreamSha }] : [];
+    local === null && upstream !== null && upstreamSha !== null ? [{ ref: upstream.ref, sha: upstreamSha }] : [];
   return { source: 'built', start: base.sha, sources: [...upstreamInputs, ...resolved.sources] };
 }
 
@@ -741,8 +764,22 @@ function droppedIntegrationHead(
   head: string | null,
   candidateSha: string,
 ): string | null {
-  if (head === null || head === receipt?.integration_sha) return null;
+  if (head === null) return null;
+  if (head === receipt?.integration_sha && receipt.carries_supplied === false) return null;
   return isAncestor(repo, head, candidateSha) ? null : head;
+}
+
+/**
+ * Whether the candidate that `plan` builds carries the commits of a supplied candidate: an incremental candidate and a
+ * remote-reconciled one that starts from the local head carry the receipt's flag, a built one carries none, and one that
+ * starts from the upstream carries none (the upstream holds those commits, and a rebuild merges the upstream in).
+ */
+function startCarriesSupplied(plan: CandidatePlan, receipt: SyncReceipt | null, localSha: string | null): boolean {
+  if (plan.source === 'built') return false;
+  // A local head that no sync produced holds commits of the user's own.
+  const previous = receipt === null ? true : receipt.carries_supplied;
+  if (plan.source === 'incremental') return previous;
+  return plan.start === localSha ? previous : false;
 }
 
 /** Fail when a plan, base, source or upstream ref moved while the candidate was being built. */
@@ -768,24 +805,27 @@ interface WorktreeEntry {
   branch: string | null;
 }
 
-/** The worktrees of the repository, from the NUL-framed porcelain listing (Git 2.36+). */
+/**
+ * The worktrees of the repository, from the porcelain listing. That format exists in every Git this needs; the NUL-framed
+ * variant needs Git 2.36. A worktree path that contains a line break is not supported.
+ */
 function listWorktrees(repo: string): WorktreeEntry[] {
-  const run = runGit(repo, ['worktree', 'list', '--porcelain', '-z']);
+  const run = runGit(repo, ['worktree', 'list', '--porcelain']);
   if (run.status !== 0) {
     throw new IntegrationBranchError(run.stderr.trim() || 'git worktree list failed');
   }
   const entries: WorktreeEntry[] = [];
   let current: WorktreeEntry | null = null;
-  for (const field of run.stdout.split('\0')) {
-    if (field === '') {
+  for (const line of run.stdout.split('\n')) {
+    if (line === '') {
       if (current !== null) {
         entries.push(current);
       }
       current = null;
-    } else if (field.startsWith('worktree ')) {
-      current = { path: field.slice('worktree '.length), branch: null };
-    } else if (field.startsWith('branch ') && current !== null) {
-      current.branch = field.slice('branch '.length);
+    } else if (line.startsWith('worktree ')) {
+      current = { path: line.slice('worktree '.length), branch: null };
+    } else if (line.startsWith('branch ') && current !== null) {
+      current.branch = line.slice('branch '.length);
     }
   }
   if (current !== null) {
@@ -802,11 +842,20 @@ function canonicalPath(path: string): string {
   }
 }
 
+/**
+ * The common git directory of the checkout at `cwd`, as an absolute path. `--git-common-dir` may print a path relative to
+ * `cwd`, and `--path-format=absolute` needs Git 2.31, so the path is resolved here.
+ */
+function commonGitDir(cwd: string): GitRun {
+  const run = runGit(cwd, ['rev-parse', '--git-common-dir']);
+  return run.status === 0 ? { ...run, stdout: resolve(cwd, run.stdout.trim()) } : run;
+}
+
 /** Refuse to reset a checkout unless Git confirms it is this branch's own top-level worktree. */
 function confirmCheckoutOwnership(repo: string, checkout: string, ref: string): void {
   const top = runGit(checkout, ['rev-parse', '--show-toplevel']);
-  const checkoutCommon = runGit(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const repoCommon = runGit(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const checkoutCommon = commonGitDir(checkout);
+  const repoCommon = commonGitDir(repo);
   const head = runGit(checkout, ['symbolic-ref', '--quiet', 'HEAD']);
   if (top.status !== 0 || checkoutCommon.status !== 0 || repoCommon.status !== 0) {
     throw new IntegrationBranchError(`cannot verify that ${checkout} is the checkout for ${ref}`);
@@ -871,9 +920,11 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
   const resolved = status.resolved;
   let candidateSha: string;
   let candidateSource: CandidateSource;
+  let carriesSupplied: boolean;
   if (options.candidateRef !== undefined) {
     candidateSha = resolveSuppliedCandidate(repo, options.candidateRef, resolved);
     candidateSource = 'supplied';
+    carriesSupplied = true;
   } else {
     const plan = candidatePlan(repo, status.plan, resolved);
     const built = buildCandidate(repo, plan.start, plan.sources);
@@ -894,6 +945,7 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
     }
     candidateSha = built.sha;
     candidateSource = plan.source;
+    carriesSupplied = startCarriesSupplied(plan, status.plan.last_sync, resolved.integration.sha);
   }
   const candidateTreeSha = resolveTree(repo, candidateSha);
   const droppedSha = droppedIntegrationHead(repo, status.plan.last_sync, resolved.integration.sha, candidateSha);
@@ -931,6 +983,7 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
       integration_sha: candidateSha,
       candidate_tree_sha: candidateTreeSha,
       candidate_source: candidateSource,
+      carries_supplied: carriesSupplied,
       sources: resolved.sources.map((source) => ({ ref: source.ref, sha: source.sha })),
     },
   });

@@ -4,6 +4,7 @@
  * first file is written. /rewind follows only the edit tools of Claude Code, so these records are the way back.
  */
 
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join, relative } from 'path';
 import { PatchError } from './parser.js';
@@ -13,14 +14,25 @@ import { removeProjectFile, writeProjectFile } from './project-files.js';
 const MANIFEST = 'manifest.json';
 const RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const COPY_NAME = /^\d+\.bin$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 
 /**
  * `copy` names the original bytes in the record directory, null when the file did not exist before the patch. `mode`
- * is the permission bits to give the file back, when it had any.
+ * is the permission bits to give the file back, when it had any. `after` is the sha256 of the bytes the patch wrote, null
+ * when the patch removed the file: undo refuses a file whose current state is neither that nor the original.
  */
 export interface UndoManifest {
   version: 1;
-  files: Array<{ path: string; copy: string | null; mode?: number }>;
+  files: Array<{ path: string; copy: string | null; mode?: number; after: string | null }>;
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** sha256 of the file at `path`, or null when there is no file. */
+function currentHash(path: string): string | null {
+  return existsSync(path) ? sha256(readFileSync(path)) : null;
 }
 
 /** Writes the record of `changes` under `<undoDir>/<id>/`. A failure leaves no record behind. */
@@ -34,7 +46,8 @@ export function saveUndoRecord(undoDir: string, id: string, root: string, change
         copy = `${index}.bin`;
         writeFileSync(join(dir, copy), change.before, { mode: 0o600, flag: 'wx' });
       }
-      return { path: relative(root, change.path), copy, mode: change.mode };
+      const after = change.after === null ? null : sha256(Buffer.from(change.after, 'utf8'));
+      return { path: relative(root, change.path), copy, mode: change.mode, after };
     });
     const manifest: UndoManifest = { version: 1, files };
     writeFileSync(join(dir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
@@ -51,13 +64,26 @@ export function removeUndoRecord(undoDir: string, id: string): void {
 
 /**
  * Puts back the files of the record `id`: a file the patch changed gets its original bytes, a file the patch added is
- * removed. The record is deleted once every file is back. Throws PatchError when there is no such record.
+ * removed. A file that was edited after the patch is not touched: when any file is in that state, nothing is written and
+ * PatchError names the files. The record is deleted once every file is back. Throws PatchError when there is no record.
  */
 export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResolver): string[] {
   const dir = join(undoDir, id);
   const manifestPath = join(dir, MANIFEST);
   if (!RECORD_ID.test(id) || !existsSync(manifestPath)) throw new PatchError(`No patch record with id ${id}`);
   const manifest = readManifest(readFileSync(manifestPath, 'utf8'), id);
+  const targets = manifest.files.map((entry) => resolve(entry.path, false));
+  const changedSince = manifest.files.filter((entry, index) => {
+    const current = currentHash(targets[index].path);
+    const original = entry.copy === null ? null : sha256(readFileSync(join(dir, entry.copy)));
+    return current !== entry.after && current !== original;
+  });
+  if (changedSince.length > 0) {
+    throw new PatchError(
+      `Refusing to undo patch ${id}: ${changedSince.map((entry) => entry.path).join(', ')} changed after the patch; ` +
+        'undo it by hand, or edit the file back to the patched state and undo again',
+    );
+  }
   const restored: string[] = [];
   for (const entry of [...manifest.files].reverse()) {
     const target = resolve(entry.path, false);
@@ -82,7 +108,8 @@ function readManifest(text: string, id: string): UndoManifest {
   for (const entry of manifest.files) {
     const copyOk = entry.copy === null || (typeof entry.copy === 'string' && COPY_NAME.test(entry.copy));
     const modeOk = entry.mode === undefined || (Number.isInteger(entry.mode) && entry.mode >= 0 && entry.mode <= 0o7777);
-    if (typeof entry.path !== 'string' || !copyOk || !modeOk) throw damaged();
+    const afterOk = entry.after === null || (typeof entry.after === 'string' && SHA256.test(entry.after));
+    if (typeof entry.path !== 'string' || !copyOk || !modeOk || !afterOk) throw damaged();
   }
   return manifest as UndoManifest;
 }

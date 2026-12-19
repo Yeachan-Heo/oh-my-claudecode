@@ -20,6 +20,14 @@ export const writeChange: PatchWriter = (path, content, mode) => {
   else writeProjectFile(path, content, mode);
 };
 
+/** Puts a file back: its original bytes, or no file when `before` is null. Used when a write failed. */
+export type PatchRestorer = (path: string, before: Buffer | null, mode: number | undefined) => void;
+
+const restoreFile: PatchRestorer = (path, before, mode) => {
+  if (before === null) removeProjectFile(path);
+  else writeProjectFile(path, before, mode);
+};
+
 export interface ApplyPatchOptions {
   /** Project root. Paths of the patch are relative to it, and undo records store paths relative to it. */
   root: string;
@@ -28,6 +36,8 @@ export interface ApplyPatchOptions {
   resolve: PatchTargetResolver;
   /** Test seam. Defaults to writeChange. */
   write?: PatchWriter;
+  /** Test seam. Defaults to restoring the original bytes of the file. */
+  restore?: PatchRestorer;
 }
 
 export interface AppliedPatch {
@@ -60,7 +70,7 @@ export function applyPatch(input: string, options: ApplyPatchOptions): AppliedPa
   } catch (error) {
     const failed = relative(options.root, changes[attempted - 1].path);
     const reason = error instanceof Error ? error.message : String(error);
-    const stuck = restoreChanges(changes.slice(0, attempted), options.root);
+    const stuck = restoreChanges(changes.slice(0, attempted), options.root, options.restore ?? restoreFile);
     if (stuck.length === 0) {
       removeUndoRecord(options.undoDir, id);
       throw new PatchError(`apply_patch failed at ${failed}: ${reason}. No file was changed.`);
@@ -73,12 +83,11 @@ export function applyPatch(input: string, options: ApplyPatchOptions): AppliedPa
 }
 
 /** Puts the original bytes back, last change first. Returns the paths that could not be restored. */
-function restoreChanges(changes: PlannedChange[], root: string): string[] {
+function restoreChanges(changes: PlannedChange[], root: string, restore: PatchRestorer): string[] {
   const stuck: string[] = [];
   for (const change of [...changes].reverse()) {
     try {
-      if (change.before === null) removeProjectFile(change.path);
-      else writeProjectFile(change.path, change.before, change.mode);
+      restore(change.path, change.before, change.mode);
     } catch {
       stuck.push(relative(root, change.path));
     }

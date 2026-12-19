@@ -30,7 +30,11 @@ The script tries each route in order, rejects bad bodies (see "Fake successes"),
 
 ## Privacy
 
-The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Tell the user this before you run the script.
+The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Ask the user before you run the script, and do not run it without their agreement.
+
+The script refuses, with exit 2 and no request, a URL that carries credentials, a query string (tokens and signatures live there), a private or local host, or a host without a dot. Do not work around a refusal with `--allow-private` unless the user agrees that this URL may go to those services.
+
+The body it prints is cut at 100000 characters; the `--json` output carries `truncated` and the feeds before the body.
 
 ## Provenance discipline
 

@@ -22,8 +22,13 @@ export const DIALOG_POLICIES = ['must_respond', 'auto_dismiss', 'auto_accept'];
 
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
-const SECRET_QUERY = /([?&](?:token|key|secret|password|auth)=)[^&#\s]*/gi;
-const USERINFO = /\/\/([^/@\s]+)@/;
+// Windows installs chrome.exe, which is not on PATH by default; it is also searched in the Program Files directories.
+const WINDOWS_CHROME_NAMES = [...CHROME_NAMES, 'chrome'];
+const WINDOWS_INSTALL_DIRS = ['ProgramFiles', 'ProgramFiles(x86)'];
+// A query key that names a secret: token, key, secret, password, auth, signature, credential, in any casing and with any
+// prefix or suffix (apiKey, api_key, access_token, X-Amz-Signature).
+const SECRET_QUERY = /([?&][^=&#\s]*(?:token|key|secret|pass(?:word)?|auth|sig(?:nature)?|credential)[^=&#\s]*=)[^&#\s]*/gi;
+const USERINFO = /\/\/([^/@\s]+)@/g;
 
 const USER_CONFIG = 'claude-omc/config.jsonc';
 
@@ -76,11 +81,12 @@ function normalizeProfile(name, raw, source) {
 
 /**
  * Parse the text of a config file into a Map of the profiles it declares. `source` is `user` or `project`, see
- * normalizeProfile. The jsonc-parser package is loaded only when there is text, so a launcher with no config needs none.
+ * The jsonc-parser package is loaded only when the text mentions `browser`, so an OMC config without browser settings needs
+ * none.
  */
 export async function loadBrowserProfiles(text, source = 'user') {
   const profiles = new Map();
-  if (!text.trim()) return profiles;
+  if (!/\bbrowser\b/.test(text)) return profiles;
   const { parse: parseJsonc } = await loadBrowserPackage('jsonc-parser');
   const errors = [];
   const config = parseJsonc(text, errors, { allowTrailingComma: true });
@@ -195,13 +201,24 @@ export function findOnPath(name, env = process.env) {
   return null;
 }
 
-/** CHROME_PATH wins; otherwise the first of CHROME_NAMES found on PATH. Returns null when none exists. */
+/**
+ * CHROME_PATH wins. Otherwise the first Chrome name found on PATH; on Windows also the Chrome install under a Program Files
+ * directory. Returns null when none exists.
+ */
 export function resolveExecutable({ env = process.env, platform = process.platform } = {}) {
   if (env.CHROME_PATH) return isExecutableFile(env.CHROME_PATH) ? env.CHROME_PATH : null;
-  const suffix = platform === 'win32' ? '.exe' : '';
-  for (const name of CHROME_NAMES) {
+  const windows = platform === 'win32';
+  const suffix = windows ? '.exe' : '';
+  for (const name of windows ? WINDOWS_CHROME_NAMES : CHROME_NAMES) {
     const found = findOnPath(`${name}${suffix}`, env);
     if (found) return found;
+  }
+  if (windows) {
+    for (const key of WINDOWS_INSTALL_DIRS) {
+      if (!env[key]) continue;
+      const installed = join(env[key], 'Google', 'Chrome', 'Application', 'chrome.exe');
+      if (isExecutableFile(installed)) return installed;
+    }
   }
   return null;
 }
@@ -238,10 +255,18 @@ function isPortFree(port, host) {
   });
 }
 
-/** First port in [start, start + count) that nothing is listening on. */
-export async function findFreePort({ start = PORT_RANGE_START, count = PORT_RANGE_COUNT, host = '127.0.0.1' } = {}) {
+/**
+ * First port in [start, start + count) that nothing is listening on and that `exclude` (a Set of ports recorded by other
+ * profiles) does not name.
+ */
+export async function findFreePort({
+  start = PORT_RANGE_START,
+  count = PORT_RANGE_COUNT,
+  host = '127.0.0.1',
+  exclude = new Set(),
+} = {}) {
   for (let port = start; port < start + count; port++) {
-    if (await isPortFree(port, host)) return port;
+    if (!exclude.has(port) && (await isPortFree(port, host))) return port;
   }
   throw new Error(`no free port in ${start}-${start + count - 1}`);
 }
