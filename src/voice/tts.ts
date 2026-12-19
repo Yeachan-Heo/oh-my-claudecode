@@ -14,7 +14,7 @@
 
 import { spawn, spawnSync } from "child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { randomUUID } from "crypto";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
 import { getProcessStartIdentitySync } from "../platform/process-utils.js";
@@ -27,6 +27,9 @@ export interface TtsOptions {
 }
 
 const SPEAKER_PID_FILE = "voice-speaker.pid";
+const SPOKEN_TEXT_NAME = /^voice-speech-[0-9a-f-]+\.txt$/;
+/** A stop of the taskkill call that is bounded, so a stuck call cannot hold a hook. */
+const TASKKILL_TIMEOUT_MS = 5000;
 
 /**
  * Runs in a detached node process: starts the engine. Once the engine has ended it
@@ -110,6 +113,14 @@ interface SpeakerRecord {
   textPath: string;
 }
 
+/**
+ * The text file a speech writes: a voice-speech-<uuid>.txt file directly in the state directory. The record is read from
+ * disk, so its text path is checked before stopSpeaking deletes it.
+ */
+function isSpokenTextPath(path: string): boolean {
+  return resolve(dirname(path)) === resolve(getGlobalOmcStateRoot()) && SPOKEN_TEXT_NAME.test(basename(path));
+}
+
 /** The record is three lines: the runner's pid, its start identity, and the text file it speaks. */
 function readSpeaker(): SpeakerRecord | null {
   const path = speakerPidPath();
@@ -117,7 +128,7 @@ function readSpeaker(): SpeakerRecord | null {
   const [pidText = "", identity = "", textPath = ""] = readFileSync(path, "utf8").split("\n");
   const pid = Number.parseInt(pidText, 10);
   const startIdentity = identity.trim();
-  return Number.isInteger(pid) && pid > 0 && startIdentity !== "" && textPath !== ""
+  return Number.isInteger(pid) && pid > 0 && startIdentity !== "" && isSpokenTextPath(textPath)
     ? { pid, startIdentity, textPath }
     : null;
 }
@@ -130,7 +141,13 @@ function readSpeaker(): SpeakerRecord | null {
 function signalSpeaker(speaker: SpeakerRecord): boolean {
   if (getProcessStartIdentitySync(speaker.pid) !== speaker.startIdentity) return false;
   if (process.platform === "win32") {
-    return spawnSync("taskkill", ["/PID", String(speaker.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).status === 0;
+    return (
+      spawnSync("taskkill", ["/PID", String(speaker.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: TASKKILL_TIMEOUT_MS,
+      }).status === 0
+    );
   }
   try {
     process.kill(-speaker.pid, "SIGTERM");
@@ -161,6 +178,10 @@ export function stopSpeaking(): boolean {
  * Speaks the text in a detached process and records its pid and start identity in the state
  * directory. A speech already running is stopped first. Returns the pid, or null when there is
  * nothing to say.
+ *
+ * Cost: on Windows every start-identity lookup runs powershell, which takes a few hundred milliseconds to 3 seconds, and
+ * speak() does up to two of them when it stops a running speech. A caller in a hook must not wait for this on the hook's
+ * own budget; a failed engine start is not reported (the runner exits and the speech is silent).
  */
 export function speak(text: string, options: TtsOptions = {}): number | null {
   if (text.trim() === "") return null;
@@ -180,6 +201,9 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
     windowsHide: true,
     env: engineEnv(env),
   });
+  // A spawn that fails asynchronously emits 'error' with no pid. The listener keeps that event from becoming an uncaught
+  // exception in the host process; the failure is reported by the check below.
+  child.on("error", () => {});
   child.unref();
   if (child.pid === undefined) {
     rmSync(textPath, { force: true });
@@ -192,7 +216,10 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
   return child.pid;
 }
 
-/** Human-readable engine command for `omc voice status`; `none` when no engine is available. */
+/**
+ * Human-readable engine command for `omc voice status`. `none` when the platform has no default engine or the template
+ * cannot be read (an unclosed quote). It does not check that the engine is installed on PATH.
+ */
 export function describeEngine(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   try {
     return engineTemplate(env, platform, "").join(" ");
