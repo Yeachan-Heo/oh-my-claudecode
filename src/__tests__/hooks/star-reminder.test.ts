@@ -48,7 +48,7 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
   });
 
   it('round-trips the state through an atomic write', () => {
-    writeStarReminderState({ checkedAt: '2026-12-01T00:00:00.000Z', starred: false, shownAt: null });
+    writeStarReminderState({ checkedAt: '2026-12-01T00:00:00.000Z', starred: false, shownAt: null, retryAt: null });
     expect(readStarReminderState()).toEqual({
       checkedAt: '2026-12-01T00:00:00.000Z',
       starred: false,
@@ -65,7 +65,7 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
   });
 
   it('marks the reminder shown and keeps the other fields', () => {
-    writeStarReminderState({ checkedAt: '2026-12-01T00:00:00.000Z', starred: false, shownAt: null });
+    writeStarReminderState({ checkedAt: '2026-12-01T00:00:00.000Z', starred: false, shownAt: null, retryAt: null });
     markStarReminderShown(NOW);
     const state = JSON.parse(readFileSync(starReminderStatePath(), 'utf-8'));
     expect(state).toEqual({
@@ -78,17 +78,17 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
 
   describe('starReminderNeedsCheck', () => {
     it('asks for a check when nothing was checked yet', () => {
-      expect(starReminderNeedsCheck({ checkedAt: null, starred: null, shownAt: null }, NOW)).toBe(true);
+      expect(starReminderNeedsCheck({ checkedAt: null, starred: null, shownAt: null, retryAt: null }, NOW)).toBe(true);
     });
 
     it('asks for a check once the last one is 30 days old', () => {
       const checkedAt = new Date(NOW - STAR_REMINDER_RECHECK_MS).toISOString();
-      expect(starReminderNeedsCheck({ checkedAt, starred: false, shownAt: null }, NOW)).toBe(true);
+      expect(starReminderNeedsCheck({ checkedAt, starred: false, shownAt: null, retryAt: null }, NOW)).toBe(true);
     });
 
     it('does not ask for a check within 30 days', () => {
       const checkedAt = new Date(NOW - 29 * DAY_MS).toISOString();
-      expect(starReminderNeedsCheck({ checkedAt, starred: false, shownAt: null }, NOW)).toBe(false);
+      expect(starReminderNeedsCheck({ checkedAt, starred: false, shownAt: null, retryAt: null }, NOW)).toBe(false);
     });
 
     it('waits for the retry time after an unknown result, and asks again once it has passed', () => {
@@ -98,12 +98,12 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
     });
 
     it('never asks for a check after the repository was starred', () => {
-      expect(starReminderNeedsCheck({ checkedAt: null, starred: true, shownAt: null }, NOW)).toBe(false);
+      expect(starReminderNeedsCheck({ checkedAt: null, starred: true, shownAt: null, retryAt: null }, NOW)).toBe(false);
     });
 
     it('never asks for a check after the reminder was shown', () => {
       const shownAt = new Date(NOW).toISOString();
-      expect(starReminderNeedsCheck({ checkedAt: null, starred: false, shownAt }, NOW)).toBe(false);
+      expect(starReminderNeedsCheck({ checkedAt: null, starred: false, shownAt, retryAt: null }, NOW)).toBe(false);
     });
   });
 
