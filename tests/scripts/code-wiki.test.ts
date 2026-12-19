@@ -13,6 +13,41 @@ const SCRIPT = join(REPO_ROOT, 'skills', 'code-wiki', 'scripts', 'verify-wiki.mj
 type Problem = { file: string; line: number; kind: string };
 type Report = { ok: boolean; problems: Problem[] };
 
+// One valid diagram of each type the templates use: a flowchart, a sequence diagram and a class diagram.
+const DIAGRAMS_OK = [
+  '# Diagrams',
+  '',
+  '```mermaid',
+  'flowchart TD',
+  '    User([User]) --> Entry[Entry Point]',
+  '    Entry --> Core[Core Engine]',
+  '    Core --> Store[(Database)]',
+  '    Core --> Ext{{External API}}',
+  '```',
+  '',
+  '```mermaid',
+  'sequenceDiagram',
+  '    participant User',
+  '    participant CLI',
+  '    User->>CLI: submits a request',
+  '    CLI-->>User: output',
+  '```',
+  '',
+  '```mermaid',
+  'classDiagram',
+  '    class Agent {',
+  '        +string name',
+  '        +chat(message) string',
+  '    }',
+  '    class Tool {',
+  '        <<interface>>',
+  '        +execute(args) any',
+  '    }',
+  '    Agent --> Tool : uses',
+  '```',
+  '',
+].join('\n');
+
 let tmp: string;
 let repo: string;
 let wiki: string;
@@ -33,10 +68,13 @@ function writeFile(path: string, content: string): void {
 
 // A wiki whose every check passes: one module page citing a real line, a README linking that page, and a state file
 // that names the repository's HEAD. Each case overrides the pieces it breaks.
-function writeWiki(overrides: { auth?: string; readme?: string; state?: string } = {}): void {
+// `state: null` writes no state file.
+function writeWiki(overrides: { auth?: string; readme?: string; state?: string | null; diagrams?: string } = {}): void {
   writeFile(join(wiki, 'README.md'), overrides.readme ?? '# Demo\n\n| Module | Purpose |\n|---|---|\n| [`auth`](modules/auth.md) | Login |\n');
   writeFile(join(wiki, 'modules', 'auth.md'), overrides.auth ?? '# Module: auth\n\nLogin lives in `src/auth/auth.ts:1`.\n');
-  writeFile(join(wiki, '.codewiki-state.json'), overrides.state ?? JSON.stringify({ source_sha: head }));
+  writeFile(join(wiki, 'diagrams', 'overview.md'), overrides.diagrams ?? DIAGRAMS_OK);
+  const state = overrides.state === undefined ? JSON.stringify({ source_sha: head }) : overrides.state;
+  if (state !== null) writeFile(join(wiki, '.codewiki-state.json'), state);
 }
 
 function run(args: string[] = [wiki, '--root', repo]): { status: number | null; report: Report | null } {
@@ -108,6 +146,74 @@ describe('code-wiki verify-wiki.mjs', () => {
     expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'mermaid_unknown_type' }]);
   });
 
+  it('accepts an erDiagram and a sequence diagram with an async arrow and a numbered message', () => {
+    writeWiki({
+      auth: '# Module: auth\n\n```mermaid\nerDiagram\n    CUSTOMER ||--o{ ORDER : places\n```\n\n```mermaid\nsequenceDiagram\n    A->>B: 1) validate\n    B-)A: done\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts an asymmetric flowchart shape', () => {
+    writeWiki({ auth: '# Module: auth\n\n```mermaid\nflowchart TD\n    A>Async job] --> B[Done]\n```\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts a flowchart of exactly 50 nodes', () => {
+    const nodes = Array.from({ length: 50 }, (_, index) => `    N${index}[Node ${index}]`).join('\n');
+    writeWiki({ auth: `# Module: auth\n\n\`\`\`mermaid\nflowchart LR\n${nodes}\n\`\`\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not count edge labels of a flowchart as nodes', () => {
+    const edges = Array.from({ length: 49 }, (_, index) => `    N${index} -- edge${index} --> N${index + 1}`).join('\n');
+    writeWiki({ auth: `# Module: auth\n\n\`\`\`mermaid\nflowchart LR\n${edges}\n\`\`\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not count class members of a class diagram as nodes', () => {
+    const types = Array.from({ length: 10 }, (_, index) => {
+      const members = Array.from({ length: 6 }, (__, member) => `        +field${index}_${member} string`).join('\n');
+      return `    class Type${index} {\n${members}\n    }`;
+    }).join('\n');
+    writeWiki({ auth: `# Module: auth\n\n\`\`\`mermaid\nclassDiagram\n${types}\n\`\`\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not check citations or Mermaid inside a fenced code block of a module page', () => {
+    writeWiki({
+      auth: '# Module: auth\n\n```ts\nconst path = "src/auth/missing.ts";\n// see src/auth/auth.ts:999\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not read host:port text as a citation of a missing file', () => {
+    writeWiki({
+      auth: '# Module: auth\n\nListens on `127.0.0.1:8080` and `0.0.0.0:8080`, talks to `cache.internal:6379` and `api.example.com:443`.\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not flag a backticked path whose first segment is not a directory of the repository', () => {
+    writeWiki({ auth: '# Module: auth\n\nWritten at runtime to `dist/index.js` and `.omc/state/x.json`.\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('reports a Mermaid flowchart with more than 50 nodes', () => {
     const nodes = Array.from({ length: 51 }, (_, index) => `    N${index}[Node ${index}]`).join('\n');
     writeWiki({ auth: `# Module: auth\n\n\`\`\`mermaid\nflowchart LR\n${nodes}\n\`\`\`\n` });
@@ -134,5 +240,49 @@ describe('code-wiki verify-wiki.mjs', () => {
     const { status, report } = run([]);
     expect(status).toBe(2);
     expect(report).toBeNull();
+  });
+
+  it('checks the Mermaid blocks of diagrams/ pages', () => {
+    writeWiki({ diagrams: '# Broken\n\n```mermaid\nnotADiagram\n    A --> B\n```\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'diagrams/overview.md', line: 3, kind: 'mermaid_unknown_type' }]);
+  });
+
+  it('reports a missing state file', () => {
+    writeWiki({ state: null });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: '.codewiki-state.json', line: 0, kind: 'state_missing' }]);
+  });
+
+  it('reports a state file that is not JSON', () => {
+    writeWiki({ state: '{not json' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: '.codewiki-state.json', line: 0, kind: 'state_invalid' }]);
+  });
+
+  it('reports head_unavailable when the root is not a git repository', () => {
+    const plain = join(tmp, 'plain');
+    mkdirSync(plain);
+    writeWiki({ auth: '# Module: auth\n\nLogin.\n' });
+    const { status, report } = run([wiki, '--root', plain]);
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: '.codewiki-state.json', line: 0, kind: 'head_unavailable' }]);
+  });
+
+  it('checks module links only in the README', () => {
+    writeWiki({ auth: '# Module: auth\n\nSee [`billing`](modules/nope.md).\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('checks citations only on module pages, not on the README', () => {
+    writeWiki({ readme: '# Demo\n\nSee `src/auth/missing.ts:3`.\n\n| Module | Purpose |\n|---|---|\n| [`auth`](modules/auth.md) | Login |\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
   });
 });

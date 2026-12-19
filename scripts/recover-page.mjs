@@ -301,7 +301,7 @@ export function pivotCandidates(url, html = '') {
   return [...new Set(found)];
 }
 
-function provenanceNote(result) {
+export function provenanceNote(result) {
   if (result.provenance !== 'snapshot') return '';
   const date = result.snapshot_date ? ` from ${result.snapshot_date}` : '';
   return `NOTE: archived snapshot${date}, not the live page. Cite it with its date.\n`;
@@ -318,7 +318,7 @@ export function renderJson(result) {
   return `${JSON.stringify({ ...meta, truncated, text: body }, null, 2)}\n`;
 }
 
-async function main(argv) {
+export async function main(argv, { env = process.env, fetch = globalThis.fetch } = {}) {
   const json = argv.includes('--json');
   const pivot = argv.includes('--pivot');
   const allowPrivate = argv.includes('--allow-private');
@@ -333,10 +333,10 @@ async function main(argv) {
     process.stderr.write(`recover-page: ${refusal}; pass --allow-private only if the URL may go to archive services\n`);
     return 2;
   }
-  if (pivot && process.env.OMC_PAGE_RECOVERY !== '1') {
+  if (pivot && env.OMC_PAGE_RECOVERY !== '1') {
     process.stderr.write('recover-page: --pivot needs OMC_PAGE_RECOVERY=1; no pivot request was sent.\n');
   }
-  const result = await recoverPage(url, { pivot });
+  const result = await recoverPage(url, { pivot, env, fetch });
   if (json) {
     process.stdout.write(renderJson(result));
   } else if (result.ok) {
