@@ -33,7 +33,7 @@ import {
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
 } from './lib/preserve-worktree.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, mapPowerShellString, powerShellAssignment, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
@@ -131,11 +131,264 @@ function guardMessage(label, activeMode) {
   return lines.join('\n');
 }
 
+// Translate PowerShell escapes before the Bash detectors can pair backticks
+// across commands. Keep escaped punctuation literal, not shell syntax.
+const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value;
+const normalizeVariable = token => /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
+const isNullVariable = token => /^\$(?:null|\{null\})$/i.test(token);
+const interpolateVariable = token => isNullVariable(token) ? '' : normalizeVariable(token);
+const assignedForeachHeader = new RegExp(`${powerShellAssignment}\\s*foreach\\s*$`, 'iu');
+const isBareBoundary = char => !char || /[\s;|&(){}<>=,]/.test(char);
+const isWordFragment = part => ['single', 'double', 'here-single', 'here-double', 'group'].includes(part?.kind);
+function decodePowerShellEscape(escaped) {
+  if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
+  const point = Number.parseInt(escaped.slice(2, -1), 16);
+  return point <= 0x10ffff ? String.fromCodePoint(point) : UNDECODED;
+}
+// After --%, only Windows double quotes and backslashes before them
+// affect argument boundaries. Quote each resulting word for the Bash walker.
+function nativeArguments(text) {
+  const words = [];
+  let word = '';
+  let quoted = false;
+  let started = false;
+  for (let i = 3; i < text.length; i++) {
+    if (!quoted && /[ \t]/.test(text[i])) {
+      if (started) words.push(word);
+      word = '';
+      started = false;
+      continue;
+    }
+    started = true;
+    const start = i;
+    while (text[i] === '\\') i++;
+    const count = i - start;
+    if (text[i] === '"') {
+      word += '\\'.repeat(Math.floor(count / 2));
+      if (count % 2) word += '"';
+      else quoted = !quoted;
+    } else if (count) {
+      word += text.slice(start, i);
+      i--; // Reprocess the next character, which may separate arguments.
+    } else {
+      word += text[i];
+    }
+  }
+  if (started) words.push(word);
+  return words.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(' ');
+}
+
+const dataReference = /\$(?:[\p{L}\p{Nd}_:]+|\{[\p{L}\p{Nd}_:]+\})(?:\.[\p{L}\p{Nd}_]+|\[(?:-?\d+|\$[\p{L}\p{Nd}_:]+)\])*/u.source;
+const arrayReference = new RegExp(`^${dataReference}$`, 'u');
+const arrayNumber = /^[+-]?(?:0x[\da-f]+|0b[01]+|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$/i;
+const indexStart = new RegExp(`${dataReference}\\[[ \\t]*$`, 'u');
+
+// A literal index key is data. Represent it as a numeric index so assignment
+// and array parsing see a single reference. Never swallow a substitution.
+function foldLiteralIndexes(tokens) {
+  const result = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const part = tokens[i];
+    const before = result.at(-1);
+    const after = tokens[i + 1];
+    if (part.closed && (part.kind === 'single' || (part.kind === 'double' && !part.text.includes('$(')))
+        && before?.kind === 'code' && after?.kind === 'code'
+        && indexStart.test(before.text) && /^[ \t]*\]/.test(after.text)) {
+      before.text = before.text.trimEnd() + '0' + after.text.trimStart();
+      i++;
+    } else result.push(part);
+  }
+  return result;
+}
+
+// Peel only whole enclosing groups. The leading space puts the
+// tokenizer in argument position without treating sibling groups as one.
+function unwrapPowerShellGroups(body, depth) {
+  for (let level = depth + 1; body.startsWith('('); level++) {
+    const nested = tokenizePowerShell(` ${body}`, true)[1];
+    if (nested?.kind !== 'group' || nested.text !== body) break;
+    if (level >= 32) throw new RangeError(TOO_DEEP_LABEL);
+    body = body.slice(1, -1).trim();
+  }
+  return body;
+}
+
+function normalizePowerShell(command, depth = 0, argumentPosition = false, legacy = false) {
+  // Never turn executable subexpressions into literal text at the recursion cap.
+  if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
+  const expression = (body, asArgument = false) => normalizePowerShell(body, depth + 1, asArgument, legacy);
+  const interpolate = body => {
+    const parts = tokenizePowerShell(unwrapPowerShellGroups(body.trim(), depth)).filter(part =>
+      part.kind !== 'comment' && !(part.kind === 'code' && /^[\s;]*$/.test(part.text)));
+    // Splice one quoted value into the same Bash word. Keep actual pipelines
+    // in a substitution so the walker still checks their commands.
+    if (parts.length === 1 && parts[0].closed && parts[0].kind !== 'code') {
+      return `"${expression(parts[0].text)}"`;
+    }
+    return `$(${expression(body)})`;
+  };
+  const blocks = [];
+  function normalizePart({ kind, text, closed }, previous, next) {
+    if (kind === 'native') return nativeArguments(text);
+    if (kind === 'group') {
+      // A quoted value is one literal argument. A pipeline also supplies one
+      // argument, but its commands must remain visible to the shell walker.
+      const array = text.startsWith('@(');
+      const subexpression = text.startsWith('$(');
+      let body = text.slice(array || subexpression ? 2 : 1, -1).trim();
+      // The collection after "in" runs as a pipeline, not as loop-variable arguments.
+      if (text.startsWith('(') && previous?.kind === 'code' && (
+        /(?:^|[;{}\n])\s*(?::[\p{L}\p{Nd}_-]+\s+)?foreach\s*$/iu.test(previous.text)
+        || assignedForeachHeader.test(previous.text)
+      )) {
+        body = body.replace(/^\$(?:[\p{L}\p{Nd}_:]+|\{[^{}]+\})\s+in\s+/iu, '');
+      }
+      body = unwrapPowerShellGroups(body, depth);
+      const collectsOutput = array || subexpression;
+      const parts = foldLiteralIndexes(tokenizePowerShell(body, true, collectsOutput)).filter(part => part.kind !== 'comment');
+      // Empty arrays contribute no native arguments, not a placeholder word.
+      if (collectsOutput && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
+      // Both @() and $() collect statement output as well as comma lists.
+      // Keep variable slots in order; leave executable expressions to the walker.
+      const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
+      const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
+      const elements = (collectsOutput || commaList || isNullVariable(body)) && parts.flatMap((part, index) => {
+        if (part.kind !== 'code') return [part];
+        // Paired backticks are literal; only an unpaired one continues a line.
+        const code = part.text.replace(/``|`(?:\r\n?|\n)/g, token => token === '``' ? token : '');
+        // Casting a quoted string to string preserves its native argument.
+        // Don't discard casts on executable expressions or unknown values.
+        const next = parts[index + 1];
+        const data = next?.closed && (next.kind === 'single' || next.kind === 'double')
+          ? code.replace(/(^|[,;\r\n])[ \t]*\[(?:System\.)?String\][ \t]*$/i, '$1')
+          : code;
+        return data.split(/[\s,;]+/).filter(Boolean);
+      });
+      if (elements && elements.every(item => typeof item !== 'string' || arrayReference.test(item) || arrayNumber.test(item))) {
+        // Native binding omits nulls, but not quoted strings or unknown variables.
+        const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
+          .map(item => {
+            if (typeof item === 'string') return arrayNumber.test(item) ? item : normalizeVariable(item);
+            // Preserve argument context when reparsing a bare group at offset zero.
+            if (item.kind === 'group' && item.text.startsWith('(')) {
+              return expression(` ${item.text}`, argumentPosition).slice(1);
+            }
+            return expression(item.text, argumentPosition);
+          });
+        // At a pipeline start (including an assignment RHS), the array is
+        // data. Keep substitutions visible without inventing a command.
+        return argumentPosition ? values.join(' ') : values.join(',');
+      }
+      const value = expression(body);
+      return quoted.length === 1 && parts.every(part => part === quoted[0] || !part.text.trim()) ? value : `$(${value})`;
+    }
+    // Keep the escaped delimiter verbatim; only ASCII apostrophes need Bash escaping.
+    if (kind === 'single') return closed ? `'${text.slice(1, -1).replace(/['‘’‚‛]{2}/g, pair => pair[1] === "'" ? "'\\''" : pair[1])}'` : text;
+    if (kind === 'double') {
+      // Decode doubled delimiters alongside escapes, never across a $() body.
+      const literal = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|["“”„]{2}|\$(?=`|\[)|\\/gs, (token, escaped) => {
+        if (escaped) return quoteDoubleLiteral(decodePowerShellEscape(escaped));
+        if (token.startsWith('`')) return '';
+        return quoteDoubleLiteral(token.at(-1));
+      });
+      const body = text.slice(1, closed ? -1 : undefined);
+      return `"${mapPowerShellString(body, literal, interpolate, interpolateVariable)}${closed ? '"' : ''}`;
+    }
+    if (kind === 'here-single' || kind === 'here-double') {
+      // A here-string's interior quotes are data. Only double here-strings
+      // expand subexpressions, so retain their $() for the shell walker.
+      // Only the line breaks framing the value belong to the delimiters.
+      const content = text.slice(2, closed ? -2 : undefined).replace(/^[ \t]*(?:\r\n?|\n)/, '');
+      const body = closed ? content.replace(/(?:\r\n?|\n)$/, '') : content;
+      if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
+      // Quote the dollar before decoding an escaped opening parenthesis:
+      // only mapPowerShellString should introduce executable substitutions.
+      const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`|\[)|[\\`"]/gs, (token, escaped) =>
+        quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
+      return `"${mapPowerShellString(body, literal, interpolate, interpolateVariable)}"`;
+    }
+    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|\$(?:[nN][uU][lL][lL])(?![\p{L}\p{Nd}_:.\u005b(])|\$\$|@\{|[{};=\n]|(?<!\S)\*>(?:>|&1)?/gsu, (token, escaped, offset) => {
+      // Bash recognizes the redirect but would pass the stream selector as argv.
+      if (token.startsWith('*>')) return token.slice(1);
+      // Script blocks delimit commands even without spaces. Leave braced
+      // variables, quoted text and backtick-escaped braces intact.
+      if (token === '$$') return token;
+      if (isNullVariable(token)) {
+        const end = offset + token.length;
+        const before = offset > 0 ? part[offset - 1] : previous;
+        const after = end < part.length ? part[end] : next;
+        const standalone = (typeof before === 'string' ? isBareBoundary(before) : !isWordFragment(before))
+          && (typeof after === 'string' ? isBareBoundary(after) : !isWordFragment(after));
+        return standalone ? token : '';
+      }
+      if (token.startsWith('${')) return normalizeVariable(token);
+      if (token === '$') return quoteDoubleLiteral(token);
+      if (token === '@{' || token === '{' || token === '}') {
+        if (token === '}') blocks.pop();
+        else blocks.push(token === '@{' ? { key: true } : null);
+        return ' ; ';
+      }
+      if (token === ';' || token === '\n' || token === '=') {
+        // Only the first equals in a hashtable entry starts a value pipeline.
+        const table = blocks.at(-1);
+        if (table && token === '=' && table.key) {
+          table.key = false;
+          return ' ; ';
+        }
+        if (table && token !== '=') table.key = true;
+        return token;
+      }
+      if (token === '\\') return '\\\\';
+      if (!escaped) return '';
+      const value = decodePowerShellEscape(escaped);
+      return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+    });
+    // PowerShell runs flow-control operands and assignment RHSs as pipelines. Strip prefixes only
+    // at statement starts, not in command arguments or string literals.
+    // A code token after a quoted argument can start with a literal dot pathspec.
+    // Carry the preceding word across the anchored replacements, then remove it.
+    const prefix = argumentPosition ? 'x' : '';
+    const assignments = new RegExp(powerShellAssignment, 'gu');
+    return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*(?:return|throw|exit)[ \t]+/gi, '$1 ').replace(
+      assignments,
+      '$1 ',
+    ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ')
+      // Null native arguments disappear, but redirects still consume a target.
+
+      .replace(/(?:(>[ \t]+)|[ \t])\$(?:null|\{null\})(?=\s|[;|&]|$)/gi,
+        (match, redirect) => redirect ? match : ' ').slice(prefix.length);
+  }
+  // Comments are whitespace, including between an assignment target and '='.
+  const parts = [];
+  for (let part of foldLiteralIndexes(tokenizePowerShell(command, true))) {
+    if (part.kind === 'comment') part = { kind: 'code', text: ' ' };
+    if (part.kind === 'code' && parts.at(-1)?.kind === 'code') parts.at(-1).text += part.text;
+    else parts.push(part);
+  }
+  return parts.map((part, index) => {
+    const value = normalizePart(part, parts[index - 1], parts[index + 1]);
+    if (part.kind !== 'code') {
+      if (legacy && argumentPosition && (value === "''" || value === '""')) return '';
+      argumentPosition = true;
+    } else {
+      let i = value.length - 1;
+      while (i >= 0 && /[ \t\r]/.test(value[i])) i--;
+      // A grouped redirect destination must retain its slot even for $null.
+      if (i >= 0) argumentPosition = !';|&(\n>'.includes(value[i]);
+    }
+    return value;
+  }).join('');
+}
+
 function commandFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return '';
   const toolInput = payload.tool_input;
   if (!toolInput || typeof toolInput !== 'object') return '';
-  return typeof toolInput.command === 'string' ? toolInput.command : '';
+  const command = toolInput.command;
+  if (typeof command !== 'string') return '';
+  if (payload.tool_name !== 'PowerShell') return command;
+  return normalizePowerShell(command);
 }
 
 async function activeUnattendedMode(directory, sessionId) {
@@ -1170,11 +1423,23 @@ async function main() {
   // Blocking requires both a destructive command and an active guard. The
   // command parse is pure and cheap; the mode lookup reads state and runs git,
   // so only pay for it when the command could actually be blocked (#4221).
-  const command = commandFromPayload(payload);
-  if (!command) process.exit(0);
   const data = payload && typeof payload === 'object' ? payload : {};
   const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
-  const target = destructiveCommandLabel(command, directory);
+  let target;
+  try {
+    const command = commandFromPayload(payload);
+    if (!command) process.exit(0);
+    target = destructiveCommandLabel(command, directory);
+    // The hook cannot know the native binding mode. Inspect both forms:
+    // legacy drops empty arguments, while modern PowerShell preserves them.
+    if (!target && payload.tool_name === 'PowerShell' && /''|""|/.test(command)) {
+      const legacy = normalizePowerShell(payload.tool_input.command, 0, false, true);
+      if (legacy !== command) target = destructiveCommandLabel(legacy, directory);
+    }
+  } catch (error) {
+    if (!(error instanceof RangeError && error.message === TOO_DEEP_LABEL)) throw error;
+    target = { label: TOO_DEEP_LABEL, dir: directory, gitArgs: null, targetUncertain: true };
+  }
   if (!target) process.exit(0);
   const { label } = target;
 
