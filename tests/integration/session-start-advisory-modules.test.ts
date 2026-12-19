@@ -168,8 +168,8 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
   }, 15_000);
 
   it('keeps the other session-start context when the audit pointer cannot be written after /clear', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-pointer-'));
-    fixtures.push(dir);
+    // A git workspace: outside one, session-start returns before the /clear pointer block.
+    const dir = fixture();
     const scripts = join(dir, 'scripts');
     const home = join(dir, 'home');
     mkdirSync(home, { recursive: true });
