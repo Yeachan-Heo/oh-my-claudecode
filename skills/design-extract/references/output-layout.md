@@ -8,7 +8,7 @@ design-extract/
     tokens.json        W3C-style tokens with an omc block (extract-tokens.mjs)
     components.json    component records (components.md)
     components.csv     the same records as CSV
-    clusters.json      computed-colour clusters, if a browser capture was given
+    clusters.json      computed-colour clusters, if a browser capture was given (cluster-colors.mjs)
   20_product/
     intent.md
     c4.mmd
@@ -19,13 +19,14 @@ design-extract/
     deployment-plan.md
     quality-gates.md
   90_evidence/
-    conflicts.md       token conflicts (extract-tokens.mjs)
+    colors.json        computed colours from a browser capture, the input to cluster-colors.mjs
+    conflicts.md       token conflicts and unreadable sources (extract-tokens.mjs)
     extraction-log.md  one entry per step (product.md, step 9)
 ```
 
 Rules:
 
-- Scripts write only `10_design/tokens.json` and `90_evidence/conflicts.md`. The rest is written by the skill.
+- Scripts write only `10_design/tokens.json`, `10_design/clusters.json` and `90_evidence/conflicts.md`. The rest, including `90_evidence/colors.json`, is written by the skill.
 - Re-running the skill replaces files in place. Do not keep old copies next to them; `extraction-log.md` is appended, not replaced.
 - Each Markdown file starts with a line naming the repository commit (`git rev-parse --short HEAD`, or `no git` when there is none), so a reader knows which code it describes. JSON and CSV files stay plain.
 - Do not copy secrets, `.env` values or credential files into any output. If one shows up in a scanned file, note its path and leave the value out.

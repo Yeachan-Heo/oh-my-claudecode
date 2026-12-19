@@ -10,6 +10,8 @@ disable-model-invocation: true
 
 Turn an existing product into first-party design and product records. Every claim names the file it came from. Use it when a surface has no `DESIGN.md` yet (the "extract existing system first" branch of `ui-design-qa`), or when a codebase needs an architecture and PRD written from what it does.
 
+If you loaded this file with the Read tool, `${CLAUDE_SKILL_DIR}` stays as written. Then read every `${CLAUDE_SKILL_DIR}/references/` path from `$CLAUDE_PLUGIN_ROOT/skills/design-extract/references/`, and the scripts from `$CLAUDE_PLUGIN_ROOT/scripts/`.
+
 ## Steps
 
 1. **Intent and scope.** Ask what the extraction is for and which parts are in scope. Default: the whole repository, read-only.
@@ -17,7 +19,7 @@ Turn an existing product into first-party design and product records. Every clai
    ```sh
    node "${CLAUDE_PLUGIN_ROOT}/scripts/extract-tokens.mjs" --project <repo> --out design-extract
    ```
-   With computed colours from a browser MCP (optional), save them as a JSON array to `colors.json` and run `node "${CLAUDE_PLUGIN_ROOT}/scripts/cluster-colors.mjs" --in colors.json --out design-extract/10_design/clusters.json`.
+   With computed colours from a browser MCP (optional), save them as a JSON array to `design-extract/90_evidence/colors.json` and run `node "${CLAUDE_PLUGIN_ROOT}/scripts/cluster-colors.mjs" --in design-extract/90_evidence/colors.json --out design-extract/10_design/clusters.json`.
 3. **Components.** Follow `${CLAUDE_SKILL_DIR}/references/components.md`.
 4. **Product and architecture.** Follow `${CLAUDE_SKILL_DIR}/references/product.md`.
 5. **Layout and evidence.** Write files as `${CLAUDE_SKILL_DIR}/references/output-layout.md` says.

@@ -7,6 +7,8 @@
 // Writes <out>/10_design/tokens.json (W3C-style $value and $type with an omc
 // block) and <out>/90_evidence/conflicts.md. When sources disagree, the higher
 // confidence wins; on equal confidence the first source in path order is kept.
+// A token that is also the prefix of other tokens is stored at <name>.DEFAULT.
+// A tokens.json file that cannot be parsed is listed in conflicts.md and skipped.
 //
 // Confidence scheme adapted from claude-octopus (MIT),
 // .claude/skills/extract-skill/SKILL.md.
@@ -15,7 +17,12 @@ import console from 'node:console';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const CONFIDENCE = { code: 0.95, css: 0.9 };
 const SKIP_DIRS = new Set(['.git', '.next', '.omc', 'build', 'coverage', 'dist', 'node_modules', 'out']);
@@ -204,18 +211,15 @@ function tailwindCandidates(text) {
 function tokenJsonCandidates(text) {
   const found = [];
   const visit = (node, segments) => {
-    if (node !== null && typeof node === 'object' && !Array.isArray(node)) {
-      if (typeof node.$value === 'string') {
-        if (segments.length > 0) {
-          found.push({ segments, value: node.$value, type: typeof node.$type === 'string' ? node.$type : undefined });
-        }
-        return;
+    if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
+    if (typeof node.$value === 'string') {
+      if (segments.length > 0) {
+        found.push({ segments, value: node.$value, type: typeof node.$type === 'string' ? node.$type : undefined });
       }
-      for (const [key, child] of Object.entries(node)) {
-        if (!key.startsWith('$')) visit(child, [...segments, ...segmentsOf(key)]);
-      }
-    } else if (typeof node === 'string' && segments.length > 0) {
-      found.push({ segments, value: node });
+      return;
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (!key.startsWith('$')) visit(child, [...segments, ...segmentsOf(key)]);
     }
   };
   visit(JSON.parse(text), []);
@@ -289,9 +293,15 @@ function resolveTokens(candidates) {
   }
 
   winners.sort((a, b) => compareSegments(a.segments, b.segments));
+  const prefixes = new Set();
+  for (const winner of winners) {
+    for (let i = 1; i < winner.segments.length; i += 1) prefixes.add(JSON.stringify(winner.segments.slice(0, i)));
+  }
   const tree = {};
   for (const winner of winners) {
-    const blocker = insertLeaf(tree, winner);
+    const isPrefix = prefixes.has(JSON.stringify(winner.segments));
+    const placed = isPrefix ? { ...winner, segments: [...winner.segments, 'DEFAULT'] } : winner;
+    const blocker = insertLeaf(tree, placed);
     if (blocker !== null) conflicts.push({ path: winner.segments.join('.'), reason: 'shape', blocker, dropped: winner });
   }
   return { tree, conflicts };
@@ -301,13 +311,20 @@ function describeSource(candidate) {
   return `\`${candidate.value}\` (${candidate.source}, ${candidate.confidence}, ${candidate.file})`.replace(/\|/g, '\\|');
 }
 
-function renderConflicts(conflicts) {
+function renderConflicts(conflicts, unreadable) {
   const lines = ['# Token conflicts', '', 'Higher confidence wins. Equal confidence keeps the first source in path order.', ''];
-  if (conflicts.length === 0) return `${[...lines, 'No conflicts.'].join('\n')}\n`;
-  lines.push('| token | kept | dropped | reason |', '|---|---|---|---|');
-  for (const conflict of conflicts) {
-    const kept = conflict.reason === 'value' ? describeSource(conflict.kept) : `\`${conflict.blocker}\` is already a token`;
-    lines.push(`| \`${conflict.path}\` | ${kept} | ${describeSource(conflict.dropped)} | ${conflict.reason} |`);
+  if (conflicts.length === 0) {
+    lines.push('No conflicts.');
+  } else {
+    lines.push('| token | kept | dropped | reason |', '|---|---|---|---|');
+    for (const conflict of conflicts) {
+      const kept = conflict.reason === 'value' ? describeSource(conflict.kept) : `\`${conflict.blocker}\` is already a token`;
+      lines.push(`| \`${conflict.path}\` | ${kept} | ${describeSource(conflict.dropped)} | ${conflict.reason} |`);
+    }
+  }
+  if (unreadable.length > 0) {
+    lines.push('', '## Unreadable sources', '', 'These files could not be parsed, so no token was taken from them. Read them by hand.', '');
+    for (const { file, reason } of unreadable) lines.push(`- \`${file}\`: ${reason}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -319,12 +336,18 @@ function countLeaves(node) {
 
 function collect(project, outRoot) {
   const candidates = [];
+  const unreadable = [];
   for (const full of listFiles(project, outRoot)) {
     if (statSync(full).size > MAX_FILE_BYTES) continue;
     const file = relative(project, full).split(sep).join('/');
-    candidates.push(...candidatesFrom(sourceKindOf(basename(full)), readFileSync(full, 'utf8'), file));
+    try {
+      const text = stripLeadingUtf8Bom(readFileSync(full, 'utf8'));
+      candidates.push(...candidatesFrom(sourceKindOf(basename(full)), text, file));
+    } catch (error) {
+      unreadable.push({ file, reason: error.message.split('\n')[0] });
+    }
   }
-  return candidates;
+  return { candidates, unreadable };
 }
 
 function main(argv) {
@@ -335,18 +358,22 @@ function main(argv) {
   if (!values.out) throw new Error('usage: extract-tokens.mjs --project <dir> --out <dir>');
   const project = resolve(values.project);
   const outRoot = resolve(values.out);
-  const { tree, conflicts } = resolveTokens(collect(project, outRoot));
+  const { candidates, unreadable } = collect(project, outRoot);
+  const { tree, conflicts } = resolveTokens(candidates);
 
   mkdirSync(join(outRoot, '10_design'), { recursive: true });
   mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
   writeFileSync(join(outRoot, '10_design', 'tokens.json'), `${JSON.stringify(tree, null, 2)}\n`);
-  writeFileSync(join(outRoot, '90_evidence', 'conflicts.md'), renderConflicts(conflicts));
+  writeFileSync(join(outRoot, '90_evidence', 'conflicts.md'), renderConflicts(conflicts, unreadable));
   console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}`);
 }
 
-try {
-  main(process.argv.slice(2));
-} catch (error) {
-  console.error(`extract-tokens: ${error.message}`);
-  process.exitCode = 1;
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`extract-tokens: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

@@ -1,17 +1,24 @@
 // Colour clustering for the design-extract skill: CIEDE2000 distance, a merge of
 // near-duplicates (delta E below 2) and k-means++ seeding (k = 8 by default).
 //
-// Input is computed-style colours (#rgb, #rrggbb, rgb() or rgba()), for example
-// collected from a browser MCP. Clusters are inferred from computed styles, not
-// declared in code, so each one carries confidence 0.6.
+// Input is computed-style colours (#rgb, #rrggbb, rgb() or rgba(), channels 0-255),
+// for example collected from a browser MCP. Translucent colours (alpha below 1) are
+// skipped and counted, because a transparent background would otherwise read as black.
+// Clusters are inferred from computed styles, not declared in code, so each one
+// carries confidence 0.6.
 //
 // The CIEDE2000 formulas follow Sharma, Wu and Dalal (2005) as published by the
 // authors. The reference pair in the tests comes from that paper.
 
 import console from 'node:console';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const DEFAULT_K = 8;
 const DUPLICATE_DELTA_E = 2;
@@ -125,12 +132,12 @@ export function parseColour(value) {
     const digits = hex[1].length === 3 ? [...hex[1]].map((c) => c + c).join('') : hex[1];
     return [0, 2, 4].map((i) => Number.parseInt(digits.slice(i, i + 2), 16));
   }
-  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*[\d.]+%?\s*)?\)$/i.exec(text);
-  if (rgb) {
-    const channels = rgb.slice(1, 4).map(Number);
-    if (channels.every((n) => n <= 255)) return channels;
-  }
-  return null;
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*(?:[,/]\s*([\d.]+)(%?)\s*)?\)$/i.exec(text);
+  if (!rgb) return null;
+  const channels = rgb.slice(1, 4).map(Number);
+  if (!channels.every((n) => n <= 255)) return null;
+  const alpha = rgb[4] === undefined ? 1 : Number(rgb[4]) / (rgb[5] ? 100 : 1);
+  return alpha >= 1 ? channels : null;
 }
 
 const toHex = ([r, g, b]) => `#${[r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('')}`;
@@ -252,13 +259,17 @@ function main(argv) {
   });
   if (!values.in || !values.out) throw new Error('usage: cluster-colors.mjs --in <colors.json> --out <clusters.json> [--k 8]');
   const result = clusterColors(valuesOf(JSON.parse(readFileSync(values.in, 'utf8'))), { k: Number(values.k) });
+  mkdirSync(dirname(values.out), { recursive: true });
   writeFileSync(values.out, `${JSON.stringify(result, null, 2)}\n`);
   console.log(`colours: ${result.input}, skipped: ${result.skipped}, clusters: ${result.clusters.length}`);
 }
 
-try {
-  main(process.argv.slice(2));
-} catch (error) {
-  console.error(`cluster-colors: ${error.message}`);
-  process.exitCode = 1;
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`cluster-colors: ${error.message}`);
+    process.exitCode = 1;
+  }
 }
