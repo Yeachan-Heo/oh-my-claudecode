@@ -248,6 +248,13 @@ describe('git-guardrails hook', () => {
     ['{ if git push --force; then :; fi; }', 'git push'],
     ['{ while git clean -fd; do break; done; }', 'git clean -f'],
     ['time ! git push --force', 'git push'],
+    // An append (NAME+=v) and a subscripted (NAME[i]=v) assignment are prefixes too, as the first word and after `{`: bash runs the
+    // command word after them. `env` reads NAME+=v and NAME[i]=v as operands that set a variable, so git push runs after them.
+    ['A+=1 git push', 'git push'],
+    ['{ A+=1 git push; }', 'git push'],
+    ['A[1]=x git push', 'git push'],
+    ['{ A[1]=x git push; }', 'git push'],
+    ['env A+=1 git push', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
@@ -803,6 +810,11 @@ describe('git-guardrails hook', () => {
     '{ A=1 git status; }',
     'time ! git status',
     '{ if A=1 git status; then :; fi; }',
+    // The append and subscripted forms of an assignment before the command word, as the contrast of the blocked rows above.
+    'A+=1 git status',
+    '{ A+=1 git status; }',
+    'A[1]=x git status',
+    'env A+=1 git status',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
     'echo "git push"',
