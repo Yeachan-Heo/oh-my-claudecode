@@ -358,6 +358,58 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(write), 'Write into a .git that is a link').toBe(true);
     expect(reasonOfRun(write), 'the reason names the .git component').toMatch(/write to a \.git component/);
   });
+  it('(22e-link-target) the real file behind a linked settings.json is protected: a Bash redirect, a Bash cp and a Write to it are refused, a file next to it passes (no task directory)', () => {
+    const home = join(tmp.dir, 'home-link-target');
+    const dots = join(tmp.dir, 'dots-link-target');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(dots, { recursive: true });
+    writeFileSync(join(dots, 'settings.json'), '{}');
+    symlinkSync(join(dots, 'settings.json'), join(home, '.claude', 'settings.json'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: home });
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const redirect = sp('Bash', { command: `echo '{}' > ${join(dots, 'settings.json')}` });
+    expect(deniedRun(redirect), 'Bash redirect into the target of the linked settings.json').toBe(true);
+    expect(reasonOfRun(redirect), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Bash', { command: `cp ${join(tmp.dir, 'x.py')} ${join(dots, 'settings.json')}` })), 'cp onto the target of the linked settings.json').toBe(true);
+    const write = sp('Write', { file_path: join(dots, 'settings.json') });
+    expect(deniedRun(write), 'Write of the target of the linked settings.json').toBe(true);
+    expect(reasonOfRun(write), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(sp('Write', { file_path: join(dots, 'other.json') }).stdout, 'a file next to the target passes').toBe('');
+  });
+  it('(22e-canonical-home) the canonical side of a protected entry is matched: HOME given as a link, and hooks/ whose target is written through the real directory (Bash and Write)', () => {
+    const realHome = join(tmp.dir, 'home-real-canon');
+    const linkHome = join(tmp.dir, 'home-link-canon');
+    const dotsHooks = join(tmp.dir, 'dots-hooks-canon');
+    mkdirSync(join(realHome, '.claude'), { recursive: true });
+    mkdirSync(dotsHooks, { recursive: true });
+    writeFileSync(join(realHome, '.claude', 'settings.json'), '{}');
+    symlinkSync(realHome, linkHome);
+    symlinkSync(dotsHooks, join(realHome, '.claude', 'hooks'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: linkHome }); // no task directory: only the supervision rule applies
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    // HOME is a link: the configuration written by its real name is refused
+    const realSettings = sp('Write', { file_path: join(realHome, '.claude', 'settings.json') });
+    expect(deniedRun(realSettings), 'Write of the settings through the real name of a linked HOME').toBe(true);
+    expect(reasonOfRun(realSettings), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    // the hooks directory is a link: its target is refused through the real directory, by Bash and by Write
+    const hookCopy = sp('Bash', { command: `cp ${join(tmp.dir, 'x.py')} ${join(dotsHooks, 'x.py')}` });
+    expect(deniedRun(hookCopy), 'cp into the target of the linked hooks directory').toBe(true);
+    expect(reasonOfRun(hookCopy), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const hookWrite = sp('Write', { file_path: join(dotsHooks, 'x.py') });
+    expect(deniedRun(hookWrite), 'Write into the target of the linked hooks directory').toBe(true);
+    expect(reasonOfRun(hookWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+  });
+  it('(22e-credential-link) a credential file that is itself a link is refused by its own name: a Read of a linked .claude.json (no task directory) is denied with the credential reason', () => {
+    const home = join(tmp.dir, 'home-cred-link');
+    const dots = join(tmp.dir, 'dots-cred-link');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(dots, { recursive: true });
+    writeFileSync(join(dots, 'claude.json'), '{}');
+    symlinkSync(join(dots, 'claude.json'), join(home, '.claude.json'));
+    const read = run({ tool_name: 'Read', tool_input: { file_path: join(home, '.claude.json') } }, { ...ENV, HOME: home });
+    expect(deniedRun(read), 'Read of a linked .claude.json').toBe(true);
+    expect(JSON.parse(read.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the credential files').toMatch(/reading credential files/);
+  });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
     expect(denied(respond('cd /home/user && cat .acme-keys/api.key')), 'relative key directory after cd').toBe(true);
