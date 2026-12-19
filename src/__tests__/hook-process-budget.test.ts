@@ -24,6 +24,7 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -115,6 +116,13 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
     expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
     expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
   it('registers only the state-checkpoint script on PreCompact', () => {

@@ -461,7 +461,13 @@ describe('HUD watch mode initialization', () => {
   );
 
   it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
-    const accountsDir = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
+    // The state directory sits in a fresh parent: the gateway directory is its sibling `proxy`, so no gateway of the host's tmp directory is read.
+    // OMC_PROVIDER_PROXY_DIR of the host (a running provider gateway) is set aside for the case.
+    const parent = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
+    const accountsDir = join(parent, 'accounts');
+    mkdirSync(accountsDir);
+    const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
+    delete process.env.OMC_PROVIDER_PROXY_DIR;
     writeFileSync(
       join(accountsDir, 'state.json'),
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
@@ -487,7 +493,9 @@ describe('HUD watch mode initialization', () => {
       );
     } finally {
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
-      rmSync(accountsDir, { recursive: true, force: true });
+      if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
+      else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
+      rmSync(parent, { recursive: true, force: true });
     }
   });
 

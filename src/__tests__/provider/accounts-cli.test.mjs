@@ -167,6 +167,31 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     expect(cli(['pin', 'beta', '--session', 'term-1', '--global'], c.env).status).toBe(2);
   });
 
+  it('status reads failures.jsonl: the last three failures of each account, newest first, with the account the session was on; a torn row is skipped', () => {
+    const c = setup();
+    const accounts = join(c.dir, 'state', 'accounts');
+    const state = readState(c);
+    state.sessions['f-1'] = { account: 'alpha', lastSeen: 1 };
+    state.sessions['f-2'] = { account: 'beta', lastSeen: 1 };
+    writeFileSync(c.stateFile, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+    const failure = (session, error, at) => JSON.stringify({ t: new Date(at).toISOString(), session_id: session, error, error_details: '' });
+    writeFileSync(join(accounts, 'failures.jsonl'), [
+      failure('f-1', 'rate_limit', 1000), failure('f-1', 'rate_limit', 2000), failure('f-1', 'overloaded', 3000), failure('f-1', 'rate_limit', 4000),
+      failure('f-2', 'billing', 2500), '{ torn',
+    ].join('\n') + '\n', { mode: 0o600 });
+    const status = JSON.parse(cli(['status', '--json'], c.env).stdout);
+    expect(status.failures).toEqual([
+      { account: 'alpha', t: new Date(4000).toISOString(), error: 'rate_limit', session: 'f-1' },
+      { account: 'alpha', t: new Date(3000).toISOString(), error: 'overloaded', session: 'f-1' },
+      { account: 'alpha', t: new Date(2000).toISOString(), error: 'rate_limit', session: 'f-1' },
+      { account: 'beta', t: new Date(2500).toISOString(), error: 'billing', session: 'f-2' },
+    ]);
+    const text = cli(['status'], c.env).stdout;
+    expect(text).toMatch(/failures:\n[^\n]*ACCOUNT[^\n]*ERROR/);
+    expect(text).toMatch(/alpha\s+\S+\s+overloaded/);
+    expect(cli(['list', '--json'], c.env).stdout).not.toContain('failures');
+  });
+
   it('reset clears the bench of an account at once: the listing shows the bench, then the account is free', () => {
     const c = setup();
     const profile = loadProfile(c.env).profile;
