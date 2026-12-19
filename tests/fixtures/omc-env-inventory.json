@@ -86,6 +86,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_CHECKPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AUTO_CHECKPOINT_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AUTO_CHECKPOINT_KEEP",
+      "class": "public"
+    },
+    {
       "name": "OMC_AUTO_MEMORY",
       "class": "public"
     },

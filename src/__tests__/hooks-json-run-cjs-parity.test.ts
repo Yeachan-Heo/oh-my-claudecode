@@ -125,6 +125,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'ctx-stop-payload80', script: 'context-guard-stop.mjs', payload: stop('Done.', { context_window: { used_percentage: 80, context_window_size: 200000 } }) },
   { id: 'drift-stop', script: 'workflow-drift-guard.mjs', payload: stop('All done, everything is fixed and ready to merge.') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
+  { id: 'ac-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
