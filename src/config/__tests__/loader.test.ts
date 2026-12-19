@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1256,5 +1256,45 @@ describe("team.accounts and roleRouting account (cli accounts)", () => {
     expect(() => validateTeamConfig(config({
       accounts: [cliAccount, { ...cliAccount, key: { dir: "/home/tester/.codex-3" } }],
     }))).toThrow(/team\.accounts\.1\.id/);
+  });
+});
+
+describe("loadConfig() — team.accounts is defined only in the user config", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  const cliAccount = { id: "codex-2", type: "cli", key: { dir: "/home/tester/.codex-2" } };
+  const team = {
+    accounts: [cliAccount],
+    roleRouting: { critic: { provider: "codex", account: "codex-2" } },
+  };
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-team-accounts-config-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("rejects team.accounts in the project config, which the repository controls", () => {
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team }));
+
+    expect(() => loadConfig()).toThrow(/project team\.accounts/);
+  });
+
+  it("accepts team.accounts in the user config", () => {
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { accounts: [cliAccount] } }));
+
+    expect(loadConfig().team?.accounts).toEqual([cliAccount]);
   });
 });
