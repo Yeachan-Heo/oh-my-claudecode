@@ -141,6 +141,8 @@ describe('every Node entry point hardens the Windows executable search', () => {
     for (const name of readdirSync(join(ROOT, 'templates', 'hooks')).filter((n) => n.endsWith('.mjs'))) found.add(`templates/hooks/${name}`);
     found.add('scripts/run-provider-advisor.js'); // `omc ask` spawns it
     found.add('src/hud/index.ts'); // the HUD statusline wrapper imports dist/hud/index.js
+    // The scan above only sees scripts/*.cjs; this one lives under scripts/provider/ and runs git and a detached sweep.
+    found.add('scripts/provider/provider-task.cjs');
     return [...found].sort();
   }
 
