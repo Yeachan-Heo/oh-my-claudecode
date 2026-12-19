@@ -76,7 +76,7 @@ describe('omc-doctor: the guide command prints one section of the guide file', {
         const printed = spawnSync(process.execPath, [path.join(root, 'scripts', 'omc-doctor.mjs'), 'guide', name], { encoding: 'utf8', env, timeout: 20_000 });
         expect({ name, status: printed.status }).toEqual({ name, status: 0 });
         const block = /```bash\n([\s\S]*?)\n```/.exec(printed.stdout)?.[1] ?? '';
-        return block.split('\n')[0];
+        return block.split('\n').find((line) => line.startsWith('for H in ')) ?? '';
       };
       // fix-stale-cache sources locate.sh (sets S); step-7 and fix-legacy-curl-content source config-dir.sh (sets C).
       const locator = firstLine('fix-stale-cache');
