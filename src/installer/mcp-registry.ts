@@ -1282,6 +1282,16 @@ export function syncUnifiedMcpRegistryTargets(
   };
 }
 
+/** The registry entry with this name, as the registry file holds it, or undefined when there is none. */
+export function getUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryEntry | undefined {
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  if (!existingPath) return undefined;
+  const registry = readRawRegistryFileStrict(existingPath);
+  return Object.prototype.hasOwnProperty.call(registry, name)
+    ? (registry[name] as UnifiedMcpRegistryEntry)
+    : undefined;
+}
+
 /**
  * Adds or replaces one entry in the unified MCP registry and syncs the Claude
  * and Codex targets from it. Like `omc setup`, the registry is bootstrapped from
