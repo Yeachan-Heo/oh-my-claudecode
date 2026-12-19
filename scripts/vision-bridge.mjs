@@ -53,7 +53,7 @@ export async function visionReplacement(data, env = process.env) {
   if (image === null) return null;
   let profile;
   try {
-    profile = loadProfile(env);
+    ({ profile } = loadProfile(env));
   } catch {
     return null;
   }

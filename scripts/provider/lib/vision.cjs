@@ -164,7 +164,7 @@ function mainModelReadsImages(profile) {
 // Text of one image from the profile's vision model, with no gateway: the vision tool and the Read hook call it. The timeout is the
 // one of the bridge (visionTimeoutFor), with the profile's vision.timeoutMs as the fallback. Throws VisionError or the profile error.
 async function describeWithProfile(image, { env = process.env, model, question } = {}) {
-  const profile = loadProfile(env);
+  const { profile } = loadProfile(env);
   const ref = visionRef(profile, model);
   const timeoutMs = visionTimeoutFor(stateDirOf(profile, env), ref, profile.vision.timeoutMs);
   return describe(profile, ref, image, { env, timeoutMs, question });
