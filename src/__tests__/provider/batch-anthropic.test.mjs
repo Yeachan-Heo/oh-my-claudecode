@@ -133,6 +133,12 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
       { id: 'b', source: 'b.md', target: 'out/b.md' },
       { id: 'c', source: 'c.md', target: 'out/c.md' },
     ]));
+    // Same sources, targets that no earlier test delivers: the submission tests below need absent targets.
+    ctx.fresh = writePlan('plan-fresh.json', plan([
+      { id: 'a', source: 'a.md', target: 'fresh/a.md' },
+      { id: 'b', source: 'b.md', target: 'fresh/b.md' },
+      { id: 'c', source: 'c.md', target: 'fresh/c.md' },
+    ]));
   });
 
   afterAll(async () => {
@@ -203,9 +209,9 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
 
   it('a lost create answer marks the submission unknown; collect adopts the single candidate batch without a second submission', async () => {
     state.create = 'drop';
-    const dry = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env });
+    const dry = await run(['run', ctx.fresh, '--dry-run'], { cwd: project, env });
     const before = postsOf(state).length;
-    const real = await run(['run', ctx.abc, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    const real = await run(['run', ctx.fresh, '--expect', digestOf(dry.stdout)], { cwd: project, env });
     state.create = 'accept';
     expect(real.status).toBe(1);
     expect(real.stderr).toContain('submit-unknown');
@@ -224,9 +230,9 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
 
   it('two candidate batches in the window hold the items; nothing is submitted again', async () => {
     state.create = 'drop';
-    const dry = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env });
+    const dry = await run(['run', ctx.fresh, '--dry-run'], { cwd: project, env });
     const before = postsOf(state).length;
-    const real = await run(['run', ctx.abc, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    const real = await run(['run', ctx.fresh, '--expect', digestOf(dry.stdout)], { cwd: project, env });
     state.create = 'accept';
     expect(real.status).toBe(1);
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
@@ -283,14 +289,27 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     return taskOf(real.stdout);
   };
 
-  it('a target that already holds other content is held and never overwritten', async () => {
+  it('a target that already exists is refused at the preview and at the real run, and nothing is sent', async () => {
     mkdirSync(join(project, 'conf'), { recursive: true });
     writeFileSync(join(project, 'conf/a.md'), 'OTHER\n');
-    const task = await submitPlan('plan-conflict.json', plan([{ id: 'a', source: 'a.md', target: 'conf/a.md' }]));
+    const name = writePlan('plan-occupied.json', plan([{ id: 'a', source: 'a.md', target: 'conf/a.md' }]));
+    const before = postsOf(state).length;
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    expect(dry.status).toBe(2);
+    expect(dry.stderr).toContain('conf/a.md');
+    const real = await run(['run', name, '--expect', '0'.repeat(64)], { cwd: project, env });
+    expect(real.status).toBe(2);
+    expect(postsOf(state).length).toBe(before);
+    expect(readFileSync(join(project, 'conf/a.md'), 'utf8')).toBe('OTHER\n');
+  });
+
+  it('a target created after the preview is held at collect and never overwritten', async () => {
+    const task = await submitPlan('plan-conflict.json', plan([{ id: 'a', source: 'a.md', target: 'conf/late.md' }]));
+    writeFileSync(join(project, 'conf/late.md'), 'OTHER\n');
     finish(lastBatch(), [answer('a__1', 'NEW')]);
     const out = await run(['collect', task, '--wait'], { cwd: project, env });
     expect(out.stdout).toContain('target-conflict');
-    expect(readFileSync(join(project, 'conf/a.md'), 'utf8')).toBe('OTHER\n');
+    expect(readFileSync(join(project, 'conf/late.md'), 'utf8')).toBe('OTHER\n');
   });
 
   it('a source changed after submission is held; retry resubmits it against the new source', async () => {
@@ -337,6 +356,20 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     const out = await run(['collect', task, '--wait'], { cwd: project, env });
     expect(out.stdout).toContain('unsafe-target');
     expect(existsSync(join(outside, 'x.md'))).toBe(false);
+  });
+
+  // A stop other than end_turn or stop_sequence never delivers its text: the text is partial or a refusal notice.
+  it.each([
+    ['refusal', 'stop_reason refusal'],
+    ['pause_turn', 'stop_reason pause_turn'],
+    ['model_context_window_exceeded', 'truncated: stop_reason model_context_window_exceeded'],
+  ])('a stop_reason of %s is failed and its text is not written', async (stop, reason) => {
+    const task = await submitPlan(`plan-stop-${stop}.json`, plan([{ id: 'x', source: 'a.md', target: `out/stop-${stop}.md` }]));
+    finish(lastBatch(), [{ custom_id: 'x__1', result: { type: 'succeeded', message: { content: [{ type: 'text', text: 'PARTIAL' }], stop_reason: stop } } }]);
+    const out = await run(['collect', task, '--wait'], { cwd: project, env });
+    expect(out.stdout).toContain('0 delivered, 1 failed');
+    expect(out.stdout).toContain(`x: failed (${reason})`);
+    expect(existsSync(join(project, `out/stop-${stop}.md`))).toBe(false);
   });
 
   // Send-side guards: each one refuses before the create request, so the fake records no POST.
@@ -418,9 +451,9 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     ];
     for (const [mode, lastState, message] of cases) {
       state.create = mode;
-      const dry = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env });
+      const dry = await run(['run', ctx.fresh, '--dry-run'], { cwd: project, env });
       const before = postsOf(state).length;
-      const real = await run(['run', ctx.abc, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+      const real = await run(['run', ctx.fresh, '--expect', digestOf(dry.stdout)], { cwd: project, env });
       state.create = 'accept';
       expect(real.status, mode).toBe(1);
       expect(real.stderr, mode).toContain(message);
