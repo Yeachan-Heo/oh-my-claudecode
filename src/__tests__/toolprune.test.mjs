@@ -4,9 +4,10 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
-import { join } from 'path';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
+import { fileURLToPath } from 'url';
 
 import {
   TOOLPRUNE_CANDIDATES,
@@ -137,7 +138,38 @@ describe('proposeTools', () => {
     expect(proposal).not.toContain('Bash');
     expect(proposal).toContain('NotebookEdit');
   });
+
+  it('never proposes the state, notepad, project-memory or skill-loader tools that modes and skills call', () => {
+    const project = '/work/p';
+    const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, { Read: 30, Edit: 5 }, n * 100)));
+    const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
+    expect(proposal.filter((name) => /(^|__)(state_|notepad_|project_memory_|list_omc_skills|load_omc_skills_)/.test(name))).toEqual([]);
+  });
+
+  it('proposes no tool that the skills or AGENTS.md name, because the guidance tells the model to call it', () => {
+    const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const guidance = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills'))].map((file) => readFileSync(file, 'utf8')).join('\n');
+    const named = TOOLPRUNE_CANDIDATES
+      .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
+      .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
+    expect(named).toEqual([]);
+  });
+
+  it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
+    const project = '/work/p';
+    const counts = { Read: 30, mcp__t__python_repl: 1 };
+    const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, counts, n * 100)));
+    const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
+    expect(proposal).not.toContain(PYTHON);
+    expect(proposal).toContain('NotebookEdit');
+  });
 });
+
+function filesUnder(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)],
+  );
+}
 
 describe('quietCheck', () => {
   it('refuses while a session of the project was updated less than the quiet window ago, and names the minutes', () => {

@@ -129,6 +129,36 @@ describe('sweepTempCleanup', () => {
     expect(entriesOf('sA')).toHaveLength(0);
   });
 
+  it('removes the session tracking files once no row is left', () => {
+    const first = makeFile('test_a.py');
+    const second = makeFile('test_b.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: first });
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: second });
+    expect(existsSync(`${sessionFile('sA')}.bak`)).toBe(true);
+
+    sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(existsSync(first)).toBe(false);
+    expect(existsSync(second)).toBe(false);
+    expect(existsSync(sessionFile('sA'))).toBe(false);
+    expect(existsSync(`${sessionFile('sA')}.bak`)).toBe(false);
+  });
+
+  it('does not let another session delete the test files of a session that tracks a new file after it ended', () => {
+    const kept = makeFile('tmp_kept.txt');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: kept, now: new Date(Date.now() - DAY_MS) });
+    sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+    expect(readTempTracked(sessionFile('sA')).endedAt).not.toBeNull();
+
+    // The same session id is live again (a resumed session) and tracks a new test file.
+    const resumed = makeFile('test_resumed.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: resumed });
+    sweepTempCleanup({ stateDir, endingSessionId: 'sB' });
+
+    expect(existsSync(resumed)).toBe(true);
+    expect(entriesOf('sA').map((entry) => entry.path)).toContain(realpathSync(resumed));
+  });
+
   it('keeps the test files of another session that is still running', () => {
     const file = makeFile('test_b.py');
     trackTempFile({ stateDir, sessionId: 'sB', filePath: file });
@@ -255,5 +285,15 @@ describe('session end', () => {
     await runForegroundSessionEndCleanup(project, 'sOff', false);
 
     expect(existsSync(file)).toBe(true);
+  });
+
+  it('adds no tempCleanup key to the session-end outcome with the switch off', async () => {
+    const project = join(root, 'project-no-key');
+    initProject(project);
+
+    delete process.env.OMC_TEMP_CLEANUP;
+    const outcome = await runForegroundSessionEndCleanup(project, 'sNoKey', false);
+
+    expect(outcome).not.toHaveProperty('tempCleanup');
   });
 });

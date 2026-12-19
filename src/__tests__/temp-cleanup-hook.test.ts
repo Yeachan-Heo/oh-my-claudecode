@@ -49,9 +49,13 @@ function postTool(session: string, payload: Record<string, unknown>, mode?: stri
   });
 }
 
+function entriesIn(repo: string, session: string): Array<{ path: string; category: string }> {
+  const path = join(repo, '.omc', 'state', 'sessions', session, 'temp-tracked.json');
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).entries : [];
+}
+
 function trackedEntries(session: string): Array<{ path: string; category: string }> {
-  const file = join(project, '.omc', 'state', 'sessions', session, 'temp-tracked.json');
-  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).entries : [];
+  return entriesIn(project, session);
 }
 
 function file(dir: string, name: string): string {
@@ -65,11 +69,40 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
   it('tracks a test file that a Write call created under the system temp dir', () => {
     const target = file(join(work, 'omc-t'), 'test_a.py');
 
-    postTool('hook-write', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { success: true } }, 'track');
+    postTool('hook-write', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { type: 'create', filePath: target } }, 'track');
 
     const entries = trackedEntries('hook-write');
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ path: realpathSync(target), category: 'test' });
+  });
+
+  it('does not track a test file that a Write call created in a project under the temp dir', () => {
+    // The project is a git repository inside the temp dir: its files are project files, not temp files.
+    const repo = join(work, 'app');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const target = file(join(repo, 'src'), 'foo.test.ts');
+
+    postTool('hook-in-project', {
+      cwd: repo,
+      tool_name: 'Write',
+      tool_input: { file_path: target },
+      tool_response: { type: 'create', filePath: target },
+    }, 'track');
+
+    expect(entriesIn(repo, 'hook-in-project')).toEqual([]);
+  });
+
+  it('does not track a Write that overwrote an existing test file', () => {
+    const target = file(join(work, 'omc-overwrite'), 'test_overwrite.py');
+
+    postTool('hook-overwrite', {
+      tool_name: 'Write',
+      tool_input: { file_path: target },
+      tool_response: { type: 'update', filePath: target },
+    }, 'track');
+
+    expect(trackedEntries('hook-overwrite')).toEqual([]);
   });
 
   it('ignores a test file in a project tree, a notes file, a symlink and a file under the scratchpad', () => {

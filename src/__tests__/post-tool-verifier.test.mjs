@@ -151,10 +151,10 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
 describe('session statistics keyed by payload ids (plain keys)', () => {
   const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
   // Runs one hook process per tool name, so the later calls read the statistics the earlier ones wrote.
-  const recordCalls = (tempDir, sessionId, tools) => {
+  const recordCalls = (tempDir, sessionId, tools, extraEnv = {}) => {
     const configDir = join(tempDir, '.claude');
     mkdirSync(configDir, { recursive: true });
-    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir };
+    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, ...extraEnv };
     for (const toolName of tools) {
       runPostToolVerifier(
         { session_id: sessionId, cwd: tempDir, tool_name: toolName, tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
@@ -191,10 +191,18 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
-  it('records the project root (cwd of the hook payload) with the statistics of each session', () => {
+  it('records the project root (cwd of the hook payload) with the statistics of each session with OMC_TOOLPRUNE=propose', () => {
     withTempDir((tempDir) => {
-      const saved = recordCalls(tempDir, 'session-in-project', ['Read']);
+      const saved = recordCalls(tempDir, 'session-in-project', ['Read'], { OMC_TOOLPRUNE: 'propose' });
       expect(saved.sessions['session-in-project']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
   });
 
