@@ -32,6 +32,8 @@ function serve(state) {
       };
       if (req.method === 'POST' && path === BATCHES) {
         if (state.create === 'drop') { req.socket.destroy(); return; }
+        if (state.create === 'reject') { send(400, { type: 'error', error: { type: 'invalid_request_error', message: 'bad request' } }); return; }
+        if (state.create === 'fail') { send(500, { type: 'error', error: { type: 'api_error', message: 'internal' } }); return; }
         const id = `msgbatch_${state.nextId++}`;
         const requests = JSON.parse(raw).requests;
         state.batches[id] = { created_at: isoNow(), processing_status: 'in_progress', request_counts: counts(requests.length), lines: [] };
@@ -63,7 +65,7 @@ function serve(state) {
       processing_status: b.processing_status,
       request_counts: b.request_counts,
       created_at: b.created_at,
-      results_url: ended ? `${state.origin}/results/${id}` : null,
+      results_url: ended ? (b.resultsUrl ?? `${state.origin}/results/${id}`) : null,
     };
   };
   return new Promise((done) => server.listen(0, '127.0.0.1', () => {
@@ -334,5 +336,98 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     const out = await run(['collect', task, '--wait'], { cwd: project, env });
     expect(out.stdout).toContain('unsafe-target');
     expect(existsSync(join(outside, 'x.md'))).toBe(false);
+  });
+
+  // Send-side guards: each one refuses before the create request, so the fake records no POST.
+  it('the cost gate refuses a plan whose worst case is above maxCostUsd, before anything is sent', async () => {
+    const name = writePlan('plan-cost.json', plan([{ id: 'k', source: 'a.md', target: 'out/k.md' }], { maxCostUsd: 0.000001 }));
+    const before = postsOf(state).length;
+    const out = await run(['run', name, '--expect', '0'.repeat(64)], { cwd: project, env });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain('exceeds plan.maxCostUsd');
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('run refuses without --expect, and refuses when a source changed after the preview', async () => {
+    writeFileSync(join(project, 'e.md'), 'before\n');
+    const name = writePlan('plan-digest.json', plan([{ id: 'e', source: 'e.md', target: 'out/e.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    expect(dry.status).toBe(0);
+    writeFileSync(join(project, 'e.md'), 'after\n');
+    const before = postsOf(state).length;
+    const changed = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    expect(changed.status).toBe(2);
+    expect(changed.stderr).toContain('changed since the preview');
+    const none = await run(['run', name], { cwd: project, env });
+    expect(none.status).toBe(2);
+    expect(none.stderr).toContain('run needs --expect');
+    expect(postsOf(state).length).toBe(before);
+    expect(existsSync(join(project, 'out/e.md'))).toBe(false);
+  });
+
+  it('a target under a hidden path, with a .. segment, or absolute is refused before anything is sent', async () => {
+    const before = postsOf(state).length;
+    const cases = [
+      ['.github/k.md', 'hidden path'],
+      ['../k.md', 'must not contain ..'],
+      [join(tmp.dir, 'k.md'), 'relative path inside the project'],
+    ];
+    for (const [index, [target, message]] of cases.entries()) {
+      const name = writePlan(`plan-target-${index}.json`, plan([{ id: 'k', source: 'a.md', target }]));
+      const out = await run(['run', name, '--expect', '0'.repeat(64)], { cwd: project, env });
+      expect(out.status, target).toBe(2);
+      expect(out.stderr, target).toContain(message);
+    }
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('a source that is a symlink to a file outside the project is refused before anything is sent', async () => {
+    writeFileSync(join(tmp.dir, 'secret.md'), 'outside the project\n');
+    symlinkSync(join(tmp.dir, 'secret.md'), join(project, 'escape.md'));
+    const name = writePlan('plan-escape.json', plan([{ id: 'k', source: 'escape.md', target: 'out/k.md' }]));
+    const before = postsOf(state).length;
+    const out = await run(['run', name, '--expect', '0'.repeat(64)], { cwd: project, env });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain('source escapes the project root');
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('collect refuses a results_url on another origin and sends no request to that host', async () => {
+    const other = { create: 'accept', nextId: 1, batches: {}, listed: [], hits: [], origin: null };
+    const closeOther = await serve(other);
+    try {
+      const task = await submitPlan('plan-origin.json', plan([{ id: 'o', source: 'a.md', target: 'out/o.md' }]));
+      const id = lastBatch();
+      finish(id, [answer('o__1', 'O-OUT')]);
+      state.batches[id].resultsUrl = `${other.origin}/results/${id}`;
+      const out = await run(['collect', task], { cwd: project, env });
+      expect(out.status).toBe(1);
+      expect(out.stderr).toContain('results_url is not on the endpoint origin');
+      expect(other.hits).toHaveLength(0);
+      expect(existsSync(join(project, 'out/o.md'))).toBe(false);
+    } finally {
+      await closeOther();
+    }
+  });
+
+  it('a 4xx answer to create is a rejection (nothing created); a 5xx answer leaves the submission unknown; neither is resubmitted', async () => {
+    const cases = [
+      ['reject', 'rejected', 'submission rejected'],
+      ['fail', 'submit-unknown', 'submit-unknown'],
+    ];
+    for (const [mode, lastState, message] of cases) {
+      state.create = mode;
+      const dry = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env });
+      const before = postsOf(state).length;
+      const real = await run(['run', ctx.abc, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+      state.create = 'accept';
+      expect(real.status, mode).toBe(1);
+      expect(real.stderr, mode).toContain(message);
+      expect(postsOf(state).length, mode).toBe(before + 1);
+      const task = taskOf(real.stderr);
+      expect(task, mode).toMatch(/^[0-9a-f]{16}$/);
+      const listed = await run(['list'], { cwd: project, env });
+      expect(listed.stdout, mode).toMatch(new RegExp(`${task}\\s+${lastState}\\s`));
+    }
   });
 });

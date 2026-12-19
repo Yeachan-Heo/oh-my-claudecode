@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,9 +9,12 @@ import {
   check,
   wrap,
 } from '../../skills/compress-file/scripts/compress-check.mjs';
+import { compactPluginSkillPayload } from '../../src/installer/index.js';
 
 // Tests for skills/compress-file/scripts/compress-check.mjs on temp files only (no network, no home directory).
-const SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'compress-file', 'scripts', 'compress-check.mjs');
+const SKILL_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'compress-file');
+const SCRIPT = join(SKILL_DIR, 'scripts', 'compress-check.mjs');
+const SKILL_TEXT = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 
 const ORIGINAL = [
   '---',
@@ -168,5 +171,85 @@ describe('compress-check command line', () => {
 
     expect(run.status).toBe(0);
     expect(run.stdout).toMatch(/saved \d+ bytes \(\d+%\)/);
+  });
+});
+
+describe('compress-check run through a symlink', () => {
+  it.skipIf(process.platform === 'win32')('prints the saving when the script is reached through a symlinked path', () => {
+    const dir = tempDir();
+    const link = join(dir, 'linked-check.mjs');
+    const original = join(dir, 'SKILL.md');
+    const compressed = join(dir, 'SKILL.md.compressed');
+    symlinkSync(SCRIPT, link);
+    writeFileSync(original, ORIGINAL);
+    writeFileSync(compressed, SHORTER);
+
+    const run = spawnSync(process.execPath, [link, 'check', original, compressed], { encoding: 'utf8', cwd: dir });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toMatch(/saved \d+ bytes \(\d+%\)/);
+  });
+});
+
+describe('compress-file SKILL.md', () => {
+  it('runs the checker through node in every command line that invokes it', () => {
+    const invocations = SKILL_TEXT.split('\n').filter((line) => /compress-check\.mjs"? (wrap|check|apply)\b/.test(line));
+    expect(invocations.length).toBeGreaterThanOrEqual(3);
+    for (const line of invocations) expect(line).toMatch(/\bnode "/);
+  });
+
+  it('pre-approves wrap and check only, so apply keeps its permission prompt', () => {
+    const allowed = SKILL_TEXT.match(/^allowed-tools: (.*)$/m)?.[1] ?? '';
+    expect(allowed).toContain('compress-check.mjs" wrap *');
+    expect(allowed).toContain('compress-check.mjs" check *');
+    expect(allowed).not.toContain('apply');
+  });
+});
+
+// A compacted plugin install keeps the full body under skill-bodies/ with ${CLAUDE_SKILL_DIR} not substituted.
+// The body's first bash block must find the skill directory on its own.
+describe.skipIf(process.platform === 'win32')('compress-file in a compacted plugin install', () => {
+  function compactedInstall(): string {
+    const root = tempDir();
+    cpSync(SKILL_DIR, join(root, 'skills', 'compress-file'), { recursive: true });
+    expect(compactPluginSkillPayload(root).errors).toEqual([]);
+    return root;
+  }
+
+  function firstBashBlock(body: string): string {
+    const block = body.match(/```bash\n([\s\S]*?)```/)?.[1];
+    if (block === undefined) throw new Error('the skill body has no bash block that finds the skill directory');
+    return block;
+  }
+
+  function locate(block: string, env: Record<string, string>): string {
+    const run = spawnSync('bash', ['-c', block], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env } });
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    return run.stdout.trim();
+  }
+
+  it('finds the skill directory from CLAUDE_PLUGIN_ROOT, and the printed path runs the checker', () => {
+    const root = compactedInstall();
+    const body = readFileSync(join(root, 'skill-bodies', 'compress-file', 'SKILL.md'), 'utf8');
+    const dir = locate(firstBashBlock(body), { CLAUDE_PLUGIN_ROOT: root });
+    expect(dir).toBe(join(root, 'skills', 'compress-file'));
+
+    const doc = join(root, 'doc.md');
+    writeFileSync(doc, ORIGINAL);
+    const run = spawnSync(process.execPath, [join(dir, 'scripts', 'compress-check.mjs'), 'wrap', doc], { encoding: 'utf8', cwd: root });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain(`# Source: ${doc}`);
+  });
+
+  it('finds the skill directory from OMC_PLUGIN_ROOT when CLAUDE_PLUGIN_ROOT is unset', () => {
+    const root = compactedInstall();
+    const body = readFileSync(join(root, 'skill-bodies', 'compress-file', 'SKILL.md'), 'utf8');
+    expect(locate(firstBashBlock(body), { OMC_PLUGIN_ROOT: root })).toBe(join(root, 'skills', 'compress-file'));
+  });
+
+  it('with ${CLAUDE_SKILL_DIR} substituted by the host, the first bash block prints that directory', () => {
+    const block = firstBashBlock(SKILL_TEXT).split('${CLAUDE_SKILL_DIR}').join(SKILL_DIR);
+    expect(locate(block, {})).toBe(SKILL_DIR);
   });
 });
