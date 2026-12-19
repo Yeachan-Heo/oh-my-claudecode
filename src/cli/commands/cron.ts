@@ -18,6 +18,7 @@ import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import { extname, join, relative, resolve, sep } from 'path';
+import { getProjectOmcDir } from '../../lib/worktree-paths.js';
 import { notify } from '../../notifications/index.js';
 import {
   buildSchedulePlan,
@@ -94,11 +95,11 @@ function defaultCronEnv(): CronEnv {
 }
 
 function cronDir(cwd: string): string {
-  return join(cwd, '.omc', 'cron');
+  return join(getProjectOmcDir(cwd), 'cron');
 }
 
 function scriptsDir(cwd: string): string {
-  return join(cwd, '.omc', 'cron-scripts');
+  return join(getProjectOmcDir(cwd), 'cron-scripts');
 }
 
 /** Stable id of a project: the crontab marker and the task name carry it, so one job name can exist in many projects. */
