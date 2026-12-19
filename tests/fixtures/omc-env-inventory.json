@@ -90,6 +90,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_GITHUB",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CHANNEL_MESSAGE_TOOL",
       "class": "public"
     },

@@ -46,6 +46,10 @@ async function runGithub(options: GithubCommandOptions): Promise<void> {
     process.exitCode = 1;
   };
 
+  if (process.env.OMC_CHANNEL_GITHUB !== '1') {
+    fail('omc channels github is off. Set OMC_CHANNEL_GITHUB=1 to enable it.');
+    return;
+  }
   if (!GITHUB_LOGIN.test(options.bot)) {
     fail(`--bot must be a GitHub login, got ${JSON.stringify(options.bot)}`);
     return;
