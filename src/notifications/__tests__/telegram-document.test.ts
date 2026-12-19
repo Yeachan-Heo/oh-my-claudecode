@@ -20,6 +20,7 @@ vi.mock("https", async () => {
       const req = new EventEmitter() as import("events").EventEmitter & {
         write(chunk: Buffer | string): boolean;
         destroy(): void;
+        setTimeout(ms: number): unknown;
         end(chunk?: Buffer | string): void;
       };
       req.write = (chunk: Buffer | string) => {
