@@ -1236,7 +1236,7 @@ async function main() {
   }
   // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
   const snapshot =
-    preserve === 'off' || label === LABELS.push || COMMIT_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
+    preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
     process.stderr.write(

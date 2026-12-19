@@ -1536,6 +1536,21 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(snapshots(repo)).toHaveLength(1);
   });
 
+  it('blocks git commit -n with the switch and takes no snapshot first', async () => {
+    const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
+    for (const [command, label] of [
+      ['git commit -n -m x', 'git commit --no-verify'],
+      ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ] as const) {
+      const repo = dirtyRepo();
+      const result = await runHook(command, env, repo);
+
+      expect(result.code, command).toBe(2);
+      expect(result.stderr, command).toContain(`blocked "${label}"`);
+      expect(snapshots(repo), command).toEqual([]);
+    }
+  });
+
   it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
     const repo = dirtyRepo();
     writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
