@@ -202,7 +202,7 @@ describe('omc skill-curator (sub-step c)', () => {
     expect(existsSync(path)).toBe(true);
   });
 
-  it('run and status say the idle clock has not started when no observation run is recorded, with usage from the real writer', () => {
+  it('run and status say the idle clock is not running when no observation run is recorded, with usage from the real writer', () => {
     const path = writeSkill('U', 'extracted', NOW - 90 * DAY);
     recordSkillUsage([path], NOW - 40 * DAY);
 
@@ -210,10 +210,10 @@ describe('omc skill-curator (sub-step c)', () => {
 
     expect(existsSync(path)).toBe(true);
     expect(out).toContain('archived=0 stale=0');
-    expect(err.join('\n')).toMatch(/idle clock has not started/);
+    expect(err.join('\n')).toMatch(/idle clock is not running/);
     err = [];
     expect(run(['status', '--json'])).toBe(0);
-    expect(err.join('\n')).toMatch(/idle clock has not started/);
+    expect(err.join('\n')).toMatch(/idle clock is not running/);
   });
 
   it('run reports a failed archive on stderr, exits 1 and does not mark the run', () => {
