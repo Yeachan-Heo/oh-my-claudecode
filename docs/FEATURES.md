@@ -390,6 +390,17 @@ const verdict = decideWatchVerdict(facts, { nowMs });
 - Unknown mergeability waits at the poll interval; it is never an error
 - Mechanism credit: pstack watch-pr (see docs/CREDITS.md)
 
+## Decision trail
+
+Import `defaultDecisionTrailPath`, `appendDecisionTrail` and `readDecisionTrail`
+from `src/features/decision-trail/index.ts`. Resolve a lowercase kebab-case task slug with
+`defaultDecisionTrailPath(slug, worktreeRoot)` to share the same
+`state/decision-trail-{slug}.tsv` as `show-me-your-work` and `recall`.
+Sessions using the same state root and slug share a log. Both operations
+take the path and return promises. Append a `DecisionTrailEntry` as the
+second argument; for corrections, set `supersedes` to the earlier row's
+physical `line` number. Notes are not verification receipts.
+
 ## Verification Ledger
 
 Durable, append-only record of verification verdicts at
@@ -407,6 +418,95 @@ await appendLedgerEntry(path, {
 });
 const entries = await readLedger(path);
 ```
+
+### Receipts and assessment
+
+A receipt is declared execution evidence, not authenticated execution or authorship.
+Import these APIs directly from the feature entry point
+`src/features/verification-ledger/index.ts` (built as
+`dist/features/verification-ledger/index.js`); they are not re-exported from the package
+root. `appendVerificationReceipt` validates a receipt against a current context and
+appends it only when fresh; `readVerificationReceipts` reads history under the writer's
+lock, includes stale receipts, and rejects malformed or conflicting receipt rows;
+`assessVerificationReceipt` checks a receipt against a caller-owned policy.
+
+```ts
+import {
+  appendVerificationReceipt, assessVerificationReceipt, defaultLedgerPath,
+  readVerificationReceipts,
+  type TrustedVerificationRequirements, type VerificationReceipt,
+  type VerificationReceiptContext,
+} from './features/verification-ledger/index.js';
+
+const ledgerPath = defaultLedgerPath();
+const verifiedAt = new Date().toISOString();
+const startedAt = new Date(Date.parse(verifiedAt) - 5 * 60_000).toISOString();
+const finishedAt = new Date(Date.parse(verifiedAt) - 60_000).toISOString();
+const receipt: VerificationReceipt = {
+  schemaVersion: 1,
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  verifiedAt,
+  verdict: 'unit-test-verified',
+  checks: [{
+    command: 'npm test', executed: true, exitCode: 0,
+    startedAt, finishedAt,
+    evidence: { artifact: 'artifacts/npm-test.log', sha256: 'c'.repeat(64) },
+  }],
+};
+const context: VerificationReceiptContext = {
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  now: verifiedAt,
+  maxAgeMs: 3_600_000,
+};
+const requirements: TrustedVerificationRequirements = { requiredCommands: ['npm test'] };
+
+await appendVerificationReceipt(ledgerPath, receipt, context);
+const persisted = (await readVerificationReceipts(ledgerPath)).find(
+  (candidate) => candidate.verifiedAt === receipt.verifiedAt && candidate.headSha === receipt.headSha,
+);
+if (!persisted) throw new Error('appended receipt was not found');
+const assessment = assessVerificationReceipt(persisted, context, requirements);
+// assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
+```
+
+- `VerificationReceipt` is caller-supplied data, not proof. Construction is strict:
+  `schemaVersion` is `1`; `source` is `committed-head`; `baseSha` and `headSha` are
+  40- or 64-character lowercase hex strings of equal length; `repositoryId`, `verifierId`,
+  and artifact names are nonblank single ledger cells; `authorIds` is non-empty and
+  unique; `verifiedAt` is an ISO timestamp with offset; `verdict` excludes
+  `verifier-blocked` and `verifier-failed`; and `checks` contains at least one
+  successful (`executed: true`, `exitCode: 0`) check whose `startedAt`/`finishedAt`
+  bound precedes `verifiedAt` and whose evidence names an artifact plus a 64-character
+  lowercase hex `sha256`. `self` verification requires `verifierId` to be in
+  `authorIds`; `non-author` requires it to be absent.
+- `VerificationReceiptContext` supplies the current repository, SHAs, authors, mode, and
+  verifier, plus `now` and non-negative `maxAgeMs` for freshness. A receipt is fresh only
+  when all context binding fields match, `verifiedAt` is not after `now`, and every
+  check finished within `maxAgeMs` of `now`.
+- `TrustedVerificationRequirements` is supplied by the caller and never taken from the
+  receipt. `requiredCommands` is non-empty, exact, nonblank, and unique; command matching
+  is exact. When present, `liveCommands` is non-empty and unique, must all be declared,
+  and requires the receipt verdict to be `live-ui-verified`. On rejection,
+  `missingCommands` lists the unmatched required (or live) commands and is empty for
+  non-coverage failures.
+- Rejection reasons are `invalid-receipt`, `invalid-context`, `repository-mismatch`,
+  `stale-base`, `stale-head`, `authors-mismatch`, `verifier-mismatch`,
+  `verification-mode-mismatch`, `future-verification`, `expired`, `invalid-policy`,
+  `missing-required-checks`, `missing-live-checks` and `live-verdict-required`.
+- Acceptance means the declared checks satisfy the policy. It does not authenticate the
+  verifier, prove a command ran, inspect an artifact, or grant a merge.
 
 ### Verdicts
 
