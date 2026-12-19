@@ -11,7 +11,13 @@ Begin the response with the line `Document Delivery`.
 
 1. Source: use the `file.md` argument. Without one, have the `writer` agent (`Task(subagent_type="oh-my-claudecode:writer", ...)`) draft Markdown. For slides, start each slide with a `#` heading.
 2. Show the text to the user and wait for confirmation. Change only what the user asks for.
-3. Run `omc docs export <file.md> --to <format>`. Formats: `pptx`, `docx`, `pdf`, `md`. The output is `<file>.<format>` next to the source. For `md` the source is already `<file>.md`, so pass `--out <file>-export.md` (or another name that is not the source). Never pass `--out` that names the source file.
-4. Exit 2: a tool is missing. Report the install line the command printed (pandoc; PDF also needs typst or xelatex). Do not install software.
-5. Exit 1: read the printed message. If the output exists, ask before replacing it and rerun with `--force` only after a yes. If it says the output would overwrite the input file, choose another `--out` name; do not use `--force`. Any other exit 1 (for example a pandoc failure) is reported with its message; do not retry it with `--force`.
-6. Report the output path and format.
+3. Choose the renderer for `pptx`, `docx`, `pdf` or `xlsx` (skip for `md`). Pass one `--available-skill` for each document skill advertised in this session, and `--template` or `--renderer` only when the user names them:
+   ```bash
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/doc-delivery" "${OMC_PLUGIN_ROOT:-}/skills/doc-delivery"; do [ -f "$H/scripts/document-renderer.mjs" ] && break; done
+   node "$H/scripts/document-renderer.mjs" --format <format> --available-skill <name> <file.md>
+   ```
+   Exit 0 with `skill`: invoke that skill with the Markdown and `template`. Exit 0 with `renderer: omc-docs-export`: go to step 4. Exit 2: list the candidates and ask which one. Exit 1: report the message and do not switch renderers. Details: `references/renderers.md`.
+4. Run `omc docs export <file.md> --to <format> --out <file>.<format>`. Formats: `pptx`, `docx`, `pdf`, `md`. For `md` the source is already `<file>.md`, so pass `--out <file>-export.md` (or another name that is not the source). Never pass `--out` that names the source file.
+5. `omc docs export` exit 2: a tool is missing. Report the install line the command printed (pandoc; PDF also needs typst or xelatex). Do not install software.
+6. Exit 1: read the printed message. If the output exists, ask before replacing it and rerun with `--force` only after a yes. If it says the output would overwrite the input file, choose another `--out` name; do not use `--force`. Any other exit 1 (for example a pandoc failure) is reported with its message; do not retry it with `--force`.
+7. Report the output path, the format and the renderer that produced it.
