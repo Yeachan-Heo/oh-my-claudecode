@@ -1478,6 +1478,22 @@ tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
 
+### Shell Sessions (`omc term`)
+
+Named Claude Code sessions from your shell. `omc term run -- <text>` sends the text with `claude -p` and prints the answer. The first run for a `--name` starts a session; later runs resume it. `--include-history` also sends the recent shell commands, which go to the model provider.
+
+```bash
+eval "$(omc term init bash --name rev)"   # defines @omc and @o, exports OMC_TERM_SESSION
+@omc why did that fail
+eval "$(omc term init bash --default)"    # also answers commands the shell cannot resolve
+```
+
+`omc term info` prints the segment of the last run (dots for the context used, one per 20 percent of `OMC_TERM_CONTEXT_WINDOW`, default `200000`, and the model name; without usage the session name and cost). `init` prints code for bash, zsh, fish, pwsh and nu.
+
+Environment:
+- `OMC_TERM_SESSION`: session name used when `--name` is absent (set by `init`).
+- `OMC_TERM_CONTEXT_WINDOW`: context window size in tokens for the segment (default `200000`).
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:
