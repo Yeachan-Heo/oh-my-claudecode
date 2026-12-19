@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
@@ -15,6 +16,7 @@ const REPO_ROOT = process.cwd();
 const PRE_TOOL = join(REPO_ROOT, 'scripts', 'pre-tool-enforcer.mjs');
 const POST_TOOL = join(REPO_ROOT, 'scripts', 'post-tool-rules-injector.mjs');
 const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
+const READ_DEDUP_MODULE = join(REPO_ROOT, 'scripts', 'lib', 'read-dedup.mjs');
 
 const SESSION = 'read-dedup-session';
 const REASON = 'unchanged since your last Read';
@@ -29,6 +31,8 @@ interface Call {
   input?: Record<string, unknown>;
   agent?: string;
   env?: Record<string, string>;
+  session?: string;
+  dir?: string;
 }
 
 let base: string;
@@ -52,10 +56,10 @@ function hostEnv(extra: Record<string, string>): Record<string, string> {
   };
 }
 
-function run(script: string, payload: Record<string, unknown>, env: Record<string, string>): { status: number | null; stdout: string } {
+function run(script: string, payload: Record<string, unknown>, env: Record<string, string>, cwd: string = proj): { status: number | null; stdout: string } {
   const result = spawnSync(process.execPath, [script], {
-    cwd: proj,
-    input: JSON.stringify({ session_id: SESSION, cwd: proj, ...payload }),
+    cwd,
+    input: JSON.stringify({ session_id: SESSION, cwd, ...payload }),
     encoding: 'utf-8',
     timeout: 30_000,
     env: hostEnv(env),
@@ -71,11 +75,12 @@ function readPost(file: string, call: Call = {}): HookOutput {
   const { stdout } = run(POST_TOOL, {
     hook_event_name: 'PostToolUse',
     tool_name: 'Read',
-    tool_input: { file_path: join(proj, file), ...call.input },
+    tool_input: { file_path: join(call.dir ?? proj, file), ...call.input },
     tool_response: { type: 'text' },
     tool_use_id: 'toolu_read',
+    session_id: call.session ?? SESSION,
     ...(call.agent ? { agent_id: call.agent } : {}),
-  }, call.env ?? ON);
+  }, call.env ?? ON, call.dir ?? proj);
   return parse(stdout);
 }
 
@@ -93,10 +98,11 @@ function readPre(file: string, call: Call = {}): HookOutput {
   const { stdout } = run(PRE_TOOL, {
     hook_event_name: 'PreToolUse',
     tool_name: 'Read',
-    tool_input: { file_path: join(proj, file), ...call.input },
+    tool_input: { file_path: join(call.dir ?? proj, file), ...call.input },
     tool_use_id: 'toolu_read',
+    session_id: call.session ?? SESSION,
     ...(call.agent ? { agent_id: call.agent } : {}),
-  }, call.env ?? ON);
+  }, call.env ?? ON, call.dir ?? proj);
   return parse(stdout);
 }
 
@@ -120,12 +126,12 @@ function seedUpdateCache(): void {
   }));
 }
 
-function runSessionStart(source: string): void {
+function runSessionStart(source: string, cwd: string = proj): void {
   run(SESSION_START, { hook_event_name: 'SessionStart', source, model: 'claude-opus-4-7' }, {
     ...ON,
     OMC_HOOK_BACKGROUND_CHILD: '1',
     OMC_NOTIFY: '0',
-  });
+  }, cwd);
 }
 
 beforeEach(() => {
@@ -236,6 +242,65 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(dedupFiles()).toEqual([]);
     expect(denied(readPre('a.txt'))).toBe(false);
   }, 90_000);
+
+  // The records belong to one session: another session's first Read of the same file is not refused.
+  it('keeps the records of one session apart from another session', () => {
+    readPost('a.txt');
+    expect(denied(readPre('a.txt', { session: 'other-session' }))).toBe(false);
+    expect(denied(readPre('a.txt'))).toBe(true);
+  });
+
+  // A session outside a repository writes its records under the root the hooks resolve for that directory: SessionStart clears that root.
+  it('forgets the records of a session outside a repository on SessionStart source compact', () => {
+    const notes = join(base, 'notes');
+    mkdirSync(notes, { recursive: true });
+    writeFileSync(join(notes, 'a.txt'), 'first line\n');
+    seedUpdateCache();
+    readPost('a.txt', { dir: notes });
+    expect(dedupFiles()).not.toEqual([]);
+
+    runSessionStart('compact', notes);
+    expect(dedupFiles()).toEqual([]);
+    expect(denied(readPre('a.txt', { dir: notes }))).toBe(false);
+  }, 90_000);
+
+  // A state file that no session has touched for a month is removed when a new session creates its file; the file keeps at most 500 records.
+  it('removes the state files of long-gone sessions when a new session records a read', async () => {
+    const { recordReadDedup } = (await import(pathToFileURL(READ_DEDUP_MODULE).href)) as {
+      recordReadDedup: (args: Record<string, unknown>) => void;
+    };
+    const stateDir = join(base, 'prune-state');
+    const dir = join(stateDir, 'read-dedup');
+    mkdirSync(dir, { recursive: true });
+    const stale = join(dir, 'old-session--main.json');
+    writeFileSync(stale, '{}');
+    const monthAgo = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+    utimesSync(stale, monthAgo, monthAgo);
+
+    recordReadDedup({ stateDir, sessionId: 'new-session', toolName: 'Read', toolInput: {}, filePath: join(proj, 'a.txt'), env: ON });
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(join(dir, 'new-session--main.json'))).toBe(true);
+  });
+
+  it('keeps at most 500 records in one state file, dropping the oldest', async () => {
+    const { recordReadDedup } = (await import(pathToFileURL(READ_DEDUP_MODULE).href)) as {
+      recordReadDedup: (args: Record<string, unknown>) => void;
+    };
+    const stateDir = join(base, 'cap-state');
+    const files = Array.from({ length: 501 }, (_, i) => {
+      const path = join(proj, `many-${i}.txt`);
+      writeFileSync(path, `${i}\n`);
+      return path;
+    });
+    for (const path of files) {
+      recordReadDedup({ stateDir, sessionId: 'cap-session', toolName: 'Read', toolInput: {}, filePath: path, env: ON });
+    }
+
+    const keys = Object.keys(JSON.parse(readFileSync(join(stateDir, 'read-dedup', 'cap-session--main.json'), 'utf8')) as object);
+    expect(keys).toHaveLength(500);
+    expect(keys).not.toContain(realpathSync(files[0]!));
+    expect(keys).toContain(realpathSync(files[500]!));
+  }, 60_000);
 
   it('keeps the records through a SessionStart from startup', () => {
     seedUpdateCache();

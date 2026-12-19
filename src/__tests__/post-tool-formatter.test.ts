@@ -20,7 +20,7 @@ interface FormatResult {
   errors: string[];
 }
 interface FormatterModule {
-  formatAfterEdit(input: { filePath: string; cwd: string; config: unknown }): FormatResult;
+  formatAfterEdit(input: { filePath: string; cwd: string; config: unknown; budgetMs?: number }): FormatResult;
 }
 interface HookOutput {
   continue: boolean;
@@ -53,6 +53,17 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+// Runs the body as if on another platform (the formatter reads process.platform at call time).
+function onPlatform<T>(platform: NodeJS.Platform, body: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform });
+  try {
+    return body();
+  } finally {
+    if (original) Object.defineProperty(process, 'platform', original);
+  }
+}
+
 function write(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
@@ -73,7 +84,7 @@ function writeExecutable(path: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
-function editPayload(file: string, toolName = 'Edit') {
+function editPayload(file: string, toolName: string = 'Edit') {
   return {
     hook_event_name: 'PostToolUse',
     tool_name: toolName,
@@ -98,7 +109,6 @@ function runHook(payload: unknown, env: Record<string, string> = {}): HookOutput
       OMC_SKIP_HOOKS: '',
       OMC_STATE_DIR: '',
       OMC_FORMATTER: '',
-      OMC_AUTO_CHECK: '',
       ...env,
     },
   });
@@ -210,16 +220,117 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'node_modules', 'dep', 'index.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  it('leaves formatting to the auto-check when OMC_AUTO_CHECK=1 and formats directly through the module', () => {
+  // OMC_AUTO_CHECK names no feature of this tree: it must not silence the formatter.
+  it('still formats when OMC_AUTO_CHECK=1 is set in the environment', () => {
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
-    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_AUTO_CHECK: '1' })).toEqual({ continue: true });
-    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+    const out = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_AUTO_CHECK: '1' });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const x = 1;\n');
+    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
+  });
 
-    const direct = formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } } });
-    expect(direct).toEqual({ changed: true, formatter: 'stub', errors: [] });
+  it.each(['Write', 'MultiEdit', 'Edit'])('formats the file after a %s and tells the model', (tool) => {
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const out = runHook(editPayload('a.ts', tool), { OMC_FORMATTER: '1' });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const x = 1;\n');
+    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
+  });
+
+  it('does not format after a tool that is not an edit', () => {
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    expect(runHook(editPayload('a.ts', 'Bash'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  });
+
+  // The formatter note and the rules text share one 9000-character context: both must be present and the total must fit.
+  it('keeps the formatter note and the rules text in one context within 9000 characters', () => {
+    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(1000)}`);
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const context = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('formatted by stub');
+    expect(context).toContain('Rule text.');
+    expect(context.length).toBeLessThanOrEqual(9000);
+  });
+
+  // An edit forgets its file in the read-dedup records, and the formatter that runs after it does not bring the record back.
+  it('leaves no read-dedup record of the edited file when the formatter runs', () => {
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'a.ts'), 'const  x=1');
+    const readPayload = {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: join(proj, 'a.ts') },
+      tool_response: { type: 'text' },
+      session_id: 'post-tool-formatter-test',
+      cwd: proj,
+    };
+    const env = { OMC_FORMATTER: '1', OMC_READ_DEDUP: '1' };
+    runHook(readPayload, env);
+    const file = findFiles(base, 'post-tool-formatter-test--main.json');
+    expect(Object.keys(JSON.parse(readFileSync(file[0]!, 'utf8')))).toHaveLength(1);
+
+    runHook(editPayload('a.ts'), env);
+    expect(Object.keys(JSON.parse(readFileSync(file[0]!, 'utf8')))).toEqual([]);
+  });
+
+  // Two formatters that hang must not run past the time budget of the hook: the first is cut at the budget and the second is not started.
+  it('stops trying formatters once the time budget is used up', () => {
+    const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const start = Date.now();
+    const result = formatter.formatAfterEdit({
+      filePath: 'a.ts',
+      cwd: proj,
+      config: { slow1: { command: hang, extensions: ['.ts'] }, slow2: { command: hang, extensions: ['.ts'] } },
+      budgetMs: 1000,
+    });
+
+    expect(Date.now() - start).toBeLessThan(5000);
+    expect(result).toMatchObject({ changed: false, formatter: null });
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors[0]).toMatch(/^slow1: /);
+    expect(result.errors[1]).toBe('slow2: time budget used up');
+  }, 30_000);
+
+  // Windows: a package bin is a shell shim and a .CMD or .BAT file needs a shell, so neither is run.
+  it('does not run a package formatter on Windows, and runs it elsewhere', () => {
+    write(join(proj, 'package.json'), JSON.stringify({ devDependencies: { prettier: '3.0.0' } }));
+    writeExecutable(join(proj, 'node_modules', '.bin', 'prettier'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    expect(formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true })).toMatchObject({ changed: true, formatter: 'prettier' });
+    write(join(proj, 'a.ts'), 'const  x=1');
+    expect(onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true }))).toEqual({
+      changed: false,
+      formatter: null,
+      errors: [],
+    });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  });
+
+  it('does not pick a .CMD shim from PATH on Windows', () => {
+    write(join(proj, 'a.go'), 'package  main\n');
+    writeFileSync(join(binDir, 'gofmt.CMD'), '@echo off\r\n');
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      expect(onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true })).formatter).toBeNull();
+    } finally {
+      process.env.PATH = savedPath;
+    }
   });
 
   it('stays off when the config sets formatter to false, even with OMC_FORMATTER=1', () => {

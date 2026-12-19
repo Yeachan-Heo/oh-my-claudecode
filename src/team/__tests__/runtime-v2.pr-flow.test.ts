@@ -309,6 +309,29 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
   });
 
+  // The resumed branch reaches the worker: the team config names it and the worker worktree is on it.
+  it('starts the worker on the resumed branch when OMC_TEAM_RESUME_BRANCH names one', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', 'named');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    execFileSync('git', ['branch', 'feature/resume'], { cwd, stdio: 'pipe' });
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { readTeamConfig } = await import('../monitor.js');
+
+    await startTeamV2({
+      teamName: 'pr-flow-resume-ok',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const worker = (await readTeamConfig('pr-flow-resume-ok', cwd))?.workers[0];
+    expect(worker?.worktree_branch).toBe('feature/resume');
+    expect(execFileSync('git', ['branch', '--show-current'], { cwd: worker!.worktree_path!, encoding: 'utf8' }).trim()).toBe('feature/resume');
+  });
+
   // A recovered worker is started from the team's stored flow, not from the caller's environment: the stored flow wins both ways.
   it.each([
     ['stored on, caller off', '1', '', '1'],

@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -122,6 +122,7 @@ describe('PR flow: completion requires a PR line', () => {
       created_at: new Date().toISOString(),
       tmux_session: 'test:0',
       next_task_id: 2,
+      pr_flow_base_branch: 'main',
     }, null, 2));
     await writeFile(join(base, 'tasks', '1.json'), JSON.stringify({
       id: '1',
@@ -180,8 +181,17 @@ describe('PR flow: completion requires a PR line', () => {
     expect(completed).toMatchObject({ ok: true });
   });
 
-  it('does not require a PR line without the switch', async () => {
-    delete process.env[PR_FLOW];
+  // The team's stored decision governs the gate, not the env of the process that runs the API call.
+  async function storeBaseBranch(value: string | undefined): Promise<void> {
+    const path = join(getOmcRoot(cwd), 'state', 'team', teamName, 'config.json');
+    const config = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+    if (value === undefined) delete config.pr_flow_base_branch;
+    else config.pr_flow_base_branch = value;
+    await writeFile(path, JSON.stringify(config, null, 2));
+  }
+
+  it('does not require a PR line when the team was stored without the flow, even with the env set', async () => {
+    await storeBaseBranch(undefined);
     const claimToken = await claimed();
     const completed = await executeTeamApiOperation('transition-task-status', {
       team_name: teamName,
@@ -192,6 +202,22 @@ describe('PR flow: completion requires a PR line', () => {
       result: 'Summary: x',
     }, cwd);
     expect(completed.ok).toBe(true);
+  });
+
+  it('requires a PR line when the team was stored with the flow, even with the env unset', async () => {
+    delete process.env[PR_FLOW];
+    const claimToken = await claimed();
+    const completed = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: claimToken,
+      result: 'Summary: x',
+    }, cwd);
+    expect(completed.ok).toBe(false);
+    if (completed.ok) return;
+    expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
   });
 });
 
@@ -260,5 +286,36 @@ describe('ensureWorkerWorktree resumeBranch', () => {
       requireCleanLeader: false,
       resumeBranch: 'feature/x',
     })).toThrow('resume_branch_requires_named_mode');
+  });
+
+  // A resumed branch that does not exist is created from the base ref (the documented behaviour): the worker starts on it.
+  it('creates the resumed branch from the base when it does not exist', () => {
+    const info = ensureWorkerWorktree(teamName, 'worker-1', repoDir, {
+      mode: 'named',
+      requireCleanLeader: false,
+      resumeBranch: 'feature/missing',
+    });
+    expect(info?.branch).toBe('feature/missing');
+    expect(execFileSync('git', ['show-ref', '--verify', 'refs/heads/feature/missing'], { cwd: repoDir, stdio: 'pipe' })).toBeDefined();
+  });
+
+  // A second start reuses the worker worktree, which stays on the resumed branch.
+  it('reuses the worker worktree on the resumed branch when it already exists', () => {
+    const options = { mode: 'named' as const, requireCleanLeader: false, resumeBranch: 'feature/x' };
+    const first = ensureWorkerWorktree(teamName, 'worker-1', repoDir, options);
+    const again = ensureWorkerWorktree(teamName, 'worker-1', repoDir, options);
+    expect(again?.branch).toBe('feature/x');
+    expect(again?.path).toBe(first?.path);
+  });
+
+  // Cleanup removes the worktree, never the resumed user branch.
+  it('keeps the resumed branch when the team worktrees are cleaned up', () => {
+    ensureWorkerWorktree(teamName, 'worker-1', repoDir, {
+      mode: 'named',
+      requireCleanLeader: false,
+      resumeBranch: 'feature/x',
+    });
+    cleanupTeamWorktrees(teamName, repoDir);
+    expect(execFileSync('git', ['show-ref', '--verify', 'refs/heads/feature/x'], { cwd: repoDir, stdio: 'pipe' })).toBeDefined();
   });
 });

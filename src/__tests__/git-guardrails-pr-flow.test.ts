@@ -18,7 +18,7 @@ function setBranch(branch: string): void {
   spawnSync('git', ['-C', repo, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`], { stdio: 'pipe' });
 }
 
-function runGuard(command: string, extraEnv: Record<string, string> = {}): number | null {
+function runGuardFull(command: string, extraEnv: Record<string, string> = {}): { status: number | null; stderr: string } {
   const env: Record<string, string | undefined> = { ...process.env, HOME: home };
   delete env.OMC_GIT_GUARDRAILS;
   delete env.OMC_TEAM_WORKER;
@@ -31,7 +31,11 @@ function runGuard(command: string, extraEnv: Record<string, string> = {}): numbe
     encoding: 'utf8',
     stdio: 'pipe',
   });
-  return result.status;
+  return { status: result.status, stderr: String(result.stderr) };
+}
+
+function runGuard(command: string, extraEnv: Record<string, string> = {}): number | null {
+  return runGuardFull(command, extraEnv).status;
 }
 
 // The guard as Claude Code starts it: through run.cjs, with the plugin root set so that run.cjs runs it as a trusted worker hook.
@@ -163,6 +167,36 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git switch main; git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh pr checkout 1 && git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('git add -A && git commit -m wip && git push origin HEAD', PR_FLOW_WORKER)).toBe(0);
+  });
+
+  // A quoted cd or GIT_ name is text, not a redirect; a read-only branch call is not a branch move.
+  it('does not read quoted text or a read-only branch call as a redirect or a branch move', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git add -A && git commit -q -m "fix cd into worktree" && git push origin HEAD', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('echo "GIT_DIR=/tmp/x" && git push origin HEAD', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('git branch --show-current && git push origin HEAD', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('git branch newname && git push origin HEAD', PR_FLOW_WORKER)).toBe(0);
+  });
+
+  // The refusal names its cause, and the way out: the push goes in a command of its own.
+  it('refuses a push after a directory or repository change, and says to split it', () => {
+    setBranch(WORKER_BRANCH);
+    for (const command of [
+      'cd .. && git push origin HEAD',
+      'GIT_DIR=/tmp/elsewhere git push origin HEAD',
+      'env GIT_DIR=/tmp/elsewhere git push origin HEAD',
+      'export GIT_DIR=/tmp/elsewhere; git push origin HEAD',
+    ]) {
+      expect(runGuard(command, PR_FLOW_WORKER), command).toBe(2);
+    }
+    expect(runGuardFull('cd .. && git push origin HEAD', PR_FLOW_WORKER).stderr).toContain('split the push into its own command');
+  });
+
+  it('refuses an allowed push after a branch change, and says to split it', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git pull --rebase && git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git branch -m renamed && git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuardFull('git pull --rebase && git push origin HEAD', PR_FLOW_WORKER).stderr).toContain('split the push into its own command');
   });
 });
 

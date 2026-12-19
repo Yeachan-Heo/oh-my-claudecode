@@ -4,7 +4,7 @@
 // launcher exit codes (2 configuration, 6 service not ready).
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,20 @@ import { makeTmp, writeProfile, fakeClaude, processAlive, waitProcessGone } from
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const SERVICE_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-local-service.cjs', import.meta.url));
 const WORKER = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
+
+// The file of this name under dir (the service record sits in the state directory of the fixture home).
+function findFile(dir, name) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findFile(path, name);
+      if (hit) return hit;
+    } else if (entry.name === name) {
+      return path;
+    }
+  }
+  return null;
+}
 
 function freePort() {
   return new Promise((done) => {
@@ -265,6 +279,21 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.called).toBe(true);
     expect(starts(f)).toHaveLength(1);
     expect(processAlive(serverPid(f))).toBe(true);
+  }, 30000);
+
+  // A supervisor that has decided to stop marks its record `stopping` before it signals the server. The server still answers while it drains,
+  // so a launcher that starts now must not take that answer as ready: its claude is not started on a server that is going away.
+  it('(12) a launcher that finds the service record marked stopping does not start its child on the draining server', async () => {
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
+    expect((await launch(f)).status).toBe(0);
+    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    const pidFile = findFile(f.dir, 'service.pid');
+    expect(pidFile).not.toBeNull();
+    const record = JSON.parse(readFileSync(pidFile, 'utf8'));
+    writeFileSync(pidFile, JSON.stringify({ ...record, stopping: true }));
+    const r = await launch(f);
+    expect(r.status).toBe(6);
+    expect(r.called).toBe(false);
   }, 30000);
 
   it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {
