@@ -67,7 +67,8 @@ const args = process.argv.slice(2);
 if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ ts: Date.now(), argv: args }) + '\\n');
 let scenario = {};
 try { scenario = JSON.parse(fs.readFileSync(process.env.OMC_FAKE_SCENARIO, 'utf8')); } catch { /* no scenario: empty answers */ }
-const print = (o) => { console.log(JSON.stringify(o)); process.exit(0); };
+// No process.exit here: exit can cut a large write to the pipe short; the script then ends by itself (exit code 0).
+const print = (o) => { process.stdout.write(JSON.stringify(o) + '\n'); };
 if (args[0] === 'team' && args[1] === 'api' && args[2] === 'list-tasks') {
   if (scenario.listTasksExit) process.exit(scenario.listTasksExit);
   print(scenario.listTasks ?? { ok: true, data: { count: 0, tasks: [] } });
@@ -92,7 +93,6 @@ if (args[0] === 'team' && args[1] === 'shutdown') {
   process.exit(scenario.exit ?? 0);
 }
 if (args[0] === 'team' && args[1] === 'status') { console.log('team=' + args[2] + ' phase=executing\\nworker=' + (scenario.worker ?? 'worker-1') + ' working_dir=/x'); process.exit(0); }
-process.exit(0);
 `, { mode: 0o755 });
     // Fake provider-team: logs argv, creates the team state directory FAKE_TEAM_DIR/<team name> (ptask-<id>-actual, or -2 with FAKE_TEAM_NAME=2, or the slug of the text with FAKE_TEAM_NAME=slug), by default at once, with FAKE_TEAM_DIR_AFTER_STOP only when the stop file FAKE_TEAM_STOP exists; exits with FAKE_TEAM_EXIT, waits for the stop file FAKE_TEAM_STOP.
     FAKE_TEAM = join(bin, 'team-fake.cjs');
@@ -499,7 +499,8 @@ process.exit(code);
   });
 
   it('(L7d) a report over the cap is kept cut to 262144 characters: the cut is marked in the task file and in the repeated output, and no surrogate pair is split', async () => {
-    const kept = `${'x'.repeat(262143)}\u{1F600}`; // the emoji is the 262144th character: the cut keeps it whole
+    // 262143 code points of words, then the emoji as the 262144th code point (two UTF-16 units): the cut keeps it whole. The spaces keep the filler clear of the token patterns.
+    const kept = `${'ok '.repeat(87381)}\u{1F600}`;
     const { z, out } = await sweptReport('eee55555', `${kept}tail`);
     check(z.result_saved === kept && out.result_raw === kept, js({ len: z.result_saved?.length, out: out.result_raw?.length }));
     check(z.result_saved_truncated === true && out.result_saved_truncated === true, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
