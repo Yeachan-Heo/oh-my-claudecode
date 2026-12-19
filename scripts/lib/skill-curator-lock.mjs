@@ -29,10 +29,8 @@ function canonicalPath(path) {
 function globalOmcStateRoot(env) {
   const explicitRoot = env.OMC_HOME?.trim();
   if (explicitRoot) return join(explicitRoot, 'state');
-  if (process.platform === 'win32' || process.platform === 'darwin') {
-    const home = process.platform === 'win32' ? (env.USERPROFILE || env.HOME || homedir()) : (env.HOME || homedir());
-    return join(home, '.omc', 'state');
-  }
+  // homedir() reads USERPROFILE on Windows and HOME on macOS, the same variables this root used before.
+  if (process.platform === 'win32' || process.platform === 'darwin') return join(homedir(), '.omc', 'state');
   return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc');
 }
 
