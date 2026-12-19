@@ -1,4 +1,4 @@
-/* global process */
+/* global process, setTimeout */
 // Account pool notices (scripts/accounts-notice.mjs) and the reading of the pool journal (scripts/lib/accounts-view.mjs). The hook runs as
 // hooks/hooks.json runs it: a node process with the event on stdin. The gateway restart uses the real provider-proxy.mjs (a detached server
 // on the fixed port, stopped at the end of its case); no upstream is contacted.

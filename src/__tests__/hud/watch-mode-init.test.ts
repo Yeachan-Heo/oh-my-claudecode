@@ -497,8 +497,8 @@ describe('HUD watch mode initialization', () => {
     writeFileSync(join(accountsDir, 'journal.jsonl'), 'not read\n');
     process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
     try {
-      const config = makeConfig(true);
-      config.elements.accountPool = false;
+      const base = makeConfig(true);
+      const config = { ...base, elements: { ...base.elements, accountPool: false } };
       const hud = await importHudModule({
         config,
         stdin: { ...makeStdin(true), session_id: 'session-1' } as ReturnType<typeof makeStdin>,
