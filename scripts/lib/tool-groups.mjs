@@ -22,6 +22,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'wiki': 'wiki',
   'task-list': 'task-list',
   'agent-result': 'agent-result',
+  'agent': 'agent',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -33,6 +34,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'acp': 'acp',
   'artifact': 'artifact',
 };
 
@@ -49,6 +51,7 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'acp',
   'artifact',
 ];
 
