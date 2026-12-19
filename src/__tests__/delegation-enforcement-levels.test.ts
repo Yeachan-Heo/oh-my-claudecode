@@ -606,6 +606,7 @@ describe('delegation-enforcement-levels', () => {
         'Test task',
         'executor',
         process.cwd(),
+        undefined,
         undefined
       );
     });

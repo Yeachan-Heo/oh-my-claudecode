@@ -78,6 +78,46 @@ describe('agent_yield rules', () => {
     expect(structuredOf(accepted.record).data).toEqual({ files: ['a'] });
   });
 
+  it('enforces the supported schema keywords: types, enum, const, nested properties, items and bounds', () => {
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        status: { enum: ['ok', 'failed'] },
+        code: { const: 0 },
+        count: { type: 'integer', minimum: 0, maximum: 10 },
+        tags: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: 2 },
+        owner: { type: ['object', 'null'], required: ['name'], properties: { name: { type: 'string' } } },
+      },
+      required: ['status'],
+    };
+    const valid = { status: 'ok', code: 0, count: 3, tags: ['a'], owner: null };
+    expect(applyYield(withDeclaration({ schema }), { data: valid }).refusal).toBeUndefined();
+
+    const cases = [
+      [{ ...valid, status: 'maybe' }, '/status must be equal to one of the allowed values'],
+      [{ ...valid, code: 1 }, '/code must be equal to the constant'],
+      [{ ...valid, count: 2.5 }, '/count must be integer'],
+      [{ ...valid, count: 11 }, '/count must be <= 10'],
+      [{ ...valid, tags: [] }, '/tags must NOT have fewer than 1 items'],
+      [{ ...valid, tags: ['a', 'b', 'c'] }, '/tags must NOT have more than 2 items'],
+      [{ ...valid, tags: [''] }, '/tags/0 must NOT have fewer than 1 characters'],
+      [{ ...valid, owner: { name: 4 } }, '/owner/name must be string'],
+      [{ ...valid, extra: true }, '/ must NOT have additional properties'],
+      [{ code: 0 }, "/ must have required property 'status'"],
+    ];
+    for (const [data, message] of cases) {
+      const refused = applyYield(withDeclaration({ schema }), { data }).refusal;
+      expect(refused, JSON.stringify(data)).toContain(message);
+    }
+  });
+
+  it('checks a result against a schema that uses JSON Pointer escapes in property names', () => {
+    const schema = { type: 'object', properties: { 'a/b': { type: 'string' }, 'c~d': { type: 'number' } } };
+    expect(applyYield(withDeclaration({ schema }), { data: { 'a/b': 'x', 'c~d': 1 } }).refusal).toBeUndefined();
+    expect(applyYield(withDeclaration({ schema }), { data: { 'a/b': 1 } }).refusal).toContain('/a~1b must be string');
+  });
+
   it('keeps the schema paths in a refusal to the byte limit and says how many retries remain', () => {
     const required = Array.from({ length: 200 }, (_, i) => `field_number_${i}`);
     const record = withDeclaration({ schema: { type: 'object', required } });

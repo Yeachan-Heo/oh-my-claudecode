@@ -93,6 +93,11 @@ export class AcpConnection {
       },
       maxMessageBytes(env),
     );
+    // Without a listener, a command that cannot start (ENOENT, EACCES) is an uncaught 'error' that ends the host process.
+    // It fails the peer instead, so the pending initialize request rejects with the reason.
+    child.on('error', (error) => {
+      peer.fail(new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${error.message}`));
+    });
     let stderrTail = '';
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {

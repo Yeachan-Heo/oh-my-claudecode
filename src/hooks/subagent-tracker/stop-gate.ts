@@ -1,7 +1,9 @@
 /**
  * Completion gate for OMC subagents on SubagentStop (opt-in: OMC_SUBAGENT_STOP_GATE=1).
  *
- * A stop is held back, with a reason the agent can act on, while the agent's final report is
+ * A stop is held back, with a reason the agent can act on, while the agent still owns a running background job
+ * (OMC_BG_JOBS_GATE=1), or declared a structured result it has not submitted (OMC_AGENT_YIELD=1). Those two apply to
+ * every tracked agent type. For an OMC role only, the stop is also held back while the agent's final report is
  * empty or misses the section its role contract requires. Each agent is held back at most
  * STOP_GATE_MAX_REMINDERS times; after that the stop completes whatever the report says.
  */
@@ -137,11 +139,12 @@ export function reviewVerdictOf(role: string, report: string): string | null {
 /**
  * Decide whether a SubagentStop may complete the agent.
  *
- * Criteria in order: an abnormal termination passes; a host agent passes; the reminder limit passes;
- * (a) an empty or short report reminds; (b) a role with a contract whose report lacks its section
- * reminds (SUCCESS and FAILED: reports exempt); (c) open tasks remind; (d) background jobs the agent
- * still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts); (e) a declared structured result that
- * agent_yield has not submitted reminds (yieldPending, set by the caller from the agent's record).
+ * Criteria in order, for every tracked agent type: an abnormal termination passes; the reminder limit passes;
+ * (a) background jobs the agent still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts); (b) a declared
+ * structured result that agent_yield has not submitted reminds (yieldPending, set by the caller from the record).
+ * Then, for an OMC role only (a host agent type passes from here on): (c) an empty or short report reminds;
+ * (d) a role with a contract whose report lacks its section reminds (SUCCESS and FAILED: reports exempt);
+ * (e) open tasks remind.
  */
 export function evaluateStopGate(input: {
   report: string;
@@ -153,9 +156,20 @@ export function evaluateStopGate(input: {
   yieldPending?: boolean;
 }): StopGateVerdict {
   if (input.abnormal) return PASS;
+  if (input.attempts >= STOP_GATE_MAX_REMINDERS) return PASS;
+
+  if (input.ownedJobs !== undefined && input.ownedJobs.length > 0) {
+    return remind(ownedJobsReason(input.ownedJobs));
+  }
+
+  if (input.yieldPending === true) {
+    // The last reminder names the call, as the structured result is the one thing still missing.
+    const lastReminder = input.attempts + 1 >= STOP_GATE_MAX_REMINDERS;
+    return remind(lastReminder ? YIELD_LAST_REMINDER : YIELD_REMINDER);
+  }
+
   const role = roleOfAgentType(input.agentType);
   if (role === undefined) return PASS;
-  if (input.attempts >= STOP_GATE_MAX_REMINDERS) return PASS;
 
   const text = input.report.trim();
   if (text.length < MIN_FINAL_REPORT_LENGTH) {
@@ -169,16 +183,6 @@ export function evaluateStopGate(input: {
 
   if (input.openTasks.length > 0) {
     return remind(`${input.openTasks.length} task(s) are still open. ${EXIT_OPTIONS}`);
-  }
-
-  if (input.ownedJobs !== undefined && input.ownedJobs.length > 0) {
-    return remind(ownedJobsReason(input.ownedJobs));
-  }
-
-  if (input.yieldPending === true) {
-    // The last reminder names the call, as the structured result is the one thing still missing.
-    const lastReminder = input.attempts + 1 >= STOP_GATE_MAX_REMINDERS;
-    return remind(lastReminder ? YIELD_LAST_REMINDER : YIELD_REMINDER);
   }
 
   return PASS;

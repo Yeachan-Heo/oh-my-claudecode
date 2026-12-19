@@ -13,7 +13,6 @@
 // refused with the failing paths, up to SCHEMA_RETRY_LIMIT refusals; after that the next call is recorded with schema_overridden.
 // A section sent after a terminal result replaces that result.
 
-import Ajv from 'ajv';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -129,20 +128,154 @@ function truncateBytes(text, maxBytes) {
   return out;
 }
 
+/** Keywords of a declared output schema that this check enforces. Any other keyword is refused when the block is declared. */
+const SCHEMA_KEYWORDS = [
+  'type', 'enum', 'const', 'properties', 'required', 'additionalProperties', 'items',
+  'minLength', 'maxLength', 'minItems', 'maxItems', 'minimum', 'maximum',
+];
+/** Keywords that only describe the schema: they are accepted and not enforced. */
+const SCHEMA_ANNOTATIONS = ['$schema', '$id', 'title', 'description', '$comment', 'default', 'examples'];
+const JSON_TYPES = ['array', 'boolean', 'integer', 'null', 'number', 'object', 'string'];
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwn(object, name) {
+  return Object.prototype.hasOwnProperty.call(object, name);
+}
+
+function isNonNegativeInteger(value) {
+  return Number.isInteger(value) && value >= 0;
+}
+
 /**
- * The reason the value fails the declared schema, or undefined when it passes or the schema cannot be compiled (a declaration with
- * an invalid schema is refused when it is declared, so a check that cannot run does not refuse the result).
+ * The reason a declared schema is outside the subset this check enforces, or undefined when every keyword is supported and well formed.
+ * A declaration is checked once, so a result is never accepted against a keyword that was not enforced.
+ */
+function unsupportedSchemaReason(schema, pointer = '') {
+  const where = pointer === '' ? 'the schema' : `the schema at ${pointer}`;
+  if (!isObject(schema)) return `${where} must be a JSON object`;
+  for (const key of Object.keys(schema)) {
+    if (!SCHEMA_KEYWORDS.includes(key) && !SCHEMA_ANNOTATIONS.includes(key)) {
+      return `${where} uses "${key}", which this check does not support (supported: ${SCHEMA_KEYWORDS.join(', ')})`;
+    }
+  }
+  const types = typeof schema.type === 'string' ? [schema.type] : schema.type;
+  if (schema.type !== undefined && !(Array.isArray(types) && types.length > 0 && types.every((type) => JSON_TYPES.includes(type)))) {
+    return `${where}: type must be a JSON type name (${JSON_TYPES.join(', ')}) or a non-empty list of them`;
+  }
+  if (schema.enum !== undefined && !Array.isArray(schema.enum)) return `${where}: enum must be an array`;
+  if (schema.required !== undefined && !(Array.isArray(schema.required) && schema.required.every((name) => typeof name === 'string'))) {
+    return `${where}: required must be a list of property names`;
+  }
+  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean') {
+    return `${where}: additionalProperties must be true or false`;
+  }
+  for (const key of ['minLength', 'maxLength', 'minItems', 'maxItems']) {
+    if (schema[key] !== undefined && !isNonNegativeInteger(schema[key])) return `${where}: ${key} must be a non-negative integer`;
+  }
+  for (const key of ['minimum', 'maximum']) {
+    if (schema[key] !== undefined && !(typeof schema[key] === 'number' && Number.isFinite(schema[key]))) {
+      return `${where}: ${key} must be a number`;
+    }
+  }
+  if (schema.properties !== undefined) {
+    if (!isObject(schema.properties)) return `${where}: properties must be an object`;
+    for (const [name, sub] of Object.entries(schema.properties)) {
+      const reason = unsupportedSchemaReason(sub, `${pointer}/properties/${escapePointer(name)}`);
+      if (reason !== undefined) return reason;
+    }
+  }
+  if (schema.items !== undefined) {
+    const reason = unsupportedSchemaReason(schema.items, `${pointer}/items`);
+    if (reason !== undefined) return reason;
+  }
+  return undefined;
+}
+
+function escapePointer(name) {
+  return name.replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function hasJsonType(value, type) {
+  switch (type) {
+    case 'array': return Array.isArray(value);
+    case 'object': return isObject(value);
+    case 'string': return typeof value === 'string';
+    case 'number': return typeof value === 'number' && Number.isFinite(value);
+    case 'integer': return Number.isInteger(value);
+    case 'boolean': return typeof value === 'boolean';
+    case 'null': return value === null;
+    default: return false;
+  }
+}
+
+/** Deep equality of two JSON values, for enum and const. */
+function sameJson(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i]));
+  if (isObject(a) && isObject(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((key) => hasOwn(b, key) && sameJson(a[key], b[key]));
+  }
+  return false;
+}
+
+/** Collects the failures of a value against a schema of the supported subset, one entry per failing keyword. */
+function collectErrors(schema, value, pointer, errors) {
+  const fail = (message) => errors.push({ pointer, message });
+  if (schema.type !== undefined) {
+    const types = typeof schema.type === 'string' ? [schema.type] : schema.type;
+    if (!types.some((type) => hasJsonType(value, type))) {
+      fail(`must be ${types.join(' or ')}`);
+      return;
+    }
+  }
+  if (schema.enum !== undefined && !schema.enum.some((item) => sameJson(item, value))) {
+    fail('must be equal to one of the allowed values');
+  }
+  if (schema.const !== undefined && !sameJson(schema.const, value)) fail('must be equal to the constant');
+  if (typeof value === 'string') {
+    const length = [...value].length;
+    if (schema.minLength !== undefined && length < schema.minLength) fail(`must NOT have fewer than ${schema.minLength} characters`);
+    if (schema.maxLength !== undefined && length > schema.maxLength) fail(`must NOT have more than ${schema.maxLength} characters`);
+  }
+  if (typeof value === 'number') {
+    if (schema.minimum !== undefined && value < schema.minimum) fail(`must be >= ${schema.minimum}`);
+    if (schema.maximum !== undefined && value > schema.maximum) fail(`must be <= ${schema.maximum}`);
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) fail(`must NOT have fewer than ${schema.minItems} items`);
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) fail(`must NOT have more than ${schema.maxItems} items`);
+    if (schema.items !== undefined) {
+      value.forEach((item, index) => collectErrors(schema.items, item, `${pointer}/${index}`, errors));
+    }
+  }
+  if (isObject(value)) {
+    const properties = schema.properties ?? {};
+    for (const name of schema.required ?? []) {
+      if (!hasOwn(value, name)) errors.push({ pointer, message: `must have required property '${name}'` });
+    }
+    for (const [name, sub] of Object.entries(properties)) {
+      if (hasOwn(value, name)) collectErrors(sub, value[name], `${pointer}/${escapePointer(name)}`, errors);
+    }
+    if (schema.additionalProperties === false && Object.keys(value).some((name) => !hasOwn(properties, name))) {
+      fail('must NOT have additional properties');
+    }
+  }
+}
+
+/**
+ * The reason the value fails the declared schema, or undefined when it passes. The declaration was checked against the supported subset
+ * when it was made (see parseAgentDeclaration), so every keyword here is enforced.
  */
 function schemaProblem(schema, value) {
-  let validate;
-  try {
-    validate = new Ajv({ allErrors: true, strict: false }).compile(schema);
-  } catch {
-    return undefined;
-  }
-  if (validate(value)) return undefined;
-  const text = (validate.errors ?? []).map((error) => `${error.instancePath || '/'} ${error.message}`).join('; ');
-  return truncateBytes(text || 'value does not match', SCHEMA_REASON_MAX_BYTES);
+  const errors = [];
+  collectErrors(schema, value, '', errors);
+  if (errors.length === 0) return undefined;
+  const text = errors.map(({ pointer, message }) => `${pointer || '/'} ${message}`).join('; ');
+  return truncateBytes(text, SCHEMA_REASON_MAX_BYTES);
 }
 
 function accept(record, note) {
@@ -334,10 +467,9 @@ export function parseAgentDeclaration(prompt) {
     if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) {
       return { refusal: 'The ```omc-yield block must be one JSON Schema object.' };
     }
-    try {
-      new Ajv({ allErrors: true, strict: false }).compile(schema);
-    } catch (error) {
-      return { refusal: `The \`\`\`omc-yield block is not a valid JSON Schema: ${error.message}` };
+    const reason = unsupportedSchemaReason(schema);
+    if (reason !== undefined) {
+      return { refusal: `The \`\`\`omc-yield block is not a valid JSON Schema of the supported subset: ${reason}.` };
     }
     declaration.schema = schema;
   }
@@ -418,6 +550,9 @@ export function declarePending(omcRoot, sessionId, subagentType, declaration) {
 /**
  * Gives a pending declaration to the subagent that starts: the oldest one of the same type that is not expired becomes the record of the
  * agent. Returns true when a record was made.
+ *
+ * Known limit: a SubagentStart carries no tool-use id, so the pairing is by type and creation order only. Parallel Agent calls of one type
+ * with different schemas can swap their declarations, and a declaration whose Agent call was denied stays pending for PENDING_TTL_MS.
  */
 export function adoptPendingDeclaration(omcRoot, sessionId, agentId, agentType) {
   const dir = sessionDirPath(omcRoot, sessionId, PENDING_DIR);
