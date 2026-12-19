@@ -6,9 +6,11 @@
 //
 // Client seam (the engine calls only these): name, defaultBaseUrl, defaultKeyEnv, customIdMax, customIdOf(engineId),
 // submit, status, results, list, probe, cancel. Every call throws WireError. `definite` is true when nothing was created:
-// a 4xx answer, or a connection that failed before the request was processed (name resolution, a refused connection, a
-// TLS certificate error, a redirect answer). A resubmission is then safe. Reads (status, list, probe, results) retry
-// transient failures (429, 5xx, a dropped connection) inside the wire; creates and cancels are never retried here.
+// a 4xx answer, a 529 (overloaded) answer, or a connection that failed before the request was processed (name resolution,
+// a refused connection, a TLS certificate error, a redirect answer). A resubmission is then safe. Reads (status, list,
+// probe, results) retry transient failures (429, 5xx, a dropped connection, a body that stops) inside the wire; creates
+// and cancels are never retried here. The results URL is built from the endpoint and the batch id: the answer's
+// results_url is only checked for presence, so the key never travels to an address the endpoint did not give us.
 
 const { setTimeout: sleep } = require('node:timers/promises');
 const { mask } = require('./redact.cjs');
@@ -108,19 +110,28 @@ async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, cont
       detail = '';
     }
     const text = `HTTP ${response.status}${detail ? `: ${String(detail).slice(0, 200)}` : ''}`;
-    // A 4xx answer is a refusal; a 5xx answer leaves the outcome unknown. 429 and 5xx are transient for the reads.
+    // A 4xx answer is a refusal, and so is 529 (overloaded): nothing was created. Any other 5xx leaves the outcome unknown.
+    // 429 and 5xx are transient for the reads.
     const transient = response.status === 429 || response.status >= 500;
-    throw new WireError(mask(text), response.status >= 400 && response.status < 500, { transient, retryAfterMs: retryAfterOf(response) });
+    const definite = (response.status >= 400 && response.status < 500) || response.status === 529;
+    throw new WireError(mask(text), definite, { transient, retryAfterMs: retryAfterOf(response) });
   }
   return response;
 }
 
+// A body that is not JSON is a refusal of the answer. A body that stops after its answer began is transient: the read is repeated.
 async function json(response) {
   try {
     return await response.json();
-  } catch {
-    throw new WireError('the answer is not JSON', false);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new WireError('the answer is not JSON', false);
+    throw new WireError(`the answer body stopped (${error.name}); read it again`, false, { transient: true });
   }
+}
+
+// One read of a JSON answer. The request and the body read are repeated together on a transient failure.
+function readJson(method, url, apiKey) {
+  return retrying(async () => json(await request(method, url, apiKey)));
 }
 
 function paramsOf(request) {
@@ -163,14 +174,6 @@ function normalize(line) {
   return { customId, status, text: '', stopReason: null, toolUse: false, error: mask(String(error)).slice(0, 200) };
 }
 
-function sameOrigin(a, b) {
-  try {
-    return new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
-}
-
 // Creates one batch. requests: [{ customId, model, maxTokens, system, text }]. Returns { remoteId }.
 async function submit({ baseUrl, apiKey, requests }) {
   const body = { requests: requests.map((r) => ({ custom_id: customIdOf(r.customId), params: paramsOf(r) })) };
@@ -180,7 +183,7 @@ async function submit({ baseUrl, apiKey, requests }) {
 }
 
 async function status({ baseUrl, apiKey, remoteId }) {
-  const batch = await json(await retrying(() => request('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey)));
+  const batch = await readJson('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey);
   return {
     processingStatus: batch.processing_status ?? null,
     requestCounts: batch.request_counts ?? {},
@@ -188,11 +191,11 @@ async function status({ baseUrl, apiKey, remoteId }) {
   };
 }
 
-// Streams the results file line by line. The results URL must be on the endpoint's origin, so the key never travels elsewhere.
-// The body is bounded by an idle limit: the timer is re-armed on every chunk, so a large file that keeps flowing is not cut,
-// while a stalled connection is. Any failure while reading the body is a WireError, like the other wire failures.
-async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }) {
-  if (!sameOrigin(baseUrl, resultsUrl)) throw new WireError('results_url is not on the endpoint origin', false);
+// Streams the results file line by line. The URL is `<baseUrl>/v1/messages/batches/<id>/results`, so the key only ever goes to
+// the endpoint the task was created with. The body is bounded by an idle limit: the timer is re-armed on every chunk, so a
+// large file that keeps flowing is not cut, while a stalled connection is. Any failure while reading the body is a WireError.
+async function results({ baseUrl, apiKey, remoteId, idleMs = RESULTS_IDLE_MS }) {
+  const resultsUrl = `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}/results`;
   // Each try has its own controller; the idle timer aborts the controller of the try that is streaming the body.
   let controller = null;
   const response = await retrying(() => {
@@ -242,7 +245,7 @@ async function list({ baseUrl, apiKey, notBefore }) {
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
     if (afterId !== null) query.set('after_id', afterId);
-    const body = await json(await retrying(() => request('GET', `${baseUrl}${BATCHES}?${query}`, apiKey)));
+    const body = await readJson('GET', `${baseUrl}${BATCHES}?${query}`, apiKey);
     if (!Array.isArray(body?.data)) throw new WireError('the list answer has no data array', false);
     for (const batch of body.data) {
       out.push({ remoteId: batch.id, createdAt: batch.created_at, requestCounts: batch.request_counts ?? {} });
@@ -257,7 +260,7 @@ async function list({ baseUrl, apiKey, notBefore }) {
 
 // One list call, no billing: verifies the key and the endpoint for `check`.
 async function probe({ baseUrl, apiKey }) {
-  await json(await retrying(() => request('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey)));
+  await readJson('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey);
 }
 
 async function cancel({ baseUrl, apiKey, remoteId }) {
