@@ -1849,7 +1849,13 @@ def registered_runtime_files():
                     # The whole command is scanned again with its gettext quotes read as plain quotes, so that a nested `bash -c`
                     # holding one does not hide the words of the command around it (e.decoded is the inner command only, when the quote is nested).
                     scan_text = GETTEXT_QUOTE.sub('"', command)
-                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
+                    try:
+                        found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
+                    except UnknownProgram as e:
+                        # the directories that the cd of the command names are where its bare operands are looked up as files (`python audit.py` after `cd DIR`)
+                        found += unknown_entries(f'{e}: {command[:60]}', e)
+                        if os.name == 'nt':
+                            found.extend(windows_literal_entries(scan_text, env, recovered, e.search, e.cwd))
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
@@ -1857,7 +1863,7 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     # An ambiguous stream (e.g. Python -W ignore::Category)
                     # does not make literal script paths elsewhere unknown.
-                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search, e.cwd))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
