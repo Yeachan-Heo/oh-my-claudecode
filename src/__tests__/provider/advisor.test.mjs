@@ -375,7 +375,34 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     check(check1('C:\\proj\\..\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('C:\\proj\\..\\other\\a.txt')));
     check(check1('C:\\proj\\.git\\config').refusal?.includes('component'), js(check1('C:\\proj\\.git\\config')));
     check(check1('C:\\proj\\sub\\.omc\\state.json').refusal?.includes('component'), js(check1('C:\\proj\\sub\\.omc\\state.json')));
-    check(check1('C:\\proj\\.env').refusal, js(check1('C:\\proj\\.env')));
+    check(check1('C:\\proj\\.env').refusal?.includes('key file'), js(check1('C:\\proj\\.env')));
+  });
+
+  it('(verify-path fs) the default path API and the real realpath: a sibling that starts with the base, a symlink out, a `..foo` directory, the base itself and a parent of it', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const root = join(TMP, 'verify-path-fs');
+    const base = join(root, 'proj');
+    mkdirSync(join(base, '..foo'), { recursive: true });
+    mkdirSync(join(root, 'proj-evil'));
+    mkdirSync(join(base, '.git'));
+    writeFileSync(join(base, 'a.txt'), 'a');
+    writeFileSync(join(base, '..foo', 'b.txt'), 'b');
+    writeFileSync(join(base, '.git', 'config'), 'c');
+    writeFileSync(join(base, '.env'), 'E=1');
+    writeFileSync(join(root, 'proj-evil', 'x.txt'), 'x');
+    writeFileSync(join(root, 'outside.txt'), 'o');
+    symlinkSync(join(root, 'outside.txt'), join(base, 'link.txt'));
+    const baseReal = realpathSync(base);
+    const check2 = (raw) => verifyPath(raw, base, { env: {} });
+    check(check2('a.txt').real === join(baseReal, 'a.txt'), js(check2('a.txt')));
+    check(check2('..foo/b.txt').real === join(baseReal, '..foo', 'b.txt'), js(check2('..foo/b.txt')));
+    check(check2(join(root, 'proj-evil', 'x.txt')).refusal?.startsWith('outside the worktree'), js(check2(join(root, 'proj-evil', 'x.txt'))));
+    check(check2('../proj-evil/x.txt').refusal?.startsWith('outside the worktree'), js(check2('../proj-evil/x.txt')));
+    check(check2('link.txt').refusal?.startsWith('outside the worktree'), js(check2('link.txt')));
+    check(check2('..').refusal?.startsWith('outside the worktree'), js(check2('..')));
+    check(js(check2(base)) === js({ real: baseReal }), js(check2(base)));
+    check(check2('.git/config').refusal?.includes('component'), js(check2('.git/config')));
+    check(check2('.env').refusal?.includes('key file'), js(check2('.env')));
   });
 
   it('(verify-path case) the forbidden components, the key files and the credential pattern ignore case, on every platform', () => {
@@ -388,6 +415,10 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     check(refusal('C:\\proj\\.Claude\\settings.json', 'C:\\proj', win).includes('component'), 'mixed-case .Claude under a win32 base');
     check(refusal('C:\\proj\\.ENV', 'C:\\proj', win).includes('key file'), 'upper-case .ENV under a win32 base');
     check(refusal('C:\\proj\\A.PEM', 'C:\\proj', win).includes('key file'), 'upper-case A.PEM under a win32 base');
+    // Windows drops trailing dots and spaces from a name: `.git.` is `.git`, and `.env ` is `.env`.
+    check(refusal('C:\\proj\\.git.\\config', 'C:\\proj', win).includes('component'), 'trailing dot on .git under a win32 base');
+    check(refusal('C:\\proj\\.env ', 'C:\\proj', win).includes('key file'), 'trailing space on .env under a win32 base');
+    check(refusal('C:\\proj\\x.pem ', 'C:\\proj', win).includes('key file'), 'trailing space on x.pem under a win32 base');
     // The same names on a POSIX base: the checks do not depend on the host file system.
     const posix = require('node:path').posix;
     check(refusal('/proj/.GIT/config', '/proj', posix).includes('component'), 'uppercase .GIT on a posix base');
