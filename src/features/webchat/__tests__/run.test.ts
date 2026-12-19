@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readClipboardText } from '../clipboard.js';
@@ -116,6 +116,52 @@ describe('omc webchat run', () => {
     expect(io.log).toHaveBeenCalledWith(expect.stringContaining('path .env refused'));
     expect(nextLine).not.toHaveBeenCalled();
     expect(readFileSync(join(root, '.env'), 'utf-8')).toBe('SECRET=1\n');
+  });
+
+  it('keeps polling when the clipboard cannot be read, logs the failure once, and applies a later block', async () => {
+    let reads = 0;
+    const nextLine = vi.fn(async () => '\n');
+    const io = fakeIo({
+      readClipboard: () => {
+        reads += 1;
+        if (reads === 2 || reads === 3) throw new Error('OMC_WEBCHAT_PASTE_CMD failed: exit status 1');
+        return reads === 1 ? '' : `a.txt\n${FENCE}\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n${FENCE}\n`;
+      },
+      nextLine,
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 5 });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('ONE\n');
+    expect(nextLine).toHaveBeenCalledTimes(1);
+    const failures = vi.mocked(io.log).mock.calls.filter(([line]) => String(line).startsWith('Clipboard not read'));
+    expect(failures).toHaveLength(1);
+  });
+
+  it('reads an empty clipboard as no text when a reader is installed and exits non-zero', () => {
+    const bin = mkdtempSync(join(root, 'bin-'));
+    writeFileSync(join(bin, 'wl-paste'), '#!/bin/sh\nexit 1\n');
+    chmodSync(join(bin, 'wl-paste'), 0o755);
+    const previousPath = process.env.PATH;
+    delete process.env.OMC_WEBCHAT_PASTE_CMD;
+    process.env.PATH = bin;
+    try {
+      expect(readClipboardText(root)).toBe('');
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+
+  it('refuses to read the clipboard when no reader is installed', () => {
+    const empty = mkdtempSync(join(root, 'empty-'));
+    const previousPath = process.env.PATH;
+    delete process.env.OMC_WEBCHAT_PASTE_CMD;
+    process.env.PATH = empty;
+    try {
+      expect(() => readClipboardText(root)).toThrow(/no clipboard reader found/);
+    } finally {
+      process.env.PATH = previousPath;
+    }
   });
 
   it('never asks for confirmation for text without a valid block', async () => {

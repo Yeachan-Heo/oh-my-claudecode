@@ -172,4 +172,13 @@ describe('retention of the event journal', () => {
 
     expect(recordNames(c)).toEqual(['000000000997.json', '000000000998.json', '000000000999.json']);
   }, CASE_MS);
+
+  it('reports a checkpoint below the head as truncated when every record is pruned away, and not the head itself', () => {
+    const c = fresh();
+    seedJournal(c, 50, []);
+    const environment = envFor(c);
+
+    expect(L.readJournal(40, 100, environment)).toMatchObject({ truncated: true, since: 40, floor: 0, head: 50, records: [] });
+    expect(L.readJournal(50, 100, environment)).toMatchObject({ truncated: false, since: 50, floor: 0, head: 50, records: [] });
+  });
 });

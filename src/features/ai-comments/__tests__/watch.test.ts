@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { channelInboxDir, deliverToChannelInbox } from '../channel-inbox.js';
 import { deliverToTmuxPane, startAiCommentWatch } from '../watch.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -126,6 +127,36 @@ describe('startAiCommentWatch with a tmux sink', () => {
       expect(literals[0]).not.toContain('ignored note');
     } finally {
       watch.close();
+    }
+  });
+});
+
+describe('startAiCommentWatch with the channel sink and the state root inside the repository', () => {
+  it('sends an action comment once and does not read its own inbox files', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-ai-comments-inbox-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      // The command puts the state root at <repo>/.omc, so the inbox and sent.json are inside the watched tree.
+      const omcRoot = join(repo, '.omc');
+      const inbox = () => (existsSync(channelInboxDir(omcRoot)) ? readdirSync(channelInboxDir(omcRoot)).filter((n) => n.endsWith('.json')) : []);
+      const watch = startAiCommentWatch({
+        root: repo,
+        omcRoot,
+        debounceMs: 50,
+        deliver: (delivery) => deliverToChannelInbox(omcRoot, delivery),
+      });
+      try {
+        writeFileSync(join(repo, 'a.py'), '# AI! do x\n');
+        await waitFor(() => inbox().length === 1);
+        await sleep(500);
+
+        expect(inbox()).toHaveLength(1);
+        expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(true);
+      } finally {
+        watch.close();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });

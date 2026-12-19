@@ -102,3 +102,31 @@ describe('omc tasks events', () => {
     expect(names).toEqual(['000000000005.json', '000000000006.json', '000000000007.json', '000000000008.json', '000000000009.json']);
   });
 });
+
+describe('the journal switch in the env block of settings.json', () => {
+  const settingsLogs = () => join(TMP, 'settings-logs');
+
+  beforeAll(() => {
+    // Eight list changes written with the switch in the process environment, as the hooks write them.
+    for (let n = 1; n <= 8; n += 1) {
+      L.recordListCall(
+        { session_id: 'settings-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `settings-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: settingsLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+  });
+
+  it('tails the journal when OMC_TASK_JOURNAL=1 is set only in settings.json, with an empty process environment', async () => {
+    const lines: string[] = [];
+    const result = await tasksCommand(['events', 'tail'], {
+      cwd: CWD,
+      processEnv: {},
+      settings: { env: { OMC_TASK_JOURNAL: '1', OMC_TASK_LIST_LOG_DIR: settingsLogs() } },
+      since: '0',
+      write: (text: string) => lines.push(text),
+    });
+
+    expect(result.code).toBe(0);
+    expect(seqsOf(lines)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+});

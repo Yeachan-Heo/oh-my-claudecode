@@ -103,6 +103,35 @@ describe('applyWebchatBlocks', () => {
     expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('second\nbeta\n');
   });
 
+  it('refuses a whole-file answer over a file that holds a secret the package showed masked, and writes nothing', () => {
+    const original = 'API_KEY = "abcdefghijklmnop1234"\nDEBUG = 1\n';
+    writeFileSync(join(root, 'settings.py'), original);
+    const withPlaceholder = parseWebchatBlocks(`settings.py\n${FENCE}\n[REDACTED]\nDEBUG = 2\n${FENCE}\n`);
+    const withoutTheLine = parseWebchatBlocks(`settings.py\n${FENCE}\nDEBUG = 2\n${FENCE}\n`);
+
+    expect(() => applyWebchatBlocks(root, withPlaceholder, { dryRun: true })).toThrow(/masked/);
+    expect(() => applyWebchatBlocks(root, withPlaceholder, { dryRun: false })).toThrow(/masked/);
+    expect(() => applyWebchatBlocks(root, withoutTheLine, { dryRun: false })).toThrow(/masked/);
+    expect(readFileSync(join(root, 'settings.py'), 'utf-8')).toBe(original);
+  });
+
+  it('refuses the placeholder written into a file that holds no secret, and writes nothing', () => {
+    writeFileSync(join(root, 'a.txt'), 'one\n');
+    const blocks = parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\none\n=======\n[REDACTED]\n>>>>>>> REPLACE\n');
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/placeholder/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\n');
+  });
+
+  it('applies an edit that does not touch a masked line, and the secret stays in the file', () => {
+    writeFileSync(join(root, 'settings.py'), 'API_KEY = "abcdefghijklmnop1234"\nDEBUG = 1\n');
+    const blocks = parseWebchatBlocks('settings.py\n<<<<<<< SEARCH\nDEBUG = 1\n=======\nDEBUG = 2\n>>>>>>> REPLACE\n');
+
+    applyWebchatBlocks(root, blocks, { dryRun: false });
+
+    expect(readFileSync(join(root, 'settings.py'), 'utf-8')).toBe('API_KEY = "abcdefghijklmnop1234"\nDEBUG = 2\n');
+  });
+
   it.each([
     '.env',
     '.env.production',
