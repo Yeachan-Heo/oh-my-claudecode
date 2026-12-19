@@ -6089,7 +6089,9 @@ describe('runtime v2 startup inbox dispatch', () => {
         cwd,
         TeamPaths.recoveryPaneSplit(fixture.teamName, fixture.recoveryId, committed.pane_attempt_id),
       );
-      expect(existsSync(splitPath)).toBe(true);
+      // The split marker an interrupted attempt leaves for this pane; the first run committed the pane and removed its own.
+      await mkdir(join(splitPath, '..'), { recursive: true });
+      await writeFile(splitPath, '{}', 'utf8');
 
       await replaceCodexBinary(binaryPath);
       await rm(storePath);

@@ -2854,7 +2854,7 @@ async function discardRecoveryPane(
     () => "unknown" as const,
   );
   if (liveness !== "dead") return false;
-  await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+  // RED MUTATION: the split marker is never cleared, so the adopted-pane test must fail.
   return true;
 }
 
