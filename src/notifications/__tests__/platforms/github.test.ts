@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { join } from "path";
 import { routeSessionId } from "../../headless-runner.js";
-import { pollGithubOnce, type GithubChannelOptions } from "../../platforms/github.js";
+import {
+  ERROR_COMMENT,
+  REPLY_SEGMENT_BYTES,
+  mentionsLogin,
+  pollGithubOnce,
+  splitReply,
+  type GithubChannelOptions,
+} from "../../platforms/github.js";
 import { createGithubFixture, githubComment, githubThread, type GithubFixture } from "./github-fixtures.js";
 
 const ROUTE = "acme/app#issue:12";
@@ -101,5 +108,92 @@ describe("GitHub channel: inbound", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].at(-1)).toContain("Fix it");
     expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/2");
+  });
+});
+
+describe("GitHub channel: replies and failures", () => {
+  it("posts one failure comment after three failed attempts to a mention", async () => {
+    fx.setClaudeFails(true);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([
+      { outcome: "skipped", reason: "machine_author" },
+      { outcome: "failed", attempts: 3, errorComment: true },
+    ]);
+    expect(fx.claudeCalls()).toHaveLength(3);
+    expect(fx.posts()).toEqual([ERROR_COMMENT]);
+  });
+
+  it("posts a failure comment for an assignment without a mention", async () => {
+    fx.setClaudeFails(true);
+    fx.setFixture("notifications", [githubThread("2", "assign", 13)]);
+    fx.setFixture("repos/acme/app/issues/13", { title: "Fix it", body: "", user: { login: "alice", type: "User" } });
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "failed", attempts: 3, errorComment: true }]);
+    expect(fx.posts()).toEqual([ERROR_COMMENT]);
+  });
+
+  it("posts no failure comment for an unmentioned request that is not an assignment", async () => {
+    fx.setClaudeFails(true);
+    fx.setFixture("repos/acme/app/issues/12/comments", [githubComment(106, "alice", "User", "plain question")]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "failed", attempts: 3, errorComment: false }]);
+    expect(fx.posts()).toEqual([]);
+  });
+
+  it("splits a 100 000 character answer into three comments under the comment cap", async () => {
+    fx.setAnswer("a".repeat(100_000));
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "skipped" }, { outcome: "answered", segments: 3 }]);
+    const bodies = fx.posts();
+    expect(bodies).toHaveLength(3);
+    expect(bodies.join("")).toBe("a".repeat(100_000));
+    for (const body of bodies) {
+      expect(body.length).toBeLessThan(65_536);
+      expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(REPLY_SEGMENT_BYTES);
+    }
+  });
+
+  it("does not send a comment again after its POST was refused and its outcome is unknown", async () => {
+    fx.setPostFails(true);
+
+    const first = await pollGithubOnce(options);
+    fx.setPostFails(false);
+    const second = await pollGithubOnce(options);
+
+    expect(first).toMatchObject([{ outcome: "skipped" }, { outcome: "send_unknown" }]);
+    expect(second).toEqual([]);
+    expect(fx.posts()).toHaveLength(1);
+    expect(fx.claudeCalls()).toHaveLength(1);
+  });
+});
+
+describe("GitHub channel: text helpers", () => {
+  it("splits by UTF-8 bytes at character boundaries", () => {
+    expect(splitReply("")).toEqual([]);
+    expect(splitReply("short")).toEqual(["short"]);
+
+    const text = "ż".repeat(30_000);
+    const segments = splitReply(text);
+    expect(segments).toHaveLength(2);
+    expect(segments.join("")).toBe(text);
+    for (const segment of segments) {
+      expect(Buffer.byteLength(segment, "utf8")).toBeLessThanOrEqual(REPLY_SEGMENT_BYTES);
+    }
+  });
+
+  it("matches the bot login as a mention, case-insensitively, and not inside a longer name", () => {
+    expect(mentionsLogin("@omcbot sprawdź", "omcbot")).toBe(true);
+    expect(mentionsLogin("hi @OMCBOT", "omcbot")).toBe(true);
+    expect(mentionsLogin("@omcbot2 hi", "omcbot")).toBe(false);
+    expect(mentionsLogin("mail me@omcbot", "omcbot")).toBe(false);
+    expect(mentionsLogin("no mention", "omcbot")).toBe(false);
   });
 });
