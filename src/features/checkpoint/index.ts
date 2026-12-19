@@ -77,13 +77,18 @@ function repoToplevel(cwd: string): string {
   return toplevel;
 }
 
+export interface CheckpointOptions {
+  /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
+  readonly exclude?: readonly string[];
+}
+
 /**
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
  *
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
-export function createCheckpoint(cwd: string, label: string): string {
+export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
   if (typeof label !== "string" || label.trim().length === 0) {
     throw new CheckpointError("checkpoint label must not be empty");
   }
@@ -106,7 +111,8 @@ export function createCheckpoint(cwd: string, label: string): string {
       env: tmpIndexEnv,
       input: trackedEntries,
     });
-    git(["add", "-A", "--"], { cwd: toplevel, env: tmpIndexEnv });
+    const excludes = (options.exclude ?? []).map((path) => `:(exclude,literal)${path}`);
+    git(["add", "-A", "--", ".", ...excludes], { cwd: toplevel, env: tmpIndexEnv });
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 
     // Parent onto HEAD when the repository has commits; orphan trees are
