@@ -134,14 +134,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
-      "class": "public"
-    },
-    {
-      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
-      "class": "public"
-    },
-    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
@@ -186,6 +178,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
@@ -215,6 +215,22 @@
     },
     {
       "name": "OMC_GROUPED_OUTPUT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_BANK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_URL",
       "class": "public"
     },
     {
