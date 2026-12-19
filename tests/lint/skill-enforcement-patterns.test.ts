@@ -9,6 +9,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -32,9 +33,9 @@ const REFERENCE_MIN_BYTES = 2500;
 const REFERENCE_MAX_BYTES = 3300;
 const FENCE = "```";
 
-// Process skills that carry the reference patterns. Each entry is checked for
-// at most one Iron Law block.
-export const SKILLS_WITH_PATTERNS: string[] = [];
+// Skills that carry the reference patterns. Each entry must carry an Iron Law
+// and at most one Iron Law block.
+export const SKILLS_WITH_PATTERNS: string[] = ["skillify", "figure-it-out"];
 
 function readSkill(root: string, skill: string): string {
   return readFileSync(join(root, "skills", skill, "SKILL.md"), "utf-8");
@@ -66,6 +67,14 @@ function ironLawErrors(root: string, skills: readonly string[]): string[] {
     const count = countIronLawBlocks(readSkill(root, skill));
     return count > 1 ? [`${skill}: ${count} Iron Law blocks, at most one`] : [];
   });
+}
+
+function linkingSkills(root: string): string[] {
+  return readdirSync(join(root, "skills")).filter(
+    (skill) =>
+      existsSync(join(root, "skills", skill, "SKILL.md")) &&
+      readSkill(root, skill).includes(REFERENCE_NAME)
+  );
 }
 
 function linkErrors(root: string, skill: string): string[] {
@@ -138,7 +147,18 @@ describe("enforcement patterns reference", () => {
     expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 2 Iron Law blocks, at most one"]);
   });
 
+  it("lists every shipped skill that links the reference", () => {
+    expect(linkingSkills(REPO_ROOT).filter((skill) => !SKILLS_WITH_PATTERNS.includes(skill))).toEqual([]);
+  });
+
   it("passes for the current SKILLS_WITH_PATTERNS list", () => {
     expect(ironLawErrors(REPO_ROOT, SKILLS_WITH_PATTERNS)).toEqual([]);
+  });
+
+  it("names a listed skill that is missing its Iron Law", () => {
+    writeSkill(tmp, "figure-it-out", "---\nname: figure-it-out\ndescription: fixture\n---\n\n## Steps\n\nNo pattern here.\n");
+    expect(ironLawErrors(tmp, ["figure-it-out"])).toEqual([
+      "figure-it-out: SKILL.md does not carry an Iron Law",
+    ]);
   });
 });

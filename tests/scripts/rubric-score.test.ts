@@ -167,3 +167,21 @@ describe('scripts/rubric-score.mjs CLI', () => {
     expect(existsSync(join(runDir, 'rubric.lock'))).toBe(false);
   });
 });
+
+describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
+  const skill = readFileSync(join(REPO, 'skills', 'refine', 'SKILL.md'), 'utf8');
+  const step0 = skill.slice(skill.indexOf('**0.'), skill.indexOf('**1.'));
+
+  it('documents every non-zero exit code the CLI returns', () => {
+    const source = readFileSync(SCRIPT, 'utf8');
+    const codes = [...new Set([...source.matchAll(/fail\((\d+),/g)].map((match) => match[1]))];
+    expect(codes.sort()).toEqual(['1', '2', '4']);
+    for (const code of codes) {
+      expect(skill, `exit code ${code}`).toMatch(new RegExp(`Exit ${code}\\b`));
+    }
+  });
+
+  it('does not tell the model to add or change criteria, which the script cannot take', () => {
+    expect(step0).not.toMatch(/add a new criterion|criteria may change|match .{0,40}criterion names/i);
+  });
+});
