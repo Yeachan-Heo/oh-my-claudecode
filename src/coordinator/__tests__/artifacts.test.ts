@@ -49,6 +49,7 @@ describe('read_artifacts', () => {
     const result = await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/leak.txt' }, CALL);
     expect(result).toMatchObject({ ok: true });
     expect(JSON.stringify(result)).not.toContain('ghp_abcdefghijklmnop');
+    rmSync(join(repo, '.omc', 'artifacts', 'leak.txt'), { force: true });
   });
 
   it('lists the files under artifacts and plans of the session worktree', async () => {
