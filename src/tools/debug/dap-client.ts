@@ -20,6 +20,8 @@ const CONNECT_RETRY_MS = 100;
 const MAX_BUFFER_BYTES = 50 * 1024 * 1024;
 const MAX_QUEUED_EVENTS = 1_000;
 const STDERR_TAIL_CHARS = 4_096;
+/** Longest wait, once the adapter has exited or its output has ended, for the other one. A grandchild can keep a pipe open. */
+const EXIT_DRAIN_MS = 1_000;
 /** Placeholders in adapter args, built from parts so the literal does not read as a template. */
 export const PORT_PLACEHOLDER = '$' + '{port}';
 export const SOCKET_PLACEHOLDER = '$' + '{socket}';
@@ -91,6 +93,10 @@ export class DapClient {
   private stderrTail = '';
   private closed = false;
   private closeReason = '';
+  private readerEnded = false;
+  private childClosed = false;
+  private exitCode: number | null | undefined;
+  private endTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     name: string,
@@ -108,11 +114,21 @@ export class DapClient {
     this.onEvent = options.onEvent;
     reader.on('data', (chunk: Buffer) => this.handleData(chunk));
     reader.on('error', (error: Error) => this.close(`DAP transport failed: ${error.message}`));
-    reader.on('close', () => this.close(`DAP adapter ${name} closed the connection`));
+    reader.on('close', () => {
+      this.readerEnded = true;
+      this.endWhenDrained();
+    });
     writer.on('error', (error: Error) => this.close(`DAP transport failed: ${error.message}`));
     child.on('error', (error: Error) => this.close(`DAP adapter ${name} could not start: ${error.message}`));
+    // 'exit' can come before the adapter's last output has been read, so it does not end the connection by itself. The
+    // connection ends once the reader has ended and the child has closed ('close' comes after the child's stdio has ended).
     child.on('exit', (code: number | null) => {
-      this.close(`DAP adapter exited (code ${String(code)})${this.stderrSuffix()}`);
+      this.exitCode = code;
+      this.endWhenDrained();
+    });
+    child.on('close', () => {
+      this.childClosed = true;
+      this.endWhenDrained();
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-STDERR_TAIL_CHARS);
@@ -256,7 +272,11 @@ export class DapClient {
   }
 
   private deliver(event: DapEvent): void {
-    this.onEvent?.(event);
+    try {
+      this.onEvent?.(event);
+    } catch {
+      // A handler that throws must not stop the stream: the event still reaches a waiter or the queue below.
+    }
     const index = this.waiters.findIndex((waiter) => waiter.names.includes(event.event));
     if (index >= 0) {
       const [waiter] = this.waiters.splice(index, 1);
@@ -271,12 +291,32 @@ export class DapClient {
     if (this.closed) return;
     this.closed = true;
     this.closeReason = reason;
+    if (this.endTimer) clearTimeout(this.endTimer);
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error(reason));
     }
     this.pending.clear();
     for (const waiter of this.waiters.splice(0)) waiter.reject(new Error(reason));
+  }
+
+  /** Ends the connection once the reader and the child are both done, or after EXIT_DRAIN_MS when they are not. */
+  private endWhenDrained(): void {
+    if (this.closed) return;
+    if (this.readerEnded && this.childClosed) {
+      this.closeEnded();
+      return;
+    }
+    this.endTimer ??= setTimeout(() => this.closeEnded(), EXIT_DRAIN_MS);
+    this.endTimer.unref();
+  }
+
+  private closeEnded(): void {
+    this.close(
+      this.exitCode === undefined
+        ? `DAP adapter ${this.name} closed the connection`
+        : `DAP adapter exited (code ${String(this.exitCode)})${this.stderrSuffix()}`,
+    );
   }
 
   private stderrSuffix(): string {
