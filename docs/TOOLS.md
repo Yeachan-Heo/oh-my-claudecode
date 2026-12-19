@@ -1020,6 +1020,44 @@ Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 it
 
 ---
 
+## SSH
+
+Runs commands on hosts from the ssh host registry. Registered only when `OMC_ENABLE_TOOLS` names `ssh` (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `.omc/ssh-hosts.json` in the project. Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
+
+While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
+
+### Tool
+
+#### `ssh_exec`
+
+Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
+
+```
+ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
+```
+
+The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The output is capped at 32 KB and returned as untrusted data. A non-zero exit code is a normal result that ends with `exit code: N`. `isError` is set for an unknown host, a timeout, or a failed connection.
+
+This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
+
+### Registry commands
+
+`omc ssh` is the only writer of both registry files.
+
+```bash
+omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
+omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add staging staging.example.com --scope project
+omc ssh list
+omc ssh remove prod
+```
+
+`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
