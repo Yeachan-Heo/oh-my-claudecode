@@ -1,12 +1,12 @@
 /**
- * sqlite_read: read-only access to SQLite database files (opt-in group `sqlite`). The database work runs in the tool
- * worker with a time limit (run-in-worker.ts). This module checks the input, the path and the file header, and formats
+ * sqlite_read: read-only access to SQLite database files (opt-in group `sqlite`). The database work runs in a child
+ * process of the tool worker bundle, killed at the time limit (run-in-worker.ts). This module checks the input, the path and the file header, and formats
  * the result for the model.
  */
 
 import { closeSync, openSync, readSync } from 'fs';
 import { z } from 'zod';
-import { runInWorker } from './run-in-worker.js';
+import { runInChildProcess } from './run-in-worker.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 import type { SqliteEngine, SqliteOperation, SqliteOperationResult } from './worker/sqlite-task.js';
@@ -169,7 +169,7 @@ export async function sqliteRead(args: unknown, options: SqliteReadOptions = {})
     const plan = planOperation(input);
     const file = resolveToolFile(input.path, { insideProject: false });
     assertSqliteHeader(file);
-    const result = (await runInWorker(
+    const result = (await runInChildProcess(
       'sqlite',
       { operation: { ...plan, path: file }, engines: options.engines },
       options.timeoutMs ?? SQLITE_TIMEOUT_MS,
@@ -182,7 +182,7 @@ export async function sqliteRead(args: unknown, options: SqliteReadOptions = {})
 
 export const sqliteReadTool: ToolDefinition<typeof sqliteReadSchema> = {
   name: 'sqlite_read',
-  description: 'Read-only SQLite access: list tables, read rows by table, where, order, limit and offset, read one row by key, or run one SELECT. A query past the time limit returns a timed-out error, but the statement may keep running in the background until it finishes.',
+  description: 'Read-only SQLite access: list tables, read rows by table, where, order, limit and offset, read one row by key, or run one SELECT. A query past the 10-second time limit returns a timed-out error, and its process is killed.',
   annotations: { readOnlyHint: true },
   schema: sqliteReadSchema,
   handler: (args) => sqliteRead(args),

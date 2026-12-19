@@ -1,10 +1,12 @@
 /**
  * Entry of the tool worker (bridge/tool-worker.cjs, built by scripts/build-tool-worker.mjs). It runs one task from the
- * table below with the payload it is given, and posts the result (or the error message) to the thread that started it.
+ * table below with the payload it is given, and returns the result (or the error message). Started as a worker thread it
+ * takes the request from workerData and posts the reply to the thread that started it. Started as a child process
+ * (runInChildProcess) it reads the request as JSON from stdin and writes the reply as JSON to stdout, then exits.
  * Tasks are internal: no tool handler exposes them by name.
  */
 import { gunzipSync, inflateRawSync } from 'zlib';
-import { parentPort, workerData } from 'worker_threads';
+import { isMainThread, parentPort, workerData } from 'worker_threads';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
 
@@ -45,17 +47,31 @@ const TASKS: Record<string, Task> = {
   },
 };
 
-const { task, payload } = workerData as { task: string; payload: unknown };
+type Reply = { ok: true; value: unknown } | { ok: false; error: string };
+
+async function readRequest(): Promise<{ task: string; payload: unknown }> {
+  if (!isMainThread) return workerData as { task: string; payload: unknown };
+  let text = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) text += chunk;
+  return JSON.parse(text) as { task: string; payload: unknown };
+}
+
+/** A child process exits after its reply is written, so the parent sees the end of the run at once. */
+function reply(message: Reply): void {
+  if (isMainThread) process.stdout.write(JSON.stringify(message), () => process.exit(0));
+  else parentPort?.postMessage(message);
+}
 
 // A task may return a promise: the reply waits until it settles.
-Promise.resolve()
-  .then(() => {
+readRequest()
+  .then(({ task, payload }) => {
     if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
       throw new Error(`Unknown tool task: ${task}`);
     }
     return TASKS[task](payload);
   })
   .then(
-    (value) => parentPort?.postMessage({ ok: true, value }),
-    (error) => parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+    (value) => reply({ ok: true, value }),
+    (error) => reply({ ok: false, error: error instanceof Error ? error.message : String(error) }),
   );

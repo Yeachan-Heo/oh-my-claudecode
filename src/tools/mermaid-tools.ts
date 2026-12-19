@@ -27,7 +27,7 @@ interface RenderOptions {
   colorMode: 'none';
 }
 
-const renderMermaidSchema = {
+const renderMermaidShape = {
   mermaid: z.string().max(20_000).describe('Mermaid source; header alone on its line, e.g. graph LR'),
   config: z
     .object({
@@ -38,6 +38,7 @@ const renderMermaidSchema = {
     })
     .optional(),
 };
+const renderMermaidInput = z.object(renderMermaidShape);
 
 /**
  * Renders in the tool worker. Without a worker bundle (the sources run without a build) the package is loaded in this
@@ -74,14 +75,21 @@ function saveArtifact(text: string, mermaid: string, options: RenderOptions): st
 }
 
 /** The render_mermaid tool with the given time limit. buildOptInTools registers it with the default limit. */
-export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEOUT_MS): ToolDefinition<typeof renderMermaidSchema> {
+export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEOUT_MS): ToolDefinition<typeof renderMermaidShape> {
   return {
     name: 'render_mermaid',
     description:
       'Renders a Mermaid diagram to plain text. The full text goes to an artifact file named on the last line.',
-    schema: renderMermaidSchema,
+    schema: renderMermaidShape,
     annotations: { readOnlyHint: true },
-    handler: async (args) => {
+    handler: async (rawArgs) => {
+      // The standalone server passes the arguments without a schema parse, so the limits are checked here.
+      const parsed = renderMermaidInput.safeParse(rawArgs);
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
+        return { content: [{ type: 'text' as const, text: `Invalid arguments: ${issues}` }], isError: true };
+      }
+      const args = parsed.data;
       try {
         const options: RenderOptions = {
           useAscii: args.config?.useAscii,

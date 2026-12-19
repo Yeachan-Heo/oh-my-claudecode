@@ -15,23 +15,26 @@ const PAGE_BYTES = 31 * 1024;
 /** A file whose first bytes hold a NUL byte is binary: only its size is returned. */
 const BINARY_SCAN_BYTES = 8 * 1024;
 
-export const archiveReadTool: ToolDefinition<{
-  path: z.ZodString;
-  entry: z.ZodOptional<z.ZodString>;
-  offset: z.ZodOptional<z.ZodNumber>;
-  limit: z.ZodOptional<z.ZodNumber>;
-}> = {
+const archiveShape = {
+  path: z.string().describe('Archive file path'),
+  entry: z.string().optional().describe('Path inside the archive (omit for the root)'),
+  offset: z.number().int().min(0).optional().describe('First line or listing index (default 0)'),
+  limit: z.number().int().min(1).optional().describe('Most lines or listing entries to return'),
+};
+const archiveInput = z.object(archiveShape);
+
+export const archiveReadTool: ToolDefinition<typeof archiveShape> = {
   name: 'archive_read',
   description:
     'Lists and reads a zip, tar or tar.gz archive without unpacking it to disk. Without entry it lists the root; a directory lists its children; a file returns its text. Long output is paged: use the offset it names.',
   annotations: { readOnlyHint: true },
-  schema: {
-    path: z.string().describe('Archive file path'),
-    entry: z.string().optional().describe('Path inside the archive (omit for the root)'),
-    offset: z.number().int().min(0).optional().describe('First line or listing index (default 0)'),
-    limit: z.number().int().min(1).optional().describe('Most lines or listing entries to return'),
-  },
-  handler: async (args) => {
+  schema: archiveShape,
+  handler: async (rawArgs) => {
+    const parsed = archiveInput.safeParse(rawArgs);
+    if (!parsed.success) {
+      return singleErrorBlock(`Invalid arguments: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);
+    }
+    const args = parsed.data;
     try {
       const archivePath = resolveToolFile(args.path, { insideProject: false });
       const archive = await openArchive(archivePath);

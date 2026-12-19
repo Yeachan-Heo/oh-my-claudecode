@@ -1,6 +1,7 @@
 /**
- * The database work of the sqlite_read tool. It runs in the tool worker (see src/tools/run-in-worker.ts), because both
- * SQLite engines are synchronous and a query can run for a long time.
+ * The database work of the sqlite_read tool. It runs in a child process of the tool worker bundle (see
+ * src/tools/run-in-worker.ts), because both SQLite engines are synchronous and a query can run for a long time: the
+ * child is killed at the time limit, and a worker thread could not be.
  *
  * Engines: node:sqlite first (built into Node 22.13 and later), then better-sqlite3. Each loads at the first open, so a
  * server that never reads a database never loads either. Every connection is read-only and runs with
@@ -38,6 +39,10 @@ interface SqliteStatement {
   get(...params: Binding[]): Row | undefined;
   iterate(...params: Binding[]): Iterable<Row>;
   columns?(): Array<{ name: string }>;
+  /** node:sqlite: integers come back as BigInt above 2^53 when enabled. */
+  setReadBigInts?(enabled: boolean): void;
+  /** better-sqlite3: integers come back as BigInt when enabled. */
+  safeIntegers?(enabled: boolean): unknown;
 }
 
 interface SqliteConnection {
@@ -144,6 +149,18 @@ function coerceLookupValue(key: string, type: string): Binding {
   return key;
 }
 
+/**
+ * Prepares a statement whose integers come back exact: as BigInt above 2^53. node:sqlite raises ERR_OUT_OF_RANGE for them
+ * by default, and better-sqlite3 returns the rounded number. Only the row statements use it; the counts and PRAGMA
+ * checks keep numbers.
+ */
+function prepareExact(db: SqliteConnection, sql: string): SqliteStatement {
+  const statement = db.prepare(sql);
+  if (statement.setReadBigInts) statement.setReadBigInts(true);
+  else statement.safeIntegers?.(true);
+  return statement;
+}
+
 function assertCount(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${label} must be a non-negative integer`);
   return value;
@@ -194,11 +211,10 @@ function readTable(db: SqliteConnection, operation: Extract<SqliteOperation, { o
   const orderSql = resolveOrderClause(operation.order, columns);
   const from = quoteSqliteIdentifier(operation.table);
   const count = db.prepare(`SELECT COUNT(*) AS count FROM ${from}${whereSql}`).get();
-  const rows = db
-    .prepare(
-      `SELECT * FROM ${from}${whereSql}${orderSql} LIMIT ${assertCount(operation.limit, 'limit')} OFFSET ${assertCount(operation.offset, 'offset')}`,
-    )
-    .all();
+  const rows = prepareExact(
+    db,
+    `SELECT * FROM ${from}${whereSql}${orderSql} LIMIT ${assertCount(operation.limit, 'limit')} OFFSET ${assertCount(operation.offset, 'offset')}`,
+  ).all();
   return {
     kind: 'table',
     schema: master.sql,
@@ -228,7 +244,7 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
     binding = coerceIntegerKey(key, 'SQLite ROWID');
   }
   const names = columns.map((column) => column.name);
-  const row = db.prepare(`SELECT * FROM ${quoteSqliteIdentifier(table)} WHERE ${clause} LIMIT 1`).get(binding);
+  const row = prepareExact(db, `SELECT * FROM ${quoteSqliteIdentifier(table)} WHERE ${clause} LIMIT 1`).get(binding);
   return {
     kind: 'row',
     columns: names,
@@ -237,7 +253,7 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
 }
 
 function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOperationResult {
-  const statement = db.prepare(validateSqliteReadQuery(sql));
+  const statement = prepareExact(db, validateSqliteReadQuery(sql));
   const rows: Row[] = [];
   let truncated = false;
   // Streams the rows and stops one past the cap, so a huge result is never built in full.
