@@ -773,6 +773,8 @@ function dispatchSessionStartNotificationInBackground(pluginRoot, payload) {
 }
 
 function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
+  // Like refreshUpdateCacheInBackground: a background child starts no detached work, so it cannot race a temp-dir removal.
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   const workerModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'worker.js')).href;
   const childSource = `import(${JSON.stringify(workerModuleUrl)})\n`
     + `  .then(({ reconcileSessionEndJobs }) => reconcileSessionEndJobs?.(${JSON.stringify(directory)}))\n`

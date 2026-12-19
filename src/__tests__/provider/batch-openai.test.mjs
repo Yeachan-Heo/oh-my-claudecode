@@ -323,7 +323,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     // SessionStart advisories run only in a workspace: the project carries the .omc-workspace marker.
     writeFileSync(join(project, '.omc-workspace'), '');
     const payload = { hook_event_name: 'SessionStart', session_id: 'batch-session', source: 'startup', cwd: project };
-    const sessionEnv = { ...env, HOME: join(tmp.dir, 'session-home') };
+    // Marks the hook as a background child, so no detached session-end reconcile writes into session-home during the temp-dir removal.
+    const sessionEnv = { ...env, HOME: join(tmp.dir, 'session-home'), OMC_HOOK_BACKGROUND_CHILD: '1' };
     delete sessionEnv.OMC_BATCH_AUTOCOLLECT;
 
     const off = { ...sessionEnv };
