@@ -44,9 +44,9 @@ export class ConversationBuilder {
     this.#evidenceBytes += line.length;
   }
 
+  /** Attach the open evidence to the assistant turn that produced it. With no assistant turn open it is dropped. */
   #closeEvidence(): void {
-    // Evidence belongs to the turn it follows; with no turn open it is dropped.
-    if (this.#current && this.#evidence.length > 0) {
+    if (this.#current?.role === 'assistant' && this.#evidence.length > 0) {
       this.#current.toolEvidence = [...(this.#current.toolEvidence ?? []), ...this.#evidence];
     }
     this.#evidence = [];
@@ -68,9 +68,9 @@ export class ConversationBuilder {
     if (this.#current?.role === 'assistant') {
       this.#current.text = this.#current.text ? `${this.#current.text}\n\n${sanitized}` : sanitized;
     } else {
-      this.#closeEvidence();
       this.#current = { role, text: sanitized };
       this.messages.push(this.#current);
+      this.#closeEvidence();
     }
   }
 

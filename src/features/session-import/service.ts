@@ -39,6 +39,13 @@ export { SessionImportError } from './types.js';
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
 
+/**
+ * Eight hex digits that name one import: the source digest and the conversation id. A claude.ts export holds many
+ * conversations in one file, so the source digest alone would give two same-titled conversations the same file.
+ */
+const importDigest = (sourceSha256: string, sourceSessionId: string | undefined): string =>
+  sha256(`${sourceSha256}\n${sourceSessionId ?? ''}`).slice(0, 8);
+
 function slugFor(conversation: ImportedConversation, sourcePath: string): string {
   const seed = conversation.title || conversation.sourceSessionId || parse(basename(sourcePath)).name;
   const slug = seed.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -62,8 +69,8 @@ function parseSource(text: string, options: SessionImportOptions): ParsedImport 
 
 /**
  * Import one explicit user-selected transcript into `importsDir`. The source is only read. Writes
- * `<slug>-<sha8>.md` (the document), `<slug>-<sha8>.provenance.json` and, when records were quarantined,
- * `<slug>-<sha8>.quarantine.jsonl` (redacted records only).
+ * `<slug>-<digest>.md` (the document), `<slug>-<digest>.provenance.json` and, when records were quarantined,
+ * `<slug>-<digest>.quarantine.jsonl` (redacted records only). `<digest>` is `importDigest`: one per conversation.
  */
 export function importSessionFile(sourcePath: string, options: SessionImportOptions): SessionImportResult {
   if (!existsSync(sourcePath)) throw new SessionImportError('source_not_found', `No such file: ${basename(sourcePath)}`);
@@ -81,7 +88,7 @@ export function importSessionFile(sourcePath: string, options: SessionImportOpti
   const rendered = renderImportDocument(conversation);
   const messages = Math.min(conversation.messages.length, MAX_MESSAGES);
 
-  const base = `${slugFor(conversation, sourcePath)}-${sourceSha256.slice(0, 8)}`;
+  const base = `${slugFor(conversation, sourcePath)}-${importDigest(sourceSha256, conversation.sourceSessionId)}`;
   mkdirSync(options.importsDir, { recursive: true, mode: 0o700 });
   const documentPath = join(options.importsDir, `${base}.md`);
   const provenancePath = join(options.importsDir, `${base}.provenance.json`);
