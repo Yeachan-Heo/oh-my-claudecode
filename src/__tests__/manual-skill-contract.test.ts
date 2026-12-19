@@ -18,6 +18,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'merge-readiness', maxBytes: 700 },
   { name: 'omc-reference', maxBytes: 700 },
   { name: 'omc-teams', maxBytes: 700 },
+  { name: 'prompt-craft', maxBytes: 5120 },
   { name: 'refactor', maxBytes: 6144 },
   { name: 'repo-hygiene', maxBytes: 6000 },
   { name: 'sciomc', maxBytes: 700 },

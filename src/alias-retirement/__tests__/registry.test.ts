@@ -111,11 +111,13 @@ describe('alias-retirement registry', () => {
     // directory; this is an addition, not an alias retirement.
     // Raised 104 -> 105 canonical when refactor shipped as a real skill directory;
     // this is an addition, not an alias retirement.
+    // Raised 105 -> 106 canonical when prompt-craft shipped as a real skill directory;
+    // this is an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(107);
+    expect(all).toHaveLength(108);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(105);
+    expect(canonical).toHaveLength(106);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
