@@ -231,6 +231,14 @@ describe('workflow registry — feature flag and resolver adapter seam', () => {
   });
 });
 
+describe('workflow registry — refine note', () => {
+  it('describes refine as a snapshot of the shipped profile, not a frozen rubric', () => {
+    const refine = getEntry('refine', 'skill');
+    expect(refine?.notes).toContain('snapshots the shipped rubric profile at the first scoring call');
+    expect(refine?.notes).not.toMatch(/freezes a rubric|frozen/);
+  });
+});
+
 describe('workflow registry — versioning', () => {
   it('exposes schema and registry versions for projections', () => {
     expect(REGISTRY_SCHEMA_VERSION).toBe(1);
