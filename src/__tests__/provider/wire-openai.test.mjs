@@ -297,6 +297,131 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('responses stream: text and a function call arrive as Anthropic events; the call id maps back in the next turn', async () => {
+    const fake = await fakeProvider((rec, res, n) => {
+      if (n > 1) {
+        json(res, 200, { id: 'resp_2', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }], usage: { input_tokens: 3, output_tokens: 1 } });
+        return;
+      }
+      sseHead(res);
+      chunk(res, { type: 'response.output_text.delta', delta: 'Let me read.' });
+      chunk(res, { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', call_id: 'call_r1', name: 'Read', arguments: '' } });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"pa' });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: 'th":"a"}' });
+      chunk(res, { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 5, output_tokens: 4 } } });
+      res.end();
+    });
+    const c = newCase('responses-stream');
+    const port = await startProxy(c, fake.url);
+    try {
+      const schema = { type: 'object', properties: { path: { type: 'string' } } };
+      const first = await post(port, '/v1/messages', {
+        model: 'resp-model', max_tokens: 50, stream: true,
+        tools: [{ name: 'Read', description: 'Read a file', input_schema: schema }],
+        messages: [{ role: 'user', content: 'read a' }],
+      });
+      expect(first.status).toBe(200);
+      expect(fake.requests[0].url).toBe('/responses');
+      // strict: false, so the provider does not rewrite the schema into strict mode.
+      expect(JSON.parse(fake.requests[0].body).tools).toEqual([{ type: 'function', name: 'Read', description: 'Read a file', parameters: schema, strict: false }]);
+      const events = sseEvents(first.text);
+      expect(events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('')).toBe('Let me read.');
+      const start = events.filter((e) => e.event === 'content_block_start').find((e) => e.data.content_block.type === 'tool_use');
+      expect(start.data.content_block.name).toBe('Read');
+      expect(start.data.content_block.id).toMatch(/^toolu_[0-9a-f]{24}$/);
+      const input = events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'input_json_delta').map((e) => e.data.delta.partial_json).join('');
+      expect(JSON.parse(input)).toEqual({ path: 'a' });
+      expect(events.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('tool_use');
+
+      const second = await post(port, '/v1/messages', {
+        model: 'resp-model',
+        max_tokens: 50,
+        messages: [
+          { role: 'user', content: 'read a' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: start.data.content_block.id, name: 'Read', input: { path: 'a' } }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: start.data.content_block.id, content: 'file body' }] },
+        ],
+      });
+      expect(second.status).toBe(200);
+      expect(second.json().content).toEqual([{ type: 'text', text: 'done' }]);
+      expect(JSON.parse(fake.requests[1].body).input).toEqual([
+        { role: 'user', content: [{ type: 'input_text', text: 'read a' }] },
+        { type: 'function_call', call_id: 'call_r1', name: 'Read', arguments: '{"path":"a"}' },
+        { type: 'function_call_output', call_id: 'call_r1', output: 'file body' },
+      ]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('images: a user image reaches the chat and the responses provider as an image part; an image of a tool result follows its tool output', async () => {
+    const fake = await fakeProvider((rec, res) => (rec.url === '/responses'
+      ? json(res, 200, { id: 'resp_3', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 1, output_tokens: 1 } })
+      : json(res, 200, chatOk('ok'))));
+    const c = newCase('images');
+    const port = await startProxy(c, fake.url);
+    try {
+      const base64 = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } };
+      expect((await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this' }, base64] }] })).status).toBe(200);
+      expect(JSON.parse(fake.requests[0].body).messages).toEqual([{ role: 'user', content: [
+        { type: 'text', text: 'what is this' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+      ] }]);
+
+      const url = { type: 'image', source: { type: 'url', url: 'https://img.example/a.png' } };
+      expect((await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this' }, url] }] })).status).toBe(200);
+      expect(fake.requests[1].url).toBe('/responses');
+      expect(JSON.parse(fake.requests[1].body).input).toEqual([{ role: 'user', content: [
+        { type: 'input_text', text: 'what is this' }, { type: 'input_image', image_url: 'https://img.example/a.png' },
+      ] }]);
+
+      const shot = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'BBBB' } };
+      const result = { type: 'tool_result', tool_use_id: 'toolu_none', content: [{ type: 'text', text: 'shot' }, shot] };
+      expect((await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [result] }] })).status).toBe(200);
+      expect(JSON.parse(fake.requests[2].body).messages).toEqual([
+        { role: 'tool', tool_call_id: 'toolu_none', content: 'shot' },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } }] },
+      ]);
+      expect((await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, messages: [{ role: 'user', content: [result] }] })).status).toBe(200);
+      expect(JSON.parse(fake.requests[3].body).input).toEqual([
+        { type: 'function_call_output', call_id: 'toolu_none', output: 'shot' },
+        { role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,BBBB' }] },
+      ]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('an image with an unknown source is refused with 400 and no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('image-unknown');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'file', file_id: 'f1' } }] }] });
+      expect(reply.status).toBe(400);
+      expect(reply.text).toContain('neither base64 nor url');
+      expect(fake.requests).toHaveLength(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a profile given by --profiles-file (no pool) is read by the server, with no profiles variable in its environment', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('profiles-file');
+    const env = { PATH: process.env.PATH, HOME: join(c.dir, 'home') };
+    const args = ['--profile', 'acme', '--profiles-file', c.file, '--upstream', fake.url, '--state-dir', c.stateDir];
+    const started = await run(['start', ...args, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], env);
+    expect(started.code, started.err).toBe(0);
+    const port = Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      expect(fake.requests[0].url).toBe('/chat/completions');
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], env);
+    }
+  });
+
   it('an unknown wireApi value is refused with the name of the field', async () => {
     const c = newCase('bogus', { models: { ...MODELS, sonnet: { id: 'resp-model', wireApi: 'bogus' } } });
     const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);

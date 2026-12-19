@@ -1,4 +1,4 @@
-/* global process, Response */
+/* global process, Response, ReadableStream, TextEncoder */
 // Model catalog: projection of the models.dev payload onto the catalog shape, the bundled snapshot,
 // the context window of each model tier in the session environment, the refresh (ETag, 24 h interval,
 // timeout, size limit) and the switches that keep all of it off by default.
@@ -236,16 +236,30 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
     });
 
-    it('an incomplete body and an oversize body are rejected before they can replace the cache', async () => {
+    it('each rejected download fails with its own reason and leaves the cache as it was', async () => {
       const dir = join(tmp.dir, 'reject');
       mkdirSync(join(dir, 'catalog'), { recursive: true });
       writeFileSync(catalog.cacheFile(dir), JSON.stringify(fixtureCache({ 'fixture-big': { context: 1000000 } }, new Date(T0).toISOString())));
       const before = readFileSync(catalog.cacheFile(dir), 'utf8');
-      const incomplete = fakeFetch(ok({}));
-      expect((await catalog.refreshCatalog({ stateDir: dir, fetchImpl: incomplete.fetchImpl, now: T0 + 30 * HOUR })).status).toBe('failed');
-      const oversize = fakeFetch(() => Promise.resolve(new Response('{}', { status: 200, headers: { 'content-length': String(17 * 1024 * 1024) } })));
-      expect((await catalog.refreshCatalog({ stateDir: dir, fetchImpl: oversize.fetchImpl, now: T0 + 30 * HOUR })).status).toBe('failed');
-      expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
+      const refuse = async (responder) => {
+        const result = await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(responder).fetchImpl, now: T0 + 30 * HOUR });
+        expect(result.status).toBe('failed');
+        expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
+        return result.reason;
+      };
+      const LIMIT = 16 * 1024 * 1024;
+      // A valid payload that only the declared length makes too large: without the check the body parses and is accepted.
+      expect(await refuse(ok(UPSTREAM, { 'content-length': String(LIMIT + 1) }))).toMatch(/too large/);
+      // A valid payload, padded past the limit with no declared length: only the streamed count can stop it.
+      const padded = new TextEncoder().encode(`${JSON.stringify(UPSTREAM)}${' '.repeat(LIMIT + 1)}`);
+      const stream = () => new ReadableStream({ start(controller) { controller.enqueue(padded); controller.close(); } });
+      expect(await refuse(() => Promise.resolve(new Response(stream(), { status: 200 })))).toMatch(/too large/);
+      // A truncated body fails in the parser.
+      expect(await refuse(() => Promise.resolve(new Response('{"zai":', { status: 200 })))).toBeTruthy();
+      // An answer without a body.
+      expect(await refuse(() => Promise.resolve(new Response(null, { status: 200 })))).toMatch(/without a body/);
+      // A complete payload with no usable model.
+      expect(await refuse(ok({}))).toMatch(/no usable models/);
     });
 
     it('starts nothing unless both the catalog and its refresh switch are on', () => {
