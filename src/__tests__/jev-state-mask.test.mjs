@@ -637,7 +637,13 @@ describe('maskJevState: values that stand beside their names', () => {
     [['sudo', 'mysqldump', '-phunter2zzQ'], ['sudo', 'mysqldump', '-p***']],
     [['sshpass', '-phunter2zzQ', 'ssh', 'host'], ['sshpass', '-p***', 'ssh', 'host']],
     [['curl', '-u', 'useronly'], ['curl', '-u', 'useronly']],
-    [['docker', 'login', '-p', 'hunter2zzQ'], ['docker', 'login', '-p', 'hunter2zzQ']],
+    [['docker', 'login', '-p', 'hunter2zzQ'], ['docker', 'login', '-p', '***']],
+    [['docker', 'login', '-u', 'me', '-p', 'hunter2zzQ'], ['docker', 'login', '-u', 'me', '-p', '***']],
+    [['docker', 'login', '-phunter2zzQ', 'registry.example.com'], ['docker', 'login', '-p***', 'registry.example.com']],
+    [['podman', 'login', '-p', 'hunter2zzQ'], ['podman', 'login', '-p', '***']],
+    [['helm', 'registry', 'login', '-p', 'hunter2zzQ'], ['helm', 'registry', 'login', '-p', '***']],
+    [['oc', 'login', '-p', 'hunter2zzQ'], ['oc', 'login', '-p', '***']],
+    [['skopeo', 'login', '-p', 'hunter2zzQ'], ['skopeo', 'login', '-p', '***']],
     [['docker', 'run', '-p', '8080:80'], ['docker', 'run', '-p', '8080:80']],
     [['ssh', '-p', '2222', 'host'], ['ssh', '-p', '2222', 'host']],
   ])('arguments %j', (input, expected) => {
@@ -667,6 +673,8 @@ describe('maskJevState: an array of arguments hides what the same command line h
     ['mysqladmin', '-u', 'root', `-p${SECRET}`, 'status'],
     ['sshpass', '-p', SECRET, 'ssh', 'host'],
     ['sshpass', `-p${SECRET}`, 'ssh', 'host'],
+    ['docker', 'login', '-u', 'me', '-p', SECRET],
+    ['podman', 'login', `-p${SECRET}`],
   ];
   it.each(lines.map((argv) => [argv.join(' '), argv]))('%s', (_line, argv) => {
     const asString = maskJevState({ t: argv.join(' ') }).t;
@@ -677,7 +685,7 @@ describe('maskJevState: an array of arguments hides what the same command line h
   });
 
   it('leaves alone what the string leaves alone', () => {
-    for (const argv of [['docker', 'login', '-p', SECRET], ['curl', '-u', 'useronly'], ['ssh', '-p', '2222', 'host']]) {
+    for (const argv of [['docker', 'run', '-p', '8080:80'], ['curl', '-u', 'useronly'], ['ssh', '-p', '2222', 'host']]) {
       expect(maskJevState({ t: argv.join(' ') }).t).toBe(argv.join(' '));
       expect(maskJevState({ argv }).argv).toEqual(argv);
     }

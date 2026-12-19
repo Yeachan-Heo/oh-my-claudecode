@@ -84,9 +84,10 @@ describe('maskJevState: the options of a command line that carry a credential, b
   it('has the rows it says it has', () => {
     expect(rows.map((row) => row.opt)).toEqual([
       '--password', '--passwd', '--pass', '--token', '--secret', '--api-key', '--apikey', '--access-token', '--auth-token', '--client-secret', '--http-password', '--ftp-password', '--proxy-password', '--oauth2-bearer', '--cookie',
-      '--user', '--proxy-user', '-u', '-U', '-b', '-p', '-a',
+      '--user', '--proxy-user', '-u', '-U', '-b', '-p', '-p', '-a',
     ]);
-    expect(Object.keys(PROGRAMS)).toEqual(['mysql', 'curl', 'redis-cli']);
+    expect(Object.keys(PROGRAMS)).toEqual(['mysql', 'curl', 'redis-cli', 'login']);
+    expect(PROGRAMS.login).toEqual(['login']);
     expect(PROGRAMS.mysql).toEqual(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass']);
   });
 
@@ -268,10 +269,13 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asArgv(['curl', '-U', `u:${SECRET}`, 'redis-cli', '-a', SECRET])).toEqual(['curl', '-U', 'u:***', 'redis-cli', '-a', '***']);
   });
 
-  it('keeps what the table leaves alone: a long name that only starts like an option, and a docker login', () => {
+  it('masks the password after -p of a login, and keeps what the table leaves alone: a long name that only starts like an option', () => {
     expect(asText(`run --password-file=/etc/x y --token-count 5`)).toBe('run --password-file=/etc/x y --token-count 5');
-    expect(asText(`docker login -u me -p ${SECRET}`)).toContain(SECRET);
+    expect(asText(`docker login -u me -p ${SECRET}`)).toBe('docker login -u me -p ***');
+    expect(asText(`podman login -p${SECRET} registry`)).toBe('podman login -p*** registry');
+    expect(asText(`helm registry login -p ${SECRET}`)).toBe('helm registry login -p ***');
     expect(asArgv(['docker', 'login', '--password-stdin', '-u', 'me'])).toEqual(['docker', 'login', '--password-stdin', '-u', 'me']);
+    expect(asArgv(['docker', 'run', '-p', '8080:80'])).toEqual(['docker', 'run', '-p', '8080:80']);
   });
 });
 
