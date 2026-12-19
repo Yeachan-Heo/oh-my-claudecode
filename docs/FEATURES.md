@@ -433,6 +433,8 @@ const entries = await readLedger(path);
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
+| `OMC_VOICE` | off | `1` adds the spoken-request note to prompts within 60 seconds of a spoken request. Read by `scripts/keyword-detector.mjs`. |
+| `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
 | `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
@@ -441,10 +443,13 @@ const entries = await readLedger(path);
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
 
 The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
+Speech stops when a spoken request arrives, or on the stop phrase.
+
 
 ### Implementation
 
 - Modules: `src/voice/` (`tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`); CLI: `src/cli/commands/voice.ts`.
+- Hooks: the prompt hook of `scripts/keyword-detector.mjs` calls `scripts/lib/voice-pending.mjs`. It adds no hook entry and runs only while `OMC_VOICE=1`.
 
 ## Jev Task-Size Configuration
 
