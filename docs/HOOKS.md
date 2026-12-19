@@ -198,6 +198,15 @@ Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` n
 - **Clear.** Only the pointer (path, title, modification time, up to 300 characters, no content), and only for a plan changed within `OMC_PLAN_REMINDER_CLEAR_HOURS` (default 12).
 - **Refusals.** `compact` and `resume` sources give nothing; the marker is written only once the final context carries the block. The 300 ms source deadline and the start budget apply.
 
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
+
+Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
+
+- **Source.** The block is read from the cache that `repo_map` writes (`<state root>/state/repo-map/<hash>.json`). No source file is parsed at start. A cached file whose path, mtime or size no longer matches the disk is left out.
+- **Refresh.** Every start with the switch on runs one detached child that calls `repo_map` over the directory from `dist/tools/repo-map-tools.js`, so the next session has the current map. Without `dist` the refresh does nothing and the block keeps the cache it has.
+- **Cold start.** With no cache the session gets no map block; the first session after the switch is turned on has none.
+- **Budget.** With the switch on the default context budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters) grows by the map budget plus 32 characters for the tags. An explicit `OMC_SESSION_START_CONTEXT_BUDGET` is used as it is. The block is kept only whole, after the advisories and before the workspace tree (`OMC_WORKSPACE_TREE`), and it sorts after the project memory and the notepad.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
