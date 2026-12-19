@@ -17,6 +17,7 @@ import {
   isSkillLocked,
   planCuration,
   readLedger,
+  readSchedule,
   readSkillUsage,
   recordSkillUsage,
   restoreSkill,
@@ -26,6 +27,7 @@ import {
   type CuratorSkill,
   type SkillUsageMap,
 } from '../hooks/learner/curator.js';
+import { runSkillCuratorAtSessionStart, scanCuratorSkills } from '../hooks/learner/curator-scan.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
@@ -170,12 +172,13 @@ describe('curation plan and apply (sub-step b)', () => {
     const bytes = readFileSync(archivedSource);
     writeUsage({ [archivedSource]: usageRecord({ lastInjected: NOW - 31 * DAY }) });
 
-    const skills: CuratorSkill[] = [{ path: archivedSource, scope: 'user', source: 'extracted', mtimeMs: NOW - 90 * DAY }];
+    const skills = scanCuratorSkills(projectRoot, 'user');
     const plan = planCuration(NOW, skills, readSkillUsage(), TRACKING_STARTED_AT);
     const result = applyCuration(plan, NOW);
 
     expect(result.archived).toEqual([archivedSource]);
     expect(existsSync(archivedSource)).toBe(false);
+    expect(scanCuratorSkills(projectRoot, 'user').map((s) => s.path)).not.toContain(archivedSource);
 
     const row = readLedger().find((r) => r.action === 'archive' && r.path === archivedSource);
     expect(row).toBeDefined();
@@ -234,6 +237,38 @@ describe('idle clock (sub-step e)', () => {
 
     expect(entry.decision).toBe('stale');
     expect(entry.idleDays).toBeCloseTo(20, 5);
+  });
+
+  it('records the tracking start once, at the first session start with the switch on', () => {
+    runSkillCuratorAtSessionStart(NOW);
+    runSkillCuratorAtSessionStart(NOW + 3 * DAY);
+
+    expect(readSchedule().trackingStartedAt).toBe(NOW);
+  });
+
+  it('does not archive a skill that was already old when the switch was turned on', () => {
+    const old = writeUserSkill('old', 'extracted', NOW - 60 * DAY);
+    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
+
+    // The first session start 8 days later follows a gap of 8 days: the gap starts a new observation run and no pass runs.
+    expect(runSkillCuratorAtSessionStart(NOW + 8 * DAY)).toBeNull();
+    expect(existsSync(old)).toBe(true);
+  });
+
+  it('does not archive a skill used during a gap in observation when the switch comes back on', () => {
+    const old = writeUserSkill('gap', 'extracted', NOW - 400 * DAY);
+    const { stateFile, usageFile } = skillCuratorPaths();
+    mkdirSync(join(stateFile, '..'), { recursive: true });
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ lastRunAt: NOW - 200 * DAY, sessionStartAt: NOW - 200 * DAY, trackingStartedAt: NOW - 400 * DAY }),
+    );
+    writeFileSync(usageFile, JSON.stringify({ [old]: usageRecord({ lastInjected: NOW - 200 * DAY }) }));
+
+    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
+
+    expect(existsSync(old)).toBe(true);
+    expect(readSchedule().trackingStartedAt).toBe(NOW);
   });
 
 });
