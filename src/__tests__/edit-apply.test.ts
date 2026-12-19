@@ -21,13 +21,13 @@ const errorCode = (fn: () => unknown): string | undefined => {
 
 function hashlineOps(file: string, body: string[]): string {
   const source = splitLines(file);
-  return joinLines(applyOps(source.lines, parseHashline(body).ops), source.trailingNewline);
+  return joinLines(applyOps(source.lines, parseHashline(body).ops), source);
 }
 
 function findEdit(file: string, input: string): string {
   const source = splitLines(file);
   const [section] = parseInput(input);
-  return joinLines(applyOps(source.lines, compileFind(source.lines, parseFind(section.body))), source.trailingNewline);
+  return joinLines(applyOps(source.lines, compileFind(source.lines, parseFind(section.body))), source);
 }
 
 describe('snapshotTag', () => {

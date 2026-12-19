@@ -20,7 +20,7 @@ const PUT_BLOCK = /^PUT (\d+)\*:$/;
 const CUT_BLOCK = /^CUT (\d+)\*$/;
 const MV = /^MV (.+)$/;
 const BODY_ROW = /^\+(.*)$/;
-const ESCAPED_HEADER = /^\\+@@:/;
+const ESCAPED_HEADER = /^\\+(?:@@:|\[)/;
 const BARE_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FIND_ACTIONS = new Set(['@@:rep', '@@:repn', '@@:before', '@@:after']);
 
@@ -51,25 +51,31 @@ export function snapshotTag(text) {
   return createHash('sha256').update(text.replace(/\r\n/g, '\n'), 'utf8').digest('hex').slice(0, 4).toUpperCase();
 }
 
-/** The lines of a text (CRLF read as LF) and whether the text ends with a newline. */
+/**
+ * The lines of a text (CRLF read as LF), whether the text ends with a newline, and its line ending: CRLF when the first line ends
+ * with CRLF, LF otherwise. joinLines writes the lines back with that layout.
+ */
 export function splitLines(text) {
+  const firstLf = text.indexOf('\n');
+  const eol = firstLf > 0 && text[firstLf - 1] === '\r' ? '\r\n' : '\n';
   const normalized = text.replace(/\r\n/g, '\n');
-  if (normalized === '') return { lines: [], trailingNewline: false };
+  if (normalized === '') return { lines: [], trailingNewline: false, eol };
   const lines = normalized.split('\n');
   const trailingNewline = lines[lines.length - 1] === '';
   if (trailingNewline) lines.pop();
-  return { lines, trailingNewline };
+  return { lines, trailingNewline, eol };
 }
 
-/** The text of lines, with the newline at the end when the original had one. */
-export function joinLines(lines, trailingNewline) {
+/** The text of lines, joined with the line ending of the layout (as splitLines returns it), with a line ending at the end when the original had one. */
+export function joinLines(lines, { trailingNewline, eol }) {
   if (lines.length === 0) return '';
-  return lines.join('\n') + (trailingNewline ? '\n' : '');
+  return lines.join(eol) + (trailingNewline ? eol : '');
 }
 
 /**
  * The sections of one tool input. A hashline section starts with [PATH#TAG]; a find section starts with @@:open PATH.
- * A [ line inside a find section is text of that section, not a header.
+ * Inside a find section, a [ line with a # is a header too: it ends the find section. A literal row of that shape is written
+ * with a backslash in front (see parseFind).
  */
 export function parseInput(text) {
   const sections = [];
@@ -80,7 +86,7 @@ export function parseInput(text) {
       sections.push(current);
       continue;
     }
-    if (current?.format !== 'find' && line.startsWith('[')) {
+    if (line.startsWith('[') && (current?.format !== 'find' || line.includes('#'))) {
       const match = HEADER.exec(line);
       if (!match) fail('parse', `not a header: ${line}`);
       const inner = match[1];
@@ -167,8 +173,8 @@ export function parseHashline(body) {
 }
 
 /**
- * The edits of one find section: { path, edits: [{ action, find, body }] }. A row that is a header in the source is
- * written with one more backslash in front of it, and one backslash is taken away here.
+ * The edits of one find section: { path, edits: [{ action, find, body }] }. A row that starts with @@: or [ is written with one
+ * more backslash in front of it, and one backslash is taken away here.
  */
 export function parseFind(body) {
   const first = body[0] ?? '';
