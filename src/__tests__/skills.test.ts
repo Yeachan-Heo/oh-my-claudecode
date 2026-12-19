@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (88 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (89 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 90 entries: 88 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(90);
+      // 91 entries: 89 canonical skills (agent-topology added) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(91);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -126,6 +126,7 @@ describe('Builtin Skills', () => {
       const expectedSkills = [
         'accounts',
         'agent-doc-discipline',
+        'agent-topology',
         'ai-slop-cleaner',
         'architect',
         'architecture-survey',
@@ -246,6 +247,38 @@ describe('Builtin Skills', () => {
       expect(listBuiltinSkillNames({ includeAliases: true })).toContain('cancel-ralph');
     });
 
+  });
+
+  describe('agent-topology skill (coordination cost audit)', () => {
+    const readBody = () => readFileSync(join(import.meta.dirname, '../../skills/agent-topology/SKILL.md'), 'utf8');
+
+    it('is manual-only', () => {
+      expect(readBody()).toMatch(/^disable-model-invocation: true$/m);
+    });
+
+    it('keeps the output contract headings in order', () => {
+      const body = readBody();
+      const contract = body.slice(body.indexOf('## Output Contract'));
+      const phrases = [
+        'Verdict',
+        'Boundary table',
+        'What the single expert would have produced',
+        'For each boundary kept',
+        'Confidence and basis',
+      ];
+      let last = -1;
+      for (const phrase of phrases) {
+        const index = contract.indexOf(phrase);
+        expect(index, phrase).toBeGreaterThan(last);
+        last = index;
+      }
+    });
+
+    it('carries no octopus-specific names', () => {
+      const body = readBody();
+      expect(body).not.toContain('octo:');
+      expect(body).not.toContain('OCTOPUS_');
+    });
   });
 
   describe('getBuiltinSkill()', () => {
@@ -959,7 +992,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(88);
+      expect(names).toHaveLength(89);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1000,8 +1033,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(90);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology added as a real skill directory
+      expect(names).toHaveLength(91);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
