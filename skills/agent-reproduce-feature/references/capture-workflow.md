@@ -96,7 +96,7 @@ Generated files:
 - `mitm.log`: mitmdump process log
 - `http.jsonl`: redacted request/response records
 - `command.stdout`, `command.stderr`, `command.exit`: child process result
-- `env.txt`: non-secret capture metadata
+- `env.txt`: capture metadata. Flag values, `NAME=value` pairs whose name contains a credential word, and `Name: value` headers with a credential name are replaced by `<redacted>`. Inline JSON in an argument (for example `-d '{"api_key":"x"}'`) and `curl -u user:pass` are not redacted; keep such secrets out of the wrapped command.
 
 The script sets:
 
