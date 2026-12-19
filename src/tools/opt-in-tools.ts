@@ -19,6 +19,7 @@ import { researchLedgerTool } from './research-ledger-tools.js';
 import { sshTools } from './ssh-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { remoteTools } from './remote-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -35,6 +36,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task runs a task on another OMC host through ssh.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
@@ -79,6 +81,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
   ];
 }

@@ -31,6 +31,7 @@ export const TOOL_CATEGORIES = {
   HINDSIGHT: 'hindsight',
   RESEARCH: 'research',
   SSH: 'ssh',
+  REMOTE: 'remote',
   IMAGE: 'image',
   BINARY: 'binary',
   ARTIFACT: 'artifact',

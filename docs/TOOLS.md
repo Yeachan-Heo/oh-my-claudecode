@@ -31,6 +31,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
+- [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -1136,6 +1137,38 @@ artifact_delete(id="demo")
 
 ---
 
+## Remote Tasks
+
+Runs a task on another host that runs OMC, through ssh. Registered only when `OMC_ENABLE_TOOLS` names `remote`. The host is a name from the ssh registry (see [SSH](#ssh)).
+
+The other host keeps control of what runs. Its `scripts/remote-serve.mjs` is the forced command of an authorized ssh key, so the key's line is the grant:
+
+```
+command="node '<OMC install>/scripts/remote-serve.mjs' --grant NAME",restrict <public key>
+```
+
+The other host reads these files from its OMC config root (`OMC_HOME`, or `~/.omc`):
+
+- `remote-workspaces.json`: a JSON array of absolute workspace paths it trusts. A workspace is compared after symlinks resolve. Any other path is refused with `workspace_not_trusted` before claude starts.
+- `remote-ceiling.json`: `{"permission_mode": "default"}` by default. A requested mode above the ceiling is lowered to it. Only the host's owner changes this file.
+- `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`.
+
+On the calling host, `remote-pools.json` in the OMC config root names pools of registry hosts: `{"pool": ["b", "c"]}`. A `host` that is a pool name goes to the first member, in list order, whose remote runner reports a free slot. No free member is `remote_pool_full`. A pool name that is also a registry host name is the host. Members that are not registered hosts are skipped with a warning.
+
+A run is `claude -p --output-format stream-json --verbose --permission-mode <mode> --permission-prompts none` in the workspace. Its events are `accepted`, `waiting`, `first_turn`, `completion`, `settled`, `error`, and `keepalive` every 15 seconds. Closing stdin stops the run and its claude process.
+
+### Tool
+
+#### `remote_task`
+
+`remote_task {host, workspace, task, model?, permission_mode?, timeout?}`. The reply is the remote result text, capped at 8000 bytes, and comes back as untrusted data. Every event of the run is kept in `.omc/state/remote/<id>.jsonl` in the project. A host without a free slot is an error, never a local run. `timeout` is in seconds, 1 to 3600, default 600.
+
+### Grants on the host
+
+`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -1158,6 +1191,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
 | `research` | `research_ledger` |
 | `ssh` | `ssh_exec` |
+| `remote` | `remote_task` |
 | `image` | `generate_image` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
@@ -1234,6 +1268,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `binary` | all `binary_*` tools |
+| `remote` | `remote_task` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

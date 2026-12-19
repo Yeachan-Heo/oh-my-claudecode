@@ -1,0 +1,341 @@
+/**
+ * remote_task with a fake ssh and a fake claude on PATH. The fake ssh runs the real remote runner
+ * (scripts/remote-serve.mjs) with the host name as its grant. Covers the trusted workspaces, the permission ceiling,
+ * the run limit of a grant, cancellation when stdin closes, the pool choice, and the grant, list and revoke commands.
+ * Nothing reaches a real host.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawn, type ChildProcess } from 'child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { once } from 'events';
+import { tmpdir } from 'os';
+import { delimiter, join } from 'path';
+import { buildOptInTools } from '../tools/opt-in-tools.js';
+import { remoteTools } from '../tools/remote-tools.js';
+import { remoteCommand } from '../cli/commands/remote.js';
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type RemoteTool = { name: string; annotations?: Record<string, boolean>; handler: (args: unknown) => Promise<ToolResult> };
+type ClaudeRun = { grant: string; argv: string[] };
+
+const remoteTask = remoteTools.find((tool) => tool.name === 'remote_task') as unknown as RemoteTool;
+const REMOTE_SERVE = join(import.meta.dirname, '../../scripts/remote-serve.mjs');
+const posix = process.platform !== 'win32';
+const ENV_KEYS = [
+  'OMC_HOME',
+  'PATH',
+  'NODE_BIN',
+  'REMOTE_SERVE_SCRIPT',
+  'FAKE_CLAUDE_LOG',
+  'FAKE_CLAUDE_PID',
+  'FAKE_CLAUDE_RELEASE',
+  'FAKE_CLAUDE_HOLD',
+] as const;
+
+// The last argument of ssh is the target, which is the grant name in these tests.
+const FAKE_SSH = `#!/bin/sh
+for arg in "$@"; do target="$arg"; done
+export FAKE_GRANT="$target"
+exec "$NODE_BIN" "$REMOTE_SERVE_SCRIPT" --grant "$target"
+`;
+
+// Logs its arguments and the grant, waits for the release file when FAKE_CLAUDE_HOLD is set, then prints a result.
+const FAKE_CLAUDE = `#!/bin/sh
+{
+  echo ARGV
+  for arg in "$@"; do echo "$arg"; done
+  echo "GRANT=$FAKE_GRANT"
+  echo END
+} >> "$FAKE_CLAUDE_LOG"
+echo "$$" > "$FAKE_CLAUDE_PID"
+cat > /dev/null
+if [ -n "$FAKE_CLAUDE_HOLD" ]; then
+  while [ ! -e "$FAKE_CLAUDE_RELEASE" ]; do sleep 0.1; done
+fi
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
+`;
+
+let root: string;
+let repo: string;
+let bin: string;
+let home: string;
+let ws: string;
+let otherWs: string;
+let claudeLog: string;
+let claudePid: string;
+let releaseFile: string;
+let savedEnv: Record<string, string | undefined>;
+let savedCwd: string;
+
+function writeScript(path: string, body: string): void {
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+}
+
+/** The runs the fake claude logged, in order. */
+function claudeRuns(): ClaudeRun[] {
+  if (!existsSync(claudeLog)) return [];
+  const runs: ClaudeRun[] = [];
+  let current: ClaudeRun | undefined;
+  for (const line of readFileSync(claudeLog, 'utf8').split('\n')) {
+    if (line === 'ARGV') current = { grant: '', argv: [] };
+    else if (current === undefined) continue;
+    else if (line === 'END') {
+      runs.push(current);
+      current = undefined;
+    } else if (line.startsWith('GRANT=')) current.grant = line.slice('GRANT='.length);
+    else current.argv.push(line);
+  }
+  return runs;
+}
+
+function argValue(argv: string[], flag: string): string | undefined {
+  const index = argv.indexOf(flag);
+  return index === -1 ? undefined : argv[index + 1];
+}
+
+/** The event names of the one local run log, without the events that only keep the connection alive. */
+function streamEvents(): string[] {
+  const dir = join(repo, '.omc', 'state', 'remote');
+  const files = readdirSync(dir);
+  expect(files).toHaveLength(1);
+  return readFileSync(join(dir, files[0]), 'utf8')
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => (JSON.parse(line) as { event: string }).event)
+    .filter((event) => event !== 'waiting' && event !== 'keepalive');
+}
+
+/** Holds all 16 run slots of a grant with live records, so the grant looks full. */
+function fillGrant(grant: string): void {
+  const dir = join(home, 'remote-runs', grant);
+  mkdirSync(dir, { recursive: true });
+  for (let index = 0; index < 16; index += 1) {
+    writeFileSync(
+      join(dir, `slot-${index}.json`),
+      JSON.stringify({ pid: process.pid, id: `held-${index}`, started: new Date().toISOString(), workspace: ws }),
+    );
+  }
+}
+
+function readPid(): number | undefined {
+  if (!existsSync(claudePid)) return undefined;
+  const text = readFileSync(claudePid, 'utf8').trim();
+  return /^\d+$/.test(text) ? Number(text) : undefined;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('condition not reached in time');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Collects what the command logs with console.log while `run` executes. */
+async function captureLog(run: () => Promise<unknown>): Promise<string[]> {
+  const lines: string[] = [];
+  const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    lines.push(args.map(String).join(' '));
+  });
+  try {
+    await run();
+  } finally {
+    spy.mockRestore();
+  }
+  return lines;
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-remote-task-'));
+  repo = join(root, 'repo');
+  bin = join(root, 'bin');
+  home = join(root, 'home');
+  ws = join(root, 'ws-ok');
+  otherWs = join(root, 'ws-other');
+  for (const dir of [repo, bin, home, ws, otherWs]) mkdirSync(dir);
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  claudeLog = join(root, 'claude.log');
+  claudePid = join(root, 'claude.pid');
+  releaseFile = join(root, 'release');
+  writeScript(join(bin, 'ssh'), FAKE_SSH);
+  writeScript(join(bin, 'claude'), FAKE_CLAUDE);
+  writeFileSync(join(home, 'remote-workspaces.json'), JSON.stringify([realpathSync(ws)]));
+  writeFileSync(
+    join(home, 'ssh-hosts.json'),
+    JSON.stringify([
+      { name: 'b', host: 'b' },
+      { name: 'c', host: 'c' },
+    ]),
+  );
+  savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  savedCwd = process.cwd();
+  process.env.OMC_HOME = home;
+  process.env.PATH = `${bin}${delimiter}${savedEnv.PATH ?? ''}`;
+  process.env.NODE_BIN = process.execPath;
+  process.env.REMOTE_SERVE_SCRIPT = REMOTE_SERVE;
+  process.env.FAKE_CLAUDE_LOG = claudeLog;
+  process.env.FAKE_CLAUDE_PID = claudePid;
+  process.env.FAKE_CLAUDE_RELEASE = releaseFile;
+  delete process.env.FAKE_CLAUDE_HOLD;
+  process.chdir(repo);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  process.chdir(savedCwd);
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('remote_task registration', () => {
+  it('is registered only when the remote group is enabled, with the open-world and destructive hints', () => {
+    expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('remote_task');
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'remote' }).map((tool) => tool.name)).toContain('remote_task');
+    expect(
+      buildOptInTools({ OMC_ENABLE_TOOLS: 'remote', OMC_DISABLE_TOOLS: 'remote' }).map((tool) => tool.name),
+    ).not.toContain('remote_task');
+    expect(remoteTask.annotations).toEqual({ openWorldHint: true, destructiveHint: true });
+  });
+});
+
+describe.skipIf(!posix)('remote_task with a fake ssh and a fake claude', () => {
+  it('runs the task, returns the result, and logs the stream in order', async () => {
+    const result = await remoteTask.handler({ host: 'b', workspace: ws, task: 'x' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('OK');
+    expect(streamEvents()).toEqual(['accepted', 'first_turn', 'completion', 'settled']);
+  });
+
+  it('refuses a workspace outside the trusted list before claude starts', async () => {
+    const result = await remoteTask.handler({ host: 'b', workspace: otherWs, task: 'x' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('workspace_not_trusted');
+    expect(existsSync(claudeLog)).toBe(false);
+  });
+
+  it('lowers the requested permission mode to the remote ceiling and never waits for prompts', async () => {
+    writeFileSync(join(home, 'remote-ceiling.json'), JSON.stringify({ permission_mode: 'acceptEdits' }));
+    const result = await remoteTask.handler({
+      host: 'b',
+      workspace: ws,
+      task: 'x',
+      permission_mode: 'bypassPermissions',
+    });
+    expect(result.isError).toBeFalsy();
+    const runs = claudeRuns();
+    expect(runs).toHaveLength(1);
+    expect(argValue(runs[0].argv, '--permission-mode')).toBe('acceptEdits');
+    expect(argValue(runs[0].argv, '--permission-prompts')).toBe('none');
+    expect(runs[0].argv).toEqual(expect.arrayContaining(['-p', '--output-format', 'stream-json', '--verbose']));
+  });
+
+  it('allows 16 runs at a time on one grant and refuses the 17th with grant_limit', async () => {
+    process.env.FAKE_CLAUDE_HOLD = '1';
+    const finished: ToolResult[] = [];
+    const calls = Array.from({ length: 17 }, () =>
+      remoteTask.handler({ host: 'b', workspace: ws, task: 'x' }).then((result) => {
+        finished.push(result);
+        return result;
+      }),
+    );
+    // Only the refusal can finish while every run holds its slot.
+    await waitUntil(() => finished.length > 0);
+    expect(finished).toHaveLength(1);
+    expect(finished[0].isError).toBe(true);
+    expect(finished[0].content[0].text).toContain('grant_limit');
+    writeFileSync(releaseFile, '');
+    const results = await Promise.all(calls);
+    expect(results.filter((result) => result.isError)).toHaveLength(1);
+    expect(results.filter((result) => !result.isError)).toHaveLength(16);
+  }, 60_000);
+
+  it('ends the claude process within 2 s when stdin closes during the run', async () => {
+    process.env.FAKE_CLAUDE_HOLD = '1';
+    const serve: ChildProcess = spawn(process.execPath, [REMOTE_SERVE, '--grant', 'b'], {
+      env: process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    serve.stdout?.setEncoding('utf8');
+    serve.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    try {
+      serve.stdin?.write(`${JSON.stringify({ workspace: ws, task: 'x' })}\n`);
+      await waitUntil(() => stdout.includes('"event":"waiting"') && readPid() !== undefined);
+      const pid = readPid() as number;
+      serve.stdin?.end();
+      await waitUntil(() => !processAlive(pid), 2000);
+      expect(processAlive(pid)).toBe(false);
+    } finally {
+      if (serve.exitCode === null && serve.signalCode === null) {
+        serve.kill();
+        await once(serve, 'exit');
+      }
+    }
+  });
+
+  it('uses the first pool member that has a free slot', async () => {
+    writeFileSync(join(home, 'remote-pools.json'), JSON.stringify({ pool: ['b', 'c'] }));
+    fillGrant('b');
+    const result = await remoteTask.handler({ host: 'pool', workspace: ws, task: 'x' });
+    expect(result.isError).toBeFalsy();
+    expect(claudeRuns().map((run) => run.grant)).toEqual(['c']);
+  });
+
+  it('returns remote_pool_full when no pool member has a free slot, and never runs locally', async () => {
+    writeFileSync(join(home, 'remote-pools.json'), JSON.stringify({ pool: ['b', 'c'] }));
+    fillGrant('b');
+    fillGrant('c');
+    const result = await remoteTask.handler({ host: 'pool', workspace: ws, task: 'x' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('remote_pool_full');
+    expect(claudeRuns()).toEqual([]);
+  });
+});
+
+describe.skipIf(!posix)('omc remote', () => {
+  it('grant prints the forced-command line for authorized_keys, with the public key on it', async () => {
+    const pub = join(root, 'id_test.pub');
+    writeFileSync(pub, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest test@laptop\n');
+    const lines = await captureLog(() => remoteCommand().parseAsync(['grant', 'ops', '--pubkey', pub], { from: 'user' }));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^command="node '[^']*remote-serve\.mjs' --grant ops",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest test@laptop$/);
+  });
+
+  it('list shows the live runs of the grants, and revoke stops the runs of one grant', async () => {
+    const run = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      const dir = join(home, 'remote-runs', 'ops');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'slot-0.json'),
+        JSON.stringify({ pid: run.pid, id: 'run-listed', started: new Date().toISOString(), workspace: ws }),
+      );
+      const listed = await captureLog(() => remoteCommand().parseAsync(['list'], { from: 'user' }));
+      expect(listed.join('\n')).toContain('run-listed');
+      const exited = once(run, 'exit');
+      const revoked = await captureLog(() => remoteCommand().parseAsync(['revoke', 'ops'], { from: 'user' }));
+      expect(revoked.join('\n')).toContain('stopped 1 run');
+      await exited;
+    } finally {
+      run.kill();
+    }
+  });
+});
