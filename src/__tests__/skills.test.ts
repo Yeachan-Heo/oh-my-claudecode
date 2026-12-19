@@ -201,6 +201,7 @@ describe('Builtin Skills', () => {
         'show-me-your-work',
         'skill',
         'skillify',
+        'task-list',
         'tdd',
         'teach',
         'team',
