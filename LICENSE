@@ -19,3 +19,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Third-party component in bridge/tool-worker.cjs (the render_mermaid worker):
+
+- elkjs 0.11.1, licensed under the Eclipse Public License 2.0 (https://www.eclipse.org/legal/epl-2.0/). Source: https://github.com/kieler/elkjs
+- beautiful-mermaid 1.1.3, licensed under the MIT License. Source: https://github.com/lukilabs/beautiful-mermaid
