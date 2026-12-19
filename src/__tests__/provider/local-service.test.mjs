@@ -194,9 +194,14 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(starts(f)).toHaveLength(0);
   });
 
+  // The supervisor marks the service ready on its first tick (1 s after its start): the tests wait for that tick before they make a
+  // ready service fail, so the failure hits a service that is ready.
+  const READY_TICK_MS = 2000;
+
   it('(9) a ready service whose health probe fails once is not restarted: the second start uses the same server and succeeds', async () => {
     const f = await fixture({ idleStopMs: 0 });
     expect((await launch(f)).status).toBe(0);
+    await new Promise((done) => setTimeout(done, READY_TICK_MS));
     writeFileSync(join(f.dir, 'fail-next'), '');
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
@@ -206,8 +211,9 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   }, 30000);
 
   it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {
-    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 1500 });
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 3000 });
     expect((await launch(f)).status).toBe(0);
+    await new Promise((done) => setTimeout(done, READY_TICK_MS));
     writeFileSync(join(f.dir, 'fail-forever'), '');
     expect(await waitProcessGone(serverPid(f), 8000)).toBe(true);
     rmSync(join(f.dir, 'fail-forever'));
