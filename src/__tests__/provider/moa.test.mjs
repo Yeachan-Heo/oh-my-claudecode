@@ -85,6 +85,9 @@ const toolUse = (id) => ({ role: 'assistant', content: [{ type: 'tool_use', id, 
 const toolResult = (id) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'file body' }] });
 const moaBody = (model, messages) => ({ model, max_tokens: 256, system: 'S', tools: [{ name: 'Read' }], messages, stream: false });
 
+// The session of the requests of one conversation: the advice of its turns is shared by these requests only.
+const SESSION = { 'x-claude-code-session-id': 'session-1' };
+
 const isRef = (r) => ['ref-a', 'ref-b'].includes(r.json.model);
 const isAgg = (r) => r.json.model === 'agg';
 
@@ -236,11 +239,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
 
   it('(2) a second request of the same turn with a tool_result gets no new reference calls and the same advice block', async () => {
     const c = await startMoa('m2');
-    await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', [user('plan X')]) });
     const first = c.fake.requests.filter(isAgg)[0].json.messages.at(-1).content.at(-1);
     const before = c.fake.requests.length;
     const second = [user('plan X'), toolUse('t1'), toolResult('t1')];
-    const res = await request(c, { body: moaBody('claude-moa-duo', second) });
+    const res = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', second) });
     expect(res.status).toBe(200);
     expect(c.fake.requests.length - before).toBe(1);
     const agg = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1);
@@ -266,7 +269,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     for (let k = 1; k <= 7; k++) {
       messages.push(toolUse(`t${k}`), toolResult(`t${k}`));
       const before = c.fake.requests.length;
-      const res = await request(c, { body: moaBody('claude-moa-trio', messages.slice()) });
+      const res = await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', messages.slice()) });
       expect(res.status).toBe(200);
       deltas.push(c.fake.requests.length - before);
     }

@@ -890,7 +890,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (feishuConfig?.enabled) {
+  if (feishuConfig?.enabled && allowed("feishu")) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
   }
 

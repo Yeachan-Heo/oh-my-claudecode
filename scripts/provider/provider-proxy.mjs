@@ -985,6 +985,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
   // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
+  // The advice is keyed by session, agent, preset and turn (moa.adviceKeyOf), so no request reads the advice of another conversation.
   const advice = new moa.AdviceCache();
 
   // The key of a request made outside the pool's retry loop (the model list, mixture-of-agents references): the single key,
@@ -1051,12 +1052,17 @@ function startServer(opts, auth, clientToken, onReady) {
     const preset = opts.profile && Object.hasOwn(opts.profile.moa.presets, name) ? opts.profile.moa.presets[name] : null;
     if (preset === null || !preset.enabled) return { status: 400, message: `no enabled mixture-of-agents preset named ${name}` };
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
-    const turn = moa.turnKeyOf(messages);
-    const entry = (turn === null ? null : advice.get(turn)) ?? { count: 0, block: null };
+    const key = moa.adviceKeyOf({
+      preset: name,
+      session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+      agent: req.headers['x-claude-code-agent-id'] || null,
+      messages,
+    });
+    const entry = (key === null ? null : advice.get(key)) ?? { count: 0, block: null };
     entry.count++;
-    if (turn !== null) {
+    if (key !== null) {
       if (moa.runsReferences(preset.fanout, entry.count, messages)) entry.block = await referenceAdvice(req, parsed, preset, signal);
-      advice.set(turn, entry);
+      advice.set(key, entry);
     }
     return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, entry.block))) };
   }
