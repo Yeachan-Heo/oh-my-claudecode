@@ -25,6 +25,7 @@ import {
 import { appendEvidenceCards, readEvidenceCards, type EvidenceCard } from '../../connectors/signal-card.js';
 import {
   repliesSince,
+  replyKey,
   GhError,
   issueMetadata,
   parseGithubIssueUrl,
@@ -124,8 +125,17 @@ export async function githubPublicProbe(options: {
   }
 }
 
-/** The cursor of a reply monitor: the newest creation time it has reported (a review: its submission time), or null before the first run. */
-function readCursor(file: string): string | null {
+/**
+ * The cursor of a reply monitor: the newest creation time it has reported (a review: its submission time), and the keys of the items it
+ * reported at that second. Null before the first run. GitHub times have one-second resolution, so a reply created in the cursor second
+ * after the last listing is still due; the keys keep the items already reported from coming back.
+ */
+interface ReplyCursor {
+  since: string;
+  seenAtSince: string[];
+}
+
+function readCursor(file: string): ReplyCursor | null {
   if (!existsSync(file)) return null;
   let value: unknown;
   try {
@@ -133,11 +143,14 @@ function readCursor(file: string): string | null {
   } catch {
     throw new Error(`cursor file is not valid JSON: ${file}`);
   }
-  const since = typeof value === 'object' && value !== null ? (value as { since?: unknown }).since : undefined;
-  if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) {
+  const fields = (typeof value === 'object' && value !== null ? value : {}) as { since?: unknown; seen_at_since?: unknown };
+  if (typeof fields.since !== 'string' || Number.isNaN(Date.parse(fields.since))) {
     throw new Error(`cursor file has no valid since time: ${file}`);
   }
-  return since;
+  const seenAtSince = Array.isArray(fields.seen_at_since) && fields.seen_at_since.every((key) => typeof key === 'string')
+    ? (fields.seen_at_since as string[])
+    : [];
+  return { since: fields.since, seenAtSince };
 }
 
 /**
@@ -157,19 +170,27 @@ export async function githubReplyMonitor(options: {
   const ref = parseGithubIssueUrl(options.issueUrl);
   if (!ref) return fail('monitor needs an https://github.com/<owner>/<repo>/issues/<n> or /pull/<n> URL');
   const cursorFile = join(connectorsRoot(env), 'cursors', `${ref.owner}__${ref.repo}__${ref.number}.json`);
-  let since: string | null;
+  let saved: ReplyCursor | null;
   try {
-    since = readCursor(cursorFile) ?? options.since ?? null;
+    saved = readCursor(cursorFile);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
+  const since = saved?.since ?? options.since ?? null;
   if (since === null) return fail('no cursor yet: pass --since <ISO time> on the first run');
   if (Number.isNaN(Date.parse(since))) return fail('--since must be an ISO time, for example 2026-12-01T00:00:00Z');
   const start = since;
+  const seenAtStart = saved?.seenAtSince ?? [];
   try {
-    const newComments = await repliesSince(ref, start, env);
+    const newComments = await repliesSince(ref, start, env, new Set(seenAtStart));
     const cursor = newComments.reduce((latest, item) => (Date.parse(item.at) > Date.parse(latest) ? item.at : latest), start);
-    atomicWriteFileSync(cursorFile, `${JSON.stringify({ issue: options.issueUrl, since: cursor })}\n`);
+    // The keys of the items at the new cursor second. When the cursor did not move, the keys reported before stay.
+    const cursorMs = Date.parse(cursor);
+    const seenAtCursor = [
+      ...(cursorMs === Date.parse(start) ? seenAtStart : []),
+      ...newComments.filter((item) => Date.parse(item.at) === cursorMs).map(replyKey),
+    ];
+    atomicWriteFileSync(cursorFile, `${JSON.stringify({ issue: options.issueUrl, since: cursor, seen_at_since: [...new Set(seenAtCursor)] })}\n`);
     if (options.json) {
       return ok(`${JSON.stringify({ ok: true, issue: options.issueUrl, since: start, cursor, newComments }, null, 2)}\n`);
     }
@@ -229,7 +250,7 @@ export async function publishGate(options: {
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
-  if (!existsSync(consentFile)) return fail(`no owner consent file at ${consentFile}: publication is refused`);
+  if (!existsSync(consentFile)) return fail(`no owner consent file at ${consentFile}: draft not recorded`);
   let consent: PublishConsent;
   try {
     consent = parseConsent(readJsonFile(consentFile));
@@ -237,7 +258,7 @@ export async function publishGate(options: {
     return fail(error instanceof Error ? error.message : String(error));
   }
   const mismatch = consentMismatch(draft, consent);
-  if (mismatch) return fail(`${mismatch}: publication is refused`);
+  if (mismatch) return fail(`${mismatch}: draft not recorded`);
   const entry = {
     at: new Date().toISOString(),
     channel: draft.channel,
@@ -344,7 +365,7 @@ export function connectorsCommand(): Command {
     .action(async (options: { query: string; json?: boolean }) => print(await sourceMap(options)));
   cmd
     .command('publish-gate <draft>')
-    .description('Check an owner consent for the draft and record the consent and draft in the audit log')
+    .description('Record a draft in the audit log when an owner consent file names its channel and account (not enforcement)')
     .option('--consent <path>', 'Consent file (default: connectors/consent.json under the OMC state root)')
     .action(async (draft: string, options: { consent?: string }) =>
       print(await publishGate({ draftPath: draft, consentPath: options.consent })),

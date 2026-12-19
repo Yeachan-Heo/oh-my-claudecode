@@ -155,11 +155,22 @@ function readReview(item: Record<string, unknown>): ReplyItem | null {
   return { kind: 'review', id: item.id, url: item.html_url, author: loginOf(item), at: item.submitted_at };
 }
 
+/** The key of one reply item: its kind and id. */
+export function replyKey(item: Pick<ReplyItem, 'kind' | 'id'>): string {
+  return `${item.kind}:${item.id}`;
+}
+
 /**
- * The reply stream after `since`: the issue comments and, for a pull request, its review comments and reviews. Only items created
- * after `since` are returned, each once (by kind and id), ordered by creation time. Only GET calls are made.
+ * The reply stream after `since`: the issue comments and, for a pull request, its review comments and reviews. Items created after
+ * `since` are returned, and so are items created in the same second as `since` unless their key is in `seenAtSince` (the items the
+ * last run already reported at that second). Each item is returned once, ordered by creation time. Only GET calls are made.
  */
-export async function repliesSince(ref: IssueRef, since: string, env: NodeJS.ProcessEnv): Promise<ReplyItem[]> {
+export async function repliesSince(
+  ref: IssueRef,
+  since: string,
+  env: NodeJS.ProcessEnv,
+  seenAtSince: ReadonlySet<string> = new Set(),
+): Promise<ReplyItem[]> {
   const repo = `repos/${ref.owner}/${ref.repo}`;
   // The since filter of the comment lists is on the update time, a superset of the creation time, so no new item is missed.
   const timed = `since=${encodeURIComponent(since)}&per_page=${LIST_PAGE_SIZE}`;
@@ -172,9 +183,12 @@ export async function repliesSince(ref: IssueRef, since: string, env: NodeJS.Pro
   const start = Date.parse(since);
   const seen = new Set<string>();
   return rows
-    .filter((row) => Date.parse(row.at) > start)
     .filter((row) => {
-      const key = `${row.kind}:${row.id}`;
+      const at = Date.parse(row.at);
+      return at > start || (at === start && !seenAtSince.has(replyKey(row)));
+    })
+    .filter((row) => {
+      const key = replyKey(row);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

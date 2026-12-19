@@ -22,7 +22,15 @@ export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
 export const HERDR_BRIDGE_AGENT = 'claude';
 
 const CLI_TIMEOUT_MS = 5000;
+// The seq lock is taken synchronously, before the report's first await. Its waits are short so a hook never stalls on it:
+// a few 10 ms retries, a 50 ms probe of a dead owner, and at most 100 ms overall.
+const SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
 export const MAX_MESSAGE_LEN = 120;
+// A state file that has not been written for this long no longer counts as an active workflow (persistent-mode reads it the same way).
+const LEGACY_STATE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+// A team's status whose reason matches this counts as blocked on the user. This is free text: no worker field marks user blocks yet.
+const USER_BLOCK_REASON = /(user|input|approval|permission|decision|confirm)/i;
+const TEAM_TERMINAL_PHASES = new Set(['completed', 'failed']);
 const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
@@ -106,10 +114,18 @@ export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE) {
   const candidate = () => Math.max(readSeq(path) + 1, Date.now());
   mkdirSync(dirname(path), { recursive: true });
   let persisted;
-  withStateFileLockSync(path, () => {
-    persisted = candidate();
-    atomicWriteFileSync(path, `${JSON.stringify({ seq: persisted, updated_at: new Date().toISOString() })}\n`);
-  });
+  withStateFileLockSync(
+    path,
+    () => {
+      persisted = candidate();
+      atomicWriteFileSync(path, `${JSON.stringify({ seq: persisted, updated_at: new Date().toISOString() })}\n`);
+    },
+    false,
+    SEQ_LOCK.attempts,
+    SEQ_LOCK.busyTimeoutMs,
+    SEQ_LOCK.processProbeTimeoutMs,
+    SEQ_LOCK.overallTimeoutMs,
+  );
   // Written under the lock; a failed release after the write still leaves a valid, unsent value.
   if (persisted !== undefined) return persisted;
   // Lock contention: the report is not dropped. Nothing is persisted, so the next locked call takes the clock again.
@@ -253,20 +269,28 @@ async function deliver(env, { method, params, cliArgs }, timeoutMs) {
 
 const WORKFLOW_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
-/** True when `<mode>-state.json` is active: session-scoped when present, else the legacy file. */
-function modeActive(stateRoot, sessionId, mode) {
-  const legacy = join(stateRoot, 'state', `${mode}-state.json`);
-  const scoped = typeof sessionId === 'string' && sessionId
-    ? join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`)
-    : null;
-  const path = scoped && existsSync(scoped) ? scoped : legacy;
-  if (!existsSync(path)) return false;
+function stateFileActive(path) {
   try {
     return JSON.parse(readFileSync(path, 'utf8'))?.active === true;
   } catch {
     // an unreadable state file counts as inactive
     return false;
   }
+}
+
+/**
+ * True when `<mode>-state.json` is active. The session-scoped file is used when present. The legacy file is not scoped to a
+ * session, so it counts only while it is fresh: a run killed mid-workflow must not keep the pane busy for every later session.
+ */
+function modeActive(stateRoot, sessionId, mode) {
+  const scoped = typeof sessionId === 'string' && sessionId
+    ? join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`)
+    : null;
+  if (scoped && existsSync(scoped)) return stateFileActive(scoped);
+  const legacy = join(stateRoot, 'state', `${mode}-state.json`);
+  if (!existsSync(legacy)) return false;
+  if (Date.now() - statSync(legacy).mtimeMs > LEGACY_STATE_MAX_AGE_MS) return false;
+  return stateFileActive(legacy);
 }
 
 /**
@@ -291,18 +315,25 @@ export function readAuthority(stateRoot) {
 }
 
 /**
- * Record that this OMC session owns the pane. The owner is the parent process of
- * the hook, which is the Claude Code process for hooks that run in the trusted
- * worker; a crash of that owner is what the record lets the next SessionStart see.
+ * The Claude Code process that hosts the session: OMC_SESSION_OWNER_PID, which run.cjs sets for every hook it starts, else the parent
+ * process. A hook run as a child of run.cjs has run.cjs as its parent, and run.cjs exits soon after.
  */
-function recordAuthority(stateRoot, { paneId, sessionId }) {
+function sessionOwnerPid(env) {
+  const configured = Number(env.OMC_SESSION_OWNER_PID);
+  return Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid;
+}
+
+/**
+ * Record that this OMC session owns the pane. A crash of the owner is what the record lets the next SessionStart see.
+ */
+function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
   const now = new Date().toISOString();
   const existing = readAuthority(stateRoot);
   mkdirSync(dirname(authorityPath(stateRoot)), { recursive: true });
   atomicWriteFileSync(authorityPath(stateRoot), `${JSON.stringify({
     pane_id: paneId,
     source: HERDR_BRIDGE_SOURCE,
-    owner_pid: process.ppid,
+    owner_pid: ownerPid,
     session_id: sessionId,
     acquired_at: existing?.acquired_at ?? now,
     updated_at: now,
@@ -332,8 +363,6 @@ export function reconcileStaleAuthority(stateRoot) {
   return true;
 }
 
-const USER_BLOCK_REASON = /(user|input|approval|permission|decision|confirm|review)/i;
-
 /** WorkerStatus.state (src/team/types.ts) in the rollup vocabulary. A draining worker still does work. */
 function workerRollupState(state) {
   switch (state) {
@@ -355,51 +384,59 @@ function workerRollupState(state) {
  * waits on the user (a worker blocked on the system alone does not count), else
  * working while any worker is active, else idle.
  */
-export function rollupTeamState({ workers = [], leaderBlockedOnUser = false, runTerminal = false }) {
+export function rollupTeamState({ workers = [] }) {
   let working = 0;
   let blockedOnUser = 0;
   for (const worker of workers) {
     if (worker.state === 'working') working += 1;
     else if (worker.state === 'blocked' && worker.blockedOnUser !== false) blockedOnUser += 1;
   }
-  if (leaderBlockedOnUser) return { state: 'blocked', reason: 'Leader is blocked on user action.' };
   if (blockedOnUser > 0) return { state: 'blocked', reason: `${blockedOnUser} worker blocked on user action.` };
   if (working > 0) return { state: 'working', reason: `${working} worker active.` };
-  return {
-    state: 'idle',
-    reason: runTerminal ? 'Run reached a terminal state; no active workers.' : 'No active or user-blocked workers.',
-  };
+  return { state: 'idle', reason: 'No active or user-blocked workers.' };
 }
 
-/** Every worker status under the team state root: state/team/<team>/workers/<worker>/status.json. */
-function readTeamWorkers(stateRoot) {
-  const teamsDir = join(stateRoot, 'state', 'team');
-  if (!existsSync(teamsDir)) return [];
-  const workers = [];
-  let teams = [];
+function readJson(path) {
   try {
-    teams = readdirSync(teamsDir);
+    return JSON.parse(readFileSync(path, 'utf8'));
   } catch {
-    return workers;
+    return null;
   }
-  for (const team of teams) {
-    let names = [];
-    try {
-      names = readdirSync(join(teamsDir, team, 'workers'));
-    } catch {
-      continue;
-    }
-    for (const name of names) {
-      try {
-        const status = JSON.parse(readFileSync(join(teamsDir, team, 'workers', name, 'status.json'), 'utf8'));
-        workers.push({
-          id: `${team}/${name}`,
-          state: workerRollupState(status.state),
-          blockedOnUser: status.state === 'blocked' ? USER_BLOCK_REASON.test(String(status.reason ?? '')) : undefined,
-        });
-      } catch {
-        // a worker without a readable status is not counted
-      }
+}
+
+function subdirectories(path) {
+  try {
+    return readdirSync(path, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The worker statuses of the teams this session leads: state/team/<team>/workers/<worker>/status.json. A team is read only when its
+ * manifest names this session as leader and its phase is not terminal (the canonical team reader's rule). A status written before
+ * its team started belongs to an older run and is not read.
+ */
+function readTeamWorkers(stateRoot, sessionId) {
+  const teamsDir = join(stateRoot, 'state', 'team');
+  const workers = [];
+  for (const team of subdirectories(teamsDir)) {
+    const teamDir = join(teamsDir, team);
+    const manifest = readJson(join(teamDir, 'manifest.json'));
+    const phase = readJson(join(teamDir, 'phase-state.json'));
+    if (!manifest || !phase || !sessionId || manifest.leader?.session_id !== sessionId) continue;
+    if (TEAM_TERMINAL_PHASES.has(phase.current_phase)) continue;
+    const startedAt = Date.parse(manifest.created_at);
+    for (const name of subdirectories(join(teamDir, 'workers'))) {
+      const status = readJson(join(teamDir, 'workers', name, 'status.json'));
+      if (!status) continue;
+      const updatedAt = Date.parse(status.updated_at);
+      if (!Number.isFinite(startedAt) || !Number.isFinite(updatedAt) || updatedAt < startedAt) continue;
+      workers.push({
+        id: `${team}/${name}`,
+        state: workerRollupState(status.state),
+        blockedOnUser: status.state === 'blocked' ? USER_BLOCK_REASON.test(String(status.reason ?? '')) : undefined,
+      });
     }
   }
   return workers;
@@ -407,12 +444,14 @@ function readTeamWorkers(stateRoot) {
 
 /**
  * While a team mode runs, the pane shows the team rollup for working and idle
- * events. A permission or other blocked event keeps its own state.
+ * events. A permission or other blocked event keeps its own state. A team worker
+ * does not roll up: its own pane shows its own state.
  */
-function withTeamRollup(eventState, stateRoot, sessionId) {
+function withTeamRollup(eventState, stateRoot, sessionId, env) {
   if (eventState !== 'working' && eventState !== 'idle') return eventState;
+  if (env.OMC_TEAM_WORKER) return eventState;
   if (!modeActive(stateRoot, sessionId, 'team') && !modeActive(stateRoot, sessionId, 'omc-teams')) return eventState;
-  const workers = readTeamWorkers(stateRoot);
+  const workers = readTeamWorkers(stateRoot, sessionId);
   if (workers.length === 0) return eventState;
   const rollup = rollupTeamState({ workers }).state;
   // The leader is working on its own turn even when no worker is.
@@ -460,7 +499,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       if (released.ok) clearAuthority(stateRoot);
       return { attempted: true, ok: released.ok, skipped: false, reason: released.detail, seq, released: released.ok };
     }
-    const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId);
+    const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId, env);
     const seq = nextSeq(stateRoot);
     // Only a notification carries free text; every other state is reported without a message.
     const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
@@ -476,7 +515,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       },
       cliArgs: reportArgs({ paneId, state, seq, message }),
     }, options.timeoutMs ?? CLI_TIMEOUT_MS);
-    if (transport.ok) recordAuthority(stateRoot, { paneId, sessionId });
+    if (transport.ok) recordAuthority(stateRoot, { paneId, sessionId, ownerPid: sessionOwnerPid(env) });
     return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
     return { attempted: true, ok: false, skipped: false, reason: `report threw: ${error instanceof Error ? error.message : String(error)}` };

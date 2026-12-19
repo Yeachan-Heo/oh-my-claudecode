@@ -1,13 +1,13 @@
 ---
 name: connectors
-description: Read-only source routing for ops and content work. Maps public sources through Agent-Reach and GitHub, scores maturity, writes an ops brief, and logs publish drafts against owner consent. Requires OMC_CONNECTORS=1. Manual invocation only.
+description: Read-only source routing for ops and content work. Maps public sources through Agent-Reach and GitHub, scores maturity, writes an ops brief, and records publish drafts in an audit log against owner consent (a record, not enforcement). Requires OMC_CONNECTORS=1. Manual invocation only.
 level: 3
 disable-model-invocation: true
 ---
 
 # Connectors
 
-Find and score public signals before drafting. Agent-Reach and `gh` only read. OMC keeps the evidence cards, the brief and the consent gate. OMC never publishes.
+Find and score public signals before drafting. Agent-Reach and `gh` only read. OMC keeps the evidence cards, the brief and the consent audit log. OMC never publishes.
 
 Run every command with `OMC_CONNECTORS=1`.
 

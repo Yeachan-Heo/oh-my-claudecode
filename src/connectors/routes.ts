@@ -24,7 +24,8 @@ export const KNOWN_ROUTES: readonly string[] = Object.keys(ROUTE_BOUNDARIES);
 
 /** The boundary of a channel reported by Agent-Reach. A channel outside the table needs review before any read. */
 export function routeBoundary(channel: string): Boundary {
-  return ROUTE_BOUNDARIES[channel] ?? 'private_needs_review';
+  // An own-property check: a channel named like an Object.prototype member (constructor, toString, ...) is not a route.
+  return Object.hasOwn(ROUTE_BOUNDARIES, channel) ? ROUTE_BOUNDARIES[channel] : 'private_needs_review';
 }
 
 /**

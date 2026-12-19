@@ -1095,7 +1095,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 `OMC_HERDR_BRIDGE=1` makes OMC report its lifecycle to the Herdr pane that hosts the session: `working`, `blocked` or `idle`. It acts only inside a Herdr pane (`HERDR_ENV=1` with a well-formed `HERDR_PANE_ID`) and only through a Herdr binary named by an absolute `HERDR_BIN_PATH`, or a `HERDR_SOCKET_PATH`. Without the switch the hooks start no bridge process.
 
-With the switch on, the existing hooks report, each within a 250 ms budget:
+With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run synchronously and the wait does not cut them short: the state root lookup (one git call) and the sequence lock, which waits at most 100 ms. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
 
 | Event | Script | Reported state |
 |-------|--------|----------------|
@@ -1104,8 +1104,33 @@ With the switch on, the existing hooks report, each within a 250 ms budget:
 | SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact` |
 | PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`) |
 | Stop | `persistent-mode.mjs` | `working` when persistent-mode's Stop output blocks the stop, `idle` otherwise. Other Stop hooks (`context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `code-simplifier.mjs`) can block the stop without this report, so the pane then shows `idle` until the next UserPromptSubmit or PostToolUse |
-| SessionEnd | `session-end.mjs` | release the pane when no workflow is active, `idle` otherwise |
+| SessionEnd | `session-end.mjs` | release the pane when no workflow is active, `idle` otherwise. The report is sent after the wiki capture intent is sealed and the bootstrap has run, so a slow Herdr call cannot delay them |
 
-**Notification is not registered by default.** `scripts/herdr-report.mjs` reports a Notification (`blocked` for a permission or elicitation prompt, `idle` for an idle prompt). To use it, register it yourself on the Notification event, as with the model overlay. Each matching notification then starts one extra node process, so register it only if you want that report.
+**Notification is not registered by default.** `scripts/herdr-report.mjs` reports a Notification (`blocked` for a permission or elicitation prompt, `idle` for an idle prompt). To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/herdr-report.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Each matching notification then starts one extra node process, so add it only if you want that report.
+
+**Team rollup.** While team mode is active, a `working` or `idle` event shows the rollup of the team's workers. Only the teams this session leads are read: a team whose `manifest.json` names another leader session, or whose `phase-state.json` is `completed` or `failed`, is skipped, and so is a worker status written before its team started. A blocked worker counts as blocked on the user when its reason contains `user`, `input`, `approval`, `permission`, `decision` or `confirm`. That is free-text matching: worker status has no field that marks a user block. A team worker session (`OMC_TEAM_WORKER` set) does not roll up; its pane shows its own state.
+
+**Legacy state files.** A workflow counts as active when its session-scoped `state/sessions/<session>/<mode>-state.json` is active. A legacy `state/<mode>-state.json` that is not session-scoped counts only if it was written in the last two hours, so a run killed mid-workflow does not keep the pane busy for later sessions.
 
 **`omc adapt` reads the bridge state.** `omc adapt herdr <op>` and `omc adapt openclaw <op>` print read-only evidence about the two targets, with the ops `probe`, `status`, `envelope` and `doctor`; `--json` prints JSON. For herdr they show the gate, the pane environment, the last seq and the authority record; `doctor` lists the checks that the bridge needs. The command writes nothing. It is off unless `OMC_ADAPT=1`: without it every op exits with code 2 and a message that names the switch, and nothing is read. Any other target or op also exits with code 2.

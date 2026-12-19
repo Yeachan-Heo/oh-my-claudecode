@@ -11,9 +11,6 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { BOUNDARIES, type Boundary } from './routes.js';
 
-/** The card name of the source-map shape; each JSON line is the object under this key. */
-export const EVIDENCE_CARD_NAME = 'agent_reach_ops_signal_v0';
-
 export const CARD_CHANNELS = ['github', 'web', 'rss', 'v2ex', 'bilibili', 'x', 'reddit', 'xiaohongshu', 'other'] as const;
 export const CARD_CONFIDENCE = ['doctor_status', 'source_metadata', 'source_body_reviewed'] as const;
 
