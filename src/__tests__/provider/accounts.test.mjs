@@ -112,9 +112,34 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
     accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: true, account: 'a', reason: 'pinned_benched' });
-    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR })).toEqual({ ok: true, account: 'b', reason: 'returned' });
     const rows = readJournal(f.dir).filter((r) => r.session === 's1');
-    expect(rows.map((r) => r.reason)).toEqual(['pin', 'pinned', 'quota', 'pinned_benched', 'pinned']);
+    expect(rows.map((r) => r.reason)).toEqual(['pin', 'pinned', 'quota', 'pinned_benched', 'returned']);
+  });
+
+  it('strict pin never moves: when its account is benched the session is answered exhausted with that reset, and 13 parallel processes write one pinned_exhausted row', async () => {
+    const f = fixture(join(tmp.dir, 'strict-pin'));
+    accounts.pin(f.profile, f.env, { session: 's1', account: 'b', strict: true, now: T0 });
+    accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+    const body = `const p = require(LIB + '/profile.cjs'); const acc = require(LIB + '/accounts.cjs');\nconst pick = acc.select(p.loadProfile(process.env).profile, process.env, { session: 's1', now: ${T0} });\nif (pick.ok || pick.account !== 'b' || pick.resetAt !== ${T0 + HOUR}) process.exit(3);`;
+    const runs = await Promise.all(Array.from({ length: 13 }, () => runChild(f.dir, body, f.env)));
+    for (const run of runs) expect(run.code, run.stderr).toBe(0);
+    const exhausted = readJournal(f.dir).filter((r) => r.reason === 'pinned_exhausted');
+    expect(exhausted).toEqual([expect.objectContaining({ session: 's1', from: 'b', reset: T0 + HOUR, source: 'select' })]);
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: false, reason: 'pinned_exhausted', resetAt: T0 + HOUR, account: 'b' });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + HOUR })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+  }, 30_000);
+
+  it('a global pin applies to every session without its own pin; a session pin overrides it; unpin with no session removes the global pin', () => {
+    const f = fixture(join(tmp.dir, 'global-pin'));
+    accounts.pin(f.profile, f.env, { account: 'b', now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+    expect(accounts.select(f.profile, f.env, { now: T0 })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+    accounts.pin(f.profile, f.env, { session: 's2', account: 'a', now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0 })).toEqual({ ok: true, account: 'a', reason: 'pinned' });
+    expect(readState(f.dir).globalPin).toEqual({ account: 'b', strict: false });
+    accounts.unpin(f.profile, f.env, { now: T0 });
+    expect(readState(f.dir).globalPin).toBeUndefined();
   });
 
   it('a repeated markFailure with the same reason and reset writes one journal row', () => {
@@ -223,9 +248,9 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(statSync(pathsOf(f.dir).journal).size).toBeLessThanOrEqual(400 + 300);
   });
 
-  it('rejects strict pinning, pinning to an unknown account, and session names that are not plain names', () => {
+  it('rejects a strict flag that is not true or false, pinning to an unknown account, and session names that are not plain names', () => {
     const f = fixture(join(tmp.dir, 'reject'));
-    expect(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'a', strict: true, now: T0 })).toThrow(/not available yet/);
+    expect(codeOf(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'a', strict: 'yes', now: T0 }))).toBe('bad_argument');
     expect(codeOf(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'zz', now: T0 }))).toBe('bad_argument');
     for (const bad of ['../x', '__proto__', '.', '', 'a/b']) {
       expect(codeOf(() => accounts.markSuccess(f.profile, f.env, { session: bad, account: 'a', now: T0 })), bad).toBe('bad_argument');

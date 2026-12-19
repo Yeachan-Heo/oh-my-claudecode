@@ -147,6 +147,23 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     expect(readState(c).sessions['term-2']).toBeUndefined();
   });
 
+  it('pin --strict stores a strict pin; pin --global and auto --global set and clear the global pin, and only a terminal may change it', () => {
+    const c = setup();
+    expect(cli(['pin', 'beta', '--session', 'term-1', '--strict'], c.env).status).toBe(0);
+    expect(readState(c).sessions['term-1'].pin).toEqual({ account: 'beta', strict: true });
+    expect(cli(['pin', 'alpha', '--global'], c.env).status).toBe(0);
+    expect(readState(c).globalPin).toEqual({ account: 'alpha', strict: false });
+    const refused = cli(['pin', 'beta', '--global'], c.session('sess-1'));
+    expect(refused.status).toBe(2);
+    expect(readState(c).globalPin).toEqual({ account: 'alpha', strict: false });
+    const status = JSON.parse(cli(['status', '--json'], c.env).stdout);
+    expect(status.globalPin).toEqual({ account: 'alpha', strict: false });
+    expect(status.pins).toEqual([{ session: 'term-1', account: 'beta', strict: true }]);
+    expect(cli(['auto', '--global'], c.env).status).toBe(0);
+    expect(readState(c).globalPin).toBeUndefined();
+    expect(cli(['pin', 'beta', '--session', 'term-1', '--global'], c.env).status).toBe(2);
+  });
+
   it('reset clears the bench of an account at once: the listing shows the bench, then the account is free', () => {
     const c = setup();
     const profile = loadProfile(c.env).profile;

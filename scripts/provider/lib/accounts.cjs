@@ -1,8 +1,8 @@
 'use strict';
 // Account pool core: the state of the provider accounts of a profile and the rules that pick an account for a session.
 // The state lives in <stateDir>/accounts/ (directory mode 0700):
-//   state.json        session -> account and soft pin, benches per account and per model, last usage, throttle and 403
-//                     counters, worker leases
+//   state.json        session -> account, own pin (soft or strict) and away flag, a global pin, benches per account and per
+//                     model, last usage, throttle and 403 counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
 //   agents/<session>/ per-agent files of a session, removed with the session
 //   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
@@ -49,7 +49,7 @@ const plainOr = (v) => (isPlain(v) ? v : {});
 const own = (object, key) => (object && Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined);
 
 function emptyState() {
-  return { version: 1, sessions: {}, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
+  return { version: 1, sessions: {}, globalPin: null, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
 }
 
 function normalize(raw) {
@@ -58,6 +58,7 @@ function normalize(raw) {
   return {
     version: 1,
     sessions: plainOr(s.sessions),
+    globalPin: isPlain(s.globalPin) ? s.globalPin : null,
     bench: { accounts: plainOr(bench.accounts), models: plainOr(bench.models) },
     usage: plainOr(s.usage),
     counters: plainOr(s.counters),
@@ -209,15 +210,18 @@ function nearestReset(profile, state, model, now) {
   return nearest;
 }
 
-// The account a session should use now. A soft pin keeps the pinned account while it is free; when it is benched the
-// session moves on (reason pinned_benched) and returns to the pin after the reset. Without a pin the session keeps its
-// account while it is free (sticky); a session with no account, or with a benched one, takes the first free account.
-// Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
+// The account a session should use now. The pin that applies is the session's own, else the global one. A soft pin keeps
+// the pinned account while it is free; when it is benched the session moves on (reason pinned_benched), and it goes back
+// to the pin after the reset (reason returned, when the session is away from its pin). A strict pin never moves: while its
+// account is benched the choice is exhausted, with that account's reset and the flag strict on the result. Without a pin
+// the session keeps its account while it is free (sticky); a session with no account, or with a benched one, takes the
+// first free account. Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
 function choose(profile, state, { session, model, now, avoid = [] }) {
   const order = accountOrder(profile);
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
-  const pinned = entry?.pin?.account ?? null;
+  const holder = entry?.pin ?? state.globalPin ?? null;
+  const pinned = holder ? holder.account : null;
   // An account that left the profile is never chosen, even when the session still points at it.
   const free = (id) => order.includes(id) && !avoid.includes(id) && blockOf(state, id, model, now) === null;
   const firstFree = (skip) => order.find((id) => id !== skip && free(id)) ?? null;
@@ -226,7 +230,10 @@ function choose(profile, state, { session, model, now, avoid = [] }) {
   if (pinned !== null) {
     if (free(pinned)) {
       account = pinned;
-      reason = 'pinned';
+      reason = entry?.away === true ? 'returned' : 'pinned';
+    } else if (holder.strict === true) {
+      const block = blockOf(state, pinned, model, now);
+      return { account: null, resetAt: block ? block.until : null, nearest: pinned, strict: true, holder };
     } else {
       account = current !== null && current !== pinned && free(current) ? current : firstFree(pinned);
       reason = 'pinned_benched';
@@ -313,29 +320,37 @@ function transact(profile, env, at, apply) {
   });
 }
 
-const exhaustedOf = (pick) => ({ ok: false, reason: 'exhausted', resetAt: pick.resetAt, account: pick.nearest });
+const exhaustedOf = (pick) => ({ ok: false, reason: pick.strict ? 'pinned_exhausted' : 'exhausted', resetAt: pick.resetAt, account: pick.nearest });
+
+// A strict pin with no free account writes one pinned_exhausted row per reset of its account: the repeats of the same reset
+// find the mark on the pin and write nothing, so 13 parallel requests leave one row.
+function strictExhaustion(at, { session, model, pick }) {
+  if (pick.strict !== true || pick.holder.exhausted === pick.resetAt) return [];
+  pick.holder.exhausted = pick.resetAt;
+  return [journalRow(at, { session, from: pick.nearest, to: null, model, reason: 'pinned_exhausted', reset: pick.resetAt, source: 'select' })];
+}
 
 // The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
-// account is the one whose bench ends first. A null session asks for the first free account and writes nothing. `avoid`
-// lists accounts that the caller has just seen fail without a bench; they are skipped for this choice only.
-function select(profile, env, { session, model = null, avoid = [], now = Date.now() } = {}) {
+// account is the one whose bench ends first; a strict pin gives reason pinned_exhausted and its own account. A null session
+// asks for the first free account and writes no session entry. `avoid` lists accounts that the caller has just seen fail
+// without a bench; they are skipped for this choice only.
+function select(profile, env, { session = null, model = null, avoid = [], now = Date.now() } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
   const skip = avoid.map((id) => checkAccount(profile, id));
-  if (name === null) {
-    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip });
-    return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
-  }
   return transact(profile, env, now, (state, at) => {
     const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
-    if (pick.account === null) return { result: exhaustedOf(pick), rows: [] };
+    if (pick.account === null) return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
+    if (name === null) return { result: { ok: true, account: pick.account, reason: pick.reason }, rows: [] };
     const entry = ensureSession(state, name, at);
     const rows = [];
     if (entry.account !== pick.account) {
       rows.push(journalRow(at, { session: name, from: entry.account, to: pick.account, model, reason: pick.reason, source: 'select' }));
       entry.account = pick.account;
     }
+    if (pick.reason === 'pinned_benched') entry.away = true;
+    else delete entry.away;
     touch(entry, at);
     return { result: { ok: true, account: pick.account, reason: pick.reason }, rows };
   });
@@ -524,8 +539,9 @@ function status(profile, env, { now = Date.now() } = {}) {
   });
   const pins = Object.entries(state.sessions)
     .filter(([, entry]) => entry.pin)
-    .map(([session, entry]) => ({ session, account: entry.pin.account }));
-  return { accounts, pins, sessions: Object.keys(state.sessions).length };
+    .map(([session, entry]) => ({ session, account: entry.pin.account, strict: entry.pin.strict === true }));
+  const globalPin = state.globalPin ? { account: state.globalPin.account, strict: state.globalPin.strict === true } : null;
+  return { accounts, pins, globalPin, sessions: Object.keys(state.sessions).length };
 }
 
 // Journal source of a change: the operation's name (markFailure, clearBench, ...), or 'session' when a session runs it.
@@ -535,33 +551,38 @@ function checkSource(source) {
   return source;
 }
 
-// Pins a session to an account. Only the soft pin exists here: strict pinning comes later and is refused.
-function pin(profile, env, { session, account, strict = false, source = 'pin', now = Date.now() } = {}) {
-  checkName(session, 'session');
+// Pins a session to an account, or every session without a pin of its own when session is null (the global pin). A soft
+// pin (strict false) moves the session when its account is benched; a strict pin does not. Pinning again to the same
+// account with the same strictness writes nothing.
+function pin(profile, env, { session = null, account, strict = false, source = 'pin', now = Date.now() } = {}) {
+  if (session !== null) checkName(session, 'session');
   checkAccount(profile, account);
   checkSource(source);
   checkNow(now);
-  if (strict === true) throw new AccountsError('bad_argument', 'strict pinning is not available yet; pin with strict false');
-  if (strict !== false) throw new AccountsError('bad_argument', 'strict must be false');
+  if (typeof strict !== 'boolean') throw new AccountsError('bad_argument', 'strict must be true or false');
   transact(profile, env, now, (state, at) => {
-    const entry = ensureSession(state, session, at);
-    const previous = entry.pin ? entry.pin.account : null;
-    if (previous === account) return { result: null, rows: [] };
-    entry.pin = { account, strict: false };
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: account, reason: 'pin', source })] };
+    const holder = session === null ? state : ensureSession(state, session, at);
+    const key = session === null ? 'globalPin' : 'pin';
+    const previous = holder[key] ?? null;
+    if (previous !== null && previous.account === account && previous.strict === strict) return { result: null, rows: [] };
+    holder[key] = { account, strict };
+    return { result: null, rows: [journalRow(at, { session, from: previous ? previous.account : null, to: account, reason: 'pin', source })] };
   });
 }
 
-// Removes the pin of a session. The journal row's from and to are the pinned account before and after (null after).
-function unpin(profile, env, { session, source = 'unpin', now = Date.now() } = {}) {
-  checkName(session, 'session');
+// Removes the pin of a session, or the global pin when session is null. The journal row's from and to are the pinned account
+// before and after (null after).
+function unpin(profile, env, { session = null, source = 'unpin', now = Date.now() } = {}) {
+  if (session !== null) checkName(session, 'session');
   checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
-    const entry = own(state.sessions, session);
-    if (!entry || !entry.pin) return { result: null, rows: [] };
-    const previous = entry.pin.account;
-    delete entry.pin;
+    const holder = session === null ? state : own(state.sessions, session);
+    const key = session === null ? 'globalPin' : 'pin';
+    if (!holder || !holder[key]) return { result: null, rows: [] };
+    const previous = holder[key].account;
+    delete holder[key];
+    if (session !== null) delete holder.away;
     return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source })] };
   });
 }
