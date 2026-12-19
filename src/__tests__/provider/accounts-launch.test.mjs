@@ -13,6 +13,8 @@ const require = createRequire(import.meta.url);
 const ACCOUNTS_LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-accounts-launch.cjs', import.meta.url));
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const { loadProfile, statePath } = require('../../../scripts/provider/lib/profile.cjs');
+const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
+const GUARD = fileURLToPath(new URL('../../../scripts/provider/provider-bash-guard.cjs', import.meta.url));
 const TOKEN = 'client-token-0123456789';
 const KEY = 'FAKE-TOKEN-abcdefghijklmnop';
 const PORT = 41777;
@@ -250,6 +252,26 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       const copyB = copyOf(second);
       expect(copyA).not.toBe(copyB);
       expect(JSON.parse(readFileSync(copyA, 'utf8')).env.SESSION_ROLE).toBe('a');
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12) a --settings copy under the accounts settings directory (what the printed resume command names) is rewritten in place: one guard hook, the user keys stay', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const copy = join(settingsDir, 'lane-copy.json');
+      const seeded = settingsLib.addAccountsSession({ env: { SESSION_ROLE: 'lane' } }, { profile: f.profile, baseUrl: f.baseUrl, port: PORT, token: TOKEN, accountsDir: f.accountsDir, guardPath: GUARD });
+      writeFileSync(copy, json(seeded), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', copy, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.argv[r.argv.indexOf('--settings') + 1]).toBe(copy);
+      const settings = JSON.parse(readFileSync(copy, 'utf8'));
+      expect(settings.env.SESSION_ROLE).toBe('lane');
+      expect(settings.hooks.PreToolUse).toHaveLength(1);
     } finally {
       await stub.stop();
     }
