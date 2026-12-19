@@ -16,8 +16,6 @@ file="$FAKE_GH_DATA/$(printf '%s' "$3" | tr '/' '_').json"
 if [ -f "$file" ]; then cat "$file"; else echo "no pull requests found" >&2; exit 1; fi
 `;
 
-const SHA_A = 'a'.repeat(40);
-
 let root: string;
 let repo: string;
 let bin: string;
