@@ -16,6 +16,7 @@ const OUTPUT_MAX_BYTES = 24 * 1024;
 // The CLI output is read whole, so a larger answer is an error rather than memory the server keeps.
 const CLI_STDOUT_MAX_BYTES = 8 * 1024 * 1024;
 const SEARCH_LIMIT_DEFAULT = 10;
+const CALLERS_LIMIT_DEFAULT = 20;
 const INSTALL_ADVICE =
   'The codegraph CLI is not installed. Install it with: npm i -g @colbymchenry/codegraph, then run codegraph init in the project.' +
   (process.platform === 'win32'
@@ -33,15 +34,15 @@ const codegraphSchema = {
   target: z
     .string()
     .optional()
-    .describe('Query or question (explore, search), or symbol (callers, callees, impact). Unused by status.'),
+    .describe('Question (explore), query (search) or symbol (callers, callees, impact). Unused by status.'),
   limit: z
     .number()
     .int()
     .min(1)
     .max(100)
     .optional()
-    .describe('search: results, 1 to 100, default 10. callers, callees: results, 1 to 100, default 20 (the CLI default).'),
-  maxFiles: z.number().int().min(1).max(100).optional().describe('explore: source files included, 1 to 100'),
+    .describe('results, 1 to 100 (search default 10; callers, callees 20)'),
+  maxFiles: z.number().int().min(1).max(100).optional().describe('explore: source files, 1 to 100'),
 };
 
 const inputSchema = z.object(codegraphSchema);
@@ -153,7 +154,7 @@ function listOf(data: Record<string, unknown>, key: string): CodeRef[] {
 }
 
 /** Renders the CLI output of one operation as the text the model reads. Throws when the output does not have its shape. */
-function render(op: Operation, target: string, stdout: string): string {
+function render(op: Operation, target: string, stdout: string, limit: number | undefined): string {
   if (op === 'explore') return stdout.trim() || `No exploration results for "${target}".`;
   let parsed: unknown;
   try {
@@ -190,7 +191,14 @@ function render(op: Operation, target: string, stdout: string): string {
     const total = typeof data.total === 'number' ? data.total : list.length;
     const partial = data.truncated === true || total > list.length;
     const count = partial ? `${list.length} of ${total}` : String(list.length);
-    const note = partial ? ' The list is cut at the limit; pass a larger limit (max 100) to see more.' : '';
+    // A larger limit helps only below the maximum of 100; at 100 the list can only be narrowed.
+    let note = '';
+    if (partial) {
+      note =
+        (limit ?? CALLERS_LIMIT_DEFAULT) < 100
+          ? ' The list is cut at the limit; pass a larger limit (max 100) to see more.'
+          : ' The list is cut at the maximum limit (100); narrow the target or use impact.';
+    }
     return [`${count} ${heading} "${symbol}":${note}`, ...list.map(refLine)].join('\n');
   }
   if (op === 'impact') {
@@ -243,13 +251,13 @@ async function codegraphHandler(args: unknown): Promise<CodegraphResult> {
     const run = await runCodegraphCli(executable, buildArgs(op, target, input, cwd), cwd);
     if (run.code !== 0) {
       const stderr = run.stderr.toLowerCase();
-      if (stderr.includes('not initialized') || stderr.includes('.codegraph') || stderr.includes('no index')) {
+      if (stderr.includes('not initialized') || stderr.includes('no index')) {
         return fail(INIT_ADVICE);
       }
       const diagnostic = run.stderr.trim() || 'no diagnostic output';
       return fail(`codegraph ${op} exited with code ${run.code}.\n${framed(diagnostic, op)}`);
     }
-    return { content: [{ type: 'text', text: framed(render(op, target, run.stdout), op) }] };
+    return { content: [{ type: 'text', text: framed(render(op, target, run.stdout, input.limit), op) }] };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(INSTALL_ADVICE);
     return fail(error instanceof Error ? error.message : String(error));
@@ -259,7 +267,7 @@ async function codegraphHandler(args: unknown): Promise<CodegraphResult> {
 export const codegraphTool = {
   name: 'codegraph',
   description:
-    "Questions about the project's code graph through the local CodeGraph CLI: explore context for a question, search symbols, list callers or callees, impact of changing a symbol, index status. Read-only. Needs codegraph init in the project.",
+    'Project code graph via the local CodeGraph CLI: explore context for a question, search symbols, callers, callees, impact of a symbol, index status. Read-only; needs codegraph init.',
   annotations: { readOnlyHint: true },
   schema: codegraphSchema,
   handler: codegraphHandler,
