@@ -274,3 +274,73 @@ describe('lsp_replace_symbol', () => {
     expect(result.content[0].text).toContain('boom');
   });
 });
+
+/**
+ * A server copy of documents that is read from disk when opened and kept until closed or reloaded, as the real client does.
+ * Outline and rename positions come from that copy, so an edit made on disk after the open must not reach the answer.
+ */
+function serverCopyClient(file: string) {
+  let server: string | undefined;
+  const read = () => readFileSync(file, 'utf-8');
+  return {
+    rootDirectory: root,
+    openDocument: vi.fn(async () => { if (server === undefined) server = read(); }),
+    closeDocument: vi.fn(async () => { server = undefined; }),
+    reloadOpenDocuments: vi.fn(async () => { if (server !== undefined) server = read(); }),
+    getOpenDocumentText: vi.fn(() => server),
+    getOpenDocumentVersion: vi.fn(() => undefined),
+    supportsPullDiagnostics: false,
+    waitForDiagnostics: vi.fn(async () => undefined),
+    getDiagnostics: vi.fn(() => []),
+    pullDiagnostics: vi.fn(async () => []),
+    documentSymbols: vi.fn(async () => {
+      const lines = (server ?? '').split('\n');
+      const start = lines.findIndex((line) => line.startsWith('function add'));
+      if (start < 0) return [];
+      const end = lines.indexOf('}', start);
+      return [{ name: 'add', kind: 12, range: range(start, 0, end, 1), selectionRange: range(start, 9, start, 12) }];
+    }),
+    rename: vi.fn(async () => {
+      const lines = (server ?? '').split('\n');
+      const line = lines.findIndex((text) => text.includes('foo'));
+      if (line < 0) return null;
+      return { changes: { [uriOf(file)]: [{ range: range(line, 6, line, 9), newText: 'bar' }] } };
+    }),
+  };
+}
+
+describe('LSP apply after the file changed on disk', () => {
+  const source = 'const x = 1;\nfunction add(a, b) {\n  return a + b;\n}\nconst y = 2;\n';
+  const newBody = 'function add(a, b) {\n  return a + b + 0;\n}';
+
+  it('lsp_replace_symbol edits the symbol where it is now, after lines were added above it with the Edit tool', async () => {
+    const { lspReplaceSymbolTool } = await import('../lsp-tools.js');
+    const file = join(root, 'math.ts');
+    writeFileSync(file, source);
+    const client = serverCopyClient(file);
+    harness.client = client;
+    await client.openDocument(file);
+    // The agent edits the file after the server read it: two lines added above the function.
+    writeFileSync(file, `// one\n// two\n${source}`);
+
+    const result = await lspReplaceSymbolTool.handler({ file, symbol: 'add', new_body: newBody });
+
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(file, 'utf-8')).toBe(`// one\n// two\nconst x = 1;\n${newBody}\nconst y = 2;\n`);
+  });
+
+  it('lsp_rename with apply true renames in the file as it is now, not as the server read it first', async () => {
+    const { lspRenameTool } = await import('../lsp-tools.js');
+    const file = join(root, 'a.ts');
+    writeFileSync(file, 'const foo = 1;\n');
+    const client = serverCopyClient(file);
+    harness.client = client;
+    await client.openDocument(file);
+    writeFileSync(file, '// added\nconst foo = 1;\n');
+
+    const result = await lspRenameTool.handler({ file, line: 1, character: 6, newName: 'bar', apply: true });
+
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(file, 'utf-8')).toBe('// added\nconst bar = 1;\n');
+  });
+});
