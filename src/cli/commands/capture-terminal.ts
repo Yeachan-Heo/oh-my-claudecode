@@ -1,10 +1,17 @@
 /**
  * `omc capture-terminal` - save a terminal pane, or saved ANSI text, as UI and TUI review evidence.
  *
- * `--pane` captures a tmux pane twice: plain text (`capture-pane -p`) and ANSI text (`capture-pane -e -p`). A cmux or
+ * `--pane` captures a tmux pane twice: plain text (`capture-pane -p -J`) and ANSI text (`capture-pane -e -p -J`). `-J` joins a
+ * line that the pane wrapped, so masking sees a secret as one run. A cmux or
  * herdr pane goes through the team pane capture, which returns plain text, so its ANSI file equals the plain file and
  * metadata records `ansi: false`. `--from-file` reads ANSI text that was saved earlier. Every run writes `terminal.txt`,
- * `terminal-ansi.txt`, `terminal.html` and `metadata.json` into the output directory. Secrets in the captured text are masked unless `--no-mask` is given.
+ * `terminal-ansi.txt`, `terminal.html` and `metadata.json` into the output directory.
+ *
+ * Masking is on by default (`--no-mask` turns it off). The masking pass has two costs for the reader of the evidence:
+ * - When it changes the plain text, the ANSI file and the HTML are written from the masked plain text with no colour,
+ *   and `metadata.json` records `ansi: false`. An escape sequence inside a secret would split it for the patterns.
+ * - It also masks any run of 32 or more letters, digits, `+`, `_` and `-` that holds both a letter and a digit (a UUID,
+ *   a 32-character hash, a long mixed identifier) as `***`. Such an id is gone from the evidence unless `--no-mask` is given.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -201,8 +208,8 @@ async function capturePane(pane: string): Promise<TerminalCapture> {
   }
   const { cols, rows } = paneSize(pane);
   return {
-    plain: tmuxExec(['capture-pane', '-p', '-t', pane]),
-    ansi: tmuxExec(['capture-pane', '-e', '-p', '-t', pane]),
+    plain: tmuxExec(['capture-pane', '-p', '-J', '-t', pane]),
+    ansi: tmuxExec(['capture-pane', '-e', '-p', '-J', '-t', pane]),
     ansiPreserved: true,
     cols,
     rows,
