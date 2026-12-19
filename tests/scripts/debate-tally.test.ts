@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +42,46 @@ describe('debate-tally verdict script', () => {
     expect(run.json.vendors).toEqual(['anthropic', 'google', 'openai']);
     expect(run.json.unknownVendor).toEqual([]);
     expect(run.json.status).toBe('ok');
+  });
+
+  it('requires half of the seats to vote, not only two votes', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'gemini', verdict: 'REJECT' },
+      { seat: 'c', provider: 'claude', verdict: 'ABSTAIN' },
+      { seat: 'd', provider: 'codex', verdict: 'ABSTAIN' },
+      { seat: 'e', provider: 'gemini', verdict: 'ABSTAIN' },
+    ]);
+    expect(run.status).toBe(1);
+    expect(run.json.quorum).toEqual({ met: false, needed: { votes: 2, seats: 3 } });
+    expect(run.json.status).toBe('no_quorum');
+  });
+
+  it('meets quorum when exactly half of five seats vote, rounded up', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'gemini', verdict: 'REJECT' },
+      { seat: 'c', provider: 'claude', verdict: 'APPROVE' },
+      { seat: 'd', provider: 'codex', verdict: 'ABSTAIN' },
+      { seat: 'e', provider: 'gemini', verdict: 'ABSTAIN' },
+    ]);
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.json.quorum).toEqual({ met: true, needed: { votes: 2, seats: 3 } });
+    expect(run.json.status).toBe('ok');
+  });
+
+  it('runs the script when it is started through a symlink', () => {
+    const link = join(dir, 'debate-tally-link.mjs');
+    symlinkSync(script, link);
+    const file = join(dir, 'seats-link.json');
+    writeFileSync(file, JSON.stringify([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'gemini', verdict: 'REJECT' },
+      { seat: 'c', provider: 'claude', verdict: 'APPROVE' },
+    ]));
+    const result = spawnSync(process.execPath, [link, file], { encoding: 'utf8', timeout: 15000 });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).status).toBe('ok');
   });
 
   it('rejects a panel whose voters all come from one model family with exit 3', () => {

@@ -2,7 +2,7 @@
 // JSON answer, the timeout and warnings. Each hook is a small node script in a temp directory, run as a child process.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -89,6 +89,31 @@ describe('hook-probe: exit codes map to a class', () => {
     expect(report.warnings.join('\n')).toMatch(/not JSON/);
   });
 
+  it('warns that exit 2 blocks only on events that can block', () => {
+    const cmd = hook('block-event.mjs', "process.stderr.write('no'); process.exitCode = 2;\n");
+    const report = probe([...PRE_TOOL_BASH, '--', ...cmd]);
+    expect(report.class).toBe('block');
+    expect(report.warnings.join('\n')).toMatch(/exit 2.*events that can block/);
+  });
+
+  it('recognizes the PermissionRequest decision object and does not warn about it', () => {
+    const cmd = hook(
+      'permission.mjs',
+      "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny' } } })); process.exitCode = 0;\n",
+    );
+    const report = probe(['--event', 'PermissionRequest', '--tool', 'Bash', '--input', '{"command":"rm -rf /"}', '--', ...cmd]);
+    expect(report.recognizedFields).toContain('decision');
+    expect(report.warnings.join('\n')).not.toMatch(/hookSpecificOutput field decision/);
+  });
+
+  it('does not claim the host ignores a field the probe merely does not know', () => {
+    const cmd = hook('unknown-field.mjs', "process.stdout.write(JSON.stringify({ bogusField: 1 })); process.exitCode = 0;\n");
+    const report = probe([...PRE_TOOL_BASH, '--', ...cmd]);
+    const warnings = report.warnings.join('\n');
+    expect(warnings).toMatch(/bogusField.*not in the probe's known list/);
+    expect(warnings).not.toMatch(/host ignores/);
+  });
+
   it('reports another non-zero exit as non_blocking_error', () => {
     const cmd = hook('fail.mjs', "process.stderr.write('oops'); process.exitCode = 1;\n");
     const report = probe([...PRE_TOOL_BASH, '--', ...cmd]);
@@ -98,6 +123,14 @@ describe('hook-probe: exit codes map to a class', () => {
 });
 
 describe('hook-probe: the event, the timeout and usage errors', () => {
+  it('runs when it is started through a symlink', () => {
+    const link = join(dir, 'hook-probe-link.mjs');
+    symlinkSync(PROBE, link);
+    const cmd = hook('ok-link.mjs', 'process.exitCode = 0;\n');
+    const result = spawnSync(process.execPath, [link, ...PRE_TOOL_BASH, '--', ...cmd], { encoding: 'utf8', timeout: 30000 });
+    expect(JSON.parse(result.stdout).class).toBe('allow');
+  });
+
   it('sends the sample event on stdin and the hook sees the tool name', () => {
     const cmd = hook(
       'echo.mjs',
@@ -114,6 +147,23 @@ describe('hook-probe: the event, the timeout and usage errors', () => {
     expect(report.timedOut).toBe(true);
     expect(report.durationMs).toBeLessThan(3000);
     expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('settles when the hook exits but a child it spawned keeps the output pipes open', () => {
+    const cmd = hook(
+      'leak.mjs',
+      [
+        "import { spawn } from 'node:child_process';",
+        "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit' });",
+        'child.unref();',
+        "process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: 'allow' } }));",
+      ].join('\n'),
+    );
+    const report = probe([...PRE_TOOL_BASH, '--timeout', '10', '--', ...cmd]);
+    expect(report.timedOut).toBe(false);
+    expect(report.class).toBe('allow');
+    expect(report.stdoutJson).toBe(true);
+    expect(report.durationMs).toBeLessThan(5000);
   });
 
   it('refuses a call without --event or with input that is not JSON', () => {
