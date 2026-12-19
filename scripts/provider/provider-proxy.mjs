@@ -1244,7 +1244,7 @@ function startServer(opts, auth, clientToken, onReady) {
           const failure = kiroCheck ? kiroCheck.failure : null;
           if (failure && !retryableStatus(failure.status)) {
             status = failure.status;
-            sendTranslatedError(res, kiroFailureResponse(real, failure), kiroWire.exceptionBody(failure), secrets);
+            sendTranslatedError(res, kiroFailureResponse(real, failure), kiroWire.exceptionBody(failure), secretsOf());
             return;
           }
           const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
