@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Mechanical verdict of a design audit against Dieter Rams' ten principles.
 //
-// Reads a scorecard.json with the ten 0-3 scores, one evidence text per principle and designExists, checks it, and prints
-// {total, verdict, zeros, keep, note} as JSON. The verdict is read off the rule, never off the scorer's preference:
+// Reads a scorecard.json with designExists, checks it, and prints {total, verdict, zeros, keep, note} as JSON. When the
+// design exists, the scorecard also carries the ten 0-3 scores and one evidence text per principle; a design that does not
+// exist has nothing to score, so its scores and evidence are not read and the total is null. The verdict is read off the
+// rule, never off the scorer's preference:
 //   NEW     when designExists is false;
 //   REFINE  when the total is at least 20 and no principle scored 0;
 //   REDESIGN otherwise.
@@ -13,6 +15,9 @@
 // (Apache-2.0). Exit code 1 on an invalid scorecard, with the first problem and its principle number on stderr.
 
 import { readFileSync } from 'node:fs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const PRINCIPLES = Array.from({ length: 10 }, (_, i) => i + 1);
 const PRINCIPLE_KEYS = PRINCIPLES.map(String);
@@ -28,6 +33,7 @@ function isPlainObject(value) {
 function validate(card) {
   if (!isPlainObject(card)) throw new ScorecardError('scorecard must be a JSON object');
   if (typeof card.designExists !== 'boolean') throw new ScorecardError('designExists must be true or false');
+  if (card.designExists === false) return;
   if (!isPlainObject(card.scores)) throw new ScorecardError('scores must be an object keyed "1" to "10"');
   if (!isPlainObject(card.evidence)) throw new ScorecardError('evidence must be an object keyed "1" to "10"');
   for (const key of Object.keys(card.scores)) {
@@ -48,14 +54,13 @@ function validate(card) {
 }
 
 function judge(card) {
+  if (!card.designExists) return { total: null, verdict: 'NEW', zeros: [], keep: [], note: null };
+
   const total = PRINCIPLES.reduce((sum, n) => sum + card.scores[String(n)], 0);
   const zeros = PRINCIPLES.filter((n) => card.scores[String(n)] === 0);
   const keep = PRINCIPLES.filter((n) => card.scores[String(n)] === 3);
 
-  let verdict;
-  if (!card.designExists) verdict = 'NEW';
-  else if (total >= PASS_TOTAL && zeros.length === 0) verdict = 'REFINE';
-  else verdict = 'REDESIGN';
+  const verdict = total >= PASS_TOTAL && zeros.length === 0 ? 'REFINE' : 'REDESIGN';
 
   const blockedBySkippedZero = verdict === 'REDESIGN' && total >= PASS_TOTAL && zeros.length > 0 && zeros.every((n) => !LOAD_BEARING.has(n));
   const note = blockedBySkippedZero ? 'zero-on-non-load-bearing' : null;

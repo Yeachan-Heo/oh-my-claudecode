@@ -30,7 +30,7 @@ All artifacts go in `.omc/design-audit/<YYYY-MM-DD>/` in the project being audit
 
 ## Phase 0: Scope lock
 
-Write `00-scope.md` from the request. If the design does not exist yet, write `designExists: false` into the scorecard later and go straight to Phase 3: the verdict is NEW.
+Write `00-scope.md` from the request. If the design does not exist yet, skip Phases 1 and 2: write `02-scorecard.json` with `"designExists": false`, `"scores": {}` and `"evidence": {}`, and go straight to Phase 3. The script prints verdict NEW with `total: null`.
 
 ## Phase 1: Evidence
 

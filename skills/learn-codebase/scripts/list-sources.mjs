@@ -11,6 +11,9 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { posix } from 'node:path';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const PAGE_LINES = 500;
 const BINARY_PROBE_BYTES = 8000;

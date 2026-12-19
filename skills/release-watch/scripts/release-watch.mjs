@@ -10,6 +10,7 @@
  *
  *   release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 24]
  *   release-watch.mjs sweep TAG
+ *   release-watch.mjs triage TAG ISSUE...
  *
  * Exit codes: 0 when the sweep printed and no surface failed, 1 when a surface failed or the state cannot be used,
  * 2 for a usage error. Git, gh and custom probes run without a shell. npm runs through a shell only on Windows, and
@@ -22,6 +23,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
+
+hardenWindowsExeSearch();
 
 const execFileAsync = promisify(execFile);
 
@@ -42,9 +47,10 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const ISSUE_PATTERN = /^[1-9]\d*$/;
 const USAGE =
   'usage: release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 1-24]' +
-  ' | sweep TAG';
+  ' | sweep TAG | triage TAG ISSUE...';
 
 /**
  * Seconds until the next check. A surface that is pending, failing or new keeps the 45 s cadence at any age; a steady
@@ -126,12 +132,12 @@ function parseStart(args) {
   return { repo, tag, version, packageName, windowHours, probes: probes.map(parseProbe) };
 }
 
-function statePath(tag) {
-  return join(process.cwd(), '.omc', 'release-watch', `${tag}.json`);
+async function statePath(tag) {
+  return join(await resolveOmcStateRoot(process.cwd()), 'release-watch', `${tag}.json`);
 }
 
-function writeState(tag, state) {
-  const path = statePath(tag);
+async function writeState(tag, state) {
+  const path = await statePath(tag);
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
@@ -139,9 +145,10 @@ function writeState(tag, state) {
 }
 
 async function start(options) {
-  if (existsSync(statePath(options.tag))) {
+  if (existsSync(await statePath(options.tag))) {
     throw new Error(`release watch for ${options.tag} already exists; sweep it instead of starting again`);
   }
+  const commit = await resolveTagCommit(options.tag);
   const now = Date.now();
   const nextCheckAt = iso(now + UNSETTLED_DELAY_S * 1000);
   const state = {
@@ -149,6 +156,7 @@ async function start(options) {
     repo: options.repo,
     tag: options.tag,
     version: options.version,
+    commit,
     package: options.packageName,
     window_hours: options.windowHours,
     probes: options.probes,
@@ -159,29 +167,30 @@ async function start(options) {
     unsettled: false,
     done: false,
     history: [],
+    triaged_issues: [],
   };
-  writeState(options.tag, state);
+  await writeState(options.tag, state);
   return {
     tag: options.tag,
     repo: options.repo,
+    commit,
     started_at: state.started_at,
     window_open_until: iso(now + options.windowHours * HOUR_S * 1000),
     next_check_at: nextCheckAt,
   };
 }
 
-function readState(tag) {
-  const path = statePath(tag);
-  const shown = `.omc/release-watch/${tag}.json`;
+async function readState(tag) {
+  const path = await statePath(tag);
   if (!existsSync(path)) throw new Error(`no release watch for ${tag} here; run start first`);
   let state;
   try {
     state = JSON.parse(readFileSync(path, 'utf8'));
   } catch {
-    throw new Error(`${shown} is not valid JSON`);
+    throw new Error(`${path} is not valid JSON`);
   }
   if (state === null || typeof state !== 'object' || state.schema_version !== SCHEMA_VERSION) {
-    throw new Error(`${shown} has an unknown schema version`);
+    throw new Error(`${path} has an unknown schema version`);
   }
   return state;
 }
@@ -191,6 +200,17 @@ function parseSweep(args) {
   if (positional.length !== 1 || values.size > 0 || probes.length > 0) throw usage('sweep takes exactly one TAG');
   if (!TAG_PATTERN.test(positional[0])) throw usage('TAG must be a release tag such as v1.2.3');
   return positional[0];
+}
+
+function parseTriage(args) {
+  const { values, probes, positional } = parseOptions(args);
+  if (positional.length < 2 || values.size > 0 || probes.length > 0) {
+    throw usage('triage takes a TAG and one or more ISSUE numbers');
+  }
+  const [tag, ...numbers] = positional;
+  if (!TAG_PATTERN.test(tag)) throw usage('TAG must be a release tag such as v1.2.3');
+  if (!numbers.every((item) => ISSUE_PATTERN.test(item))) throw usage('ISSUE must be a positive issue number');
+  return { tag, issues: [...new Set(numbers.map(Number))] };
 }
 
 const surface = (name, status, evidence) => ({ name, status, evidence });
@@ -215,7 +235,19 @@ async function run(file, args, options = {}) {
   return stdout;
 }
 
-/** Source and CI: the tag must resolve, and every CI run of that commit must have succeeded. A late failure counts. */
+/** The commit a tag resolves to. start pins it, so a tag that does not resolve is refused rather than pinned to nothing. */
+async function resolveTagCommit(tag) {
+  try {
+    return (await run('git', ['rev-parse', '--verify', '--quiet', `${tag}^{commit}`])).trim();
+  } catch (error) {
+    throw new Error(`tag ${tag} does not resolve to a commit: ${reason(error)}`);
+  }
+}
+
+/**
+ * Source and CI: the tag must still resolve to the commit that start pinned, and every CI run of that commit must have
+ * succeeded. A moved tag fails; a late CI failure counts.
+ */
 async function probeSourceAndCi(state) {
   const name = 'source-ci';
   let sha;
@@ -224,6 +256,7 @@ async function probeSourceAndCi(state) {
   } catch (error) {
     return surface(name, 'unavailable', `tag ${state.tag} does not resolve to a commit: ${reason(error)}`);
   }
+  if (sha !== state.commit) return surface(name, 'fail', `tag ${state.tag} moved from ${state.commit} to ${sha}`);
   const short = sha.slice(0, 12);
   let runs;
   try {
@@ -284,7 +317,10 @@ async function probeNpm(state) {
   return surface(name, 'ok', `${spec} is published and the latest dist-tag points to it`);
 }
 
-/** Issues opened since the start: any new one is a finding to triage. */
+/**
+ * Issues opened since the start. Each one stays pending until `triage` records it; a triaged issue does not hold the
+ * surface open.
+ */
 async function probeNewIssues(state) {
   const name = 'new-issues';
   const since = state.started_at.replace(/\.\d{3}Z$/, 'Z');
@@ -312,7 +348,10 @@ async function probeNewIssues(state) {
   if (!Array.isArray(issues)) return surface(name, 'unavailable', 'gh issue list returned no issue list');
   if (issues.length === 0) return surface(name, 'ok', `no issue opened since ${since}`);
   const numbers = issues.map((item) => `#${item.number}`).join(', ');
-  return surface(name, 'pending', `${issues.length} issue(s) opened since the start: ${numbers}`);
+  const untriaged = issues.filter((item) => !state.triaged_issues.includes(item.number));
+  if (untriaged.length === 0) return surface(name, 'ok', `${issues.length} issue(s) opened since the start, all triaged: ${numbers}`);
+  const pending = untriaged.map((item) => `#${item.number}`).join(', ');
+  return surface(name, 'pending', `${untriaged.length} untriaged issue(s) opened since the start: ${pending}`);
 }
 
 /** A custom probe: argv runs without a shell in a fresh temporary directory; its exit code is the evidence. */
@@ -357,7 +396,7 @@ function countMissed(state, nowMs) {
 }
 
 async function sweep(tag) {
-  const state = readState(tag);
+  const state = await readState(tag);
   const nowMs = Date.now();
   const startedMs = Date.parse(state.started_at);
   const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
@@ -370,7 +409,7 @@ async function sweep(tag) {
   const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
   const missedChecks = state.missed_checks + missedNow;
   const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
-  writeState(tag, {
+  await writeState(tag, {
     ...state,
     next_check_at: nextCheckAt,
     last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
@@ -393,6 +432,14 @@ async function sweep(tag) {
   };
 }
 
+/** Records issues as triaged, so they no longer hold the new-issues surface pending. */
+async function triage({ tag, issues }) {
+  const state = await readState(tag);
+  const triaged = [...new Set([...state.triaged_issues, ...issues])].sort((a, b) => a - b);
+  await writeState(tag, { ...state, triaged_issues: triaged });
+  return { tag, triaged_issues: triaged };
+}
+
 function writeJson(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
@@ -402,6 +449,10 @@ async function main(argv) {
   try {
     if (command === 'start') {
       writeJson(await start(parseStart(args)));
+      return 0;
+    }
+    if (command === 'triage') {
+      writeJson(await triage(parseTriage(args)));
       return 0;
     }
     if (command === 'sweep') {

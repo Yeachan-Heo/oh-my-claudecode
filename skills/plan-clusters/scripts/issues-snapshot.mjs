@@ -10,11 +10,15 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 hardenWindowsExeSearch();
 
 const execFileAsync = promisify(execFile);
 const PAGE_SIZE = 100;
+// The search API returns at most 1000 results; page 11 is refused, so paging stops at the cap.
+const SEARCH_RESULT_CAP = 1000;
+const MAX_SEARCH_PAGES = SEARCH_RESULT_CAP / PAGE_SIZE;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const USAGE = 'usage: issues-snapshot.mjs [--repo OWNER/NAME] [--prs | --check-end-state]';
 
@@ -83,12 +87,12 @@ async function searchPage(repo, type, page) {
   return ghJson(['api', `search/issues?${params}`]);
 }
 
-// Pages through the search until every item the search reports is collected. Stops on an empty page, so a short
-// search result (for example beyond the search API result cap) cannot loop forever; the caller compares the counts.
+// Pages through the search until every item the search reports is collected. Stops on an empty page and at the result cap,
+// so a short search result cannot loop forever; the caller compares the counts and reports `incomplete` past the cap.
 async function listOpen(repo, type) {
   const byNumber = new Map();
   let total = 0;
-  for (let page = 1; ; page += 1) {
+  for (let page = 1; page <= MAX_SEARCH_PAGES; page += 1) {
     const result = await searchPage(repo, type, page);
     total = result.total_count;
     let added = 0;
@@ -161,7 +165,7 @@ async function snapshot(repo, prs) {
   for (const item of items) {
     records.push(toRecord(item, await fetchComments(repo, type, item.number)));
   }
-  const dir = join(process.cwd(), '.omc', 'plan-clusters', localDate(new Date()));
+  const dir = join(await resolveOmcStateRoot(process.cwd()), 'plan-clusters', localDate(new Date()));
   const file = join(dir, prs ? 'prs.json' : 'issues.json');
   const payload = { repo, capturedAt: new Date().toISOString(), totalCount: total, items: records };
   mkdirSync(dir, { recursive: true });

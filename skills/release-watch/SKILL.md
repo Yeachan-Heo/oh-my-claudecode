@@ -11,7 +11,7 @@ A release is not finished when its publish command returns. This skill keeps a p
 
 ## Identity of the release
 
-Pin the release before the first sweep: the tag, the commit it resolves to, and the npm package and version when one is published. `start` records these. Every sweep re-resolves the tag, so a moved tag shows up as a changed commit.
+Pin the release before the first sweep: the tag, the commit it resolves to, and the npm package and version when one is published. `start` records these and refuses a tag that does not resolve to a commit. Every sweep re-resolves the tag and fails `source-ci` when it no longer points to the pinned commit.
 
 ## Surfaces
 
@@ -19,9 +19,9 @@ Pin the release before the first sweep: the tag, the commit it resolves to, and 
 
 | Surface | What is checked | Status meaning |
 |---|---|---|
-| `source-ci` | `git rev-parse <tag>^{commit}`, then `gh run list --commit <sha>` | `fail` on any completed run that did not succeed, including a late failure. `pending` while runs are queued or none exist yet. |
+| `source-ci` | `git rev-parse <tag>^{commit}`, then `gh run list --commit <sha>` | `fail` when the tag points to another commit than the one `start` pinned, and on any completed run that did not succeed, including a late failure. `pending` while runs are queued or none exist yet. |
 | `npm` (only with `--package`) | `npm view <name>@<version>`, and the `latest` dist-tag | `pending` on E404 (not in the registry yet) or when `latest` points elsewhere. |
-| `new-issues` | issues opened since the start (`gh issue list --search "created:>=..."`) | `pending` while a new issue is untriaged. |
+| `new-issues` | issues opened since the start (`gh issue list --search "created:>=..."`) | `pending` while an issue opened since the start has not been recorded with `triage`. |
 | `probe-N` (from `--probe-json`) | the argv run without a shell in a fresh temporary directory | `fail` with `exit:N` on a non-zero exit. |
 
 Statuses are `ok`, `pending`, `fail` and `unavailable`. `unavailable` means the check could not run: `gh` is not logged in, the network is down, or a command is missing. It is a coverage gap, never health. The window stays open and the surface is listed in `coverage_gaps`.
@@ -58,7 +58,13 @@ node "$H/scripts/release-watch.mjs" start --repo OWNER/REPO --tag v1.2.3 --packa
 node "$H/scripts/release-watch.mjs" sweep v1.2.3
 ```
 
-A sweep prints JSON and exits 1 when a surface failed. The state lives in `.omc/release-watch/<tag>.json` in the repository where `start` ran, so a later session resumes the same schedule.
+A sweep prints JSON and exits 1 when a surface failed. The state lives in `release-watch/<tag>.json` under the OMC state root of the repository where `start` ran (`.omc/` at its top level, or `OMC_STATE_DIR`), so a later session resumes the same schedule.
+
+An issue opened since the start stays pending until it is recorded as triaged. Record its number, and the `new-issues` surface settles on the next sweep:
+
+```bash
+node "$H/scripts/release-watch.mjs" triage v1.2.3 7
+```
 
 ## Waiting between checks
 
