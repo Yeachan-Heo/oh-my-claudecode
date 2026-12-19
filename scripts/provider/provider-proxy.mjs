@@ -1223,7 +1223,7 @@ function startServer(opts, auth, clientToken, onReady) {
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
-            if (route) await answerTranslated(res, upstreamRes, route, opts, secrets);
+            if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
             else await forward(res, upstreamRes, [], false);
             return;
           }
@@ -1259,7 +1259,7 @@ function startServer(opts, auth, clientToken, onReady) {
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
-          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secrets);
+          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secretsOf());
           else if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
           else sendJson(res, heldStatus, errorBody(timedOut ? 'upstream timed out' : 'upstream unavailable'));
           return;
@@ -1319,7 +1319,7 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     if (code >= 200 && code < 400) {
       accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
-      if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secrets);
+      if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secretsOf());
       else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
@@ -1361,7 +1361,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // answer in the Anthropic error envelope.
   async function forwardAnswer(res, answer, xlate) {
     if (answer.held && xlate) {
-      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secrets);
+      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secretsOf());
     } else if (answer.held) {
       await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
     } else {
@@ -1387,7 +1387,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (xlate) {
       // The kept answer is the provider's own; a translated request gets it in the Anthropic error envelope.
       const failure = wire.classifyUpstreamError(record.status, record.body);
-      failure.error.message = redactText(failure.error.message, secrets);
+      failure.error.message = redactText(failure.error.message, secretsOf());
       sendJson(res, failure.status, { type: 'error', error: failure.error }, { 'retry-after': String(seconds) });
       return failure.status;
     }
