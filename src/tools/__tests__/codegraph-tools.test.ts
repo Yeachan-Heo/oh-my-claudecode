@@ -213,6 +213,20 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('cut');
   });
 
+  it('warns that the index is behind when a file in the answer changed on disk after the last index', async () => {
+    fakeCli({
+      stdout: JSON.stringify({
+        symbol: 'helper',
+        callers: [{ name: 'a', kind: 'function', filePath: 'a.ts', startLine: 12 }],
+        changedOnDisk: ['a.ts'],
+      }),
+    });
+    const result = await run({ op: 'callers', target: 'helper' });
+    expect(result.content[0].text).toContain('These files changed after the last index, so lines may be off');
+    expect(result.content[0].text).toContain('a.ts');
+    expect(result.content[0].text).toContain('codegraph sync');
+  });
+
   it('suggests a larger limit only while the limit is below 100', async () => {
     const callers = Array.from({ length: 20 }, (_, i) => ({ name: `c${i}`, kind: 'function', filePath: 'a.ts', startLine: i + 1 }));
     const stdout = JSON.stringify({ symbol: 'helper', total: 150, truncated: true, callers });
