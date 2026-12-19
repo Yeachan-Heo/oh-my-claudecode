@@ -78,6 +78,7 @@ function isSecureRuntimeDir(dir: string): boolean {
  * getRuntimeDir();
  * // Linux with XDG: '/run/user/1000/omc'
  * // macOS: '~/Library/Caches/omc/runtime'
+ * // Windows: '%TMP%\\omc\\runtime'
  * // Fallback: '/tmp/omc/runtime'
  */
 export function getRuntimeDir(): string {
@@ -95,9 +96,11 @@ export function getRuntimeDir(): string {
     // Linux fallback - use /tmp (XDG validation failed)
     return path.join("/tmp", "omc", "runtime");
   } else if (platform === "win32") {
-    // Windows: use LOCALAPPDATA (e.g., C:\Users\<user>\AppData\Local)
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "omc", "runtime");
+    // Windows: use the shared temp directory. MSIX-packaged apps can see a
+    // private, redirected LOCALAPPDATA while the Python bridge process does
+    // not (issue #5715), so LOCALAPPDATA cannot be used to exchange the
+    // session directory and socket/port files between Node and Python.
+    return path.join(os.tmpdir(), "omc", "runtime");
   }
 
   // Priority 3: Final fallback to os.tmpdir() for any other platform
