@@ -396,6 +396,29 @@ describe('task list: a call the list does not take is not applied, and the answe
     expect(L.updateRejection(three(), { done: [1, 3], start: 2 })).toBeNull();
   });
 
+  it('drop marks the tasks abandoned: the file keeps them, the next pending task starts, and the answer counts them apart from the open ones', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { drop: [1] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('abandoned,in_progress');
+    expect(outputText(w).startsWith('Tasks 0/1 done, 1 abandoned. In progress: 2. Beta')).toBe(true);
+  });
+
+  it('a drop beyond the list is refused like a done number, and says the list length', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { drop: [7] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: no task 7 (list has 2)')).toBe(true);
+  });
+
+  it('an item with the abandoned status is accepted by the hook and saved as sent', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'abandoned' }, { content: 'Beta', status: 'in_progress' }] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('abandoned,in_progress');
+    expect(outputText(w).startsWith('Tasks 0/1 done, 1 abandoned. In progress: 2. Beta')).toBe(true);
+  });
+
   it('the host plan tool keeps the lenient rules: the right number is applied, the wrong one is skipped, and its output is not replaced', async () => {
     const sid = session();
     await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: three() }));
@@ -435,6 +458,11 @@ describe('task list: phases in the rendering', () => {
 
   it('no phase line when no open task has a phase', () => {
     expect(L.renderList({ items: [{ content: 'A', status: 'completed', phase: 'Auth' }, { content: 'B', status: 'pending' }] })).toBe('Tasks 1/2 done. In progress: none\nPending: 2. B');
+  });
+
+  it('the phase line leaves out the abandoned tasks, as the header does', () => {
+    const items = [{ content: 'A', status: 'abandoned', phase: 'Auth' }, { content: 'B', status: 'pending', phase: 'Verify' }, { content: 'C', status: 'completed', phase: 'Verify' }, { content: 'D', status: 'pending', phase: 'Verify' }];
+    expect(L.renderList({ items })).toBe('Phase 1/1 "Verify": 1/3 done.\nTasks 1/3 done, 1 abandoned. In progress: none\nPending: 2. B; 4. D');
   });
 
   it('the phase line counts within the 1200 characters of the list', () => {
@@ -1896,6 +1924,71 @@ describe('task list: calls whose events become visible out of order give the lis
   });
 });
 
+describe('task list: a task named by its text in done, start and drop', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+
+  it('done names the task by its text: the task is completed and the next pending one starts', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }] });
+    await stan(sid, LIST_TOOL, { done: ['Apply fix'] });
+    expect(statuses(listOf(sid, 'main').items)).toBe('completed,in_progress');
+  });
+
+  it('a text that names no task refuses the call: the list stays and the answer quotes the text', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }] });
+    const before = listOf(sid, 'main');
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: ['Nope'] }));
+    const after = listOf(sid, 'main');
+    expect(after.updates).toBe(before.updates);
+    expect(statuses(after.items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: no task "Nope"')).toBe(true);
+  });
+
+  it('a text that names two tasks refuses the call and asks for the number', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Fix', status: 'in_progress' }, { content: 'Fix', status: 'pending' }] });
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: ['Fix'] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: 2 tasks match "Fix", use the number')).toBe(true);
+  });
+
+  it('a task of 700 characters is named by the same 700 characters', async () => {
+    const sid = session();
+    const long = `${'Long '.repeat(139)}Tasks`;
+    expect(long.length).toBe(700);
+    await stan(sid, LIST_TOOL, { items: [{ content: long, status: 'in_progress' }, { content: 'Other', status: 'pending' }] });
+    await stan(sid, LIST_TOOL, { done: [long] });
+    expect(statuses(listOf(sid, 'main').items)).toBe('completed,in_progress');
+  });
+
+  it('start and drop name the task by its text as they do by its number', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }, { content: 'Third', status: 'pending' }] });
+    await stan(sid, LIST_TOOL, { start: 'Run tests' });
+    expect(statuses(listOf(sid, 'main').items)).toBe('pending,in_progress,pending');
+    // no task left in progress: the first pending task starts, as it does after a drop by number
+    await stan(sid, LIST_TOOL, { drop: ['Run tests'] });
+    const byText = statuses(listOf(sid, 'main').items);
+    expect(byText).toBe('in_progress,abandoned,pending');
+    const byNumber = session();
+    await stan(byNumber, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }, { content: 'Third', status: 'pending' }] });
+    await stan(byNumber, LIST_TOOL, { start: 2 });
+    await stan(byNumber, LIST_TOOL, { drop: [2] });
+    expect(statuses(listOf(byNumber, 'main').items)).toBe(byText);
+  });
+
+  it('update_plan keeps its numbers: a text in done changes nothing', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }] });
+    const before = listOf(sid, 'main');
+    await stan(sid, 'mcp__ccd_turn__update_plan', { done: ['Apply fix'] });
+    const after = listOf(sid, 'main');
+    expect(after.updates).toBe(before.updates);
+    expect(statuses(after.items)).toBe('in_progress,pending');
+  });
+});
+
 describe('task list: the hook accepts what the task_list tool accepts', () => {
   // The handler of the tool checks the call as the schema declares it; the hook must refuse the same items, or a call the tool accepted
   // is saved as something else (a note of another type dropped, a number turned into text).
@@ -1947,6 +2040,17 @@ describe('task list: the hook accepts what the task_list tool accepts', () => {
     }
   });
 
+  it('a task named by its text is refused by both where the text is empty, over 2000 characters, or digits that are not a task number', async () => {
+    for (const args of [{ done: [''] }, { done: [' '] }, { done: ['x'.repeat(2001)] }, { start: '' }, { drop: ['x'.repeat(2001)] }, { done: ['99'] }, { done: ['0'] }, { drop: ['1'.repeat(17)] }]) {
+      expect((await taskListTool.handler(args)).isError, JSON.stringify(args).slice(0, 40)).toBe(true);
+      expect(L.updateShape(args, 'note').ok, JSON.stringify(args).slice(0, 40)).toBe(false);
+    }
+    for (const args of [{ done: ['Apply fix'] }, { start: 'Run tests' }, { drop: ['Run tests'] }, { done: ['1.5'] }, { done: ['x'.repeat(2000)] }]) {
+      expect((await taskListTool.handler(args)).isError, JSON.stringify(args).slice(0, 40)).toBeUndefined();
+      expect(L.updateShape(args, 'note').ok, JSON.stringify(args).slice(0, 40)).toBe(true);
+    }
+  });
+
   it('a text longer than 2000 characters is refused by the tool before it is walked, and the hook cuts a text before it masks it', async () => {
     const long = (n) => `a b ${'x'.repeat(n)}`;
     for (const args of [{ items: [{ content: long(2000), status: 'pending' }] }, { items: [{ content: 'A', status: 'in_progress', note: long(2000) }] }, { items: JSON.stringify([{ content: 'A'.repeat(5000), status: 'pending' }]) }, { items: `[${' '.repeat(2_000_000)}]` }]) {
@@ -1967,6 +2071,93 @@ describe('task list: the hook accepts what the task_list tool accepts', () => {
     expect(readListFile(sid, 'main')).toBeNull();
     const saved = L.recordListCall(postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: [{ content: 'A', status: 'pending', note: 5 }] }), envFor());
     expect(saved.items.map((x) => x.content)).toEqual(['A']);
+  });
+});
+
+describe('task list: edits of the user (omc tasks, edited_by user)', () => {
+  const seed = (sid) => L.recordListCall(postToolUse(sid, LIST_TOOL, {
+    items: [
+      { content: 'Alpha', status: 'in_progress', note: 'first' },
+      { content: 'Beta', status: 'pending' },
+      { content: 'Gamma', status: 'pending' },
+    ],
+  }), envFor());
+  const userEdit = (sid, input) => postToolUse(sid, LIST_TOOL, input, { edited_by: 'user' });
+  const eventFiles = (sid) => {
+    const dir = join(LOGS, 'lists', sid, 'main.events');
+    return existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.json')).map((n) => JSON.parse(readFileSync(join(dir, n), 'utf8'))) : [];
+  };
+
+  it('a user drop marks the task abandoned, sets user_edit on the list and edited_by on its event', () => {
+    const sid = session();
+    seed(sid);
+    const saved = L.recordListCall(userEdit(sid, { drop: [2] }), envFor());
+
+    expect(saved.items.map((x) => x.status)).toEqual(['in_progress', 'abandoned', 'pending']);
+    expect(saved.user_edit).toEqual({ ts: expect.any(String) });
+    expect(eventFiles(sid).filter((e) => e.tool_input.drop)).toEqual([expect.objectContaining({ edited_by: 'user' })]);
+    expect(readListFile(sid, 'main').user_edit).toEqual(saved.user_edit);
+  });
+
+  it('a user append adds pending tasks at the end, in the order sent', () => {
+    const sid = session();
+    seed(sid);
+    const saved = L.recordListCall(userEdit(sid, { append: ['Write docs', 'Review'] }), envFor());
+
+    expect(saved.items.map((x) => [x.content, x.status])).toEqual([
+      ['Alpha', 'in_progress'], ['Beta', 'pending'], ['Gamma', 'pending'], ['Write docs', 'pending'], ['Review', 'pending'],
+    ]);
+  });
+
+  it('an append without edited_by changes nothing, and neither does an agent call with append beside items', () => {
+    const sid = session();
+    const before = seed(sid);
+    const alone = L.recordListCall(postToolUse(sid, LIST_TOOL, { append: ['X'] }), envFor());
+    const beside = L.recordListCall(postToolUse(sid, LIST_TOOL, { items: [{ content: 'Only', status: 'pending' }], append: ['X'] }), envFor());
+
+    expect(alone.items).toEqual(before.items);
+    expect(beside.items.map((x) => x.content)).toEqual(['Only']);
+    expect(beside.user_edit).toBeUndefined();
+  });
+
+  it('an agent call after a user edit keeps user_edit of the list, and a later user edit replaces it', () => {
+    const sid = session();
+    seed(sid);
+    const edited = L.recordListCall(userEdit(sid, { done: [1] }), envFor());
+    const agent = L.recordListCall(postToolUse(sid, LIST_TOOL, { done: [2] }), envFor());
+
+    expect(agent.user_edit).toEqual(edited.user_edit);
+    expect(agent.items.map((x) => x.status)).toEqual(['completed', 'completed', 'in_progress']);
+  });
+
+  it('a list call the user sends with a task number out of the list changes nothing', () => {
+    const sid = session();
+    seed(sid);
+    const saved = L.recordListCall(userEdit(sid, { drop: [9] }), envFor());
+
+    expect(saved.items.map((x) => x.status)).toEqual(['in_progress', 'pending', 'pending']);
+    expect(saved.user_edit).toBeUndefined();
+  });
+
+  it('the task_list tool refuses an append of its own, so an agent cannot append through the tool', async () => {
+    expect((await taskListTool.handler({ append: ['X'] })).isError).toBe(true);
+  });
+
+  it('updateRejection names the reason of a refused user edit and takes a valid one', () => {
+    const items = [{ content: 'A', status: 'pending' }, { content: 'B', status: 'pending' }, { content: 'C', status: 'pending' }];
+    expect(L.updateRejection(items, { drop: [9] })).toBe('no task 9 (list has 3)');
+    expect(L.updateRejection(items, { append: ['D'] })).toBeNull();
+    expect(L.updateRejection(Array.from({ length: 50 }, (_, i) => ({ content: `T${i}`, status: 'pending' })), { append: ['D'] }))
+      .toBe('the list would have 51 tasks (at most 50)');
+    expect(L.updateRejection([], { append: ['D'] })).toBe('no list yet, send items first');
+  });
+
+  it('updateShape takes append as 1 to 50 non-empty texts of at most 2000 characters', () => {
+    expect(L.updateShape({ append: ['a', 'b'] }, 'note').ok).toBe(true);
+    expect(L.updateShape({ append: ['x'.repeat(2000)] }, 'note').ok).toBe(true);
+    for (const append of [[], [''], ['  '], [1], ['x'.repeat(2001)], Array.from({ length: 51 }, () => 'a'), 'a']) {
+      expect(L.updateShape({ append }, 'note').ok, JSON.stringify(append).slice(0, 40)).toBe(false);
+    }
   });
 });
 

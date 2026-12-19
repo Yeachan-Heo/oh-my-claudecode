@@ -1392,9 +1392,10 @@ async function main() {
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
-    const hookOutput = { ...(listOutput ?? {}) };
+    const hookOutput = {};
     if (composed.message) hookOutput.additionalContext = composed.message;
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
+    if (listOutput) Object.assign(hookOutput, listOutput);
     if (Object.keys(hookOutput).length > 0) {
       response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
     }

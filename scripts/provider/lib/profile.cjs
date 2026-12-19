@@ -96,6 +96,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
   accountPool: Object.freeze({
+    enabled: false,
     transport: 'gateway',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
@@ -326,6 +327,7 @@ const SCHEMA = {
     advisorLimit: rule.int(0),
   },
   accountPool: {
+    enabled: rule.bool,
     transport: rule.oneOf('gateway'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
