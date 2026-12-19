@@ -3,9 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { finalizeRecordReview } from '../cli/commands/finalize.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { recordAdvisorGo } from '../../scripts/lib/finalize-advisor.mjs';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { repoState } from '../../scripts/lib/finalize-receipts.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -44,8 +47,13 @@ function makeRepo(name: string, withCommit = true): string {
   return dir;
 }
 
+// The review file of the repository, in its own state directory under the repository's .omc.
+function reviewFile(repo: string): string {
+  return join(repoState(repo, join(repo, '.omc')).dir, 'review.json');
+}
+
 function reviewOf(repo: string): Record<string, unknown> {
-  return JSON.parse(readFileSync(join(repo, '.omc', 'finalize', 'review.json'), 'utf8'));
+  return JSON.parse(readFileSync(reviewFile(repo), 'utf8'));
 }
 
 describe('omc finalize record-review', () => {
@@ -67,7 +75,7 @@ describe('omc finalize record-review', () => {
     const lines: string[] = [];
     expect(finalizeRecordReview({ cwd: repo, verdict: 'LGTM', evidence: 'x', out: (line: string) => lines.push(line) })).toBe(1);
     expect(finalizeRecordReview({ cwd: repo, verdict: 'APPROVE', evidence: '  ', out: () => undefined })).toBe(1);
-    expect(existsSync(join(repo, '.omc', 'finalize', 'review.json'))).toBe(false);
+    expect(existsSync(reviewFile(repo))).toBe(false);
     const empty = makeRepo('no-commit', false);
     expect(finalizeRecordReview({ cwd: empty, verdict: 'APPROVE', evidence: 'x', out: () => undefined })).toBe(1);
     expect(lines.join('\n')).toContain('APPROVE, REQUEST_CHANGES, COMMENT or OWNER_CONFIRMATION_REQUIRED');
@@ -84,11 +92,20 @@ describe('a review verdict is not overwritten by an automatic source', () => {
   });
 });
 
+describe('advisor final gate wiring', () => {
+  it('records the GO for the reviewed worktree (the diff base), not for the advisor process directory', () => {
+    const advisor = fileURLToPath(new URL('../../scripts/provider/provider-advisor.cjs', import.meta.url));
+    const code = readFileSync(advisor, 'utf8');
+    expect(code).toContain('recordAdvisorGo(diffBaseDir || process.cwd())');
+    expect(code).not.toContain('recordAdvisorGo(process.cwd())');
+  });
+});
+
 describe('advisor final gate GO', () => {
   it('records an approval for HEAD only when OMC_FINALIZE is on', async () => {
     const repo = makeRepo('advisor');
     expect(await recordAdvisorGo(repo)).toBe(false);
-    expect(existsSync(join(repo, '.omc', 'finalize', 'review.json'))).toBe(false);
+    expect(existsSync(reviewFile(repo))).toBe(false);
     process.env.OMC_FINALIZE = '1';
     expect(await recordAdvisorGo(repo)).toBe(true);
     expect(reviewOf(repo)).toMatchObject({ verdict: 'APPROVE', kind: 'approval', source: 'advisor' });

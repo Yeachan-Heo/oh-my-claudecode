@@ -155,7 +155,6 @@ describe('finalize end gate', () => {
     const data = { last_assistant_message: `all done. ${'still working on the lexer. '.repeat(200)}` };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's12', data, reentry: false })).toBeNull();
   });
-});
 
   it('three blocks for one HEAD, then release; a new HEAD starts the count again', () => {
     const { repo, omcRoot } = makeProject();
