@@ -17,18 +17,29 @@ const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
 const AUDIT_SKILLS = ['tech-debt-audit', 'find-simplifications', 'repo-hygiene'] as const;
 
 type WorkflowStep = {
+  name?: string;
   id?: string;
   uses?: string;
   run?: string;
   with?: Record<string, unknown>;
   env?: Record<string, string>;
 };
+type WorkflowJob = {
+  needs?: string | string[];
+  permissions?: Record<string, string>;
+  env?: Record<string, string>;
+  steps: WorkflowStep[];
+};
 type WorkflowShape = {
-  jobs: Record<string, { needs?: string | string[]; permissions?: Record<string, string>; steps: WorkflowStep[] }>;
+  jobs: Record<string, WorkflowJob>;
 };
 
 function read(rel: string): string {
   return readFileSync(join(REPO_ROOT, rel), 'utf8');
+}
+
+function hygieneWorkflow(): WorkflowShape {
+  return yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
 }
 
 function splitFrontmatter(source: string): { frontmatter: Record<string, unknown>; body: string } {
@@ -91,28 +102,102 @@ describe('tech-debt-audit tool names', () => {
 });
 
 describe('repo-hygiene example workflow', () => {
-  it('is a two-job workflow where the fix job needs the scan job', () => {
-    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as {
-      jobs: Record<string, { needs?: string | string[] }>;
-    };
-    const [scan, fix, ...rest] = Object.keys(workflow.jobs);
-    expect(rest).toEqual([]);
-    expect(scan).toBeDefined();
-    expect(fix).toBeDefined();
-    const needs = workflow.jobs[fix].needs ?? [];
-    expect([needs].flat()).toContain(scan);
+  it('runs scan, then fix, then publish, each needing the one before', () => {
+    const workflow = hygieneWorkflow();
+    expect(Object.keys(workflow.jobs)).toEqual(['scan', 'fix', 'publish']);
+    expect([workflow.jobs.fix.needs].flat()).toEqual(['scan']);
+    expect([workflow.jobs.publish.needs].flat()).toEqual(['fix']);
+  });
+
+  it('gives a write scope to publish only; scan and fix are read-only', () => {
+    const { jobs } = hygieneWorkflow();
+    expect(jobs.publish.permissions?.contents).toBe('write');
+    for (const name of ['scan', 'fix'] as const) {
+      expect(jobs[name].permissions?.contents).toBe('read');
+      expect(Object.values(jobs[name].permissions ?? {})).not.toContain('write');
+    }
+  });
+
+  it('keeps the GitHub token out of the scan and fix jobs', () => {
+    const { jobs } = hygieneWorkflow();
+    for (const name of ['scan', 'fix'] as const) {
+      const text = JSON.stringify(jobs[name]);
+      expect(text, `${name} job`).not.toContain('GITHUB_TOKEN');
+      expect(text, `${name} job`).not.toContain('github.token');
+    }
+  });
+
+  it('turns off credential persistence in every checkout', () => {
+    for (const job of Object.values(hygieneWorkflow().jobs)) {
+      const checkouts = job.steps.filter((step) => step.uses?.startsWith('actions/checkout'));
+      expect(checkouts.length).toBeGreaterThan(0);
+      for (const checkout of checkouts) {
+        expect(checkout.with?.['persist-credentials']).toBe(false);
+      }
+    }
+  });
+
+  it('pushes only from publish', () => {
+    const { jobs } = hygieneWorkflow();
+    const pushing = Object.entries(jobs).flatMap(([name, job]) =>
+      job.steps.some((step) => step.run?.includes('git push')) ? [name] : [],
+    );
+    expect(pushing).toEqual(['publish']);
+  });
+
+  it('runs the model with a fixed command list that has no broad git or npx grant', () => {
+    const steps = hygieneWorkflow().jobs.fix.steps;
+    const fixRun = steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+    expect(fixRun).toContain('"Bash(npm run lint:*)"');
+    expect(fixRun).toContain('"Bash(git commit:*)"');
+    expect(fixRun).toContain('"Bash(npx tsc:*)"');
+    expect(fixRun).not.toContain('"Bash(git:*)"');
+    expect(fixRun).not.toContain('"Bash(npx:*)"');
+  });
+
+  it('exports the fix commits as patches after the model runs and uploads them to publish', () => {
+    const steps = hygieneWorkflow().jobs.fix.steps;
+    const model = steps.findIndex((step) => step.run?.includes('repo-hygiene fix'));
+    const exported = steps.findIndex((step) => step.run?.includes('git format-patch'));
+    const uploaded = steps.findIndex((step) => step.uses?.startsWith('actions/upload-artifact'));
+    expect(model).toBeGreaterThanOrEqual(0);
+    expect(exported).toBeGreaterThan(model);
+    expect(uploaded).toBeGreaterThan(exported);
+    expect(steps[uploaded].with?.name).toBe('hygiene-fix');
+    expect(hygieneWorkflow().jobs.publish.steps.find((step) => step.uses?.startsWith('actions/download-artifact'))?.with?.name).toBe(
+      'hygiene-fix',
+    );
+  });
+
+  it('refuses patches that touch .github/ before it applies any patch, with hooks off', () => {
+    const steps = hygieneWorkflow().jobs.publish.steps;
+    const refuse = steps.findIndex((step) => step.name === 'Refuse patches that touch .github/');
+    const apply = steps.findIndex((step) => step.run?.includes('git -c core.hooksPath=/dev/null am'));
+    expect(refuse).toBeGreaterThanOrEqual(0);
+    expect(steps[refuse].run).toContain('\\.github/');
+    expect(apply).toBeGreaterThan(refuse);
+  });
+
+  it('never runs the model in publish', () => {
+    const steps = hygieneWorkflow().jobs.publish.steps;
+    expect(steps.some((step) => step.run?.includes('claude') || step.run?.includes('/oh-my-claudecode:'))).toBe(false);
+  });
+
+  it('keeps the work directory outside the checkout', () => {
+    const { jobs } = hygieneWorkflow();
+    for (const name of ['scan', 'fix', 'publish'] as const) {
+      expect(jobs[name].env?.WORKDIR, `${name} job`).toContain('runner.temp');
+    }
   });
 
   it('uploads the hidden findings directory and fails the upload when nothing is written', () => {
-    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
-    const upload = workflow.jobs.scan.steps.find((step) => step.uses?.startsWith('actions/upload-artifact'));
+    const upload = hygieneWorkflow().jobs.scan.steps.find((step) => step.uses?.startsWith('actions/upload-artifact'));
     expect(upload?.with?.['include-hidden-files']).toBe(true);
     expect(upload?.with?.['if-no-files-found']).toBe('error');
   });
 
   it('sets up Node and installs dependencies before the fix phase runs', () => {
-    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
-    const steps = workflow.jobs.fix.steps;
+    const steps = hygieneWorkflow().jobs.fix.steps;
     const setup = steps.findIndex((step) => step.uses?.startsWith('actions/setup-node'));
     const install = steps.findIndex((step) => step.run?.includes('npm ci'));
     const fix = steps.findIndex((step) => step.run?.includes('/oh-my-claudecode:repo-hygiene fix'));
@@ -121,30 +206,44 @@ describe('repo-hygiene example workflow', () => {
     expect(fix).toBeGreaterThan(install);
   });
 
-  it('lets the fix phase run the npm lint gate and commits with a git identity set before it', () => {
-    const steps = (yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape).jobs.fix.steps;
-    const fixRun = steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+  it('sets the git identity before the fix branch is used', () => {
+    const steps = hygieneWorkflow().jobs.fix.steps;
     const branchRun = steps.find((step) => step.id === 'branch')?.run ?? '';
-    expect(fixRun).toContain('"Bash(npm run lint:*)"');
     expect(branchRun).toContain('git config user.name');
     expect(branchRun).toContain('git config user.email');
   });
+});
 
-  it('keeps the write token out of the checkout and out of the fix phase, and pushes in a later step', () => {
-    const steps = (yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape).jobs.fix.steps;
-    const checkout = steps.find((step) => step.uses?.startsWith('actions/checkout'));
-    expect(checkout?.with?.['persist-credentials']).toBe(false);
-    const fix = steps.find((step) => step.run?.includes('repo-hygiene fix'));
-    expect(fix?.env).not.toHaveProperty('GITHUB_TOKEN');
-    const push = steps.find((step) => step.env !== undefined && 'GITHUB_TOKEN' in step.env);
-    expect(push?.run).toContain('git push');
-    expect(steps.indexOf(push as WorkflowStep)).toBeGreaterThan(steps.indexOf(fix as WorkflowStep));
+describe('repo-hygiene documents match the workflow', () => {
+  it('scans with Grep and Glob, the tools the scan job allows, and names no search tool', () => {
+    const scan = read('skills/repo-hygiene/references/scan.md');
+    expect(scan).toContain('`Grep` and `Glob`');
+    expect(scan).not.toMatch(/`search` tool/);
   });
 
-  it('gives the scan job read-only contents access and no write scope', () => {
-    const scan = (yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape).jobs.scan;
-    expect(scan.permissions?.contents).toBe('read');
-    expect(Object.values(scan.permissions ?? {})).not.toContain('write');
+  it('says its partitions are oh-my-claudecode layout and what to do elsewhere', () => {
+    const scan = read('skills/repo-hygiene/references/scan.md');
+    expect(scan).toContain("oh-my-claudecode's own layout");
+    expect(scan).toContain('write `failure.md`');
+  });
+
+  it('does not ask the fix model to create the branch, which the workflow creates', () => {
+    const fix = read('skills/repo-hygiene/references/fix.md');
+    expect(fix).not.toMatch(/create the branch `repo-hygiene/);
+    expect(fix).toContain('The workflow creates the fix branch');
+  });
+
+  it('does not claim the workflow matches commits or opens the PR', () => {
+    const fix = read('skills/repo-hygiene/references/fix.md');
+    const skill = read('skills/repo-hygiene/SKILL.md');
+    expect(fix).not.toContain('The workflow matches commits');
+    expect(skill).not.toContain('The workflow does network writes');
+    expect(skill).toContain('a maintainer opens the pull request');
+  });
+
+  it('keeps the work directory outside the checkout in the docs too', () => {
+    expect(read('skills/repo-hygiene/SKILL.md')).toContain('The work directory is outside the checkout');
+    expect(read('skills/repo-hygiene/references/fix.md')).toContain('outside the checkout');
   });
 });
 
@@ -157,5 +256,9 @@ describe('find-simplifications base branch', () => {
 
   it('opens the PR against dev', () => {
     expect(read('skills/find-simplifications/references/land.md')).toContain('against `dev`');
+  });
+
+  it('declares itself maintainer-only, because it is wired to this repository', () => {
+    expect(read('skills/find-simplifications/SKILL.md')).toContain("Maintainer-only: targets this repo's `dev` branch");
   });
 });

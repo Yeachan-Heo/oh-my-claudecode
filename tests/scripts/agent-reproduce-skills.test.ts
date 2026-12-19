@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -310,6 +311,137 @@ describe("run_with_mitm.sh", () => {
     expect(stdout).toContain("SSL_CERT_FILE=");
     expect(stdout).toContain("REQUESTS_CA_BUNDLE=");
   }, 90_000);
+
+  // Records the mitmdump arguments, then listens like FAKE_MITMDUMP.
+  const FAKE_MITMDUMP_RECORDING = `#!/usr/bin/env python3\nimport os\nimport sys\n\nwith open(os.environ["MITM_ARGS_FILE"], "w") as handle:\n    handle.write(" ".join(sys.argv[1:]))\n` + FAKE_MITMDUMP.split("\n").slice(1).join("\n");
+
+  function mitmSetup(name: string) {
+    const binDir = join(work, `${name}-bin`);
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "mitmdump");
+    writeFileSync(fake, FAKE_MITMDUMP_RECORDING, "utf-8");
+    chmodSync(fake, 0o755);
+    const home = join(work, `${name}-home`);
+    mkdirSync(home, { recursive: true });
+    return { binDir, home, args: join(work, `${name}.args`) };
+  }
+
+  it("keeps upstream TLS verification on unless REPRO_MITM_INSECURE=1 is set", async () => {
+    const port = await freePort();
+    const { binDir, home, args } = mitmSetup("mitm-verify");
+    const result = run("bash", [join(FEATURE_SCRIPTS, "run_with_mitm.sh"), join(work, "mitm-verify-run"), "--", "env"], {
+      env: {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        HOME: home,
+        MITM_ARGS_FILE: args,
+        REPRO_PROXY_PORT: String(port),
+        REPRO_MITM_DRAIN_SECONDS: "0",
+        REPRO_MITM_INSECURE: "",
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(args, "utf-8")).not.toContain("ssl_insecure");
+  }, 90_000);
+
+  it("disables upstream TLS verification only when REPRO_MITM_INSECURE=1 is set", async () => {
+    const port = await freePort();
+    const { binDir, home, args } = mitmSetup("mitm-insecure");
+    const result = run("bash", [join(FEATURE_SCRIPTS, "run_with_mitm.sh"), join(work, "mitm-insecure-run"), "--", "env"], {
+      env: {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        HOME: home,
+        MITM_ARGS_FILE: args,
+        REPRO_PROXY_PORT: String(port),
+        REPRO_MITM_DRAIN_SECONDS: "0",
+        REPRO_MITM_INSECURE: "1",
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(args, "utf-8")).toContain("--set ssl_insecure=true");
+  }, 90_000);
+
+  it("refuses to start when another process already listens on the port, so the capture never goes to it", async () => {
+    const port = await freePort();
+    const squatter = createServer();
+    await new Promise<void>((resolve) => squatter.listen(port, "127.0.0.1", () => resolve()));
+    try {
+      const { binDir, home, args } = mitmSetup("mitm-squatter");
+      const outDir = join(work, "mitm-squatter-run");
+      const result = run("bash", [join(FEATURE_SCRIPTS, "run_with_mitm.sh"), outDir, "--", "env"], {
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          HOME: home,
+          MITM_ARGS_FILE: args,
+          REPRO_PROXY_PORT: String(port),
+          REPRO_MITM_DRAIN_SECONDS: "0",
+        },
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("already in use");
+      expect(existsSync(join(outDir, "command.exit"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => squatter.close(() => resolve()));
+    }
+  }, 90_000);
+});
+
+// Prints what survives the key rules for non-JSON bodies (llm_dump), and the key and flag rules in free
+// text and file names (capture_state). Written without backslashes so the Python source stays literal.
+const KEY_RULES_PROBE = `import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import capture_state
+import llm_dump
+
+form = llm_dump._decode(b"grant_type=refresh_token&refresh_token=1//0gSECRETVALUE&client_secret=abcd1234")["text"]
+big = b'{"max_tokens": 1024, "client_secret": "opaque-client-secret-xyz", "padding": "' + b"a" * 600000 + b'"}'
+truncated = llm_dump._decode(big)["text"]
+sse = llm_dump._decode(b'data: {"api_key": "opaque-sse-key"}' + bytes([10, 10]))["text"]
+print(json.dumps({
+    "form": form,
+    "truncated_secret_kept": "opaque-client-secret-xyz" in truncated,
+    "truncated_max_tokens_kept": '"max_tokens": 1024' in truncated,
+    "sse": sse,
+    "maxTokens": capture_state.redact_text('{"maxTokens": 4096, "MAX_THINKING_TOKENS": 8000}'),
+    "refresh": capture_state.redact_text('{"refresh_token": "opaque-refresh-value"}'),
+    "args": capture_state.redact_text('args = ["--api-key", "opaque123"]'),
+    "dotCredentials": capture_state.is_sensitive_path(".credentials.json"),
+    "dotClaudeJson": capture_state.is_sensitive_path(".claude.json"),
+    "plainSettings": capture_state.is_sensitive_path("settings.json"),
+}))
+`;
+
+function runKeyRulesProbe(): Record<string, unknown> {
+  const file = join(work, "key-rules-probe.py");
+  writeFileSync(file, KEY_RULES_PROBE, "utf-8");
+  const result = run("python3", [file, FEATURE_SCRIPTS]);
+  expect(result.status, result.stderr).toBe(0);
+  return JSON.parse(result.stdout) as Record<string, unknown>;
+}
+
+describe("redaction of non-JSON bodies and free text", () => {
+  it("redacts key-named credentials in form bodies, SSE streams and bodies cut at MAX_BODY", () => {
+    const probe = runKeyRulesProbe();
+    const form = String(probe.form);
+    expect(form).not.toContain("1//0gSECRETVALUE");
+    expect(form).not.toContain("abcd1234");
+    expect(form).toContain("grant_type=refresh_token");
+    expect(String(probe.sse)).not.toContain("opaque-sse-key");
+    expect(probe.truncated_secret_kept).toBe(false);
+    expect(probe.truncated_max_tokens_kept).toBe(true);
+  });
+
+  it("keeps count fields, redacts secrets in argument lists and refresh tokens, and flags dot-prefixed credential files", () => {
+    const probe = runKeyRulesProbe();
+    expect(String(probe.maxTokens)).toContain("4096");
+    expect(String(probe.maxTokens)).toContain("8000");
+    expect(String(probe.refresh)).not.toContain("opaque-refresh-value");
+    expect(String(probe.args)).not.toContain("opaque123");
+    expect(probe.dotCredentials).toBe(true);
+    expect(probe.dotClaudeJson).toBe(true);
+    expect(probe.plainSettings).toBe(false);
+  });
 });
 
 describe("capture_state.py", () => {
@@ -412,6 +544,8 @@ describe("run_tmux_capture.sh session lifetime", () => {
         TMUX_LOG: log,
         REPRO_TMUX_SETTLE_SECONDS: "0",
         REPRO_TMUX_KEEP_SESSION: keepSession,
+        // The guard tests as a provider session would set it; the script refuses when it is non-empty.
+        OMC_PROVIDER: "",
       },
     });
     return {
@@ -426,6 +560,16 @@ describe("run_tmux_capture.sh session lifetime", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(calls).toContain("kill-session");
     expect(readFileSync(session, "utf-8")).not.toContain("attach=");
+  });
+
+  it("keeps the pane of a command that exits at once: remain-on-exit is set before the command starts", () => {
+    const { result, calls } = tmuxRun("tmux-remain", "");
+    expect(result.status, result.stderr).toBe(0);
+    const lines = calls.trim().split("\n");
+    const remain = lines.findIndex((line) => line.includes("remain-on-exit on"));
+    const respawn = lines.findIndex((line) => line.startsWith("respawn-pane"));
+    expect(remain).toBeGreaterThanOrEqual(0);
+    expect(respawn).toBeGreaterThan(remain);
   });
 
   it("keeps the session and lists attach and kill commands with REPRO_TMUX_KEEP_SESSION=1", () => {

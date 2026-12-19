@@ -120,6 +120,35 @@ describe('tool-prompt-probe scoring', () => {
   });
 });
 
+describe('tool-prompt-probe sandbox', () => {
+  it('runs each sample in an empty directory that it removes afterwards', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-cwd-'));
+    tmpDirs.push(dir);
+    const record = join(dir, 'cwd.txt');
+    const answer = join(dir, 'answer.txt');
+    const artifact = join(dir, 'artifact.md');
+    const bin = join(dir, 'omc');
+    writeFileSync(answer, 'x\n');
+    // Records the working directory and how many entries it holds, then answers as fakeOmcAsk does.
+    writeFileSync(bin, [
+      '#!/bin/sh',
+      `printf '%s\\n' "$PWD" > ${shellQuote(record)}`,
+      `printf '%s\\n' "$(ls -A | wc -l)" >> ${shellQuote(record)}`,
+      `{ printf '%s\\n' '## Raw output' '' '\`\`\`text'; cat ${shellQuote(answer)}; printf '%s\\n' '\`\`\`' '' '## Concise summary' '' 'summary'; } > ${shellQuote(artifact)}`,
+      `printf '%s\\n' ${shellQuote(artifact)}`,
+      '',
+    ].join('\n'));
+    chmodSync(bin, 0o755);
+
+    const result = runProbe(['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', bin]);
+    expect(result.status, result.stderr).toBe(0);
+    const [cwd, entries] = readFileSync(record, 'utf8').trim().split('\n');
+    expect(cwd).not.toBe(REPO_ROOT);
+    expect(entries).toBe('0');
+    expect(existsSync(cwd)).toBe(false);
+  });
+});
+
 describe('tool-prompt-probe --tool', () => {
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'mcp', 'tool-registry.js'))) {
@@ -148,5 +177,11 @@ describe('prompt-craft skill', () => {
     for (const keyword of ['MUST', 'NEVER', 'SHOULD', 'AVOID', 'MAY']) {
       expect(text).toMatch(new RegExp(`\\b${keyword}\\b`));
     }
+  });
+
+  it('resolves the schema-mode probe through the skill directory, not the cwd', () => {
+    const text = readFileSync(SKILL, 'utf8');
+    expect(text).toContain('node "${CLAUDE_SKILL_DIR}/../../scripts/tool-prompt-probe.mjs" --schema');
+    expect(text).not.toMatch(/^node scripts\/tool-prompt-probe\.mjs --schema/m);
   });
 });

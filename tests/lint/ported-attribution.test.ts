@@ -1,10 +1,21 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const REPO_ROOT = join(import.meta.dirname, '../..');
 const NOTICE = readFileSync(join(REPO_ROOT, 'NOTICE-qwen-code.md'), 'utf8');
 const CREDITS = readFileSync(join(REPO_ROOT, 'docs', 'CREDITS.md'), 'utf8');
+const PACKAGE = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
+
+// A file carries a qwen-code credit when its frontmatter says so or its header says it is adapted from qwen-code.
+const APACHE_CREDIT = /^\s*license: Apache-2\.0\s*$|^# Adapted from qwen-code/m;
+
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir).flatMap((entry) => {
+    const path = join(dir, entry);
+    return statSync(path).isDirectory() ? filesUnder(path) : [path];
+  });
+}
 
 // Rows of the NOTICE table: `| \`<adapted file>\` | \`<upstream path>\` |`.
 const ADAPTED = [...NOTICE.matchAll(/^\| `(skills\/[^`]+)` \| `([^`]+)` \|$/gm)].map((match) => ({
@@ -48,6 +59,24 @@ describe('NOTICE-qwen-code.md derived references', () => {
   });
 });
 
+describe('NOTICE-qwen-code.md coverage', () => {
+  it('ships in the npm package, so the attribution reaches installs that carry the scripts', () => {
+    expect(PACKAGE.files).toContain('NOTICE-qwen-code.md');
+  });
+
+  it('lists every skill file that carries a qwen-code credit', () => {
+    const listed = new Set(ADAPTED.map((entry) => entry.file));
+    const credited = filesUnder(join(REPO_ROOT, 'skills'))
+      .filter((path) => /\.(md|py|sh)$/.test(path))
+      .filter((path) => APACHE_CREDIT.test(readFileSync(path, 'utf8')))
+      .map((path) => relative(REPO_ROOT, path).split(sep).join('/'));
+    expect(credited.length).toBeGreaterThan(0);
+    for (const file of credited) {
+      expect(listed.has(file), `${file} carries a qwen-code credit but has no NOTICE row`).toBe(true);
+    }
+  });
+});
+
 describe('docs/CREDITS.md', () => {
   it.each([
     'adversarial-qa',
@@ -58,6 +87,7 @@ describe('docs/CREDITS.md', () => {
     'refactor',
     'repo-hygiene',
     'tech-debt-audit',
+    'test-audit',
   ])('has a row for the %s skill', (name) => {
     expect(CREDITS).toMatch(new RegExp(`^\\| \`${name}\` skill \\|`, 'm'));
   });

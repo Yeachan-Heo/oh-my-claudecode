@@ -3,10 +3,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { allTools } from '../../src/mcp/tool-registry.js';
 
-// Skills added by workflow steps. Each step appends its own skill name here.
-const NEW_SKILLS = ['adversarial-qa'];
-
 const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
+const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const TOOL_TOKEN = /\b(?:lsp_[a-z_]+|ast_grep_[a-z_]+|python_repl)\b/g;
 
 function markdownFiles(dir: string): string[] {
@@ -17,18 +15,27 @@ function markdownFiles(dir: string): string[] {
   });
 }
 
-describe('tool names named by new skills', () => {
+describe('tool names named by skills', () => {
   const registered = new Set(allTools.map((tool) => tool.name));
+  const skills = readdirSync(SKILLS_DIR).filter((entry) => statSync(join(SKILLS_DIR, entry)).isDirectory());
 
-  it('lists at least one skill', () => {
-    expect(NEW_SKILLS.length).toBeGreaterThan(0);
+  it('checks every shipped skill, so a new skill cannot skip the check', () => {
+    expect(skills).toContain('prompt-craft');
+    expect(skills).toContain('adversarial-qa');
   });
 
-  it.each(NEW_SKILLS)('%s names only tools that exist in allTools', (skill) => {
-    const dir = join(REPO_ROOT, 'skills', skill);
-    const text = markdownFiles(dir).map((file) => readFileSync(file, 'utf-8')).join('\n');
-    for (const token of new Set(text.match(TOOL_TOKEN) ?? [])) {
-      expect(registered.has(token), `${skill} names ${token}, which is not in allTools`).toBe(true);
+  it('names only tools that exist in allTools, in every skill', () => {
+    const seen = new Set<string>();
+    const unknown: string[] = [];
+    for (const skill of skills) {
+      const text = markdownFiles(join(SKILLS_DIR, skill)).map((file) => readFileSync(file, 'utf-8')).join('\n');
+      for (const token of new Set(text.match(TOOL_TOKEN) ?? [])) {
+        seen.add(token);
+        if (!registered.has(token)) unknown.push(`${skill} names ${token}, which is not in allTools`);
+      }
     }
+    // The scan must reach the tool names that skills really use, or the check above proves nothing.
+    expect(seen.has('lsp_diagnostics_directory')).toBe(true);
+    expect(unknown).toEqual([]);
   });
 });

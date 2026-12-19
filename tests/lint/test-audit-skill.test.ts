@@ -18,6 +18,20 @@ describe('test-audit skill', () => {
     expect(text).toContain('sha256');
   });
 
+  it('states one mutation rule, the same in the skill and the campaign', () => {
+    const rule = 'one mutation is required for each R test that is the single keeper';
+    expect(skillMd).toContain(rule);
+    expect(campaignMd).toContain('mutation rule');
+    expect(campaignMd).not.toMatch(/for each restored contract, make one/);
+  });
+
+  it('backs up each mutated file under a path-unique name and restores it in the same step', () => {
+    expect(skillMd).toContain('<repo-relative path with / replaced by __>.<sha256>');
+    expect(skillMd).toContain('mutation in progress');
+    expect(skillMd).toMatch(/Restore the file from the backup in this same step, even if the keeper run fails/);
+    expect(skillMd).not.toMatch(/copy it to `\.omc\/test-audit\/mutation\/`\./);
+  });
+
   it('keeps the campaign as eight numbered steps in order', () => {
     const steps = [...campaignMd.matchAll(/^## (\d+)\. /gm)].map((match) => Number(match[1]));
     expect(steps).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
