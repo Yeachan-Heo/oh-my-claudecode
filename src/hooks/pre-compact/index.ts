@@ -32,7 +32,6 @@ import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
 import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
-import { recordModeCheckpoint } from '../../../scripts/lib/jev-compaction-state.mjs';
 import { readUltragoalPlan, resolveActivePlanId } from '../../ultragoal/artifacts.js';
 
 // ============================================================================
@@ -522,7 +521,6 @@ export async function createCompactCheckpoint(
   extra?: { transcriptPath?: string; currentWorkActive?: boolean },
 ): Promise<CompactCheckpoint> {
   const activeModes = await saveModeSummary(directory, sessionId);
-  recordModeCheckpoint(sessionId, activeModes);
   const todoSummary = await readTodoSummary(directory, sessionId);
   const planRefs = collectPlanRefs(directory, sessionId);
 

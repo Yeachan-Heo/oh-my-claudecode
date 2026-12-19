@@ -218,36 +218,3 @@ describe('approval survives the deep-interview release (real state_write handler
     }
   });
 });
-
-describe('approval survives the deep-interview release (real state_write handler)', () => {
-  it('still denies an execution skill after the spec is edited, once the Phase 5 release write has run', async () => {
-    const savedStateDir = process.env.OMC_STATE_DIR;
-    process.env.OMC_STATE_DIR = stateDir;
-    try {
-      // The Crystallize step records the approval through its own state mode, as the skill instructs.
-      await stateWriteTool.handler({
-        mode: 'spec-approval',
-        session_id: SESSION_ID,
-        workingDirectory: projectDir,
-        state: { approved_spec_path: specPath, approved_spec_sha256: sha256(SPEC_TEXT) },
-      });
-      // Phase 5 releases the interview state on explicit execution selection.
-      await stateWriteTool.handler({
-        mode: 'deep-interview',
-        active: false,
-        current_phase: 'pending_approval',
-        session_id: SESSION_ID,
-        workingDirectory: projectDir,
-      });
-      writeFileSync(specPath, `${SPEC_TEXT}## Edited after approval\n`);
-      try {
-        expect(checkApprovedSpec(omcRoot, SESSION_ID, 'autopilot')).toEqual({ allowed: false, reason: SPEC_CHANGED_REASON });
-      } finally {
-        writeFileSync(specPath, SPEC_TEXT);
-      }
-    } finally {
-      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
-      else process.env.OMC_STATE_DIR = savedStateDir;
-    }
-  });
-});

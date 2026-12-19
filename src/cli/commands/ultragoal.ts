@@ -325,6 +325,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         console.log(`validation level: ${plan.level}`);
         console.log(`lanes: ${plan.lanes.join(', ')}`);
         console.log(`base: ${plan.base}`);
+        if (plan.note) console.log(`note: ${plan.note}`);
         for (const path of plan.paths) console.log(`path: ${path}`);
       }
       return;

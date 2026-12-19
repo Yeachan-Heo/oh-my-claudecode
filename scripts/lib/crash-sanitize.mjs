@@ -19,11 +19,14 @@ const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const LOCAL_HOST = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|localdomain|lan|internal)\b/gi;
+// The scheme of a file URL (an ESM stack frame prints one): removed first, so its path is a POSIX path or a drive path.
+const FILE_URL = /file:\/\/(?:localhost)?/gi;
 // A POSIX absolute path starts a token (after a space, a quote, an opening bracket or "="); a Windows one starts with a drive.
 const POSIX_PATH = /(^|[\s"'`(=])(\/[^\s"'`<>|;,()]+)/g;
-const WINDOWS_PATH = /\b[A-Za-z]:\\[^\s"'`<>|;,()]*/g;
+// A drive path is written with a backslash or with a slash (C:/Users).
+const WINDOWS_PATH = /\b[A-Za-z]:[\\/][^\s"'`<>|;,()]*/g;
 const RESIDUE_POSIX_PATH = /(^|[\s"'`(=])\/[^\s"'`<>|;,()]+/;
-const RESIDUE_WINDOWS_PATH = /\b[A-Za-z]:\\/;
+const RESIDUE_WINDOWS_PATH = /\b[A-Za-z]:[\\/]/;
 const SECRET_TOKEN = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})/;
 // A long run of letters and digits with both kinds: what a token looks like once the Jev rules have not masked it.
 const MIXED_RUN = /\b(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{40,}\b/;
@@ -46,7 +49,7 @@ function replacePath(path, pluginRoot) {
 }
 
 function applyRules(text, { pluginRoot, rules }) {
-  let out = text;
+  let out = text.replace(FILE_URL, '');
   if (rules.includes('email')) out = out.replace(EMAIL, '[email]');
   if (rules.includes('ipv4')) out = out.replace(IPV4, '[ip]');
   if (rules.includes('host')) {
@@ -55,8 +58,10 @@ function applyRules(text, { pluginRoot, rules }) {
     out = out.replace(LOCAL_HOST, '[host]');
   }
   if (rules.includes('home')) {
+    // The home directory with backslashes and with slashes (C:\Users\jan and C:/Users/jan).
     const home = trimSlash(homedir());
-    if (home.length >= 2) out = out.replace(new RegExp(`${escapeRegExp(home)}(?=[/\\\\\\s"'\`:),]|$)`, 'g'), '~');
+    const forms = [...new Set([home, home.replace(/\\/g, '/')])];
+    if (home.length >= 2) out = out.replace(new RegExp(`(?:${forms.map(escapeRegExp).join('|')})(?=[/\\\\\\s"'\`:),]|$)`, 'g'), '~');
   }
   if (rules.includes('absolute-path')) {
     out = out.replace(POSIX_PATH, (_match, before, path) => before + replacePath(path, pluginRoot));

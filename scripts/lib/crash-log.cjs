@@ -71,9 +71,11 @@ function packageVersion() {
 
 // One stack frame without the parts that change between machines: each absolute path keeps its last segment, and a
 // column number after a line number is dropped. "at f (/home/jan/a/run.js:10:5)" becomes "at f (run.js:10)".
+// An ESM frame prints its path as a file:// URL; the scheme goes first, so the path is an absolute path like the others.
 function normalizeFrame(line) {
   return String(line)
     .trim()
+    .replace(/file:\/\/(?:localhost)?/gi, '')
     .replace(/(^|[\s(])((?:[A-Za-z]:)?[\\/][^\s()]*)/g, (_match, before, path) => before + path.split(/[\\/]/).pop())
     .replace(/:(\d+):\d+/g, ':$1');
 }

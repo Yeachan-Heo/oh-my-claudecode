@@ -11,6 +11,8 @@ export interface ValidationPlan {
   level: ValidationLevel;
   lanes: ValidationLane[];
   paths: string[];
+  /** Set when the default-branch base counts no commit (HEAD is at its merge-base), so only uncommitted paths are in `paths`. */
+  note?: string;
 }
 
 /** Every validation lane, in the order the high level runs them. A finalize command names one of these in its `lane` field. */
@@ -111,7 +113,12 @@ function uncommittedPaths(cwd: string): string[] {
 /** The validation plan of the working tree against a base (see resolveValidationBase). */
 export function buildValidationPlan(cwd: string, options: { base?: string; risk?: ValidationLevel }): ValidationPlan {
   const base = resolveValidationBase(cwd, options.base);
-  const paths = [...new Set([...committedPaths(cwd, base), ...uncommittedPaths(cwd)])].sort();
+  const committed = committedPaths(cwd, base);
+  const paths = [...new Set([...committed, ...uncommittedPaths(cwd)])].sort();
   const { level, lanes } = selectValidationLanes(paths, options.risk);
-  return { base, level, lanes, paths };
+  const countsNoCommit = options.base === undefined && base !== EMPTY_TREE && committed.length === 0;
+  const note = countsNoCommit
+    ? 'no commit is counted: HEAD is at the merge-base with the default branch; pass --base <ref> to count the commits of this story'
+    : undefined;
+  return { base, level, lanes, paths, ...(note ? { note } : {}) };
 }
