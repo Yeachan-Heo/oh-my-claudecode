@@ -361,6 +361,9 @@ export interface ExternalModelsDefaults {
   grokModel?: string;
   antigravityModel?: string;
   cursorModel?: string;
+  opencodeModel?: string;
+  blackboxModel?: string;
+  openhandsModel?: string;
 }
 
 /**
