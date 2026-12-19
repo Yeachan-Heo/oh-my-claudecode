@@ -1,4 +1,4 @@
-/* global process, console, fetch, AbortSignal */
+/* global process, console, fetch, AbortSignal, URLSearchParams */
 /*
  * Owner probe for the outside-service channels. Checks the credentials against the live services and sends nothing.
  * Run by hand with the same OMC_* variables the channel uses:
