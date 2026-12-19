@@ -64,6 +64,27 @@ describe('omc mcp search', () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Smithery search failed with status 500'));
   });
 
+  it('prints each result in readable form with its uses count and verified flag', async () => {
+    stubSearch();
+
+    const code = await runMcpSearch('demo', {});
+
+    expect(code).toBe(0);
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain('acme/demo');
+    expect(printed).toContain('uses=7');
+    expect(printed).toContain('verified');
+  });
+
+  it('says when no server matches the keyword', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ servers: [] }), { status: 200 })));
+
+    const code = await runMcpSearch('nothing', {});
+
+    expect(code).toBe(0);
+    expect(logSpy).toHaveBeenCalledWith('No Smithery servers match "nothing".');
+  });
+
   it('prints results as JSON with name, useCount, connection type and requiredInputs', async () => {
     stubSearch();
 
@@ -148,6 +169,15 @@ describe('omc mcp add', () => {
             }],
           }), { status: 200 });
         }
+        if (pathname === '/servers/acme/flags') {
+          return new Response(JSON.stringify({
+            qualifiedName: '@acme/flags',
+            connections: [{
+              type: 'stdio',
+              configSchema: { type: 'object', required: ['enabled'], properties: { enabled: { type: 'boolean' } } },
+            }],
+          }), { status: 200 });
+        }
         if (pathname === '/servers/acme/reserved') {
           return new Response(JSON.stringify({ error: 'Name reserved by the registry' }), { status: 409 });
         }
@@ -181,8 +211,8 @@ describe('omc mcp add', () => {
     const code = await runMcpAdd('@acme/plain', { yes: true });
 
     expect(code).toBe(0);
-    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': plainConfig });
-    // The sync adds the launcher startup timeout that every npx-backed registry entry gets.
+    // The registry entry gets the launcher startup timeout that every npx-backed entry gets, and so does the synced Claude entry.
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': { ...plainConfig, timeout: 15 } });
     expect(JSON.parse(readFileSync(claudeConfigPath(), 'utf8'))).toEqual({ mcpServers: { 'acme-plain': { ...plainConfig, timeout: 15 } } });
     expect(readFileSync(join(root, '.codex', 'config.toml'), 'utf8')).toContain('[mcp_servers.acme-plain]');
     expect(claudeCalls()).toEqual([]);
@@ -204,7 +234,7 @@ describe('omc mcp add', () => {
     const code = await runMcpAdd('@acme/plain', {}, { confirm: async () => true });
 
     expect(code).toBe(0);
-    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': plainConfig });
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': { ...plainConfig, timeout: 15 } });
   });
 
   it('stops with a non-zero code and writes nothing when a required input is missing', async () => {
@@ -228,6 +258,7 @@ describe('omc mcp add', () => {
       'acme-mailer': {
         command: 'npx',
         args: ['-y', '@smithery/cli', 'run', '@acme/mailer', '--config', '{"apiKey":"sekret-value-123","timeoutSec":30}'],
+        timeout: 15,
       },
     });
     expect(printed()).not.toContain('sekret-value-123');
@@ -318,7 +349,147 @@ describe('omc mcp add', () => {
     const code = await runMcpAdd('@acme/plain', { yes: true });
 
     expect(code).toBe(0);
-    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ ...handWritten, 'acme-plain': plainConfig });
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ ...handWritten, 'acme-plain': { ...plainConfig, timeout: 15 } });
+  });
+
+  it('does not echo an --input value that has no key', async () => {
+    const code = await runMcpAdd('@acme/mailer', { yes: true, input: ['apiKey=k', 'sk-live-abc123'] });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('--input expects key=value'));
+    expect(printed()).not.toContain('sk-live-abc123');
+    expect(existsSync(registryPath())).toBe(false);
+  });
+
+  it('says so before asking when the entry replaces one already in the OMC registry, and keeps the old entry if declined', async () => {
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify({ 'acme-plain': { command: 'hand-tuned', timeout: 99 } }));
+    const confirm = vi.fn(async () => false);
+
+    const code = await runMcpAdd('@acme/plain', {}, { confirm });
+
+    expect(code).toBe(1);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Replace existing entry acme-plain'));
+    expect(printed()).toContain('replaces existing entry acme-plain');
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': { command: 'hand-tuned', timeout: 99 } });
+  });
+
+  it('reports the replacement after writing it with --yes', async () => {
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify({ 'acme-plain': { command: 'hand-tuned' } }));
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain('replaces existing entry acme-plain');
+    expect(printed()).toContain('Replaced acme-plain in the OMC MCP registry');
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ 'acme-plain': { ...plainConfig, timeout: 15 } });
+  });
+
+  it('writes nothing and says so when the user scope declines the confirmation', async () => {
+    const code = await runMcpAdd('@acme/plain', {}, { confirm: async () => false });
+
+    expect(code).toBe(1);
+    expect(printed()).toContain('Not added.');
+    expect(existsSync(registryPath())).toBe(false);
+    expect(existsSync(claudeConfigPath())).toBe(false);
+  });
+
+  it('accepts a boolean input only as true or false, and stores it as a boolean', async () => {
+    const bad = await runMcpAdd('@acme/flags', { yes: true, input: ['enabled=maybe'] });
+    expect(bad).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Input enabled must be true or false'));
+
+    const good = await runMcpAdd('@acme/flags', { yes: true, input: ['enabled=true'] });
+    expect(good).toBe(0);
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({
+      'acme-flags': {
+        command: 'npx',
+        args: ['-y', '@smithery/cli', 'run', '@acme/flags', '--config', '{"enabled":true}'],
+        timeout: 15,
+      },
+    });
+  });
+
+  it('refuses an input for a server that declares none, and names no inputs', async () => {
+    const code = await runMcpAdd('@acme/plain', { yes: true, input: ['token=1'] });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Declared inputs: (none)'));
+    expect(existsSync(registryPath())).toBe(false);
+  });
+
+  it('refuses a name that is not owner/server before any lookup', async () => {
+    const code = await runMcpAdd('acme', { yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Expected a qualified server name like @owner/server'));
+    expect(existsSync(registryPath())).toBe(false);
+  });
+
+  it('with --scope project stops with the claude error and no Added line when claude exits 1 with stderr', async () => {
+    writeFileSync(join(root, 'bin', 'claude'), '#!/bin/sh\necho "project scope refused" >&2\nexit 1\n');
+
+    const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('claude mcp add-json failed: project scope refused'));
+    expect(printed()).not.toContain('Added');
+  });
+
+  it('with --scope project stops with a PATH message when the claude CLI is not on PATH', async () => {
+    const empty = join(root, 'empty');
+    mkdirSync(empty);
+    vi.stubEnv('PATH', empty);
+
+    const code = await runMcpAdd('@acme/plain', { scope: 'project', yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('claude CLI was not found on PATH'));
+    expect(printed()).not.toContain('Added');
+  });
+
+  it('is registered on the CLI with its --scope, --input and --limit options', async () => {
+    const { buildProgram } = await import('../../index.js');
+    const mcp = buildProgram().commands.find((command) => command.name() === 'mcp');
+    const add = mcp?.commands.find((command) => command.name() === 'add');
+    const search = mcp?.commands.find((command) => command.name() === 'search');
+
+    expect(add?.options.map((option) => option.long)).toEqual(expect.arrayContaining(['--scope', '--input', '--yes']));
+    expect(search?.options.map((option) => option.long)).toEqual(expect.arrayContaining(['--limit', '--json']));
+  });
+
+  it('parses repeated --input flags into one input set and runs the add', async () => {
+    const { buildProgram } = await import('../../index.js');
+    const previousExitCode = process.exitCode;
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'mcp', 'add', '@acme/mailer', '--input', 'apiKey=k', '--input', 'timeoutSec=30', '--yes'], { from: 'user' });
+
+      expect(process.exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({
+        'acme-mailer': {
+          command: 'npx',
+          args: ['-y', '@smithery/cli', 'run', '@acme/mailer', '--config', '{"apiKey":"k","timeoutSec":30}'],
+          timeout: 15,
+        },
+      });
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  });
+
+  it('rejects a bad --scope value and a --limit of 0 at the command line', async () => {
+    const { buildProgram } = await import('../../index.js');
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('process.exit');
+    }) as never);
+    try {
+      await expect(buildProgram().parseAsync(['node', 'omc', 'mcp', 'add', '@acme/plain', '--scope', 'bogus', '--yes'], { from: 'user' })).rejects.toThrow('process.exit');
+      await expect(buildProgram().parseAsync(['node', 'omc', 'mcp', 'search', 'demo', '--limit', '0'], { from: 'user' })).rejects.toThrow('process.exit');
+      expect(exit).toHaveBeenCalledWith(1);
+    } finally {
+      exit.mockRestore();
+    }
   });
 
   it('passes the host error message through unchanged', async () => {
