@@ -44,7 +44,7 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-function hookEnv(effectSwitch: string | undefined): NodeJS.ProcessEnv {
+function hookEnv(effectSwitch: string | null): NodeJS.ProcessEnv {
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key)),
   );
@@ -56,12 +56,12 @@ function hookEnv(effectSwitch: string | undefined): NodeJS.ProcessEnv {
     OMC_JEV_LOG_DIR: join(tmp, 'logs'),
     OMC_JEV_QUIET: '1',
   };
-  if (effectSwitch !== undefined) env.OMC_EFFECT_ACCEPT = effectSwitch;
+  if (effectSwitch !== null) env.OMC_EFFECT_ACCEPT = effectSwitch;
   return env;
 }
 
-/** Run the hook with OMC_EFFECT_ACCEPT set to effectSwitch; undefined leaves it unset. */
-function runCall(toolName: string, toolInput: Record<string, unknown>, effectSwitch: string | undefined = '1') {
+/** Run the hook with OMC_EFFECT_ACCEPT set to effectSwitch; null leaves it unset (undefined would take the default). */
+function runCall(toolName: string, toolInput: Record<string, unknown>, effectSwitch: string | null = '1') {
   const input = JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd: projectDir, session_id: 's1' });
   return spawnSync(process.execPath, [SCRIPT_PATH], { input, env: hookEnv(effectSwitch), encoding: 'utf8', timeout: 60000, windowsHide: true });
 }
@@ -93,7 +93,7 @@ describe('effect acceptance guard', () => {
   });
 
   it('leaves the protected calls alone while OMC_EFFECT_ACCEPT is unset', () => {
-    expect(reasonOf(runCall('Bash', { command: 'gh release create v1' }, undefined))).toBeUndefined();
+    expect(reasonOf(runCall('Bash', { command: 'gh release create v1' }, null))).toBeUndefined();
   });
 
   it.each(['true', '0'])('leaves the guard off when OMC_EFFECT_ACCEPT is %s, not only when it is unset', (value) => {
@@ -103,9 +103,9 @@ describe('effect acceptance guard', () => {
 
   it('allows writes to the rules file, and Bash and MCP calls past an invalid rules file, while OMC_EFFECT_ACCEPT is unset', () => {
     writeFileSync(rulesPath, '{not json');
-    expect(reasonOf(runCall('Write', { file_path: join(projectDir, 'effect-accept.json'), content: '[]' }, undefined))).toBeUndefined();
-    expect(reasonOf(runCall('Bash', { command: 'ls -la' }, undefined))).toBeUndefined();
-    expect(reasonOf(runCall('mcp__github__merge_pull_request', { pull_number: 3 }, undefined))).toBeUndefined();
+    expect(reasonOf(runCall('Write', { file_path: join(projectDir, 'effect-accept.json'), content: '[]' }, null))).toBeUndefined();
+    expect(reasonOf(runCall('Bash', { command: 'ls -la' }, null))).toBeUndefined();
+    expect(reasonOf(runCall('mcp__github__merge_pull_request', { pull_number: 3 }, null))).toBeUndefined();
   });
 
   it('allows Bash and MCP calls while OMC_EFFECT_ACCEPT=1 and the rules file is absent', () => {
