@@ -6,7 +6,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -60,8 +61,11 @@ afterAll(() => {
   for (const root of boxes) rmSync(root, { recursive: true, force: true });
 });
 
-// The auto memory store of the project (a git repository: <project>/.omc/auto-memory).
-const storeOf = (box) => join(box.project, '.omc', 'auto-memory');
+// The auto memory store of the project: <project>/.omc/auto-memory/<name>-<sha256(realpath) first 16 hex characters>/.
+const storeOf = (box) => {
+  const hash = createHash('sha256').update(realpathSync(box.project)).digest('hex').slice(0, 16);
+  return join(box.project, '.omc', 'auto-memory', `${basename(box.project)}-${hash}`);
+};
 
 // Runs the hook for the project; `env` adds or overrides variables.
 function hook(box, env = {}) {

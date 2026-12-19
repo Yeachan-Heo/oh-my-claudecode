@@ -35,12 +35,11 @@ function acquireInChild(dir, owner) {
 }
 
 describe('auto memory store: directory rule', () => {
-  it('uses one store per git repository and one store per directory without git, named by its real path', async () => {
+  it('uses one store per project directory, git or not, named by its name and the hash of its real path', async () => {
     const { autoMemoryDir } = await import(STORE_URL);
     mkdirSync(join(root, 'repo', '.git'), { recursive: true });
-    mkdirSync(join(root, 'repo', 'sub'), { recursive: true });
-    expect(autoMemoryDir(OMC_ROOT, join(root, 'repo'))).toBe(join(OMC_ROOT, 'auto-memory'));
-    expect(autoMemoryDir(OMC_ROOT, join(root, 'repo', 'sub'))).toBe(join(OMC_ROOT, 'auto-memory'));
+    const repo = autoMemoryDir(OMC_ROOT, join(root, 'repo'));
+    expect(repo).toMatch(new RegExp(`^${join(OMC_ROOT, 'auto-memory')}/repo-[0-9a-f]{16}$`));
 
     const a = join(root, 'plain-a');
     const b = join(root, 'plain-b');
