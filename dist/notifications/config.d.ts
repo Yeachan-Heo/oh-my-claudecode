@@ -111,6 +111,11 @@ export declare function getReplyListenerPlatformConfig(config: NotificationConfi
     slackAppToken?: string;
     slackBotToken?: string;
     slackChannelId?: string;
+    feishuAppId?: string;
+    feishuAppSecret?: string;
+    feishuChatId?: string;
+    feishuDomain?: "feishu" | "lark";
+    authorizedFeishuOpenIds?: string[];
 };
 /**
  * Get reply injection configuration.
