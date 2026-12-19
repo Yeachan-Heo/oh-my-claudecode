@@ -37,8 +37,8 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
+import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
