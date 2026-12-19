@@ -565,8 +565,8 @@ function readSpool(spoolDir, sessionId) {
   });
 }
 
-// The compaction a SessionStart reports: the module record of the subagent its transcript names, else
-// the newest main-loop record, else the newest record within RECORD_MATCH_MS. The last step is for a
+// The compaction a SessionStart reports: the module record of the subagent its transcript names (no other record then), else,
+// only when the transcript names no agent, the newest main-loop record, else the newest record within RECORD_MATCH_MS. The last step is for a
 // subagent's compaction whose SessionStart names no agent (its agent_id was empty in our runs): without
 // it that compaction would count as module_missing.
 function claim(entries, data, now) {
