@@ -245,7 +245,7 @@ Esta configuración hace que la etapa de ejecución de autopilot use `omc team 1
 
 Fija un modelo de Cursor con la variable de entorno `OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL`, o por rol con `team.roleRouting.<role>.model`. `externalModels.defaults.cursorModel` se aplica a los trabajadores enrutados mediante `team.roleRouting`. Los ids salen de `cursor-agent --list-models`, por ejemplo `cursor-grok-4.6-high` o `composer-2.5`. Si no se define, `cursor-agent` elige su propio modelo.
 
-Los worktrees de los trabajadores de Team nativo se están añadiendo detrás de una opción/configuración opt-in. Consulta [Native Team Worktree Mode](docs/TEAM-WORKTREE-MODE.md) para el contrato del espacio de trabajo, las reglas canónicas de la raíz de estado, la política de preservación de worktrees sucios y la lista de verificación.
+Los worktrees de los trabajadores de Team nativo son opt-in: actívalos con `team.ops.worktreeMode` o `OMC_TEAM_WORKTREE_MODE`. Consulta [Native Team Worktree Mode](docs/TEAM-WORKTREE-MODE.md) para el contrato del espacio de trabajo, las reglas canónicas de la raíz de estado, la política de preservación de worktrees sucios y la lista de verificación.
 
 > **Nota: Nombre del paquete** — El proyecto usa la marca **oh-my-claudecode** (repositorio, plugin, comandos), pero el paquete npm se publica como [`oh-my-claude-sisyphus`](https://www.npmjs.com/package/oh-my-claude-sisyphus). Si instalas o actualizas las herramientas CLI vía npm/bun, usa `npm i -g oh-my-claude-sisyphus@latest`; el paquete instala tanto `oh-my-claudecode` como los alias cortos del comando `omc`.
 

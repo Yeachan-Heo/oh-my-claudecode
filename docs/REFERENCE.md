@@ -677,6 +677,7 @@ Topology behavior:
 - inside classic tmux (`$TMUX` set): reuse the current tmux surface for split-pane or `--new-window` layouts
 - inside cmux (`CMUX_SURFACE_ID` without `$TMUX`): create native cmux splits for visible team workers
 - plain terminal: launch a detached tmux session for team workers
+- Herdr (opt-in through `team.ops.multiplexer` or `OMC_TEAM_MULTIPLEXER=herdr`): run team workers in Herdr panes instead of tmux. See [Team Multiplexer Backend](TEAM-MULTIPLEXER.md)
 
 ### `omc session search`
 

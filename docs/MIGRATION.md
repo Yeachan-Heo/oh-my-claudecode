@@ -397,7 +397,7 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 
 ### TL;DR
 
-`omc team` runtime-v2 is gaining an opt-in worker worktree mode. Worktree-backed workers run from dedicated git worktrees while task lifecycle, mailbox, status, and manifest files stay under the leader workspace's team-specific coordination root (`<repo>/.omc/state/team/<team-name>`).
+`omc team` runtime-v2 has an opt-in worker worktree mode (`team.ops.worktreeMode` or `OMC_TEAM_WORKTREE_MODE`). Worktree-backed workers run from dedicated git worktrees while task lifecycle, mailbox, status, and manifest files stay under the leader workspace's team-specific coordination root (`<repo>/.omc/state/team/<team-name>`).
 
 ### Contract
 
