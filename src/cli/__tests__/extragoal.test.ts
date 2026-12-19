@@ -4,12 +4,12 @@ import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { statePath } from '../commands/extragoal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
-const BRANCH_STATE = join('.omc', 'state', 'extragoal', 'feature.json');
 const REVIEW_TIMEOUT_MS = 120_000;
 
 interface CliResult {
@@ -40,8 +40,8 @@ function writeRepoFile(root: string, relative: string, content: string): void {
 }
 
 // A repository without .gitignore: `main` with one commit, `feature` with one commit that adds src/a.txt.
-function makeRepo(): string {
-  const root = mkdtempSync(join(tmpdir(), 'omc-extragoal-'));
+function makeRepo(root = mkdtempSync(join(tmpdir(), 'omc-extragoal-'))): string {
+  mkdirSync(root, { recursive: true });
   git(root, 'init', '-q', '-b', 'main');
   writeRepoFile(root, 'README.md', 'base\n');
   git(root, 'add', '-A');
@@ -114,14 +114,14 @@ function reviewEnv(binDir: string, extra: Record<string, string> = {}): Record<s
 }
 
 function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }>; waivedSecrets: number } {
-  return JSON.parse(readFileSync(join(root, BRANCH_STATE), 'utf8'));
+  return JSON.parse(readFileSync(statePath(root, 'feature'), 'utf8'));
 }
 
 // One disposition per concern of every counted round: fixed with the current HEAD. The file lives outside the repository,
 // as a user's file would: a file in the tree would itself make the work tree dirty.
 function writeDispositions(root: string): string {
   const head = git(root, 'rev-parse', 'HEAD');
-  const state = existsSync(join(root, BRANCH_STATE)) ? readState(root) : { rounds: [] };
+  const state = existsSync(statePath(root, 'feature')) ? readState(root) : { rounds: [] };
   const entries = state.rounds.flatMap((r) => r.concerns.map((c) => ({ id: c.id, fixed: head })));
   const path = join(mkdtempSync(join(tmpdir(), 'omc-extragoal-disp-')), 'dispositions.json');
   writeFileSync(path, JSON.stringify(entries), 'utf8');
@@ -187,12 +187,12 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
-  it('refuses an uncommitted change with exit 2 but ignores files under .omc/', () => {
+  it('refuses an uncommitted change with exit 2 but ignores the round state under .omc/state/', () => {
     withRepo((root, binDir) => {
       writeRepoFile(root, 'scratch.txt', 'uncommitted\n');
       expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(2);
       rmSync(join(root, 'scratch.txt'));
-      writeRepoFile(root, '.omc/notes.txt', 'state of a previous run\n');
+      writeRepoFile(root, '.omc/state/notes.txt', 'state of a previous run\n');
       expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
     });
   }, REVIEW_TIMEOUT_MS);
@@ -278,7 +278,7 @@ describe('omc extragoal review', () => {
       expect(result.status).toBe(14);
       expect(result.stderr).toContain('src/big.txt');
       expect(existsSync(calls)).toBe(false);
-      expect(existsSync(join(root, BRANCH_STATE))).toBe(false);
+      expect(existsSync(statePath(root, 'feature'))).toBe(false);
     });
   }, REVIEW_TIMEOUT_MS);
 
@@ -304,6 +304,45 @@ describe('omc extragoal review', () => {
       expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
     });
   }, REVIEW_TIMEOUT_MS);
+
+  it('approves a branch whose changed files have a space or non-ASCII letters in the name', () => {
+    withRepo((root, binDir) => {
+      writeRepoFile(root, 'docs/My Notes.md', 'notes\n');
+      writeRepoFile(root, 'src/zażółć.ts', 'export const z = 1;\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'names');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('shows a committed project skill under .omc/skills to the reviewer', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, '.omc/skills/deploy/SKILL.md', '# Deploy\nrun the release\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'skill');
+      const promptCopy = join(scratch, 'prompt-skill.txt');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
+      expect(readFileSync(promptCopy, 'utf8')).toContain('.omc/skills/deploy/SKILL.md');
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('keeps the rounds of two repositories under one .omc-workspace marker apart', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'omc-extragoal-ws-'));
+    const scratch = mkdtempSync(join(tmpdir(), 'omc-extragoal-bin-'));
+    try {
+      writeFileSync(join(workspace, '.omc-workspace'), '', 'utf8');
+      const api = makeRepo(join(workspace, 'api'));
+      const web = makeRepo(join(workspace, 'web'));
+      const binDir = writeFakeProvider(scratch, 'codex');
+      expect(review(api, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
+      expect(review(web, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
+      expect(readState(web)).toMatchObject({ round: 1 });
+      expect(readState(api)).toMatchObject({ round: 1 });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, REVIEW_TIMEOUT_MS * 2);
 
   it('prints the state with omc extragoal status', () => {
     withRepo((root, binDir) => {

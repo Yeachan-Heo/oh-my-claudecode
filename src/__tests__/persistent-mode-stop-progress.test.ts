@@ -560,14 +560,24 @@ describe("persistent-mode Stop with a blocker classification", () => {
     expect(o.decision).toBe("block");
   });
 
-  it("reads the classification of a multi-plan ledger through the plan id in the state", async () => {
-    const sid = "classified-plan-id";
-    await writeState(sid, { plan_id: "p1" });
+  it("reads the classification of the only plan under plans/ when the state names no plan", async () => {
+    const sid = "classified-single-plan";
+    await writeState(sid);
     await writePlanWithLedger([started, humanBlocked], "p1");
     const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
     expect(o.decision).toBeUndefined();
     expect(o.continue).toBe(true);
     expect(journalRows(sid).some((row) => row.action === "stop-acknowledged-exit")).toBe(true);
+  });
+
+  it("reads the plan named by plan_id in the state when several plans exist", async () => {
+    const sid = "classified-plan-id";
+    await writeState(sid, { plan_id: "p1" });
+    await writePlanWithLedger([started, humanBlocked], "p1");
+    await writePlanWithLedger([started], "p2");
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
   });
 
   it("blocks as before without the switch even with a human_blocked classification", async () => {
@@ -621,7 +631,7 @@ describe("persistent-mode Stop with a blocker classification", () => {
       const sid = "capped-review-not-capped";
       await writeState(sid);
       await writePlanWithLedger([started, { event: "final_review_failed", goalId: "G001-first", status: "review_blocked", evidence: "one blocker" }]);
-      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
       expect(o.decision).toBe("block");
     });
   });
