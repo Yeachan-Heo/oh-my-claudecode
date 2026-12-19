@@ -120,6 +120,8 @@ Fires when the user submits a prompt.
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
 
+`skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. Any other value, or unset, keeps project skills on.
+
 The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 
 ### SessionStart
