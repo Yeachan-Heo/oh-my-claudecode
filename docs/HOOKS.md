@@ -277,6 +277,37 @@ The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2
 
 Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
 
+### Tool pruning (`scripts/lib/toolprune.mjs`)
+
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+
+A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
+
+- `omc toolprune status` shows the mode and whether the project is quiet (read only).
+- `omc toolprune propose` lists the proposal (needs `propose` or `apply`).
+- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the project (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
+- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in `.omc/state/toolprune.json`. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
+- At `SessionStart`, mode `apply` writes the proposal once the project has been quiet for the window, and adds one line that names the number of tools and the restore command. Mode `propose` and unset write nothing.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `OMC_TOOLPRUNE` | (unset, off) | `propose` lists the unused tools; `apply` also writes them at `SessionStart`. Any other value is off. |
+| `OMC_TOOLPRUNE_SESSIONS` | `5` | Sessions of the project looked back over (positive integer; other values use the default). |
+| `OMC_TOOLPRUNE_MIN_CALLS` | `20` | Calls a session needs to count (positive integer; other values use the default). |
+| `OMC_TOOLPRUNE_QUIET_MINUTES` | `60` | Minutes with no active session of the project before `SessionStart` writes (positive integer; other values use the default). |
+
+The thresholds come from the TokenEconomizer README (MIT). The probe of the token saving (`scripts/probe-toolprune.mjs`) needs a logged-in Claude Code session and is run by the owner before `apply` is recommended.
+
+### Temp file tracking (`OMC_TEMP_CLEANUP`)
+
+Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
+
+- `track` only records.
+- `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
+- `omc tmp status`, `omc tmp dry-run` and `omc tmp clean` show or delete the tracked files on demand; `omc tmp forget <path>` stops tracking a file and keeps it.
+
+With the switch unset, nothing is tracked and the session-end outcome has no `tempCleanup` entry.
+
 ### InstructionsLoaded
 
 Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
