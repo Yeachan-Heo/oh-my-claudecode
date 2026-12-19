@@ -497,7 +497,10 @@ function runHookScript(script, payload, { switchOn = true, extraEnv = {} } = {})
     ...extraEnv,
   };
   if (!switchOn) delete env.OMC_HERDR_BRIDGE;
-  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS']) delete env[key];
+  // A variable the test passes in extraEnv is its own choice and stays; the rest of the developer's environment is removed.
+  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS']) {
+    if (!Object.hasOwn(extraEnv, key)) delete env[key];
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(SCRIPTS_DIR, script)], { cwd: dir, env });
     let stdout = '';
