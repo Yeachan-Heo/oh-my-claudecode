@@ -9,7 +9,8 @@ type IdlePayload = { sessionId: string; projectPath: string; lastAssistantMessag
 // Runs the Stop hook of persistent-mode through run.cjs and returns the payload the idle notification was called with.
 // The inherited environment never carries OMC_NOTIFY_LAST_REPLY: the caller decides whether the switch is set.
 async function idlePayload(extraEnv: Record<string, string>): Promise<IdlePayload> {
-  const { OMC_NOTIFY_LAST_REPLY: _inherited, ...inherited } = process.env;
+  const inherited: NodeJS.ProcessEnv = { ...process.env };
+  delete inherited.OMC_NOTIFY_LAST_REPLY;
   const tempRoot = mkdtempSync(join(tmpdir(), 'omc-idle-last-reply-'));
   try {
     const pluginRoot = join(tempRoot, 'plugin');
