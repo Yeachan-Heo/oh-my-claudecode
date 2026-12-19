@@ -6,6 +6,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { redactTokens } from '../../notifications/redact.js';
 import { AcpError } from '../jsonrpc.js';
 import { assertAcpAgentEnabled, serveToken } from './config.js';
 import { type AgentEvent, AgentSession, type PermissionRequest, type StopReason } from './engine.js';
@@ -42,6 +43,12 @@ const systemScheduler: Scheduler = {
 
 /** A keep-alive comment every 10 seconds keeps an idle chat stream open through proxies. */
 const KEEP_ALIVE_MS = 10_000;
+
+/** A tool use waits this long for a decision, then it is denied. */
+const APPROVAL_TIMEOUT_MS = 300_000;
+
+/** Longest tool input shown in an approval request. */
+const PREVIEW_CHARS = 500;
 
 type Json = Record<string, unknown>;
 
@@ -198,7 +205,7 @@ class ServeApp {
           const [name, data] = eventFrame(event);
           emit(run, name, data);
         },
-        onPermission: (request) => askApproval(run, request),
+        onPermission: (request) => askApproval(run, request, this.scheduler),
       })
       .then(
         (stopReason) => finish(run, stopReason),
@@ -228,8 +235,7 @@ class ServeApp {
     const decision = requireString(body, 'decision');
     if (decision !== 'allow' && decision !== 'deny') throw new HttpError(400, 'invalid_decision', 'decision must be allow or deny');
     const decide = run.approvals.get(approvalId);
-    if (!decide) throw new HttpError(404, 'approval_not_found', `no pending approval ${approvalId}`);
-    run.approvals.delete(approvalId);
+    if (!decide) throw new HttpError(409, 'approval_not_pending', `no pending approval ${approvalId}`);
     decide(decision === 'allow');
     send(res, 200, { status: 'recorded' });
   }
@@ -400,13 +406,28 @@ class ServeApp {
 }
 }
 
-/** A run asks the client to decide one tool use; the decision comes back through POST /approval. */
-function askApproval(run: Run, request: PermissionRequest): Promise<boolean> {
+/**
+ * A run asks the client to decide one tool use; the decision comes back through POST /approval. Without a
+ * decision within APPROVAL_TIMEOUT_MS the tool is denied. The event carries a redacted preview of the input.
+ */
+function askApproval(run: Run, request: PermissionRequest, scheduler: Scheduler): Promise<boolean> {
   const approvalId = randomUUID();
   return new Promise<boolean>((resolve) => {
-    run.approvals.set(approvalId, resolve);
-    emit(run, 'approval.requested', { approval_id: approvalId, tool: request.toolName, input: request.input });
+    let timer: unknown;
+    const decide = (allowed: boolean): void => {
+      scheduler.clearTimeout(timer);
+      run.approvals.delete(approvalId);
+      resolve(allowed);
+    };
+    timer = scheduler.setTimeout(() => decide(false), APPROVAL_TIMEOUT_MS);
+    run.approvals.set(approvalId, decide);
+    emit(run, 'approval.requested', { approval_id: approvalId, tool: request.toolName, preview: previewOf(request.input) });
   });
+}
+
+/** The tool input as a client may read it: tokens redacted, cut to PREVIEW_CHARS characters. */
+function previewOf(input: Json): string {
+  return redactTokens(JSON.stringify(input)).slice(0, PREVIEW_CHARS);
 }
 
 function finish(run: Run, outcome: StopReason | Error): void {
