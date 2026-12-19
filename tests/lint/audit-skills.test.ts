@@ -16,6 +16,9 @@ const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
 
 const AUDIT_SKILLS = ['tech-debt-audit', 'find-simplifications', 'repo-hygiene'] as const;
 
+type WorkflowStep = { uses?: string; run?: string; with?: Record<string, unknown> };
+type WorkflowShape = { jobs: Record<string, { needs?: string | string[]; steps: WorkflowStep[] }> };
+
 function read(rel: string): string {
   return readFileSync(join(REPO_ROOT, rel), 'utf8');
 }
@@ -90,5 +93,43 @@ describe('repo-hygiene example workflow', () => {
     expect(fix).toBeDefined();
     const needs = workflow.jobs[fix].needs ?? [];
     expect([needs].flat()).toContain(scan);
+  });
+
+  it('uploads the hidden findings directory and fails the upload when nothing is written', () => {
+    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
+    const upload = workflow.jobs.scan.steps.find((step) => step.uses?.startsWith('actions/upload-artifact'));
+    expect(upload?.with?.['include-hidden-files']).toBe(true);
+    expect(upload?.with?.['if-no-files-found']).toBe('error');
+  });
+
+  it('sets up Node and installs dependencies before the fix phase runs', () => {
+    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
+    const steps = workflow.jobs.fix.steps;
+    const setup = steps.findIndex((step) => step.uses?.startsWith('actions/setup-node'));
+    const install = steps.findIndex((step) => step.run?.includes('npm ci'));
+    const fix = steps.findIndex((step) => step.run?.includes('/oh-my-claudecode:repo-hygiene fix'));
+    expect(setup).toBeGreaterThanOrEqual(0);
+    expect(install).toBeGreaterThan(setup);
+    expect(fix).toBeGreaterThan(install);
+  });
+
+  it('lets the fix phase run the npm lint gate and commit with a git identity', () => {
+    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
+    const fixRun = workflow.jobs.fix.steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+    expect(fixRun).toContain('"Bash(npm run lint:*)"');
+    expect(fixRun).toContain('git config user.name');
+    expect(fixRun).toContain('git config user.email');
+  });
+});
+
+describe('find-simplifications base branch', () => {
+  it.each(['references/survey.md', 'references/land.md'])('%s reads origin/dev, not origin/main', (rel) => {
+    const text = read(`skills/find-simplifications/${rel}`);
+    expect(text).not.toContain('origin/main');
+    expect(text).toContain('origin/dev');
+  });
+
+  it('opens the PR against dev', () => {
+    expect(read('skills/find-simplifications/references/land.md')).toContain('against `dev`');
   });
 });

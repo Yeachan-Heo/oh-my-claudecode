@@ -34,6 +34,20 @@ describe('NOTICE-qwen-code.md', () => {
   });
 });
 
+// Markdown references adapted from qwen-code carry no header, so the NOTICE table is their only attribution.
+const DERIVED_REFERENCES = [
+  ['skills/repo-hygiene/references/scan.md', 'repo-hygiene/references/scan.md'],
+  ['skills/repo-hygiene/references/fix.md', 'repo-hygiene/references/fix.md'],
+  ['skills/find-simplifications/references/survey.md', 'find-simplifications/references/survey.md'],
+  ['skills/find-simplifications/references/land.md', 'find-simplifications/references/land.md'],
+] as const;
+
+describe('NOTICE-qwen-code.md derived references', () => {
+  it.each(DERIVED_REFERENCES)('lists %s with its upstream path', (file, upstream) => {
+    expect(ADAPTED).toContainEqual({ file, upstream });
+  });
+});
+
 describe('docs/CREDITS.md', () => {
   it.each([
     'adversarial-qa',

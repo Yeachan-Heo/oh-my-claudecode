@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -22,6 +23,90 @@ const HTTP_REF = join(REPO_ROOT, "tests", "fixtures", "agent-reproduce", "http-r
 const NORMALIZE = join(ALIGN_SCRIPTS, "normalize_trace.py");
 const COMPARE = join(ALIGN_SCRIPTS, "compare_traces.py");
 const CAPTURE_STATE = join(FEATURE_SCRIPTS, "capture_state.py");
+const TMUX_CAPTURE = join(FEATURE_SCRIPTS, "run_tmux_capture.sh");
+const FEATURE_SKILL = join(REPO_ROOT, "skills", "agent-reproduce-feature");
+const ALIGN_SKILL = join(REPO_ROOT, "skills", "agent-reproduce-align");
+
+// Stand-in for the mitmproxy package: llm_dump.py imports `http` from it at load time.
+function mitmproxyStub(): string {
+  const dir = join(work, "mitmproxy-stub");
+  mkdirSync(join(dir, "mitmproxy"), { recursive: true });
+  writeFileSync(join(dir, "mitmproxy", "__init__.py"), "", "utf-8");
+  writeFileSync(join(dir, "mitmproxy", "http.py"), "", "utf-8");
+  return dir;
+}
+
+// Prints what survives llm_dump redaction for a request body that mixes model settings,
+// tool schema properties, credentials and prose.
+const REDACT_PROBE = `import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+body = {
+    "max_tokens": 1024,
+    "max_completion_tokens": 64,
+    "authorization": "Bearer abcdefghijklmnopqrstuvwxyz0123",
+    "access_token": "plain-access-token-value",
+    "prose": "token limit and basic formatting",
+    "tools": [
+        {
+            "name": "write_stdin",
+            "input_schema": {
+                "type": "object",
+                "properties": {"session_id": {"type": "string"}},
+            },
+        }
+    ],
+}
+decoded = llm_dump._decode(json.dumps(body).encode("utf-8"))["json"]
+print(json.dumps({
+    "max_tokens": decoded["max_tokens"],
+    "max_completion_tokens": decoded["max_completion_tokens"],
+    "authorization": decoded["authorization"],
+    "access_token": decoded["access_token"],
+    "prose": decoded["prose"],
+    "session_id": decoded["tools"][0]["input_schema"]["properties"]["session_id"],
+}))
+`;
+
+// Writes one capture record per output file, with the given max_tokens, through llm_dump's body decoder.
+const CAPTURE_PROBE = `import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+for path, max_tokens in ((sys.argv[2], 1024), (sys.argv[3], 64000)):
+    body = {"model": "claude-test", "stream": True, "max_tokens": max_tokens, "messages": [{"role": "user", "content": "hi"}]}
+    record = {
+        "request": {"method": "POST", "url": "https://x/v1/messages", "headers": {}, "body": llm_dump._decode(json.dumps(body).encode("utf-8"))},
+        "response": None,
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + chr(10))
+`;
+
+// Stand-in for tmux: logs every call and prints a pane for capture-pane.
+const FAKE_TMUX = `#!/usr/bin/env bash
+echo "$*" >> "$TMUX_LOG"
+if [ "$1" = "capture-pane" ]; then echo pane; fi
+`;
+
+// Runs one skill-doc resolver line with CLAUDE_SKILL_DIR and the plugin root set as given, and returns H.
+function resolveScripts(resolver: string, env: Record<string, string>): string {
+  const base: NodeJS.ProcessEnv = { ...process.env };
+  delete base.CLAUDE_SKILL_DIR;
+  delete base.CLAUDE_PLUGIN_ROOT;
+  delete base.OMC_PLUGIN_ROOT;
+  const result = spawnSync("bash", ["-c", `${resolver}\nprintf '%s' "$H"`], {
+    encoding: "utf-8",
+    env: { ...base, ...env },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout;
+}
 
 // Stand-in for mitmdump: it only listens on the port that run_with_mitm.sh
 // waits for, so the wrapper can start the wrapped command.
@@ -206,6 +291,118 @@ describe("capture_state.py", () => {
     }
     expect(diffMarkdown).toContain("credentials/token.txt");
     expect(diffMarkdown).toContain("settings.json");
+  });
+});
+
+describe("llm_dump.py redaction", () => {
+  it("redacts credential values and keeps model settings and schema properties", () => {
+    const probe = join(work, "redact-probe.py");
+    writeFileSync(probe, REDACT_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      max_tokens: 1024,
+      max_completion_tokens: 64,
+      authorization: "[REDACTED]",
+      access_token: "[REDACTED]",
+      prose: "token limit and basic formatting",
+      session_id: { type: "string" },
+    });
+  });
+
+  it("keeps max_tokens through capture, so compare_traces reports a settings change", () => {
+    const probe = join(work, "capture-probe.py");
+    writeFileSync(probe, CAPTURE_PROBE, "utf-8");
+    const refJsonl = join(work, "capture-ref.jsonl");
+    const candJsonl = join(work, "capture-cand.jsonl");
+    const capture = run("python3", [probe, FEATURE_SCRIPTS, refJsonl, candJsonl], {
+      env: { PYTHONPATH: mitmproxyStub() },
+    });
+    expect(capture.status, capture.stderr).toBe(0);
+
+    const refNormalized = run("python3", [NORMALIZE, refJsonl]);
+    const candNormalized = run("python3", [NORMALIZE, candJsonl]);
+    expect(refNormalized.status, refNormalized.stderr).toBe(0);
+    expect(candNormalized.status, candNormalized.stderr).toBe(0);
+    const refPath = join(work, "capture-ref.json");
+    const candPath = join(work, "capture-cand.json");
+    writeFileSync(refPath, refNormalized.stdout, "utf-8");
+    writeFileSync(candPath, candNormalized.stdout, "utf-8");
+
+    const compared = run("python3", [COMPARE, refPath, candPath]);
+    expect(compared.status, compared.stdout).toBe(1);
+    expect(compared.stdout).toContain("body_values");
+  });
+});
+
+describe("run_tmux_capture.sh session lifetime", () => {
+  function tmuxRun(name: string, keepSession: string) {
+    const binDir = join(work, `${name}-bin`);
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "tmux");
+    writeFileSync(fake, FAKE_TMUX, "utf-8");
+    chmodSync(fake, 0o755);
+    const log = join(work, `${name}.log`);
+    const outDir = join(work, name);
+    const result = run("bash", [TMUX_CAPTURE, outDir, "echo", "hi"], {
+      env: {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        TMUX_LOG: log,
+        REPRO_TMUX_SETTLE_SECONDS: "0",
+        REPRO_TMUX_KEEP_SESSION: keepSession,
+      },
+    });
+    return {
+      result,
+      calls: readFileSync(log, "utf-8"),
+      session: join(outDir, "tmux-session.txt"),
+    };
+  }
+
+  it("kills the session on exit and lists no attach command by default", () => {
+    const { result, calls, session } = tmuxRun("tmux-default", "");
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls).toContain("kill-session");
+    expect(readFileSync(session, "utf-8")).not.toContain("attach=");
+  });
+
+  it("keeps the session and lists attach and kill commands with REPRO_TMUX_KEEP_SESSION=1", () => {
+    const { result, calls, session } = tmuxRun("tmux-keep", "1");
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls).not.toContain("kill-session");
+    const text = readFileSync(session, "utf-8");
+    expect(text).toContain("attach=tmux attach -t repro-");
+    expect(text).toContain("kill=tmux kill-session -t repro-");
+  });
+});
+
+describe("skill docs resolve their scripts without CLAUDE_SKILL_DIR", () => {
+  const CASES = [
+    { skill: "agent-reproduce-feature", file: join(FEATURE_SKILL, "SKILL.md") },
+    { skill: "agent-reproduce-feature", file: join(FEATURE_SKILL, "references", "capture-workflow.md") },
+    { skill: "agent-reproduce-align", file: join(ALIGN_SKILL, "SKILL.md") },
+  ];
+
+  it.each(CASES)("$skill: $file", ({ skill, file }) => {
+    const text = readFileSync(file, "utf-8");
+    expect(text).not.toMatch(/\$\{CLAUDE_SKILL_DIR\}\/scripts\//);
+    const blocks = [...text.matchAll(/```sh\n([\s\S]*?)```/g)]
+      .map((match) => match[1])
+      .filter((block) => block.includes('"$H/scripts/'));
+    expect(blocks.length).toBeGreaterThan(0);
+
+    // A compacted plugin install: the full body and its scripts sit under the plugin root.
+    const pluginRoot = join(work, `compact-${skill}`);
+    const compactSkill = join(pluginRoot, "skills", skill);
+    cpSync(join(REPO_ROOT, "skills", skill, "scripts"), join(compactSkill, "scripts"), { recursive: true });
+    const sourceSkill = join(REPO_ROOT, "skills", skill);
+
+    for (const block of blocks) {
+      const resolver = block.split("\n").find((line) => line.startsWith("for H in "));
+      expect(resolver, `no resolver line in block:\n${block}`).toBeDefined();
+      expect(resolveScripts(resolver as string, { CLAUDE_PLUGIN_ROOT: pluginRoot })).toBe(compactSkill);
+      expect(resolveScripts(resolver as string, { CLAUDE_SKILL_DIR: sourceSkill })).toBe(sourceSkill);
+    }
   });
 });
 
