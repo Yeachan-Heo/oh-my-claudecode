@@ -449,13 +449,12 @@ class ServeApp {
 function askApproval(run: Run, request: PermissionRequest, scheduler: Scheduler): Promise<boolean> {
   const approvalId = randomUUID();
   return new Promise<boolean>((resolve) => {
-    let timer: unknown;
     const decide = (allowed: boolean): void => {
       scheduler.clearTimeout(timer);
       run.approvals.delete(approvalId);
       resolve(allowed);
     };
-    timer = scheduler.setTimeout(() => decide(false), APPROVAL_TIMEOUT_MS);
+    const timer = scheduler.setTimeout(() => decide(false), APPROVAL_TIMEOUT_MS);
     run.approvals.set(approvalId, decide);
     emit(run, 'approval.requested', { approval_id: approvalId, tool: request.toolName, preview: previewOf(request.input) });
   });
