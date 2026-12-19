@@ -535,12 +535,13 @@ function splitValueLineMasked(line) {
   }
   return out + line.slice(at);
 }
-function maskSplitValues(text) {
+// `name` is the test of a name line: SPLIT_NAME (any keyword) unless the caller passes its own (the task list passes a whole segment).
+function maskSplitValues(text, name = SPLIT_NAME) {
   if (!/[=:]/.test(String(text ?? ''))) return text;
   const lines = String(text).split(SPLIT_BREAK); // a line, its break, the next line, ...
   let changed = false;
   for (let i = 0; i + 2 < lines.length; i += 2) {
-    if (!SPLIT_NAME.test(lines[i])) continue;
+    if (!name.test(lines[i])) continue;
     let at = i + 2;
     while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
     if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;

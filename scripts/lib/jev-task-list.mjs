@@ -306,9 +306,12 @@ function maskAssignments(text) {
   }
   return out + text.slice(from);
 }
+// The name of a value on the line before, for the split rule of the shared mask: a whole segment (split by _ . -) is one of SECRET_SEGMENT's
+// names, so a word that only contains one (`Keys:`, `Passed:`, `monkey:`) names no secret, as in maskAssignments. The line has no value after its separator.
+const SEGMENT_NAME = new RegExp(String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*[_.-])?(?:key|token|secret|pass|passwd|password|pwd)(?![A-Za-z0-9])[A-Za-z0-9_.-]*["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'i');
 export function maskListText(text) {
-  // A value on the line after its name is read before the other rules, as the shared mask reads it (scripts/lib/jev-mask.mjs).
-  let s = maskSplitValues(String(text ?? ''));
+  // A value on the line after a whole secret name is read before the other rules (the split rule of scripts/lib/jev-mask.mjs).
+  let s = maskSplitValues(String(text ?? ''), SEGMENT_NAME);
   for (const [re, to] of LIST_SECRET_RULES) s = s.replace(re, to);
   return maskAssignments(s);
 }

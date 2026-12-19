@@ -237,12 +237,13 @@ function splitValueLineMasked(line) {
   }
   return out + line.slice(at);
 }
-function maskSplitValues(text) {
+// `name` is the test of a name line: SPLIT_NAME (any keyword) unless the caller passes its own (the task list passes a whole segment).
+function maskSplitValues(text, name = SPLIT_NAME) {
   if (!/[=:]/.test(String(text ?? ''))) return text;
   const lines = String(text).split(SPLIT_BREAK); // a line, its break, the next line, ...
   let changed = false;
   for (let i = 0; i + 2 < lines.length; i += 2) {
-    if (!SPLIT_NAME.test(lines[i])) continue;
+    if (!name.test(lines[i])) continue;
     let at = i + 2;
     while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
     if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;
@@ -265,7 +266,7 @@ function maskSecrets(text) {
     .replace(/(\bsshpass\s+-p\s*["']?)[^\s"']+/g, '$1***')
     .replace(/(?<![A-Za-z0-9])(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1***')
     .replace(/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g, '$1***')
-    .replace(/\b((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g, '$1***')
+    .replace(/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g, '$1***')
     // These keys are also found behind `_` and behind an escape that ends in a letter or a digit (`\t`, `\u0009`, `%20`), where `\b` sees no start.
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(gsk_|xai-)[A-Za-z0-9_-]{8,}/g, '$1***')
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, '$1***')
