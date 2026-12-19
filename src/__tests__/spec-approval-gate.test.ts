@@ -1,0 +1,162 @@
+import { createHash } from 'crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { fileURLToPath } from 'url';
+import { spawnSync } from 'child_process';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+// @ts-expect-error Local hook library is a JS module loaded directly by the tests.
+import { checkApprovedSpec, SPEC_CHANGED_REASON } from '../../scripts/lib/spec-approval.mjs';
+// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+
+const SCRIPT_PATH = fileURLToPath(new URL('../../scripts/pre-tool-enforcer.mjs', import.meta.url));
+const SESSION_ID = 'spec-approval-session';
+const SPEC_TEXT = '# Deep Interview Spec: demo\n\n## Goal\nAdd a flag.\n';
+
+let tmp = '';
+let homeDir = '';
+let projectDir = '';
+let stateDir = '';
+let omcRoot = '';
+let specPath = '';
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function writeDeepInterviewState(fields: Record<string, unknown>): void {
+  const sessionDir = join(omcRoot, 'state', 'sessions', SESSION_ID);
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(join(sessionDir, 'deep-interview-state.json'), JSON.stringify({ active: false, ...fields }));
+}
+
+function approve(): void {
+  writeDeepInterviewState({ approved_spec_path: specPath, approved_spec_sha256: sha256(SPEC_TEXT) });
+}
+
+beforeAll(async () => {
+  tmp = mkdtempSync(join(tmpdir(), 'spec-approval-'));
+  homeDir = join(tmp, 'home');
+  projectDir = join(tmp, 'project');
+  stateDir = join(tmp, 'state');
+  specPath = join(projectDir, '.omc', 'specs', 'deep-interview-demo.md');
+  mkdirSync(join(homeDir, '.claude'), { recursive: true });
+  mkdirSync(join(projectDir, '.omc', 'specs'), { recursive: true });
+  writeFileSync(specPath, SPEC_TEXT);
+  // The hook and the library both resolve the state root with the same resolver.
+  process.env.OMC_STATE_DIR = stateDir;
+  omcRoot = await resolveOmcStateRoot(projectDir);
+  delete process.env.OMC_STATE_DIR;
+});
+
+afterAll(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('checkApprovedSpec (spec approval gate)', () => {
+  it('allows an execution skill when the approved spec hash still matches the file on disk', () => {
+    approve();
+    expect(checkApprovedSpec(omcRoot, SESSION_ID, 'ralph')).toEqual({ allowed: true });
+  });
+
+  it('denies an execution skill with the approval reason when the spec changed after approval', () => {
+    approve();
+    writeFileSync(specPath, `${SPEC_TEXT}## Added later\n`);
+    try {
+      expect(checkApprovedSpec(omcRoot, SESSION_ID, 'autopilot')).toEqual({ allowed: false, reason: SPEC_CHANGED_REASON });
+    } finally {
+      writeFileSync(specPath, SPEC_TEXT);
+    }
+  });
+
+  it('denies when the approved spec file is missing', () => {
+    writeDeepInterviewState({ approved_spec_path: join(projectDir, '.omc', 'specs', 'missing.md'), approved_spec_sha256: sha256(SPEC_TEXT) });
+    const verdict = checkApprovedSpec(omcRoot, SESSION_ID, 'team');
+    expect(verdict.allowed).toBe(false);
+    expect(verdict.reason).toMatch(/approved spec file is missing/);
+  });
+
+  it('denies a relative approved path, because the hook cannot tell which directory it names', () => {
+    writeDeepInterviewState({ approved_spec_path: '.omc/specs/deep-interview-demo.md', approved_spec_sha256: sha256(SPEC_TEXT) });
+    expect(checkApprovedSpec(omcRoot, SESSION_ID, 'ultragoal').allowed).toBe(false);
+  });
+
+  it('allows when the deep-interview state has no approval fields', () => {
+    writeDeepInterviewState({ threshold_source: 'default' });
+    writeFileSync(specPath, `${SPEC_TEXT}changed\n`);
+    try {
+      expect(checkApprovedSpec(omcRoot, SESSION_ID, 'ralph')).toEqual({ allowed: true });
+    } finally {
+      writeFileSync(specPath, SPEC_TEXT);
+    }
+  });
+
+  it('allows when there is no deep-interview state at all', () => {
+    expect(checkApprovedSpec(omcRoot, 'no-such-session', 'ralph')).toEqual({ allowed: true });
+  });
+
+  it('allows a skill that is not an execution skill, even when the spec changed', () => {
+    approve();
+    writeFileSync(specPath, `${SPEC_TEXT}changed\n`);
+    try {
+      expect(checkApprovedSpec(omcRoot, SESSION_ID, 'deep-interview')).toEqual({ allowed: true });
+    } finally {
+      writeFileSync(specPath, SPEC_TEXT);
+    }
+  });
+
+  it('matches the skill name with the plugin prefix', () => {
+    approve();
+    writeFileSync(specPath, `${SPEC_TEXT}changed\n`);
+    try {
+      expect(checkApprovedSpec(omcRoot, SESSION_ID, 'oh-my-claudecode:ralph').allowed).toBe(false);
+    } finally {
+      writeFileSync(specPath, SPEC_TEXT);
+    }
+  });
+});
+
+describe('PreToolUse Skill branch wiring (pre-tool-enforcer.mjs)', () => {
+  function runSkill(skill: string): { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } {
+    const env: NodeJS.ProcessEnv = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key))),
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      CLAUDE_CONFIG_DIR: join(homeDir, '.claude'),
+      OMC_STATE_DIR: stateDir,
+      OMC_JEV_LOG_DIR: join(tmp, 'logs'),
+      OMC_JEV_QUIET: '1',
+    };
+    const result = spawnSync(process.execPath, [SCRIPT_PATH], {
+      cwd: projectDir,
+      env,
+      encoding: 'utf8',
+      input: JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Skill',
+        tool_input: { skill },
+        session_id: SESSION_ID,
+        cwd: projectDir,
+      }),
+    });
+    return JSON.parse(String(result.stdout || '{}') || '{}');
+  }
+
+  it('denies an execution skill with the approval reason when the approved spec changed', () => {
+    approve();
+    writeFileSync(specPath, `${SPEC_TEXT}changed\n`);
+    try {
+      const output = runSkill('ralph');
+      expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain(SPEC_CHANGED_REASON);
+    } finally {
+      writeFileSync(specPath, SPEC_TEXT);
+    }
+  });
+
+  it('does not deny an execution skill while the approved spec matches', () => {
+    approve();
+    expect(runSkill('ralph').hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+});
