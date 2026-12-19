@@ -132,6 +132,27 @@ describe('readonly profile: xargs and the OMC CLI', () => {
   });
 });
 
+describe('ANSI-C words', () => {
+  it('matches the options, the command names and the write targets on the decoded value of a $\'...\' word', () => {
+    expect(ro("find . $'-\\x64elete'")).toBe(false);
+    expect(ro("sort $'-\\x6f' /tmp/x f")).toBe(false);
+    expect(ro("git $'-\\x63' x")).toBe(false);
+    expect(vf("$'\\x72m' -rf src")).toBe(false);
+    expect(vf("echo x > $'/tmp/\\x2e\\x2e/etc/x'")).toBe(false);
+  });
+
+  it('lets a $\'...\' word through when its decoded value is allowed', () => {
+    expect(ro("find . $'-\\x6eame' '*.ts'")).toBe(true);
+    expect(vf("echo x > $'/tmp/\\x61'")).toBe(true);
+  });
+
+  it('refuses a $\'...\' word whose escapes do not decode', () => {
+    expect(ro("cat $'\\q'")).toBe(false);
+    expect(ro("echo $'a\\nb'")).toBe(false);
+    expect(vf("$'\\x72m\\0' -rf src")).toBe(false);
+  });
+});
+
 describe('verify profile', () => {
   it('lets the test runners and scripts run, with the redirections to the test output', () => {
     expect(vf('npm test')).toBe(true);

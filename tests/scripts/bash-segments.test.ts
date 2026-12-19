@@ -72,6 +72,12 @@ describe('splitSimpleCommands', () => {
     expect(splitSimpleCommands('"$CMD" x')).toMatchObject({ ok: false });
   });
 
+  it('reads the escapes of a $\'...\' word, and refuses one whose escapes do not decode', () => {
+    expect(words("find . $'-\\x64elete'")).toEqual([['find', '.', '-delete']]);
+    expect(splitSimpleCommands("cat $'\\q'")).toMatchObject({ ok: false, reason: 'ANSI-C word that does not decode' });
+    expect(splitSimpleCommands("echo x > $'a\\0b'")).toMatchObject({ ok: false });
+  });
+
   it('accepts a trailing semicolon and refuses a tokenizer error', () => {
     expect(words('ls;')).toEqual([['ls']]);
     expect(splitSimpleCommands("echo 'unterminated")).toMatchObject({ ok: false });
