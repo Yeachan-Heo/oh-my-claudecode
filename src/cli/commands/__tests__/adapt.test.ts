@@ -78,6 +78,21 @@ describe('omc adapt herdr', () => {
     expect(existsSync(join(stateRoot, 'adapters'))).toBe(false);
   });
 
+  it('doctor reports in-pane from the pane variables alone, so a missing switch is the only failed gate', async () => {
+    process.env.HERDR_ENV = '1';
+    process.env.HERDR_PANE_ID = 'w1:p1';
+    expect(await adaptCommand('herdr', 'doctor', { json: true, cwd })).toBe(0);
+    const checks = JSON.parse(output()).checks as Array<{ name: string; ok: boolean }>;
+    expect(checks.find((c) => c.name === 'in-pane')?.ok).toBe(true);
+    expect(checks.find((c) => c.name === 'gate')?.ok).toBe(false);
+  });
+
+  it('doctor reports in-pane false outside a pane', async () => {
+    expect(await adaptCommand('herdr', 'doctor', { json: true, cwd })).toBe(0);
+    const checks = JSON.parse(output()).checks as Array<{ name: string; ok: boolean }>;
+    expect(checks.find((c) => c.name === 'in-pane')?.ok).toBe(false);
+  });
+
   it('envelope and doctor print JSON for the target', async () => {
     expect(await adaptCommand('herdr', 'envelope', { json: true, cwd })).toBe(0);
     expect(JSON.parse(output()).target).toBe('herdr');
@@ -105,6 +120,23 @@ describe('omc adapt openclaw', () => {
     expect(report.gate).toBe('on');
     expect(report.configPath).toBe(config);
     expect(report.confirmedByOpenClaw).toBeUndefined();
+  });
+
+  it('doctor config check fails for invalid JSON and for enabled false, and passes for a usable file', async () => {
+    const config = join(tmp, 'openclaw.json');
+    process.env.OMC_OPENCLAW = '1';
+    process.env.OMC_OPENCLAW_CONFIG = config;
+    const configCheck = async (text: string | null): Promise<boolean | undefined> => {
+      if (text !== null) writeFileSync(config, text);
+      logged = [];
+      expect(await adaptCommand('openclaw', 'doctor', { json: true, cwd })).toBe(0);
+      const checks = JSON.parse(output()).checks as Array<{ name: string; ok: boolean }>;
+      return checks.find((c) => c.name === 'config')?.ok;
+    };
+    expect(await configCheck(null)).toBe(false);
+    expect(await configCheck('{not json')).toBe(false);
+    expect(await configCheck('{"enabled":false,"gateways":{},"hooks":{}}')).toBe(false);
+    expect(await configCheck('{"enabled":true,"gateways":{},"hooks":{}}')).toBe(true);
   });
 });
 

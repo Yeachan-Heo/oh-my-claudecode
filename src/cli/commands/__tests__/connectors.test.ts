@@ -84,6 +84,10 @@ function installFakes(): void {
     [
       `echo "$*" >> "${log}"`,
       'case "$*" in',
+      '  *"-X GET"*) ;;',
+      '  *) echo "method is not GET: $*" >&2; exit 1 ;;',
+      'esac',
+      'case "$*" in',
       `  *search/repositories*) cat "${repos}" ;;`,
       `  *"/comments"*) cat "${comments}" ;;`,
       `  *"/issues/1"*) cat "${issue}" ;;`,
@@ -96,6 +100,13 @@ function installFakes(): void {
 function argvLog(): string {
   const path = join(root, 'argv.log');
   return existsSync(path) ? readFileSync(path, 'utf8') : '';
+}
+
+/** Every gh call in the log is a GET: each line starts with `api -X GET `. The fake gh also fails any call without it. */
+function expectGetOnly(): void {
+  const calls = argvLog().trim().split('\n').filter((line) => line.startsWith('api'));
+  expect(calls.length).toBeGreaterThan(0);
+  for (const call of calls) expect(call).toMatch(/^api -X GET /);
 }
 
 /** The connectors directory: OMC_STATE_DIR holds one directory per project, so the path comes from getOmcRoot. */
@@ -126,6 +137,27 @@ describe('omc connectors switch', () => {
     const result = await sourceMap({ query: 'agent loop', json: true, env: { ...env, OMC_CONNECTORS: undefined } });
     expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain('OMC_CONNECTORS=1');
+    expect(existsSync(state)).toBe(false);
+    expect(argvLog()).toBe('');
+  });
+
+  it('every exported command exits 2 with the switch off and writes nothing', async () => {
+    const off = { ...env, OMC_CONNECTORS: undefined };
+    const url = 'https://github.com/o/r/issues/1';
+    const draftPath = join(root, 'draft.json');
+    writeFileSync(draftPath, JSON.stringify({ body: 'b', channel: 'github', account: 'a', sources: [url], stop_conditions: ['s'] }));
+    const results = [
+      await installCheck({ json: true, env: off }),
+      await sourceMap({ query: 'agent loop', json: true, env: off }),
+      await brief({ date: today, env: off }),
+      await githubPublicProbe({ url, json: true, env: off }),
+      await githubReplyMonitor({ issueUrl: url, since: '2026-12-01T00:00:00Z', json: true, env: off }),
+      await publishGate({ draftPath, env: off }),
+    ];
+    for (const result of results) {
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain('OMC_CONNECTORS=1');
+    }
     expect(existsSync(state)).toBe(false);
     expect(argvLog()).toBe('');
   });
@@ -190,7 +222,7 @@ describe('omc connectors source-map', () => {
     expect(cards.every((card: { operation: string }) => card.operation === 'read')).toBe(true);
     const log = argvLog();
     expect(log).toContain('search/repositories');
-    expect(log).not.toMatch(/-X (POST|PATCH|PUT|DELETE)/);
+    expectGetOnly();
   });
 });
 
@@ -221,7 +253,14 @@ describe('omc connectors github-reply-monitor', () => {
     const second = await githubReplyMonitor({ issueUrl: url, json: true, env });
     expect(second.exitCode).toBe(0);
     expect(JSON.parse(second.stdout).newComments).toEqual([]);
-    expect(argvLog()).not.toMatch(/-X (POST|PATCH|PUT|DELETE)/);
+    expectGetOnly();
+  });
+
+  it('refuses a /pull/<n> URL without any call: its review comments and reviews are not read', async () => {
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/pull/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('/issues/<n>');
+    expect(argvLog()).toBe('');
   });
 });
 
@@ -291,6 +330,38 @@ describe('omc connectors publish-gate', () => {
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(1);
     expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
+  });
+
+  it('refuses a consent for another channel and writes no audit entry', async () => {
+    writeConsent({ ...consent, channel: 'x' });
+    const result = await publishGate({ draftPath: writeDraft(draft), env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('channel');
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
+  });
+
+  it('refuses a draft without stop conditions and writes no audit entry', async () => {
+    writeConsent(consent);
+    const result = await publishGate({ draftPath: writeDraft({ ...draft, stop_conditions: [] }), env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('draft is invalid');
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
+  });
+
+  it('refuses a consent whose approver is not the owner and writes no audit entry', async () => {
+    writeConsent({ ...consent, approved_by: 'agent' });
+    const result = await publishGate({ draftPath: writeDraft(draft), env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('consent is invalid');
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
+  });
+
+  it('reads the consent from --consent instead of the state root', async () => {
+    const consentPath = join(root, 'elsewhere-consent.json');
+    writeFileSync(consentPath, JSON.stringify(consent));
+    const result = await publishGate({ draftPath: writeDraft(draft), consentPath, env });
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(true);
   });
 
   it('records the body, account, sources, stop conditions and consent scope with consent', async () => {

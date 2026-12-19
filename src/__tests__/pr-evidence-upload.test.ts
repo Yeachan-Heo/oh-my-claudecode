@@ -32,6 +32,8 @@ let logPath: string;
 let secretPath: string;
 let dotPath: string;
 let statePath: string;
+let stateInProjectPath: string;
+let prefixedCookiePath: string;
 let leakPath: string;
 let page: string;
 let seen: Seen[];
@@ -41,6 +43,10 @@ let assetId: string | number;
 let enforceWebHeaders: boolean;
 // The _gh_sess value the server expects next; each answer rotates it.
 let rotation: number;
+// When set, the policy answer uses this upload_url instead of the stub's own host.
+let uploadUrlOverride: string | null;
+// When set, the policy answer leaves this field out.
+let dropPolicyField: string | null;
 
 function json(res: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'content-type': 'application/json', ...headers });
@@ -84,12 +90,14 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
         json(res, 422, {}, rotated);
         return;
       }
-      json(res, 200, {
-        upload_url: `http://${req.headers.host}/s3`,
+      const policy: Record<string, unknown> = {
+        upload_url: uploadUrlOverride ?? `http://${req.headers.host}/s3`,
         form: { key: 'uploads/evidence', policy: 'POLICY' },
         asset: { id: assetId },
         asset_upload_authenticity_token: ASSET_TOKEN,
-      }, rotated);
+      };
+      if (dropPolicyField) delete policy[dropPolicyField];
+      json(res, 200, policy, rotated);
       return;
     }
     if (req.method === 'PUT' && path === `/upload/assets/${assetId}`) {
@@ -104,7 +112,7 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
   });
 }
 
-async function run(argv: string[], env: Record<string, string> = {}) {
+async function run(argv: string[], env: Record<string, string> = {}, stateRoot = state) {
   const out: string[] = [];
   const err: string[] = [];
   const code = await runPrEvidenceUpload({
@@ -112,7 +120,7 @@ async function run(argv: string[], env: Record<string, string> = {}) {
     env: { OMC_PR_EVIDENCE_UPLOAD: '1', OMC_GH_WEB_COOKIE_FILE: cookiePath, ...env },
     baseUrl: base,
     cwd: project,
-    stateRoot: state,
+    stateRoot,
     stdout: { write: (chunk: string) => out.push(chunk) },
     stderr: { write: (chunk: string) => err.push(chunk) },
   });
@@ -146,6 +154,13 @@ beforeAll(async () => {
   writeFileSync(dotPath, 'DOT-DIRECTORY-FILE');
   statePath = join(state, 'evidence.txt');
   writeFileSync(statePath, 'STATE-DIRECTORY-FILE');
+  // The default state layout: <project>/.omc, a dot directory inside the project.
+  mkdirSync(join(project, '.omc'));
+  stateInProjectPath = join(project, '.omc', 'evidence.txt');
+  writeFileSync(stateInProjectPath, 'DEFAULT-STATE-FILE');
+  prefixedCookiePath = join(dir, 'prefixed-cookie.txt');
+  writeFileSync(prefixedCookiePath, `Cookie: ${COOKIE}\n`, { mode: 0o600 });
+  chmodSync(prefixedCookiePath, 0o600);
   leakPath = join(project, 'leak.txt');
   symlinkSync(secretPath, leakPath);
 });
@@ -161,6 +176,8 @@ beforeEach(() => {
   assetId = ASSET_ID;
   enforceWebHeaders = false;
   rotation = 0;
+  uploadUrlOverride = null;
+  dropPolicyField = null;
 });
 
 describe('pr evidence upload', () => {
@@ -217,6 +234,12 @@ describe('pr evidence upload', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it('uploads a file from the default state layout <project>/.omc, which is a dot directory of the project', async () => {
+    const result = await run([`${base}/o/r/pull/1`, stateInProjectPath], {}, join(project, '.omc'));
+    expect(result.code).toBe(0);
+    expect(seen.find((s) => s.path === '/s3')?.body).toContain('DEFAULT-STATE-FILE');
+  });
+
   it('refuses a file under a dot directory of the project (exit 1) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, dotPath]);
     expect(result.code).toBe(1);
@@ -236,6 +259,45 @@ describe('pr evidence upload', () => {
     const result = await run([`${base}/o/r/pull/1`, statePath]);
     expect(result.code).toBe(0);
     expect(seen.find((s) => s.path === '/s3')?.body).toContain('STATE-DIRECTORY-FILE');
+  });
+
+  it('accepts a cookie file that holds a copied Cookie: header line', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], { OMC_GH_WEB_COOKIE_FILE: prefixedCookiePath });
+    expect(result).toEqual({ code: 0, stdout: `${ASSET_URL}\ta.png\t12\timage/png\n`, stderr: '' });
+    expect(seen.find((s) => s.path === `/upload/assets/${ASSET_ID}`)?.cookie).toContain(SESSION_PART);
+    expect(seen.find((s) => s.path === `/upload/assets/${ASSET_ID}`)?.cookie).not.toContain('Cookie:');
+  });
+
+  it('refuses a PR URL on another origin before any request, so no cookie leaves the GitHub origin', async () => {
+    const result = await run(['https://example.com/o/r/pull/1', imagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('<github-url>/<owner>/<repo>/pull/<number>');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses an upload URL with another scheme than the PR host (exit 1) and sends no bytes', async () => {
+    uploadUrlOverride = 'https://127.0.0.1:1/s3';
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('another scheme');
+    expect(seen.some((s) => s.path === '/s3')).toBe(false);
+    expect(seen.some((s) => s.method === 'PUT')).toBe(false);
+  });
+
+  it('refuses an upload policy without the token field (unexpected shape, exit 1) and sends no bytes', async () => {
+    dropPolicyField = 'asset_upload_authenticity_token';
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('unexpected shape');
+    expect(seen.some((s) => s.path === '/s3')).toBe(false);
+  });
+
+  it('refuses an upload policy without the upload URL (unexpected shape, exit 1)', async () => {
+    dropPolicyField = 'upload_url';
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('unexpected shape');
   });
 
   it('refuses a cookie file that is readable by others (exit 4) before any request', async () => {
