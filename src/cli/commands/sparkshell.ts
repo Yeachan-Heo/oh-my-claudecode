@@ -22,6 +22,10 @@ const SUMMARY_MAX_BYTES = 1500;
 const MATCH_LINES = 40;
 const TAIL_LINES = 30;
 const MATCH_PATTERN = /error|warn|fail|panic|Traceback/i;
+const LINE_MAX_BYTES = 200;
+const CUT_MARK = ' [...]';
+// After the command exits, its output is read for this long: a background process that inherited the pipes keeps them open.
+const EXIT_GRACE_MS = 500;
 
 export const SPARKSHELL_USAGE = `Usage: omc sparkshell [--model <name>] [--max-bytes <n>] -- <command> [args...]
   Runs the command without a shell and prints its exit code and a short model summary of its output.
@@ -123,10 +127,27 @@ function runCommand(command: string[], maxBytes: number, env: NodeJS.ProcessEnv)
     const [file, ...argv] = command;
     const collector = new OutputCollector(maxBytes);
     const child = spawn(file, argv, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
+    let settled = false;
+    let grace: NodeJS.Timeout | undefined;
+    const settle = (outcome: RunOutcome): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(grace);
+      resolve(outcome);
+    };
     child.stdout.on('data', (chunk: Buffer) => collector.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => collector.push(chunk));
-    child.on('error', (error: NodeJS.ErrnoException) => resolve({ error: error.code ?? error.message }));
-    child.on('close', (code, signal) => resolve({ code, signal, output: collector.text() }));
+    child.on('error', (error: NodeJS.ErrnoException) => settle({ error: error.code ?? error.message }));
+    child.on('close', (code, signal) => settle({ code, signal, output: collector.text() }));
+    // `close` waits for every holder of the pipes. A background process that inherited them keeps them open after the command
+    // has exited, so the output is taken after a short grace period for the data still in the pipes, and the pipes are closed.
+    child.on('exit', (code, signal) => {
+      grace = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        settle({ code, signal, output: collector.text() });
+      }, EXIT_GRACE_MS);
+    });
   });
 }
 
@@ -167,6 +188,49 @@ function capBytes(text: string, maxBytes: number): string {
   return bytes.subarray(0, end).toString('utf8');
 }
 
+function byteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/** A line cut to LINE_MAX_BYTES, marked as cut. */
+function cutLine(line: string): string {
+  if (byteLength(line) <= LINE_MAX_BYTES) return line;
+  return `${capBytes(line, LINE_MAX_BYTES - CUT_MARK.length)}${CUT_MARK}`;
+}
+
+/** The lines that fit in maxBytes with their newlines: from the front, or from the end (the newest lines) when fromEnd is set. */
+function fitLines(lines: readonly string[], maxBytes: number, fromEnd: boolean): string[] {
+  const kept: string[] = [];
+  let used = 0;
+  for (const raw of fromEnd ? [...lines].reverse() : lines) {
+    const line = cutLine(raw);
+    const size = byteLength(line) + 1;
+    if (used + size > maxBytes) break;
+    kept.push(line);
+    used += size;
+  }
+  return fromEnd ? kept.reverse() : kept;
+}
+
+/**
+ * The printed summary, at most SUMMARY_MAX_BYTES: the exit line, then the model summary, then the matching lines. Without a
+ * summary and without a matching line, the newest lines of the output stand in for it. Each part gets what the earlier parts
+ * leave, so the summary is never cut by the matching lines.
+ */
+function composeSummary(header: string, summary: string | null, matches: readonly string[], lines: readonly string[]): string {
+  const sections = [header];
+  let used = byteLength(header) + 1;
+  if (summary !== null) {
+    const text = capBytes(summary, SUMMARY_MAX_BYTES - used - 1);
+    sections.push(text);
+    used += byteLength(text) + 1;
+  }
+  const fallbackTail = summary === null && matches.length === 0;
+  const detail = fallbackTail ? lines.slice(-TAIL_LINES) : matches;
+  sections.push(...fitLines(detail, SUMMARY_MAX_BYTES - used, fallbackTail));
+  return `${sections.join('\n')}\n`;
+}
+
 function failure(code: number, message: string): SparkshellResult {
   return { code, stdout: '', stderr: `${message}\n` };
 }
@@ -182,13 +246,10 @@ export async function runSparkshell(args: readonly string[], env: NodeJS.Process
   const exitLabel = outcome.code === null ? `signal ${outcome.signal}` : String(outcome.code);
   const masked = maskSecrets(outcome.output);
   const lines = masked.trim() === '' ? [] : masked.replace(/\n$/, '').split('\n');
-  // The part that does not depend on the model: the exit code and the first failing or warning lines, verbatim.
+  // The part that does not depend on the model: the first failing or warning lines, verbatim.
   const matches = lines.filter((line) => MATCH_PATTERN.test(line)).slice(0, MATCH_LINES);
   const summary = lines.length === 0 ? null : await summarize(`exit ${exitLabel}\n${masked}`, parsed.model, env);
-  // Without a summary (the model failed or timed out) the last lines of the output stand in for it.
-  const closing = summary === null ? lines.slice(-TAIL_LINES) : [summary];
-  const body = [`exit ${exitLabel}`, ...matches, ...closing].join('\n') + '\n';
-  return { code: 0, stdout: capBytes(body, SUMMARY_MAX_BYTES), stderr: '' };
+  return { code: 0, stdout: composeSummary(`exit ${exitLabel}`, summary, matches, lines), stderr: '' };
 }
 
 /** `omc sparkshell` entry point: prints the result and returns the process exit code. */

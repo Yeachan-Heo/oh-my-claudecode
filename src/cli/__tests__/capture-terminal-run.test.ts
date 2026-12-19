@@ -17,6 +17,7 @@ const TMUX_SUBCOMMANDS = [
   'display-message',
   'capture-pane',
   'capture-pane',
+  'pipe-pane',
   'kill-server',
 ];
 

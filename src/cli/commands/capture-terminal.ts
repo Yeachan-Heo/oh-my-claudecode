@@ -10,21 +10,25 @@
  * `terminal-ansi.txt`, `terminal.html` and `metadata.json` into the output directory.
  *
  * Masking is on by default (`--no-mask` turns it off). The masking pass has two costs for the reader of the evidence:
- * - When it changes the plain text, the ANSI file and the HTML are written from the masked plain text with no colour,
- *   and `metadata.json` records `ansi: false`. An escape sequence inside a secret would split it for the patterns.
+ * - When redaction or masking changes the plain text, the ANSI file and the HTML are written from the sanitized plain text with
+ *   no colour, and `metadata.json` records `ansi: false`. An escape sequence inside a secret would split it for the patterns.
  * - It also masks any run of 32 or more letters, digits, `+`, `_` and `-` that holds both a letter and a digit (a UUID,
  *   a 32-character hash, a long mixed identifier) as `***`. Such an id is gone from the evidence unless `--no-mask` is given.
  *
  * `--run <command>` starts the command in a private tmux server, sends the `--input` steps, captures the pane, and also
  * writes `terminal-raw.ansi` (the pane stream) and `terminal.png` (Chrome screenshot of `terminal.html`, skipped by
  * `--no-browser`). The command is left out of metadata.json. `--redact` and `--redact-regex` replace matches in every file
- * before masking.
+ * before masking. A run that cannot render terminal.png exits 1; metadata.json is still written, with `png: false` and
+ * `png_error`. Chrome gets a throwaway profile, and `--no-sandbox` only when run as root.
+ *
+ * Redaction and masking act on the text between escape sequences, never inside one. The pane stream is sanitized after its
+ * pipe has closed, on every exit path (also a failed run and a signal).
  */
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { constants as osConstants } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -46,6 +50,7 @@ const WAIT_FOR = /^\{WaitFor:(.+)\}$/s;
 const WAIT_POLL_MS = 50;
 const CHROME_BINARIES = ['chrome', 'chromium', 'google-chrome'];
 const CHROME_TIMEOUT_MS = 60_000;
+const PIPE_DRAIN_TIMEOUT_MS = 5_000;
 const REDACTED = '***';
 
 export interface CaptureTerminalOptions {
@@ -287,6 +292,11 @@ interface RunSettings {
   waitForTimeoutMs: number;
 }
 
+/** Sleeps on the calling thread, for the drain that runs in the signal handler, where nothing can be awaited. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** One `--input` step: `{Enter}`, `{WaitFor:text}`, or literal text typed into the pane. */
 async function sendInput(tmux: TmuxRun, input: string, waitForTimeoutMs: number): Promise<void> {
   if (input === '{Enter}') {
@@ -316,25 +326,56 @@ async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Prom
 async function runInPrivatePane(
   out: string,
   settings: RunSettings,
-  sanitize: (text: string) => string,
+  sanitize: TextSanitizer,
 ): Promise<{ capture: TerminalCapture; serverKilled: boolean }> {
   mkdirSync(out, { recursive: true });
   const streamFile = join(out, RAW_FILE);
   writeFileSync(streamFile, '');
   const socket = `omc-capture-${process.pid}-${randomBytes(4).toString('hex')}`;
   const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args]);
+  const doneFile = join(tmpdir(), `${socket}.done`);
+  let piping = false;
   let serverKilled = false;
-  const killServer = (): void => {
+  let finished = false;
+  /** Closes the pipe and waits until its `cat` has written the last output. False when that did not happen in time. */
+  const drainStream = (): boolean => {
+    if (!piping) return true;
+    try {
+      tmux(['pipe-pane', '-t', RUN_TARGET]);
+    } catch {
+      return false;
+    }
+    const deadline = Date.now() + PIPE_DRAIN_TIMEOUT_MS;
+    while (!existsSync(doneFile)) {
+      if (Date.now() >= deadline) return false;
+      sleepSync(WAIT_POLL_MS);
+    }
+    return true;
+  };
+  /**
+   * Ends the run, once: the stream is complete before it is sanitized, the server is killed, and the stream is removed when it
+   * cannot be completed, so no unsanitized output is left in the evidence.
+   */
+  const finish = (): void => {
+    if (finished) return;
+    finished = true;
+    const drained = drainStream();
     try {
       tmux(['kill-server']);
       serverKilled = true;
     } catch (error) {
       console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
     }
+    rmSync(doneFile, { force: true });
+    if (drained) writeFileSync(streamFile, sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi);
+    else rmSync(streamFile, { force: true });
   };
   const onSignal = (signal: NodeJS.Signals): void => {
-    killServer();
-    process.exit(128 + (osConstants.signals[signal] ?? 0));
+    try {
+      finish();
+    } finally {
+      process.exit(128 + (osConstants.signals[signal] ?? 0));
+    }
   };
   const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   for (const signal of signals) process.on(signal, onSignal);
@@ -344,37 +385,55 @@ async function runInPrivatePane(
     // A placeholder keeps the pane alive until the pipe is set, so the command's first output is not lost.
     tmux(['new-session', '-d', '-s', RUN_SESSION, '-x', String(RUN_COLS), '-y', String(RUN_ROWS), 'sleep 86400']);
     tmux(['set-option', '-g', 'remain-on-exit', 'on']);
-    tmux(['pipe-pane', '-o', '-t', RUN_TARGET, `cat >> ${quoteShellArg(streamFile)}`]);
+    // The pipe's cat appends the stream; the shell then writes the done file, which tells that cat has written its last output.
+    tmux([
+      'pipe-pane',
+      '-o',
+      '-t',
+      RUN_TARGET,
+      `cat >> ${quoteShellArg(streamFile)}; : > ${quoteShellArg(doneFile)}`,
+    ]);
+    piping = true;
     tmux(['respawn-pane', '-k', '-t', RUN_TARGET, settings.command]);
     for (const input of settings.inputs) await sendInput(tmux, input, settings.waitForTimeoutMs);
     await sleep(settings.dwellMs);
     capture = { ...captureTmuxPane(RUN_TARGET, tmux), source: 'live' };
   } finally {
-    killServer();
+    finish();
     for (const signal of signals) process.off(signal, onSignal);
   }
-  writeFileSync(streamFile, sanitize(readFileSync(streamFile, 'utf8')));
   return { capture, serverKilled };
 }
 
-/** Render terminal.html with headless Chrome; the first binary found on PATH is used. */
+/**
+ * Render terminal.html with headless Chrome; the first binary found on PATH is used. Chrome gets a throwaway profile, so a
+ * running Chrome does not take the request, and `--no-sandbox` only when run as root (Chrome refuses its sandbox as root).
+ * A run that ends without terminal.png is a failure.
+ */
 function renderPng(out: string): void {
   const png = join(out, 'terminal.png');
   const page = pathToFileURL(join(out, 'terminal.html')).href;
-  for (const binary of CHROME_BINARIES) {
-    const result = spawnSync(binary, ['--headless', '--disable-gpu', `--screenshot=${png}`, '--window-size=1200,800', page], {
-      encoding: 'utf8',
-      timeout: CHROME_TIMEOUT_MS,
-      windowsHide: true,
-    });
-    if (result.error) {
-      if ((result.error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw result.error;
+  const profile = mkdtempSync(join(tmpdir(), 'omc-capture-chrome-'));
+  const sandbox = process.getuid?.() === 0 ? ['--no-sandbox'] : [];
+  try {
+    for (const binary of CHROME_BINARIES) {
+      const result = spawnSync(
+        binary,
+        ['--headless', '--disable-gpu', ...sandbox, `--user-data-dir=${profile}`, `--screenshot=${png}`, '--window-size=1200,800', page],
+        { encoding: 'utf8', timeout: CHROME_TIMEOUT_MS, windowsHide: true },
+      );
+      if (result.error) {
+        if ((result.error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw result.error;
+      }
+      if (result.status !== 0) throw new Error(`${binary} exited with status ${result.status}: ${result.stderr.trim()}`);
+      if (!existsSync(png)) throw new Error(`${binary} exited without writing terminal.png`);
+      return;
     }
-    if (result.status !== 0) throw new Error(`${binary} exited with status ${result.status}: ${result.stderr.trim()}`);
-    return;
+    throw new Error(`no Chrome binary found (tried ${CHROME_BINARIES.join(', ')}); pass --no-browser to skip terminal.png`);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
   }
-  throw new Error(`no Chrome binary found (tried ${CHROME_BINARIES.join(', ')}); pass --no-browser to skip terminal.png`);
 }
 
 function readFixture(file: string, cols: number, rows: number): TerminalCapture {
@@ -413,28 +472,37 @@ function writeMetadata(out: string, capture: TerminalCapture, extra: Record<stri
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
 const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
 
+type TextSanitizer = (text: string) => string;
+
 /**
- * Masks the text between the escape sequences, not the whole ANSI text: an escape is a word boundary for the masking
- * rules, so masking the whole text would turn `\x1b[31mWORD` into `\x1b[***`. The sequences stay as they are.
+ * Sanitizes ANSI text with `sanitizeText`, on the text between the escape sequences only: an escape is a word boundary for
+ * the patterns, so sanitizing the whole text would turn `\x1b[31mWORD` into `\x1b[***`, and a secret that an escape splits
+ * would pass. The sequences stay as they are. When the text, with the sequences removed, changes, the result is that text
+ * with no colour (`preserved` is false): the colour cannot be kept without keeping the split.
  */
-function maskAnsiText(ansi: string): string {
-  return ansi
+function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; preserved: boolean } {
+  const text = stripAnsi(ansi);
+  const cleanText = sanitizeText(text);
+  if (cleanText !== text) return { ansi: cleanText, preserved: false };
+  const parts = ansi
     .split(ESCAPE_SEQUENCE)
-    .map((part, index) => (index % 2 === 0 ? maskSecrets(part) : part))
+    .map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part))
     .join('');
+  return parts === ansi ? { ansi, preserved: true } : { ansi: text, preserved: false };
 }
 
 /**
- * Masks the evidence. An escape sequence inside a secret splits it for the masking patterns, so colour is kept only when
- * masking leaves the plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain text, with no colour.
+ * Sanitizes the evidence. Colour is kept only when sanitizing leaves the plain text as it was; otherwise the ANSI file and
+ * the HTML carry the sanitized plain text, with no colour.
  */
-function maskEvidence(capture: TerminalCapture): TerminalCapture {
-  const plain = maskSecrets(capture.plain);
-  const colourSafe = plain === capture.plain;
+function sanitizeCapture(capture: TerminalCapture, sanitizeText: TextSanitizer): TerminalCapture {
+  const plain = sanitizeText(capture.plain);
+  const ansi = sanitizeAnsi(capture.ansi, sanitizeText);
+  const colourSafe = plain === capture.plain && ansi.preserved;
   return {
     ...capture,
     plain,
-    ansi: colourSafe ? maskAnsiText(capture.ansi) : plain,
+    ansi: colourSafe ? ansi.ansi : plain,
     ansiPreserved: capture.ansiPreserved && colourSafe,
   };
 }
@@ -501,16 +569,24 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     } else {
       return usageError('give --pane or --from-file');
     }
-    // Redaction runs first on every file; masking then applies the colour rule of the masking pass.
-    const redacted = { ...capture, plain: redact(capture.plain), ansi: redact(capture.ansi) };
-    const evidence = options.mask === false ? redacted : maskEvidence(redacted);
+    const evidence = sanitizeCapture(capture, sanitize);
     writeTextEvidence(out, evidence);
+    // The metadata is written before a failed render is reported, so the run leaves its record: png is false with the reason.
+    let renderError: string | undefined;
     if (run !== undefined) {
-      const png = options.browser !== false;
-      if (png) renderPng(out);
-      extra.png = png;
+      extra.png = false;
+      if (options.browser !== false) {
+        try {
+          renderPng(out);
+          extra.png = true;
+        } catch (error) {
+          renderError = errorMessage(error);
+          extra.png_error = renderError;
+        }
+      }
     }
     writeMetadata(out, evidence, extra);
+    if (renderError !== undefined) throw new Error(renderError);
   } catch (error) {
     console.error(`capture-terminal: ${error instanceof Error ? error.message : String(error)}`);
     return 1;

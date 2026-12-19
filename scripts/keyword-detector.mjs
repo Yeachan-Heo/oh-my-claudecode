@@ -173,14 +173,13 @@ const MODE_MESSAGE_KEYWORDS = new Map([
 
 // Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
 // .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs (MODE_MESSAGE_KEYWORDS),
+// so they get none.
 const KNOWLEDGE_QUALITY_GATES = new Map([
   ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
-  ['plan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
   ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
   ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
   ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
-  ['review', 'Quality gate: evidence quality, clarity, actionability, cited sources.'],
-  ['verify', 'Quality gate: evidence quality, clarity, actionability, cited sources.'],
 ]);
 
 // Extract prompt from various JSON structures
