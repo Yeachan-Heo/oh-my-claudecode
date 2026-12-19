@@ -126,6 +126,20 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
   });
 
+  it('quoted text is one word: a commit scope, a regex group or a quoted separator is ordinary work; a substitution or a shell string that prints the environment is refused', () => {
+    const ordinary = [
+      'git commit -m "fix(env): load vars"',
+      'git commit -m "fix(set): x; y"',
+      'grep -E "(env|set)" src/config.ts',
+      "grep -n 'env|set' f",
+      'echo "done (set)"',
+      'echo "(export)"',
+    ];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+    const refused = ['echo $(env)', 'echo "$(env)"', 'echo `env`', 'bash -c "env"', 'x; env', 'git log && printenv'];
+    expect(refused.filter((c) => !denied(bash(c)))).toEqual([]);
+  });
+
   it('the denial of the credential scope is addressed to the user, not to a lead', () => {
     const r = bash('printenv');
     expect(denied(r)).toBe(true);
