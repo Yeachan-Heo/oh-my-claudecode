@@ -39,3 +39,4 @@ export function coordinatorPermissionPath(id: string): string;
 
 /** Writes a JSON file atomically (temporary file, then rename). */
 export function writeCoordinatorFile(path: string, value: unknown): string;
+export function writeCoordinatorFileOnce(path: string, value: unknown): string;
