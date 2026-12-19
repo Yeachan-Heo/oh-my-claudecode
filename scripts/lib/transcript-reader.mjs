@@ -3,13 +3,17 @@
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
+//   { ts, role, model, kind, tool, toolUseId, target, input, isError, text, chars, usage, messageId, isSidechain, agent, line }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
 // written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
+// `input` is the input object of a tool call and `isError` the is_error flag of a tool result; both are null on other kinds.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
+//
+// readTranscript also returns `lastAssistantText` (the last assistant text of the main session) and `filesTouched`
+// (the unique paths of Write and Edit calls, in order of first use).
 //
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON.
@@ -29,6 +33,9 @@ function targetOf(input) {
   for (const key of TARGET_KEYS) if (typeof input[key] === 'string') return input[key];
   return null;
 }
+
+// Tools whose target is a file the session changed.
+const WRITE_TOOLS = new Set(['Write', 'Edit']);
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
 function resultText(content) {
@@ -59,23 +66,41 @@ export function entriesOf(record, agent = null) {
   const entries = [];
   for (const block of blocks) {
     if (!isObject(block)) continue;
-    const base = { ts, role, model, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, input: null, isError: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
       entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
       const serialized = JSON.stringify(block.input ?? null) ?? '';
-      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), chars: serialized.length });
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), input: isObject(block.input) ? block.input : null, chars: serialized.length });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
-      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, text, chars: text.length });
+      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, isError: block.is_error === true, text, chars: text.length });
     } else if (block.type === 'image') {
       entries.push({ ...base, kind: 'image' });
     }
   }
   if (entries.length > 0) entries[0].usage = usage;
   return entries;
+}
+
+// Text of the last assistant text entry of the main session; sidechain rows are left out.
+function lastAssistantTextOf(entries) {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.kind === 'text' && !entry.isSidechain) return entry.text;
+  }
+  return null;
+}
+
+// Unique paths of the Write and Edit calls, in order of first use.
+function filesTouchedOf(entries) {
+  const paths = new Set();
+  for (const entry of entries) {
+    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target) paths.add(entry.target);
+  }
+  return [...paths];
 }
 
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
@@ -93,7 +118,7 @@ export async function readTranscript(file, { agent = null } = {}) {
     records += 1;
     for (const entry of entriesOf(record, agent)) entries.push({ ...entry, line: records });
   }
-  return { entries, skipped, records };
+  return { entries, skipped, records, lastAssistantText: lastAssistantTextOf(entries), filesTouched: filesTouchedOf(entries) };
 }
 
 // Counts for the format probe. Each count is per record, not per entry.
