@@ -2772,7 +2772,7 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes];
+    const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -2782,6 +2782,7 @@ async function main() {
     }
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
+      if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
@@ -2791,6 +2792,7 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
+      if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
