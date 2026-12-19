@@ -89,11 +89,16 @@ function replaceYamlScalarSource(
     return null;
   }
   const raw = ast.raw.slice(0, start) + text + ast.raw.slice(end);
-  const verified = cloneDoc({ ...ast, raw });
-  if (verified.doc.errors.length > 0 || !isDeepStrictEqual(verified.doc.toJS(), expected.toJS())) {
+  try {
+    const verified = cloneDoc({ ...ast, raw });
+    if (verified.doc.errors.length > 0 || !isDeepStrictEqual(verified.doc.toJS(), expected.toJS())) {
+      return null;
+    }
+    return { kind: "yaml", raw, doc: verified.doc, lineCounter: verified.lineCounter };
+  } catch {
+    // toJS refuses a document that reuses one anchor more than the alias limit; the re-serialising path does not call it.
     return null;
   }
-  return { kind: "yaml", raw, doc: verified.doc, lineCounter: verified.lineCounter };
 }
 
 export function insertYamlOcPath(

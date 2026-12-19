@@ -3,7 +3,7 @@
  * Ported from openclaw extensions/oc-path/src/oc-path/find.ts (MIT License): the JSON, JSONC and JSONL walkers.
  */
 
-import { isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
+import { isAlias, isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
 import type { AstBlock, AstItem, MdAst } from "./ast.js";
 import { walkMdFrontmatter } from "./find-md-frontmatter.js";
 import type { OnMatch, Slot, SlotSub, WalkContext } from "./find-types.js";
@@ -91,6 +91,7 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
     case "yaml":
       if (ast.doc.contents !== null) {
         yamlDoc = ast.doc;
+        yamlAliasExpansions = 0;
         try {
           yamlOps.walk(ast.doc.contents, subs, 0, [], context);
         } finally {
@@ -420,19 +421,37 @@ function jsoncChildFieldText(
 /** The document the yaml walker reads aliases through; set for the duration of one findOcPaths call. */
 let yamlDoc: Document | undefined;
 
+/** Alias expansions one findOcPaths call may make. A non-cyclic alias graph multiplies the routes per level, so its walk is bounded here. */
+const MAX_YAML_ALIAS_EXPANSIONS = 100_000;
+let yamlAliasExpansions = 0;
+
+/** derefYamlNode for the yaml walker; each alias expansion counts against the per-call budget. */
+function derefFindNode(node: unknown): Node | null {
+  if (isAlias(node)) {
+    yamlAliasExpansions += 1;
+    if (yamlAliasExpansions > MAX_YAML_ALIAS_EXPANSIONS) {
+      throw new OcPathError(
+        `findOcPaths made more than ${MAX_YAML_ALIAS_EXPANSIONS} YAML alias expansions; the alias graph is too large to walk`,
+        "OC_PATH_ALIAS_LIMIT",
+      );
+    }
+  }
+  return derefYamlNode(yamlDoc, node);
+}
+
 const yamlOps: WalkOps<Node> = {
   *enumerate(node, matches) {
     if (isMap(node)) {
       for (const p of (node as { items: readonly Pair[] }).items) {
         const k = isScalar(p.key) ? p.key.value : p.key;
-        const child = derefYamlNode(yamlDoc, p.value);
+        const child = derefFindNode(p.value);
         if (child !== null && (!matches || matches(child))) {
           yield { keySub: quoteSeg(String(k)), child };
         }
       }
     } else if (isSeq(node)) {
       for (let idx = 0; idx < node.items.length; idx++) {
-        const child = derefYamlNode(yamlDoc, node.items[idx]);
+        const child = derefFindNode(node.items[idx]);
         if (child !== null && (!matches || matches(child))) {
           yield { keySub: String(idx), child };
         }
@@ -446,7 +465,7 @@ const yamlOps: WalkOps<Node> = {
         const k = isScalar(p.key) ? p.key.value : p.key;
         return String(k) === lookupKey;
       });
-      const child = derefYamlNode(yamlDoc, pair?.value);
+      const child = derefFindNode(pair?.value);
       return child === null
         ? null
         : { keySub: key === lookupKey ? quoteSeg(lookupKey) : key, child };
@@ -456,7 +475,7 @@ const yamlOps: WalkOps<Node> = {
       if (idx === null) {
         return null;
       }
-      const child = derefYamlNode(yamlDoc, node.items[idx]);
+      const child = derefFindNode(node.items[idx]);
       return child === null ? null : { keySub: key, child };
     }
     return null;
@@ -487,7 +506,7 @@ function yamlChildFieldText(node: Node, key: string): string | null {
     const k = isScalar(p.key) ? p.key.value : p.key;
     return String(k) === key;
   });
-  return pair === undefined ? null : yamlScalarToText(derefYamlNode(yamlDoc, pair.value));
+  return pair === undefined ? null : yamlScalarToText(derefFindNode(pair.value));
 }
 
 function yamlScalarToText(value: unknown): string | null {

@@ -526,7 +526,14 @@ function coerceYamlValue(value: string, current: unknown): unknown {
       return undefined;
     }
     const n = Number(value);
-    return Number.isFinite(n) ? n : undefined;
+    if (!Number.isFinite(n)) {
+      return undefined;
+    }
+    // Number rounds an integer literal beyond 2^53; refuse it rather than write a different number.
+    if (/^-?\d+$/.test(value) && !Number.isSafeInteger(n)) {
+      return undefined;
+    }
+    return n;
   }
   if (typeof current === "boolean") {
     if (value === "true") {
@@ -538,14 +545,23 @@ function coerceYamlValue(value: string, current: unknown): unknown {
     return undefined;
   }
   if (current === null) {
-    return value === "null" ? null : undefined;
+    return parseYamlInput(value);
   }
   return value;
 }
 
 function parseYamlInput(value: string): unknown {
   const parsed = tryParseJson(value);
-  return parsed === undefined ? value : parsed;
+  if (parsed === undefined) {
+    return value;
+  }
+  if (
+    typeof parsed === "number" &&
+    (!Number.isFinite(parsed) || (/^-?\d+$/.test(value.trim()) && !Number.isSafeInteger(parsed)))
+  ) {
+    throw new OcPathEditError("parse-error", `${value.trim()} is not a number YAML can hold exactly`);
+  }
+  return parsed;
 }
 
 function coerceJsoncLeaf(valueText: string, existing: JsoncValue): JsoncValue | null {

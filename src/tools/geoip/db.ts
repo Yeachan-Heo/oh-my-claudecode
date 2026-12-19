@@ -67,6 +67,7 @@ export class GeoipDatabaseStore {
   private readerSource: string | null = null;
   private ensuring: Promise<string> | null = null;
   private refreshFailedAt: number | null = null;
+  private refreshing: Promise<void> | null = null;
   private releaseTimer: NodeJS.Timeout | null = null;
 
   constructor(options: GeoipStoreOptions) {
@@ -123,14 +124,30 @@ export class GeoipDatabaseStore {
     const stale = now - modifiedAt >= REFRESH_INTERVAL_MS;
     const retryDue = this.refreshFailedAt === null || now - this.refreshFailedAt >= REFRESH_RETRY_MS;
     if (stale && config.download && retryDue) {
-      try {
-        await this.download(config, file);
-        this.refreshFailedAt = null;
-      } catch {
-        this.refreshFailedAt = now;
-      }
+      this.refreshInBackground(config, file, now);
     }
     return file;
+  }
+
+  /**
+   * Refreshes a stale copy while lookups answer from it, so a slow network does not hold the first lookup.
+   * One refresh runs at a time. A success drops the reader so the next lookup reads the new file; a failure keeps the copy.
+   */
+  private refreshInBackground(config: GeoipConfig, file: string, startedAt: number): void {
+    this.refreshing ??= this.download(config, file)
+      .then(
+        () => {
+          this.refreshFailedAt = null;
+          this.reader = null;
+          this.readerSource = null;
+        },
+        () => {
+          this.refreshFailedAt = startedAt;
+        },
+      )
+      .finally(() => {
+        this.refreshing = null;
+      });
   }
 
   /** Fetches the first release that is published, validates it, and replaces the file only after validation. */

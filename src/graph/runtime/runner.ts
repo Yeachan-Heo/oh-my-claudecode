@@ -918,6 +918,7 @@ export async function runGraph(
         node_id: node.id,
         attempt_no: attemptNo,
         ...(gate.unavailable && { when: "unavailable" as const }),
+        ...(gate.skip && { skipped: true as const }),
       });
       const skipped = gate.skip ? skippedOutput(node) : undefined;
       const entry: InflightExecution = {

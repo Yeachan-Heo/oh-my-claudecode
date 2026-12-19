@@ -512,7 +512,7 @@ describe("findOcPaths — Markdown", () => {
       levels.push(`l${k}: &l${k} [${Array.from({ length: 9 }, () => `*l${k - 1}`).join(", ")}]`);
     }
     const ast = parseYaml(`${levels.join("\n")}\n`);
-    expect(() => findOcPaths(ast, parseOcPath("oc://bomb.yaml/l6/*/*/*/*/*/*/nope"))).toThrow(
+    expect(() => findOcPaths(ast, parseOcPath("oc://bomb.yaml/**/nope"))).toThrow(
       "alias expansions",
     );
   }, 60_000);

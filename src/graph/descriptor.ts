@@ -839,14 +839,20 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
  * defensive `structuredClone` + `deepFreeze` with `descriptor_hash`. Input
  * carrying a `descriptor_hash` is rejected with a directed error.
  */
-export function sealGraphDescriptor(input: unknown): SealedGraphDescriptor {
+export function sealGraphDescriptor(
+  input: unknown,
+  options: { readonly checkWhenSwitch?: boolean } = {},
+): SealedGraphDescriptor {
   if (isRecordWithHash(input)) {
     throw new GraphDescriptorValidationError([
       "use `parseSealedGraphDescriptor` for persisted sealed input",
     ]);
   }
   const shaped = parseGraphDescriptorShape(input);
-  assertWhenSwitchForNewInput(shaped);
+  // The switch gates new input only. A resume matches the file against the stored sealed descriptor instead.
+  if (options.checkWhenSwitch !== false) {
+    assertWhenSwitchForNewInput(shaped);
+  }
   const descriptor = validateGraphDescriptor(shaped);
   const sealed: SealedGraphDescriptor = {
     ...structuredClone(descriptor),

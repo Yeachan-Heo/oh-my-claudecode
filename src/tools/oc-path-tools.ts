@@ -5,12 +5,12 @@
  */
 
 import { z } from "zod";
-import { closeSync, fstatSync, openSync, readFileSync } from "fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "fs";
 import { resolve } from "path";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { validateToolPath } from "./ast-tools.js";
-import { parseJsonc } from "./oc-path/jsonc/parse.js";
+import { MAX_JSONC_INPUT_BYTES, parseJsonc } from "./oc-path/jsonc/parse.js";
 import { parseJsonl } from "./oc-path/jsonl/parse.js";
 import { parseYaml } from "./oc-path/yaml/parse.js";
 import { parseMd } from "./oc-path/parse.js";
@@ -45,15 +45,24 @@ interface LoadedFile {
   readonly ast: OcAst;
 }
 
-/** Reads the file through a descriptor, so the identity taken here is what a later write checks the file against. */
+/**
+ * Reads the file through a descriptor, so the identity taken here is what a later write checks the file against.
+ * O_NONBLOCK keeps a FIFO from blocking the open; the regular-file check then refuses it. The size is checked before the read.
+ */
 function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml" | "md"): LoadedFile {
   const filePath = resolve(file);
   validateToolPath(safeRealpath(filePath, { strict: true }));
-  const fd = openSync(filePath, "r");
+  const fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
   let raw: string;
   let snapshot: UserFileSnapshot;
   try {
     const stats = fstatSync(fd, { bigint: true });
+    if (!stats.isFile()) {
+      throw new Error(`${file} is not a regular file`);
+    }
+    if (stats.size > BigInt(MAX_JSONC_INPUT_BYTES)) {
+      throw new Error(`${file} is too large to edit (${stats.size} bytes)`);
+    }
     snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
     raw = decodeUtf8(readFileSync(fd), file);
   } finally {
@@ -69,9 +78,6 @@ function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml" | "md"): Loaded
     return { filePath, raw, snapshot, ast: parseMd(raw) };
   }
   const ast = parseJsonc(raw);
-  if (ast.oversizedInputBytes !== undefined) {
-    throw new Error(`${file} is too large to edit (${ast.oversizedInputBytes} bytes)`);
-  }
   if (ast.root === null) {
     throw new Error(`${file} is not valid JSON or JSONC`);
   }
