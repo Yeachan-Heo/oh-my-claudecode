@@ -83,12 +83,12 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 89 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 90 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
     // execute/review/research and graph ship as real skill directories.
-    // agent-topology ships as a real skill directory on top of dev's 88.
-    expect(skills).toHaveLength(89);
+    // agent-topology and standup ship as real skill directories on top of dev's 88.
+    expect(skills).toHaveLength(90);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
