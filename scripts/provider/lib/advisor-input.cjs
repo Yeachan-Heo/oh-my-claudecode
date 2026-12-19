@@ -55,6 +55,9 @@ const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 const UNDER_DIRECTORY = (path, directory) => { const s = String(path).replace(/\/+$/, ''); const k = String(directory).replace(/\/+$/, ''); return s === k || s.startsWith(`${k}/`); };
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
+// OMC state under the worktree (.omc/) is never part of a task's diff: the gate writes its round records there while a
+// review is running, and those writes must not make the diff hash stale or enter the reviewed input.
+const OMC_STATE_EXCLUDE = [':(exclude).omc'];
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
@@ -144,7 +147,14 @@ function parseDiff(text) {
   let current = null;
   let hunk = null;
   for (const line of String(text).split('\n')) {
-    if (line.startsWith('diff --git ')) { current = { file: '', deleted: false, binary: false, hunks: [] }; files.push(current); hunk = null; continue; }
+    // The header names the file too, so a deletion (`+++ /dev/null`) and a rename without hunks keep their name.
+    if (line.startsWith('diff --git ')) {
+      const header = /^diff --git a\/(.*) b\/(.*)$/.exec(line);
+      current = { file: header ? header[2] : '', deleted: false, binary: false, hunks: [] };
+      files.push(current);
+      hunk = null;
+      continue;
+    }
     if (!current) continue;
     if (hunk === null && line.startsWith('+++ b/')) { current.file = line.slice(6); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
@@ -257,9 +267,9 @@ function buildInput({ env, question, planSection, context, token }) {
   const git = (args) => spawnSync('git', ['-C', base, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   const gitOk = (result) => result && result.status === 0 ? String(result.stdout || '') : null;
   const head = base ? gitOk(git(['rev-parse', 'HEAD']))?.trim() || null : null;
-  const statText = base ? gitOk(git(['diff', diffBase, '--stat'])) : null;
-  const diffText = base ? gitOk(git(['diff', diffBase])) : null;
-  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard'])) || '').split('\n').filter(Boolean) : [];
+  const statText = base ? gitOk(git(['diff', diffBase, '--stat', '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const diffText = base ? gitOk(git(['diff', diffBase, '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE])) || '').split('\n').filter(Boolean) : [];
   // Fixed sections: context, plan, question (fields; materials trimmed to head plus tail).
   const sections = [];
   if (context) sections.push(`WORKER CONTEXT:\n${context}\n`);
@@ -284,6 +294,7 @@ function buildInput({ env, question, planSection, context, token }) {
   const skippedDiff = [];
   const skippedFiles = [];
   const skippedUntracked = [];
+  const partialFiles = []; // embedded only up to the input budget
   const shown = Object.create(null); // keyed by file names (see shownFromPrompt)
   const shownFiles = [];
   const addFile = (file) => { if (!shownFiles.includes(file)) shownFiles.push(file); };
@@ -326,6 +337,7 @@ function buildInput({ env, question, planSection, context, token }) {
       if (cut.shownNumbers.length > 0) {
         diffParts.push(`=== diff file ${wp.file} (trimmed to the input budget) ===\n${cut.lines.join('\n')}`);
         addFile(wp.file);
+        partialFiles.push(`${wp.file} (trimmed to the input budget)`);
       } else {
         skippedDiff.push(`${wp.file} (input budget exhausted)`);
       }
@@ -389,6 +401,7 @@ function buildInput({ env, question, planSection, context, token }) {
     const embeddedUntracked = embedFile(content, Math.min(S.fileBytes * 4, left));
     if (!embeddedUntracked.lines.length) { skippedUntracked.push(`${name} (input budget exhausted)`); continue; }
     untrackedParts.push(`=== file ${name} (untracked, ${embeddedUntracked.lineCount} lines) ===\n${embeddedUntracked.lines.join('\n')}`);
+    if (embeddedUntracked.trimmed) partialFiles.push(`${name} (trimmed to the input budget)`);
     addFile(name);
     left -= embeddedUntracked.lines.join('\n').length + 64;
     untrackedCount += 1;
@@ -402,7 +415,8 @@ function buildInput({ env, question, planSection, context, token }) {
   if (skippedDiff.length) parts.push(`FILES OMITTED FROM THE DIFF: ${skippedDiff.join('; ')}`);
   let prompt = parts.join('\n');
   if (token) prompt = `${prompt}\nINPUT TOKEN: ${token}\n`; // the token in the input (proof of reading); the tail survives the hard cap
-  if (prompt.length > S.input) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
+  const hardTrimmed = prompt.length > S.input;
+  if (hardTrimmed) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
     const headChars = Math.floor(S.input * 0.6);
     prompt = trimMaterial(prompt, headChars, S.input - headChars - 80).text;
   }
@@ -418,6 +432,10 @@ function buildInput({ env, question, planSection, context, token }) {
     head,
     decision_chars: decision.length,
     token: token || null,
+    // Changed files the input does not show whole (a diff or an untracked file dropped or cut to the budget), and whether the
+    // hard cap cut the input. A caller that needs every changed file in full refuses when either is set.
+    omitted: [...skippedDiff, ...skippedUntracked, ...partialFiles],
+    hardTrimmed,
   };
   return { prompt, meta };
 }
@@ -451,10 +469,10 @@ function redactPatterns(text) {
 // worktree or on a git failure.
 function collectTaskDiff(base, diffBase = 'HEAD') {
   if (!base) return { ok: false, text: '' };
-  const g = spawnSync('git', ['-C', base, 'diff', diffBase], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const g = spawnSync('git', ['-C', base, 'diff', diffBase, '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (!g || g.status !== 0) return { ok: false, text: '' };
   let text = String(g.stdout || '');
-  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (ls && ls.status === 0) {
     for (const name of String(ls.stdout || '').split('\n')) {
       if (!name.trim()) continue;

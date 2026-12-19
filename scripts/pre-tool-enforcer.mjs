@@ -41,6 +41,7 @@ import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBa
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { ultragoalPlanDir } from './lib/ultragoal-plan.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -2064,11 +2065,13 @@ function isUltragoalTerminalState(state, directory) {
   const phase = normalizePhase(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
+  const plan = readJsonFile(join(ultragoalPlanDir(join(directory, '.omc'), state.plan_id), 'goals.json'));
   if (!plan || typeof plan !== 'object') return false;
+  // The plan's own verdict (written with every save) decides first; plans written before the field existed use the rule below.
+  if (typeof plan.resolved === 'boolean') return plan.resolved;
   if (plan.aggregateCompletion?.status === 'complete') return true;
   if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
-  return plan.goals.every(goal => {
+  return plan.goals.filter(goal => goal?.steeringStatus !== 'superseded').every(goal => {
     const status = normalizePhase(goal?.status);
     return status === 'complete' || status === 'review_blocked';
   });
@@ -2260,7 +2263,7 @@ function extractClaudeGoalSnapshot(data, sessionId, cwd) {
 }
 
 const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
-const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans)(?:\s|$)/;
+const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans|steer|classify-blocker)(?:\s|$)/;
 
 function isCancelSkillBootstrapTool(toolName, toolInput) {
   const skillName = extractSkillName(toolInput);

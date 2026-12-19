@@ -6,7 +6,7 @@
  * text past the truncation boundary is lost.
  */
 
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { describe, it, expect } from "vitest";
 
@@ -18,7 +18,8 @@ type SkillSizeRow = {
   skill: string;
   path: string;
   maxLines: number;
-  stopRulesEnd: string;
+  maxBytes?: number;
+  stopRulesEnd?: string;
 };
 
 const SKILL_SIZE_ROWS: SkillSizeRow[] = [
@@ -27,6 +28,12 @@ const SKILL_SIZE_ROWS: SkillSizeRow[] = [
     path: "skills/deep-interview/SKILL.md",
     maxLines: 500,
     stopRulesEnd: "</Escalation_And_Stop_Conditions>",
+  },
+  {
+    skill: "ultragoal",
+    path: "skills/ultragoal/SKILL.md",
+    maxLines: 120,
+    maxBytes: 9_786,
   },
 ];
 
@@ -46,17 +53,36 @@ describe("skill size limits", () => {
       ).toBeLessThanOrEqual(row.maxLines);
     });
 
-    it(`${row.skill}: stop rules end within ${STOP_RULES_BYTE_LIMIT} bytes`, () => {
-      const endIndex = text.lastIndexOf(row.stopRulesEnd);
-      expect(endIndex, `${row.path} has no "${row.stopRulesEnd}"`).toBeGreaterThanOrEqual(0);
-      const offset = Buffer.byteLength(
-        text.slice(0, endIndex + row.stopRulesEnd.length),
-        "utf-8"
-      );
-      expect(
-        offset,
-        `Stop rules of ${row.path} end at byte ${offset}, limit ${STOP_RULES_BYTE_LIMIT}`
-      ).toBeLessThanOrEqual(STOP_RULES_BYTE_LIMIT);
-    });
+    if (row.maxBytes !== undefined) {
+      it(`${row.skill}: SKILL.md has at most ${row.maxBytes} bytes`, () => {
+        const bytes = Buffer.byteLength(text, "utf-8");
+        expect(bytes, `${row.path} has ${bytes} bytes, limit ${row.maxBytes}`).toBeLessThanOrEqual(row.maxBytes);
+      });
+    }
+
+    if (row.stopRulesEnd !== undefined) {
+      const stopRulesEnd = row.stopRulesEnd;
+      it(`${row.skill}: stop rules end within ${STOP_RULES_BYTE_LIMIT} bytes`, () => {
+        const endIndex = text.lastIndexOf(stopRulesEnd);
+        expect(endIndex, `${row.path} has no "${stopRulesEnd}"`).toBeGreaterThanOrEqual(0);
+        const offset = Buffer.byteLength(
+          text.slice(0, endIndex + stopRulesEnd.length),
+          "utf-8"
+        );
+        expect(
+          offset,
+          `Stop rules of ${row.path} end at byte ${offset}, limit ${STOP_RULES_BYTE_LIMIT}`
+        ).toBeLessThanOrEqual(STOP_RULES_BYTE_LIMIT);
+      });
+    }
   }
+
+  it("ultragoal links its steering and triage references, and both files exist", () => {
+    const skillDir = join(REPO_ROOT, "skills", "ultragoal");
+    const text = readFileSync(join(skillDir, "SKILL.md"), "utf-8");
+    for (const file of ["steering.md", "triage.md"]) {
+      expect(text, `SKILL.md links ${file}`).toContain(`(${file})`);
+      expect(existsSync(join(skillDir, file)), `${file} exists`).toBe(true);
+    }
+  });
 });

@@ -88,13 +88,17 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    ```
    This appends a new blocker story and keeps the Claude `/goal` active.
 
-   From round 2 (after the first `final_review_failed` event), the final review gets the prior findings with their disposition: each finding from the `evidence` of the earlier `final_review_failed` events in the plan's `ledger.jsonl`, marked resolved, still open, or dropped. Give the reviewer the delta as `git diff <base> HEAD`. `<base>` is `boundTo.head` of the latest `final_review_failed` event when that event carries it; otherwise it is the last commit whose committer time is at or before that event's `ts` (`git rev-list -1 --before=<ts> HEAD`). Only a finding that cites a criterion or evidence blocks the round; a finding without one is a non-blocking caveat. When the review-blocker cap `OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` is reached, hand the remaining blockers to the user instead of recording another round.
+   From round 2 (after the first `final_review_failed` event), the final review gets the prior findings with their disposition: each finding from the `evidence` of the earlier `final_review_failed` events in the plan's `ledger.jsonl`, marked resolved, still open, or dropped. Give the reviewer the delta as `git diff <base> HEAD`. `<base>` is `boundTo.head` of the latest `final_review_failed` event when that event carries it; otherwise it is the last commit whose committer time is at or before that event's `ts` (`git rev-list -1 --before=<ts> HEAD`). Only a finding that cites a criterion or evidence blocks the round; a finding without one is a non-blocking caveat. When the review-blocker cap `OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` is reached, the refused round is still recorded as a `final_review_failed` row with `"capped":true`, and the goal stays in progress. Do not record another round: hand the remaining blockers to the user and end the goal with `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <remaining blockers>`; the Stop hook releases the turn on that refusal.
 
 5. Inspect state at any time:
    ```
    omc ultragoal status
    ```
    Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
+
+6. When a blocker stops the active goal, steer before you stop. Start with `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`: a blocker is `resolvable` unless only the user can clear it. Other kinds (split, reorder, revise, mark-blocked, unblock on the user's decision) and the steering ceiling are in [steering.md](steering.md).
+
+   Record the triage with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`. `human_blocked` means only the user can clear the blocker. The classification is advisory and stays current until the next goal event; details are in [triage.md](triage.md).
 
 </How_To_Use>
 
