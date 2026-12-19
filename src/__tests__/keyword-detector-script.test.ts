@@ -1871,7 +1871,12 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
         writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ keywordDetector: { disabled } }));
       }
       const context = runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
-      return { context, ralphState: ralphStatePresent(cwd, sessionId), ralplanState: existsSync(getRalplanStatePath(cwd, sessionId)) };
+      return {
+        context,
+        ralphState: ralphStatePresent(cwd, sessionId),
+        ultragoalState: existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ultragoal-state.json')),
+        ralplanState: existsSync(getRalplanStatePath(cwd, sessionId)),
+      };
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -1913,6 +1918,26 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(context).not.toContain('RALPLAN GATE');
     expect(context).toContain('[MAGIC KEYWORD: RALPH]');
     expect(ralphState).toBe(true);
+  });
+
+  it('drops ultragoal from the redirect and arms no ultragoal state', () => {
+    const { context, ralphState, ultragoalState } = detectInFreshRepo('ralph: run ultragoal to fix this', 'session-ralph-gate-ultragoal');
+
+    expect(context).toContain('[RALPLAN GATE] Redirecting ralph, ultragoal → ralplan for scoping.');
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(ralphState).toBe(false);
+    expect(ultragoalState).toBe(false);
+  });
+
+  it('keeps ralph for a backtick-quoted path, as for the same prompt without backticks', () => {
+    const quoted = detectInFreshRepo('ralph fix `src/auth.ts`', 'session-ralph-gate-inline-code');
+    const plain = detectInFreshRepo('ralph fix src/auth.ts', 'session-ralph-gate-inline-plain');
+
+    expect(plain.context).not.toContain('RALPLAN GATE');
+    expect(plain.ralphState).toBe(true);
+    expect(quoted.context).not.toContain('RALPLAN GATE');
+    expect(quoted.context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(quoted.ralphState).toBe(true);
   });
 
   it('keeps ralph for a force: prompt even when it is underspecified', () => {
