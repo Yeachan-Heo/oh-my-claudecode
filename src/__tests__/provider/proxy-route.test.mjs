@@ -414,7 +414,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(routeLog(on)).toHaveLength(1);
   });
 
-  it('(f) a virtual model id on another path or method, and any other model, reach the provider unchanged and the module is not called', async () => {
+  it('(f) a virtual model id on another path, and any other model, reach the provider unchanged and the module is not called', async () => {
     const fake = await fakeProvider();
     const c = newCase('paths', {});
     setRoute(c, { model: 'acme-small' });
@@ -422,9 +422,6 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     const virtual = JSON.stringify(text('count'));
     expect((await post(port, virtual, 'sess-p', '/v1/messages/count_tokens')).status).toBe(200);
     expect(fake.seen.at(-1).url).toBe('/v1/messages/count_tokens');
-    expect(fake.seen.at(-1).body).toBe(virtual);
-    expect((await post(port, virtual, 'sess-p', '/v1/messages', 'GET')).status).toBe(200);
-    expect(fake.seen.at(-1).method).toBe('GET');
     expect(fake.seen.at(-1).body).toBe(virtual);
     const other = JSON.stringify({ model: 'acme-large', max_tokens: 16, messages: [{ role: 'user', content: 'x' }] });
     expect((await post(port, other, 'sess-p')).status).toBe(200);

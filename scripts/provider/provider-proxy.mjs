@@ -1367,7 +1367,8 @@ function startServer(opts, auth, clientToken, onReady) {
   async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
     const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
-    if (xlate) headers['accept-encoding'] = 'identity';
+    // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
+    if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1726,9 +1727,10 @@ function openFallback(opts, env, token) {
   return { pool, profile, upstream: parseUpstream(profile.baseUrl), env: fallbackEnv };
 }
 
-// The environment of the fallback profile. The gateway's state directory, key file and base URL are the profile of the gateway's
-// own: the fallback profile reads its own stateDir and key sources, so its pool never shares accounts/state.json with the main pool.
-const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL'];
+// The environment of the fallback profile. The gateway's state directory, key file, base URL and router switch belong to the
+// gateway's own profile: the fallback profile reads its own stateDir and key sources, so its pool never shares accounts/state.json
+// with the main pool, and it never gets the router of the main profile (it has no router module).
+const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL', 'OMC_PROVIDER_ROUTER'];
 function fallbackEnvOf(env) {
   const copy = { ...env };
   for (const name of GATEWAY_ONLY_ENV) delete copy[name];

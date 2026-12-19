@@ -10,8 +10,10 @@
 // results, list, probe, cancel, removeFiles. Every call throws WireError; `definite` is true only when the provider
 // refused the request (a 4xx answer), so nothing was created and a resubmission is safe. `inputRef` on a WireError or a
 // submit answer names the uploaded input file, so collect can find the batch it created. `matchOnInput` tells the engine
-// that a batch is matched only by that file id.
+// that a batch is matched only by that file id. The reads (status, list, probe, the start of a results download) retry a
+// 429, a 5xx and a dropped connection, as the Anthropic wire does; creates, uploads and cancels are never retried.
 
+const { setTimeout: sleep } = require('node:timers/promises');
 const { mask } = require('./redact.cjs');
 
 const NAME = 'openai-compatible';
@@ -22,23 +24,62 @@ const DEFAULT_KEY_ENV = null;
 const CUSTOM_ID_MAX = 64;
 const ENDPOINT = '/v1/chat/completions';
 const TIMEOUT_MS = 60000;
+// A results body is bounded by this idle limit between chunks, not by a total time: a large file that keeps flowing is read in full.
+const RESULTS_IDLE_MS = 60000;
+const RETRY_LIMIT = 3;
+const RETRY_BASE_MS = 1000;
+const RETRY_MAX_MS = 60000;
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 20;
+// Terminal batch statuses. A batch in one of them has ended; it has results only when an output or an error file exists.
 const ENDED = Object.freeze(['completed', 'failed', 'expired', 'cancelled']);
 
 class WireError extends Error {
-  constructor(message, definite, inputRef = null) {
+  constructor(message, definite, inputRef = null, { transient = false, retryAfterMs = null, httpStatus = null } = {}) {
     super(message);
     this.name = 'WireError';
     this.definite = definite;
     this.inputRef = inputRef;
+    this.transient = transient;
+    this.retryAfterMs = retryAfterMs;
+    this.httpStatus = httpStatus;
   }
 }
+
+// Retry-After in milliseconds, capped; null when the header is absent or is not a number of seconds.
+function retryAfterOf(response) {
+  const raw = response.headers.get('retry-after');
+  const seconds = raw === null ? NaN : Number(raw);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, RETRY_MAX_MS) : null;
+}
+
+// Repeats a read that failed on a transient answer, waiting Retry-After or an exponential delay between the tries.
+async function retrying(attempt) {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof WireError) || !error.transient || tries >= RETRY_LIMIT) throw error;
+      await sleep(error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS));
+    }
+  }
+}
+
+// Unix seconds of the provider to an ISO time; null when the field is missing.
+function isoOf(seconds) {
+  const value = Number(seconds);
+  return Number.isFinite(value) ? new Date(value * 1000).toISOString() : null;
+}
+
+const fileOf = (id) => (typeof id === 'string' && id !== '' ? id : null);
 
 // The engine id <item>#<attempt> is the custom_id unchanged.
 const customIdOf = (engineId) => engineId;
 
-async function request(method, url, apiKey, { body, multipart } = {}) {
+// The limit covers the request until the answer's headers arrive. A JSON answer is bounded as a whole (no controller: the
+// signal is AbortSignal.timeout). A results body passes its own controller, so the timer is cleared here and the caller
+// bounds the body by its idle limit.
+async function request(method, url, apiKey, { body, multipart, controller = null } = {}) {
   const headers = { authorization: `Bearer ${apiKey}` };
   let payload;
   if (multipart !== undefined) {
@@ -48,16 +89,19 @@ async function request(method, url, apiKey, { body, multipart } = {}) {
     payload = JSON.stringify(body);
   }
   let response;
+  const timer = controller === null ? null : setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     response = await fetch(url, {
       method,
       headers,
       body: payload,
       redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: controller === null ? AbortSignal.timeout(TIMEOUT_MS) : controller.signal,
     });
   } catch (error) {
-    throw new WireError(`network error (${error.cause?.code ?? error.name}); the request may or may not have been accepted`, false);
+    throw new WireError(`network error (${error.cause?.code ?? error.name}); the request may or may not have been accepted`, false, null, { transient: true });
+  } finally {
+    clearTimeout(timer);
   }
   if (!response.ok) {
     let detail = '';
@@ -68,19 +112,27 @@ async function request(method, url, apiKey, { body, multipart } = {}) {
       detail = '';
     }
     const text = `HTTP ${response.status}${detail ? `: ${String(detail).slice(0, 200)}` : ''}`;
-    // A 4xx answer is a refusal; a 5xx answer or a dropped connection leaves the outcome unknown.
+    // A 4xx answer is a refusal; a 5xx answer or a dropped connection leaves the outcome unknown. 429 and 5xx are transient for the reads.
     const refused = response.status >= 400 && response.status < 500;
-    throw Object.assign(new WireError(mask(text), refused), { httpStatus: response.status });
+    const transient = response.status === 429 || response.status >= 500;
+    throw new WireError(mask(text), refused, null, { transient, retryAfterMs: retryAfterOf(response), httpStatus: response.status });
   }
   return response;
 }
 
+// A body that is not JSON is a refusal of the answer. A body that stops after its answer began is transient: the read is repeated.
 async function json(response) {
   try {
     return await response.json();
-  } catch {
-    throw new WireError('the answer is not JSON', false);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new WireError('the answer is not JSON', false);
+    throw new WireError(`the answer body stopped (${error.name}); read it again`, false, null, { transient: true });
   }
+}
+
+// One read of a JSON answer. The request and the body read are repeated together on a transient failure.
+function readJson(url, apiKey) {
+  return retrying(async () => json(await request('GET', url, apiKey)));
 }
 
 // One request line of the input file. The model and the token cap are per request, as the reference requires.
@@ -157,70 +209,97 @@ async function submit({ baseUrl, apiKey, requests }) {
   return { remoteId: batch.id, inputRef };
 }
 
-// processingStatus is "ended" only for a batch that finished with its output file. A batch that ended without one stays
-// visible with its own status, so the engine never waits for a results file that will not come.
+// processingStatus is "ended" for a terminal batch. resultsUrl names its output file, or its error file when it has no output
+// (the error file lists the requests that failed). A terminal batch with neither file has no results at all: it is reported
+// with endedWithoutResults, and the engine settles its items with batchStatus instead of waiting for a file that will not come.
 async function status({ baseUrl, apiKey, remoteId }) {
-  const batch = await json(await request('GET', `${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey));
-  const hasOutput = typeof batch.output_file_id === 'string' && batch.output_file_id !== '';
-  const ended = ENDED.includes(batch.status) && hasOutput;
+  const batch = await readJson(`${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey);
+  const terminal = ENDED.includes(batch.status);
+  const fileId = fileOf(batch.output_file_id) ?? fileOf(batch.error_file_id);
   return {
-    processingStatus: ended ? 'ended' : (batch.status ?? null),
+    processingStatus: terminal ? 'ended' : (batch.status ?? null),
     requestCounts: batch.request_counts ?? {},
-    resultsUrl: hasOutput ? `${baseUrl}/files/${encodeURIComponent(batch.output_file_id)}/content` : null,
+    resultsUrl: fileId === null ? null : `${baseUrl}/files/${encodeURIComponent(fileId)}/content`,
+    endedWithoutResults: terminal && fileId === null,
+    batchStatus: batch.status ?? null,
+    createdAt: isoOf(batch.created_at),
   };
 }
 
-// Streams the output file line by line. The results URL must be on the endpoint's origin, so the key never travels elsewhere.
-async function results({ baseUrl, apiKey, resultsUrl }) {
+// Streams the results file line by line. The results URL must be on the endpoint's origin, so the key never travels elsewhere.
+// The start of the download is a read (retried); the body is bounded by the idle limit, re-armed on every chunk.
+async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }) {
   if (!sameOrigin(baseUrl, resultsUrl)) throw new WireError('results_url is not on the endpoint origin', false);
-  const response = await request('GET', resultsUrl, apiKey);
+  let controller = null;
+  const response = await retrying(() => {
+    controller = new AbortController();
+    return request('GET', resultsUrl, apiKey, { controller });
+  });
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
-  if (response.body) {
-    for await (const chunk of response.body) {
-      pending += decoder.decode(chunk, { stream: true });
-      let at = pending.indexOf('\n');
-      while (at >= 0) {
-        const line = pending.slice(0, at);
-        pending = pending.slice(at + 1);
-        if (line.trim() !== '') out.push(normalize(line));
-        at = pending.indexOf('\n');
+  let idle = null;
+  const arm = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(), idleMs);
+  };
+  try {
+    if (response.body) {
+      arm();
+      for await (const chunk of response.body) {
+        arm();
+        pending += decoder.decode(chunk, { stream: true });
+        let at = pending.indexOf('\n');
+        while (at >= 0) {
+          const line = pending.slice(0, at);
+          pending = pending.slice(at + 1);
+          if (line.trim() !== '') out.push(normalize(line));
+          at = pending.indexOf('\n');
+        }
       }
     }
+    pending += decoder.decode();
+    if (pending.trim() !== '') out.push(normalize(pending));
+  } catch (error) {
+    if (error instanceof WireError) throw error;
+    throw new WireError(`results download stopped (${error.name}); collect again`, false);
+  } finally {
+    clearTimeout(idle);
   }
-  pending += decoder.decode();
-  if (pending.trim() !== '') out.push(normalize(pending));
   return out;
 }
 
-// Lists batches, newest first, up to MAX_PAGES pages. Throws when the list is incomplete: a partial list cannot prove a match.
-async function list({ baseUrl, apiKey }) {
+// Lists batches, newest first, one page of PAGE_LIMIT at a time. Paging stops at the first page that reaches a batch created
+// before notBefore, since every later page is older. Throws when MAX_PAGES do not reach that point, or when a page is empty
+// while more follow: a partial list cannot prove a match, and a complete list is the only proof that no batch exists.
+async function list({ baseUrl, apiKey, notBefore }) {
   const out = [];
   let after = null;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
     if (after !== null) query.set('after', after);
-    const body = await json(await request('GET', `${baseUrl}/batches?${query}`, apiKey));
+    const body = await readJson(`${baseUrl}/batches?${query}`, apiKey);
     if (!Array.isArray(body?.data)) throw new WireError('the list answer has no data array', false);
     for (const batch of body.data) {
-      const created = Number(batch.created_at);
       out.push({
         remoteId: batch.id,
-        createdAt: Number.isFinite(created) ? new Date(created * 1000).toISOString() : null,
-        inputRef: typeof batch.input_file_id === 'string' ? batch.input_file_id : null,
+        createdAt: isoOf(batch.created_at),
+        inputRef: fileOf(batch.input_file_id),
         requestCounts: { total: batch.request_counts?.total ?? 0 },
       });
     }
-    if (body.has_more !== true || body.data.length === 0) return out;
-    after = body.data[body.data.length - 1].id;
+    const oldest = body.data.at(-1);
+    if (body.has_more !== true) return out;
+    if (oldest === undefined) throw new WireError('the list says more batches follow on an empty page; the list is partial', false);
+    if (Number(oldest.created_at) * 1000 < notBefore) return out;
+    after = oldest.id;
   }
-  throw new WireError(`the list has more than ${MAX_PAGES} pages; nothing can be matched`, false);
+  throw new WireError(`the list has more than ${MAX_PAGES} pages inside the window; nothing can be matched`, false);
 }
 
 // One list call, no billing: verifies the key and the endpoint for `check`.
 async function probe({ baseUrl, apiKey }) {
-  await json(await request('GET', `${baseUrl}/batches?limit=1`, apiKey));
+  await readJson(`${baseUrl}/batches?limit=1`, apiKey);
 }
 
 async function cancel({ baseUrl, apiKey, remoteId }) {
@@ -236,12 +315,18 @@ async function deleteFile(baseUrl, apiKey, id) {
   }
 }
 
-// Deletes the remote files of one attempt: its input file and, when the batch exists, its output and error files.
+// Deletes the remote files of one attempt: its input file and, when the batch exists, its output and error files. A batch the
+// provider no longer has (404) names no output or error file; its input file is still deleted.
 async function removeFiles({ baseUrl, apiKey, remoteId, inputRef }) {
   const ids = inputRef ? [inputRef] : [];
   if (remoteId) {
-    const batch = await json(await request('GET', `${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey));
-    for (const id of [batch.output_file_id, batch.error_file_id]) {
+    let batch = null;
+    try {
+      batch = await readJson(`${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey);
+    } catch (error) {
+      if (error.httpStatus !== 404) throw error;
+    }
+    for (const id of [batch?.output_file_id, batch?.error_file_id]) {
       if (typeof id === 'string' && id !== '') ids.push(id);
     }
   }
