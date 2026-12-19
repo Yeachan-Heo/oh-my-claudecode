@@ -187,6 +187,17 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION).toContain('context 200000 tokens');
     });
 
+    it('a per-tier maxOutput or input is not read: the tier keeps its context window and nothing else from the catalog', () => {
+      const base = fixture('tier-limits', {
+        models: { sonnet: { id: 'glm-5', maxOutput: 32000, input: 900000 }, default: 'sonnet' },
+        cache: fixtureCache({ 'glm-5': { context: 1000000, output: 131072 } }),
+      });
+      const { profile: p } = profile.loadProfile({ ...base, ...SWITCHES });
+      expect(p.windows.sonnet).toEqual({ contextWindow: 1000000 });
+      expect(p.models.sonnet).not.toHaveProperty('maxOutput');
+      expect(p.models.sonnet).not.toHaveProperty('input');
+    });
+
     it('the new variable is in the deny-list of non-provider processes even with the switch off', () => {
       expect(env.DENY_ENV).toContain('CLAUDE_CODE_MAX_CONTEXT_TOKENS');
     });

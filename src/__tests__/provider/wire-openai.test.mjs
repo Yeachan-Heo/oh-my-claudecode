@@ -10,10 +10,13 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const KEY = 'FAKE-KEY-WIRE-0123456789';
+// Keys of the two accounts of a pool profile; the fake provider tells the accounts apart by the key they carry.
+const POOL_KEYS = { alpha: 'FAKE-KEY-WIRE-ALPHA-0001', beta: 'FAKE-KEY-WIRE-BETA-0002' };
 const MODELS = {
   opus: { id: 'chat-model', wireApi: 'chat-completions' },
   sonnet: { id: 'resp-model', wireApi: 'responses' },
@@ -21,6 +24,12 @@ const MODELS = {
 };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+// Account of a request that reached the fake provider, by the key it carried.
+const accountOf = (record) => Object.keys(POOL_KEYS).find((id) => record.headers.authorization === `Bearer ${POOL_KEYS[id]}`) ?? 'unknown';
+
+// A chat-completions answer with one text part.
+const chatOk = (text) => ({ id: 'c1', choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } });
 
 describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatible providers)', () => {
   let tmp;
@@ -53,14 +62,25 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     });
   }
 
-  // Profile file with one provider "acme" whose baseUrl is the fake provider (loopback http is allowed).
-  function newCase(name, { models = MODELS, baseUrl = 'https://llm.acme.example/v1' } = {}) {
+  // One account of the account pool, with its own key file.
+  function poolAccount(dir, id) {
+    const file = join(dir, `key-${id}`);
+    writeFileSync(file, `${POOL_KEYS[id]}\n`, { mode: 0o600 });
+    return { id, label: `${id} label`, type: 'api-key', key: { file } };
+  }
+
+  // Profile file with one provider "acme" whose baseUrl is the fake provider (loopback http is allowed). With pool, the
+  // provider has two accounts and the account pool is switched on instead of the single key.
+  function newCase(name, { models = MODELS, baseUrl = 'https://llm.acme.example/v1', pool = false } = {}) {
     counter++;
     const dir = join(tmp.dir, `${name}-${counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
     const keyFile = fakeKeyFile(dir, KEY);
     const file = join(dir, 'providers.jsonc');
-    const doc = { defaultProfile: 'acme', profiles: { acme: { baseUrl, apiKey: { file: keyFile }, models } } };
+    const source = pool
+      ? { accounts: Object.keys(POOL_KEYS).map((id) => poolAccount(dir, id)), accountPool: { enabled: true } }
+      : { apiKey: { file: keyFile } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { baseUrl, ...source, models } } };
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
     const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file };
     return { dir, file, env, stateDir: join(dir, 'state'), keyFile };
@@ -394,5 +414,186 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     expect(fake.requests[0].headers.authorization).toBe(`Bearer ${KEY}`);
     expect(answer.content).toEqual([{ type: 'text', text: 'pong' }]);
     expect(answer.stop_reason).toBe('end_turn');
+  });
+
+  // Gzip-encoded answer of the provider, whatever the request asked for.
+  const gzipped = (res, status, text) => {
+    res.writeHead(status, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+    res.end(gzipSync(text));
+  };
+
+  it('a translated request asks the provider for an unencoded answer, whatever the client accepts', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('identity');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser, { 'accept-encoding': 'gzip, deflate' });
+      expect(reply.status).toBe(200);
+      expect(fake.requests[0].headers['accept-encoding']).toBe('identity');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a gzip-encoded JSON answer of a translated request is decoded and translated', async () => {
+    const fake = await fakeProvider((rec, res) => gzipped(res, 200, JSON.stringify(chatOk('ok'))));
+    const c = newCase('gzip-json');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser, { 'accept-encoding': 'gzip, deflate' });
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'ok' }]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a gzip-encoded error of a translated request keeps its text and the capability token; it is not retried', async () => {
+    const fake = await fakeProvider((rec, res) => gzipped(res, 400, JSON.stringify({ error: { code: 'context_length_exceeded', message: 'too long' } })));
+    const c = newCase('gzip-error');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(400);
+      expect(reply.json().error.type).toBe('invalid_request_error');
+      expect(reply.json().error.message).toContain('capability_rejected: prompt_too_long');
+      expect(fake.requests.length).toBe(1);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a gzip-encoded stream of a translated request is refused with 502 instead of being read as text', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
+      res.end(gzipSync(`data: ${JSON.stringify(chatOk('a'))}\n\ndata: [DONE]\n\n`));
+    });
+    const c = newCase('gzip-stream');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(502);
+      expect(reply.json().error.type).toBe('api_error');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('pool: a translated answer of the first account reaches the client as a message, and the request carries that account key', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('pool-message', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'ok' }]);
+      expect(fake.requests.map((r) => r.url)).toEqual(['/chat/completions']);
+      expect(fake.requests.map(accountOf)).toEqual(['alpha']);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('pool: a translated stream of the account reaches the client as Anthropic events', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c1', choices: [{ delta: { content: 'pooled' }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('pool-stream', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text);
+      expect(events.filter((e) => e.event === 'content_block_delta').map((e) => e.data.delta.text).join('')).toBe('pooled');
+      expect(events.some((e) => e.event === 'message_stop')).toBe(true);
+      expect(fake.requests.map(accountOf)).toEqual(['alpha']);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('pool: a quota answer benches the first account; the same translated body goes to the second account, and the client gets 200', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      if (accountOf(rec) === 'alpha') return json(res, 429, { error: { message: 'quota used up' } }, { 'retry-after': '251000' });
+      return json(res, 200, chatOk('ok'));
+    });
+    const c = newCase('pool-quota', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'ok' }]);
+      expect(fake.requests.map(accountOf)).toEqual(['alpha', 'beta']);
+      expect(fake.requests[1].body).toBe(fake.requests[0].body);
+      expect(fake.requests[1].url).toBe('/chat/completions');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('pool: a held 400 that is not a context overflow is sent in the Anthropic envelope, and is not retried', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 400, { error: { message: 'unsupported tool schema' } }));
+    const c = newCase('pool-400', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(400);
+      expect(reply.json()).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: 'unsupported tool schema' } });
+      expect(fake.requests.map(accountOf)).toEqual(['alpha']);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('pool: 5xx on the first account is retried there twice, then the second account answers the translated request', async () => {
+    const fake = await fakeProvider((rec, res) => (accountOf(rec) === 'alpha' ? json(res, 500, { error: { message: 'boom' } }) : json(res, 200, chatOk('ok'))));
+    const c = newCase('pool-infra', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(200);
+      expect(reply.json().content).toEqual([{ type: 'text', text: 'ok' }]);
+      expect(fake.requests.map(accountOf)).toEqual(['alpha', 'alpha', 'alpha', 'beta']);
+    } finally {
+      await c.stop();
+    }
+  }, 20000);
+
+  it('pool: when both accounts end in 5xx, the last held answer is sent in the Anthropic envelope', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, accountOf(rec) === 'alpha' ? 500 : 502, { error: { message: `${accountOf(rec)} is down` } }));
+    const c = newCase('pool-infra-final', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', chatUser);
+      expect(reply.status).toBe(502);
+      expect(reply.json()).toEqual({ type: 'error', error: { type: 'api_error', message: 'beta is down' } });
+      expect(fake.requests.map(accountOf)).toEqual(['alpha', 'alpha', 'alpha', 'beta']);
+    } finally {
+      await c.stop();
+    }
+  }, 20000);
+
+  it('pool: with every account benched, a translated request is answered in the Anthropic envelope and no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 429, { error: { message: `${accountOf(rec)} quota used up` } }, { 'retry-after': accountOf(rec) === 'alpha' ? '251000' : '7200' }));
+    const c = newCase('pool-exhausted', { pool: true });
+    const port = await startProxy(c, fake.url);
+    try {
+      const first = await post(port, '/v1/messages', chatUser);
+      expect(first.status).toBe(429);
+      expect(first.json()).toEqual({ type: 'error', error: { type: 'rate_limit_error', message: 'beta quota used up' } });
+      expect(Number(first.headers['retry-after'])).toBeGreaterThan(7190);
+      expect(Number(first.headers['retry-after'])).toBeLessThanOrEqual(7200);
+      expect(fake.requests).toHaveLength(2);
+
+      const second = await post(port, '/v1/messages', chatUser);
+      expect(second.status).toBe(429);
+      expect(fake.requests).toHaveLength(2);
+    } finally {
+      await c.stop();
+    }
   });
 });
