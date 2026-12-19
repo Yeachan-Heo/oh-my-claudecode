@@ -333,7 +333,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
   it('(a) a router profile without models.haiku routes: the haiku tier takes the sonnet id', async () => {
     const fake = await fakeProvider();
     const c = newCase('nohaiku', {}, { opus: MODELS.opus, sonnet: MODELS.sonnet, default: 'sonnet' });
-    setRoute(c, { model: 'acme-small' });
+    setRoute(c, { model: 'acme-large' });
     const port = await startGateway(c, fake.url);
     expect((await post(port, JSON.stringify(text('hi')))).status).toBe(200);
     expect(routeLog(c)[0].models).toEqual({ opus: 'acme-large', sonnet: 'acme-large', haiku: 'acme-large' });

@@ -1265,7 +1265,8 @@ function startServer(opts, auth, clientToken, onReady) {
         return;
       }
       const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
-      if (route) headers['accept-encoding'] = 'identity';
+      // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
+      if (route || virtualModel !== null) headers['accept-encoding'] = 'identity';
 
       let retries = 0;
       let wasRetried = false;
