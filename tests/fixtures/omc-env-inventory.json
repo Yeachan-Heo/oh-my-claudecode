@@ -90,6 +90,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_CODEX_DEFAULT_MODEL",
       "class": "public"
     },
@@ -234,6 +238,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
@@ -267,6 +279,22 @@
     },
     {
       "name": "OMC_GROUPED_OUTPUT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_BANK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_URL",
       "class": "public"
     },
     {
@@ -312,6 +340,22 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
@@ -662,6 +706,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RESEARCH_MIN_RUNS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -736,6 +784,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
@@ -959,6 +1011,10 @@
     },
     {
       "name": "OMC_TEST_GENERATION_CLEAR_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
       "class": "internal"
     },
     {
