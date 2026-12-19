@@ -811,7 +811,7 @@ Set `OMC_WIKI_GRAPH=1` when the MCP server starts to enable typed relations betw
 wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=["person"], category="reference", sources=["session-12"], relations=[{"rel": "CONTRIBUTED_TO", "to": "billing", "evidence": "Alice wrote the billing retry logic"}])
 ```
 
-##### `wiki_graph`
+#### `wiki_graph`
 
 Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` (overwriting the previous one) and returns the path and the size.
 
@@ -819,11 +819,11 @@ Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]
 wiki_graph(op="traverse", from="alice", hops=2)
 ```
 
-##### `wiki_relation_audit`
+#### `wiki_relation_audit`
 
 Without `verdicts`, returns a deterministic sample of up to 50 relations with their evidence quotes. Call again with one `{id, correct}` per sampled id; the precision goes to `log.md`, and anything below 90% is marked `below target`.
 
-##### `wiki_merge`
+#### `wiki_merge`
 
 `op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
 

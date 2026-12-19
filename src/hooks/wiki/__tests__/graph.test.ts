@@ -111,7 +111,7 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
     expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
   });
 
-  it('keeps a hand-written merged_from line as an unknown line, since no operation writes that key', () => {
+  it('keeps a hand-written unknown key line as an unknown line, since no operation writes that key', () => {
     const raw = [
       '---',
       'title: "Alice"',
@@ -123,7 +123,7 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
       'category: reference',
       'confidence: medium',
       'schemaVersion: 1',
-      'merged_from: ["seu.md"]',
+      'reviewer_notes: ["seu.md"]',
       '---',
       '',
       '# Alice',
@@ -132,8 +132,8 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
 
     const parsed = parseFrontmatter(raw);
 
-    expect(parsed?.frontmatter).not.toHaveProperty('merged_from');
-    expect(parsed?.frontmatter.extra).toEqual(['merged_from: ["seu.md"]']);
+    expect(parsed?.frontmatter).not.toHaveProperty('reviewer_notes');
+    expect(parsed?.frontmatter.extra).toEqual(['reviewer_notes: ["seu.md"]']);
     expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
   });
 
