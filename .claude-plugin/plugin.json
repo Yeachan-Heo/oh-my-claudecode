@@ -36,6 +36,7 @@
     "./skills/browser/",
     "./skills/cancel/",
     "./skills/co-change/",
+    "./skills/code-wiki/",
     "./skills/configure-notifications/",
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",

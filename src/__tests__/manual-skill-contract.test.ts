@@ -11,6 +11,7 @@ const RELATIVE_LINK = /(?:^|[\s`("'/])((?:references|scripts)\/[A-Za-z0-9_./-]+)
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'code-wiki', maxBytes: 8000 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'screenpipe', maxBytes: 4096 },
 ];
