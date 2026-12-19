@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -183,5 +183,14 @@ describe("Stop hook speech (scripts/lib/voice-speak.mjs)", () => {
 
     expect(spoke).toBe(false);
     expect(existsSync(out)).toBe(false);
+  });
+
+  it("removes the reply file when the speech process cannot be started", async () => {
+    const { speakStopReply } = await import("../../../scripts/lib/voice-speak.mjs");
+    // A NUL byte in the environment makes spawn throw synchronously, after the reply file is written.
+    const started = await speakStopReply({ last_assistant_message: "Spoken reply." }, { OMC_VOICE: "1", BROKEN: "a\0b" });
+    expect(started).toBe(false);
+    const leftovers = readdirSync(dir, { recursive: true }).filter((name) => String(name).includes("voice-reply-"));
+    expect(leftovers).toEqual([]);
   });
 });
