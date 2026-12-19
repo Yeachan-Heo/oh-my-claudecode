@@ -6,7 +6,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { debugTool } from '../tool.js';
 import { currentSession, shutdownDebugSessions } from '../session.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
@@ -176,28 +176,6 @@ describe('debug tool lifecycle', () => {
     expect(text(listed)).toContain('No debug sessions.');
   }, 30_000);
 
-  it('says to launch first when no session is active', async () => {
-    const result = await call({ action: 'threads' });
-    expect(result.isError).toBe(true);
-    expect(text(result)).toContain('Launch first.');
-  });
-
-  it('reports a breakpoint the adapter did not verify, with its message', async () => {
-    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
-    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 99 });
-    expect(set.isError).toBeFalsy();
-    expect(text(set)).toContain('line 99: not verified (no code at line)');
-    await call({ action: 'remove_breakpoint', file: 'prog.py', line: 99 });
-    await call({ action: 'terminate' });
-  }, 30_000);
-
-  it('refuses a breakpoint condition when the adapter does not support conditional breakpoints', async () => {
-    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
-    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3, condition: 'x > 1' });
-    expect(set.isError).toBe(true);
-    expect(text(set)).toContain('supportsConditionalBreakpoints');
-    await call({ action: 'terminate' });
-  }, 30_000);
 });
 
 describe('debug tool session state and modes', () => {
@@ -267,6 +245,33 @@ describe('debug tool inputs and errors', () => {
     expect(body).toContain('--- UNTRUSTED CLI RESPONSE');
     expect(body).not.toContain('\u001b');
     await call({ action: 'terminate' });
+  }, 30_000);
+});
+
+describe('debug tool breakpoint reports and the no-session message', () => {
+  // Each test here closes its own session, so a failing one cannot leave an adapter that breaks the next.
+  afterEach(async () => {
+    await shutdownDebugSessions();
+  });
+
+  it('says to launch first when no session is active', async () => {
+    const result = await call({ action: 'threads' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('Launch first.');
+  });
+
+  it('reports a breakpoint the adapter did not verify, with its message', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 99 });
+    expect(set.isError).toBeFalsy();
+    expect(text(set)).toContain('line 99: not verified (no code at line)');
+  }, 30_000);
+
+  it('refuses a breakpoint condition when the adapter does not support conditional breakpoints', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3, condition: 'x > 1' });
+    expect(set.isError).toBe(true);
+    expect(text(set)).toContain('supportsConditionalBreakpoints');
   }, 30_000);
 });
 

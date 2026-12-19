@@ -35,8 +35,6 @@ const MIN_TIMEOUT_SECONDS = 5;
 
 const MAX_TIMEOUT_SECONDS = 300;
 
-const TERMINATE_TIMEOUT_MS = 5_000;
-
 const STOP_EVENTS = ['stopped', 'terminated'];
 
 /** The text of a thrown error. The adapter's messages carry program-controlled text, so they are framed like the rest of the output. */
@@ -344,16 +342,10 @@ async function evaluate(args: DebugArgs): Promise<string> {
   return adapterText(body?.result ?? '', 'evaluate');
 }
 
+/** Ends the session. Its dispose sends the one disconnect: a launched program ends with it, an attached process keeps running. */
 async function terminate(): Promise<string> {
   const session = requireSession();
-  if (!session.client.isClosed) {
-    // Errors from the adapter while it is being shut down do not matter; the session is closed either way.
-    // A launched program ends with the session; an attached process was not started by the session and keeps running.
-    await session.client
-      .request('disconnect', { terminateDebuggee: session.mode === 'launched' }, TERMINATE_TIMEOUT_MS)
-      .catch(() => undefined);
-  }
-  endSession(session);
+  await endSession(session);
   return `Debug session ${session.id} terminated.`;
 }
 
