@@ -541,7 +541,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
     const plain = JSON.stringify({ model: 'local/x', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] });
     const fakePlain = await fakeProvider((rec, res) => json(res, 200, { id: 'msg_2', type: 'message' }));
-    const cPlain = newCase('local-plain', { models: { ...MODELS, haiku: { id: 'local/x' } } });
+    const cPlain = newCase('local-plain', { models: { ...PLAIN, haiku: { id: 'local/x' } } });
     const portPlain = await startProxy(cPlain, fakePlain.url);
     try {
       await post(portPlain, '/v1/messages', plain);

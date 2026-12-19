@@ -232,7 +232,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
   });
 
   it('(N2) a main session refuses a profile with a model whose wireApi is not anthropic: exit 2, starter not called, the reason names wireApi', async () => {
-    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' } } });
+    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
     const r = await f.run(bg(f, 'prompt'));
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
@@ -240,7 +240,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
   });
 
   it('(N3) the probe switch lets a main session start with a translated wire format: the starter is called', async () => {
-    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' } } });
+    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
     const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
