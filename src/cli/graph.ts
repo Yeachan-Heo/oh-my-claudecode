@@ -7,8 +7,8 @@
 
 import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import {
   canonicalJson,
   parseSealedGraphDescriptor,
@@ -20,13 +20,17 @@ import {
   FenceError,
   JournalCorruptionError,
 } from '../graph/runtime/types.js';
-import type { RunOptions, RunResult } from '../graph/runtime/types.js';
+import type { HumanAskRequest, RunOptions, RunResult } from '../graph/runtime/types.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
 import {
+  createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
   writeApprovalDecision,
+  writeHumanAnswer,
 } from '../graph/runtime/remote-approval.js';
+import type { PendingApprovalRecord } from '../graph/runtime/remote-approval.js';
+import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
 import { resolveRunDirHandle } from '../graph/runtime/run-dir.js';
 import { runGraphGc } from '../graph/runtime/run-gc.js';
@@ -52,6 +56,37 @@ const CRASH_EXIT_CODE = 70;
 function fail(message: string, code: number): void {
   console.error(chalk.red(`Error: ${message}`));
   process.exitCode = code;
+}
+
+/** Notification bodies are capped at 1500 bytes; a cut never splits a character. */
+const QUESTION_MESSAGE_MAX_BYTES = 1500;
+
+function clipUtf8(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  return bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '');
+}
+
+/** Text of a human-ask question for the notification channel: prompt, fields, deadline, answer command. */
+function questionMessage(request: HumanAskRequest, record: PendingApprovalRecord): string {
+  const fieldLines = request.fields.map((field) => {
+    const values = field.values === undefined ? '' : `: ${field.values.join(' | ')}`;
+    return `- ${field.name} (${field.type}${field.required ? ', required' : ''}${values})`;
+  });
+  return clipUtf8(
+    [
+      `Question from graph run \`${record.run_id}\` (node \`${record.node_id}\`).`,
+      '',
+      request.prompt_text,
+      '',
+      'Fields:',
+      ...fieldLines,
+      '',
+      `Deadline: ${record.deadline_at ?? 'unknown'}`,
+      `Answer: omc graph approvals answer ${record.run_id} ${record.activation_id} --input answer.json`,
+    ].join('\n'),
+    QUESTION_MESSAGE_MAX_BYTES,
+  );
 }
 
 async function loadSealedDescriptor(
@@ -124,7 +159,8 @@ async function runAction(
     approvalTimeout?: number;
     approvalTimeoutPolicy: string;
     checkpoint: boolean;
-  } = { approvalMode: 'stdin', approvalTimeoutPolicy: 'deny', checkpoint: false },
+    suspendWhenBlocked: boolean;
+  } = { approvalMode: 'stdin', approvalTimeoutPolicy: 'deny', checkpoint: false, suspendWhenBlocked: false },
 ): Promise<void> {
   try {
     // Reject unsupported POSIX before descriptor/run-directory resolution so
@@ -199,11 +235,35 @@ async function runAction(
   const { CommandNodeExecutor, installGraphSignalCleanup } = await import('../graph/runtime/executors/command.js');
   const { AgentNodeExecutor } = await import('../graph/runtime/executors/agent.js');
 
+  // Human-ask questions always go through files, whatever the approval mode.
+  const askPrompter = createHumanAskPrompter({
+    runsRoot,
+    runId: sealed.run_id,
+    projectRoot: process.cwd(),
+    notifier: async (request, record) => {
+      const { notify } = await import('../notifications/index.js');
+      await notify('approval-request', {
+        sessionId: record.run_id,
+        question: request.prompt_text,
+        message: questionMessage(request, record),
+        projectPath: process.cwd(),
+        reason: `graph question: ${record.node_id}`,
+        approval: {
+          runsRoot: resolve(runsRoot),
+          runId: record.run_id,
+          activationId: record.activation_id,
+        },
+      });
+    },
+  });
+
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
     executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
     prompter,
+    askPrompter,
+    suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
     // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).
     ...(signal === undefined ? {} : { signal }),
@@ -259,6 +319,11 @@ export function graphCommand(): Command {
       'Snapshot the working tree before the run (restore with omc checkpoint rollback)',
       false,
     )
+    .option(
+      '--suspend-when-blocked',
+      'Exit 22 when nothing runs and only human-ask questions wait; rerun with the same run id to resume',
+      false,
+    )
     .addHelpText(
       'after',
       `
@@ -273,6 +338,7 @@ Exit codes:
   19  fenced out by another owner
   20  corrupt journal
   21  descriptor mismatch on resume
+  22  suspended: waiting for human answers (--suspend-when-blocked)
   70  runtime crash (unmapped error)`,
     )
     .action(
@@ -284,6 +350,7 @@ Exit codes:
           approvalTimeout?: number;
           approvalTimeoutPolicy: string;
           checkpoint: boolean;
+          suspendWhenBlocked: boolean;
         },
       ) => {
         if (!['stdin', 'remote'].includes(options.approvalMode)) {
@@ -325,8 +392,39 @@ Exit codes:
         );
         console.log(`  ${entry.prompt_text.replace(/\n/g, '\n  ')}`);
         console.log(
-          `  decide: omc graph approvals decide ${entry.run_id} ${entry.activation_id} <approved|denied>`,
+          entry.kind === 'answer'
+            ? `  answer: omc graph approvals answer ${entry.run_id} ${entry.activation_id} --input answer.json`
+            : `  decide: omc graph approvals decide ${entry.run_id} ${entry.activation_id} <approved|denied>`,
         );
+      }
+    });
+
+  approvals
+    .command('answer <runId> <activationId>')
+    .description('Answer one pending human-ask question from a JSON object file')
+    .requiredOption('--input <file>', 'JSON object with the answer fields')
+    .option('--runs-root <dir>', 'Directory holding per-run state', '.omc/graph-runs')
+    .option('--by <who>', 'Record who answered')
+    .action((runId: string, activationId: string, options: { input: string; runsRoot: string; by?: string }) => {
+      let input: unknown;
+      try {
+        input = JSON.parse(readFileNoFollow(options.input));
+      } catch (error) {
+        fail(`cannot read answer file "${options.input}": ${errorMessage(error)}`, 1);
+        return;
+      }
+      try {
+        writeHumanAnswer({
+          runsRoot: options.runsRoot,
+          runId,
+          activationId,
+          input,
+          projectRoot: process.cwd(),
+          ...(options.by !== undefined ? { decidedBy: options.by } : {}),
+        });
+        console.log(`Recorded answer for ${chalk.cyan(activationId)} (run ${runId}).`);
+      } catch (error) {
+        fail(`cannot record answer: ${errorMessage(error)}`, 1);
       }
     });
 
@@ -407,6 +505,32 @@ Exit codes:
       if (outcome.stderr !== '') process.stderr.write(outcome.stderr);
       if (outcome.stdout !== '') process.stdout.write(outcome.stdout);
       process.exitCode = outcome.exitCode;
+    });
+
+  command
+    .command('artifacts <runId>')
+    .description('List files published by human-ask answers of one run (copy them with --to)')
+    .option('--runs-root <dir>', 'Directory holding per-run state', '.omc/graph-runs')
+    .option('--to <dir>', 'Copy every artifact into this directory')
+    .action((runId: string, options: { runsRoot: string; to?: string }) => {
+      try {
+        const artifacts = listRunArtifacts(resolveRunDirHandle(options.runsRoot, runId));
+        if (artifacts.length === 0) {
+          console.log('No published artifacts.');
+          return;
+        }
+        for (const artifact of artifacts) {
+          console.log(`${artifact.sha256}  ${artifact.size}  ${artifact.name}`);
+        }
+        if (options.to !== undefined) {
+          mkdirSync(options.to, { recursive: true });
+          for (const artifact of artifacts) {
+            writeFileSync(join(options.to, artifact.name), artifact.bytes);
+          }
+        }
+      } catch (error) {
+        fail(`cannot list artifacts: ${errorMessage(error)}`, 1);
+      }
     });
 
   command

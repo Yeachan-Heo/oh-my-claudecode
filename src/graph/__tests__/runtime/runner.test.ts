@@ -14,7 +14,7 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { canonicalJson, sealGraphDescriptor } from "../../descriptor.js";
 import { isGraphSucceeded } from "../../scheduler.js";
@@ -23,6 +23,7 @@ import { FileJournal } from "../../runtime/journal.js";
 import { FileProjectionStore } from "../../runtime/store.js";
 import { EXIT_CODES } from "../../runtime/types.js";
 import type {
+  HumanAskPrompter,
   NodeExecutionContext,
   NodeExecutionOutput,
   NodeExecutor,
@@ -37,6 +38,7 @@ import {
   approvalDescriptor,
   executableNode,
   forkJoinDescriptor,
+  humanAskDescriptor,
 } from "../fixtures.js";
 
 const tempDirs: string[] = [];
@@ -636,5 +638,180 @@ describe("runGraph", () => {
       recordsB.some((r) => r.transition.outcome === "join_resolved"),
     ).toBe(true);
     expect(recordsB.some((r) => r.transition.node_id === "term")).toBe(true);
+  });
+});
+
+describe("runGraph human-ask waiting", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  it("lets a sibling branch run to its end while a human-ask waits unanswered", async () => {
+    // Arrange: branch A waits on a human-ask; branch B runs b1 then b2.
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor({
+      descriptor_version: 1,
+      run_id: "run-runner-human-ask",
+      revision_id: "rev-runner-human-ask",
+      goal: "a waiting human-ask must not block its sibling branch",
+      nodes: [
+        {
+          id: "ask",
+          kind: "human-ask",
+          title: "Ask",
+          prompt: "Which environment?",
+          fields: [
+            { name: "env", type: "enum", required: true, values: ["staging", "prod"] },
+          ],
+          timeout_ms: 600_000,
+        },
+        executableNode("b1", "command"),
+        executableNode("b2", "command"),
+        executableNode("term", "command"),
+      ],
+      edges: [
+        { id: "e-ask-term", kind: "fixed", from: "ask", to: "term" },
+        { id: "e-b1-b2", kind: "fixed", from: "b1", to: "b2" },
+        { id: "e-b2-term", kind: "fixed", from: "b2", to: "term" },
+      ],
+      entry_node_ids: ["ask", "b1"],
+      concurrency_limit: 2,
+      terminal_verification_node_id: "term",
+    } as GraphDescriptorInput);
+    const executor = allSucceed();
+    let unansweredPolls = 0;
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => {
+        // The answer only arrives after b2 has run: branch A must not block B.
+        if (!executor.calls.includes("b2")) {
+          unansweredPolls += 1;
+          return null;
+        }
+        return { env: "staging" };
+      },
+    };
+    const { reporter, events } = makeReporter();
+
+    // Act
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      askPollIntervalMs: 1,
+      reporter,
+    });
+
+    // Assert: b2 is committed in the journal before the human answer is.
+    expect(result.terminal).toBe("succeeded");
+    expect(unansweredPolls).toBeGreaterThan(0);
+    const committed = events
+      .filter((event) => event.type === "node_result")
+      .map((event) => event.node_id);
+    expect(committed.indexOf("b2")).toBeGreaterThanOrEqual(0);
+    expect(committed.indexOf("b2")).toBeLessThan(committed.indexOf("ask"));
+  });
+});
+
+describe("runGraph human-ask expiry and suspension", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  /** Answers never arrive; the clock jumps past the deadline on the first poll. */
+  function expiringPrompter(): { prompter: HumanAskPrompter; clock: { now: number } } {
+    const clock = { now: 0 };
+    const prompter: HumanAskPrompter = {
+      open: (_request, nowMs) => nowMs + 60_000,
+      close: () => undefined,
+      poll: () => {
+        clock.now = 61_000;
+        return null;
+      },
+    };
+    return { prompter, clock };
+  }
+
+  it("follows the timeout edge with outcome expired when no answer arrives in time", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor());
+    const executor = allSucceed();
+    const { prompter, clock } = expiringPrompter();
+    const { reporter, events } = makeReporter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+      reporter,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["notify_timeout", "term"]);
+    expect(events).toContainEqual({ type: "node_result", node_id: "ask", outcome: "expired" });
+  });
+
+  it("fails the run with exit 1 when the question expires and has no timeout edge", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const { prompter, clock } = expiringPrompter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(result.terminal).toBe("failed");
+    expect(result.exit_code).toBe(EXIT_CODES.FAILED_TERMINAL);
+  });
+
+  it("suspends with exit 22 while waiting and resumes from the journal once answered", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    let answer: { env: string } | null = null;
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => answer,
+    };
+
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+    expect(suspended.exit_code).toBe(EXIT_CODES.SUSPENDED);
+    expect(suspended.exit_code).toBe(22);
+
+    answer = { env: "staging" };
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(resumed.terminal).toBe("succeeded");
+    expect(resumed.exit_code).toBe(EXIT_CODES.OK);
+    expect(executor.calls).toEqual(["deploy", "term"]);
   });
 });

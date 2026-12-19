@@ -226,8 +226,13 @@ export function withContainedOperations<T>(runDir: RunDirHandle, operation: (ope
 }
 
 export function readOperationFileNoFollow(operations: DirectoryOperations, name: string): string {
+  return readOperationBytesNoFollow(operations, name).toString("utf8");
+}
+
+/** Binary-safe read of a regular file through a directory handle (no symlink at the final name). */
+export function readOperationBytesNoFollow(operations: DirectoryOperations, name: string): Buffer {
   const fd = operations.open(name, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-  try { assertPrivateRegularFile(fd, name); return readFileSync(fd, "utf8"); }
+  try { assertPrivateRegularFile(fd, name); return readFileSync(fd); }
   finally { closeSync(fd); }
 }
 
@@ -241,7 +246,7 @@ export function readOperationFileNoFollow(operations: DirectoryOperations, name:
 export function writeOperationFileAtomically(
   operations: DirectoryOperations,
   name: string,
-  contents: string,
+  contents: string | Buffer,
 ): void {
   assertSafeContainedFileName(name);
   const temporary = `${name}.tmp.${randomBytes(6).toString("hex")}`;
@@ -255,7 +260,7 @@ export function writeOperationFileAtomically(
   );
   try {
     assertPrivateRegularFile(fd, temporary);
-    writeSync(fd, contents);
+    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);
