@@ -691,6 +691,18 @@ function splitAliasValue(value) {
   return words.map((word) => word.replace(ALIAS_QUOTING, (_, single, double, escaped) => single ?? double?.replace(/\\([\s\S])/g, '$1') ?? escaped));
 }
 
+// The config a text writes or includes is marked here, as a pseudo-assignment: a git config write of an alias or an include, an include key of a setting,
+// or a config file or home the text sets. A non-builtin subcommand of such a text may be an alias that a file the guard does not read defines, so it is refused
+// (expandGitAliases). The name is not an environment variable.
+const CONFIG_WRITTEN = '\u0003config';
+const CONFIG_LOCATION_NAMES = ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG', 'HOME', 'XDG_CONFIG_HOME'];
+// The words of a command (or of a shell text, which is one word) that write an alias or an include with git config, or hold an include key. Whole words
+// only: config-env and GIT_CONFIG_COUNT are not git config.
+const writesConfig = (words) => {
+  const text = words.join(' ');
+  return /\binclude(?:if)?\./i.test(text) || (/(^|[^\w-])config($|[^\w-])/.test(text) && /\balias\./i.test(text));
+};
+
 // The variables a command text assigns: each NAME=value word of its commands (a prefix assignment, an env word, or an export). A name given more than once
 // keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
 function assignedValues(commands, inherited = new Map()) {
@@ -706,6 +718,7 @@ function assignedValues(commands, inherited = new Map()) {
       if (!values.includes(value)) assigned.set(name, [...values, value]);
     }
   }
+  if (commands.some((words) => writesConfig(words)) || CONFIG_LOCATION_NAMES.some((name) => assigned.has(name))) assigned.set(CONFIG_WRITTEN, ['']);
   return assigned;
 }
 
@@ -781,8 +794,11 @@ function unreadableConfig(invocation, assigned) {
 function expandGitAliases(tokens, assigned, depth = 0) {
   const invocation = gitInvocation(tokens, assigned);
   if (!invocation || invocation.subcommand === undefined) return [tokens];
-  // A setting this guard cannot read may define the subcommand as an alias. A builtin runs in place of an alias, so only the other subcommands are refused.
-  if (!GIT_BUILTINS.has(invocation.subcommand) && unreadableConfig(invocation, assigned)) return [tokens, unknownAlias(tokens, invocation)];
+  // A setting this guard cannot read, or a config write of the text (CONFIG_WRITTEN), may define the subcommand as an alias. A builtin runs in place of an
+  // alias, so only the other subcommands are refused.
+  if (!GIT_BUILTINS.has(invocation.subcommand) && (assigned.has(CONFIG_WRITTEN) || unreadableConfig(invocation, assigned))) {
+    return [tokens, unknownAlias(tokens, invocation)];
+  }
   const aliases = aliasValues(invocation, assigned);
   const values = aliases.get(invocation.subcommand.toLowerCase());
   if (values === undefined) return [tokens];
