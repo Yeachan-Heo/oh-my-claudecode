@@ -2988,6 +2988,7 @@ const DENIAL_POLL_TOOLS = new Set(['BashOutput', 'TaskOutput']);
 const DENIAL_TEXT_NOT_DONE = 'Action NOT performed: do not write that it succeeded.';
 const DENIAL_TEXT_NO_REPEAT = 'Do not repeat the same call: do independent work or change the plan.';
 const DENIAL_WAY_OUT_GUARDS = new Set(['agent-pool', 'agent-type', 'ultragoal-goal', 'ultragoal-goal-missing']);
+const DENIAL_REPEAT_IS_WAY_OUT = new Set(['read-dedup']);
 function denialWayOut(toolName) {
   return DENIAL_POLL_TOOLS.has(String(toolName || '').trim())
     ? 'Arm a monitor or wait for the notification.'
@@ -3010,7 +3011,12 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
       },
     });
     if (result.release) return null;
-    const texts = [DENIAL_TEXT_NOT_DONE, DENIAL_TEXT_NO_REPEAT, ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : [])];
+    // read-dedup names the identical repeat as its way out, so the do-not-repeat sentence would contradict its reason.
+    const texts = [
+      DENIAL_TEXT_NOT_DONE,
+      ...(DENIAL_REPEAT_IS_WAY_OUT.has(guard) ? [] : [DENIAL_TEXT_NO_REPEAT]),
+      ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : []),
+    ];
     const appended = [denialMarker(result.key, result.n), ...texts, result.text].filter(Boolean).join('\n\n');
     return appended ? `${reason}\n\n${appended}` : reason;
   } catch {

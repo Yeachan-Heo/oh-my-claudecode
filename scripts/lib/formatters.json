@@ -82,7 +82,14 @@
       "command": ["uv", "format", "--", "$FILE"],
       "requires": [
         { "executable": "uv" },
-        { "probe": ["format", "--help"] }
+        { "probe": ["format", "--help"] },
+        {
+          "anyOf": [
+            [{ "file": ["ruff.toml", ".ruff.toml"] }],
+            [{ "fileText": { "files": ["pyproject.toml"], "text": "[tool.ruff]" } }],
+            [{ "fileText": { "files": ["requirements.txt", "pyproject.toml", "Pipfile"], "text": "ruff" } }]
+          ]
+        }
       ]
     },
     {
@@ -120,12 +127,6 @@
       "extensions": [".tf", ".tfvars"],
       "command": ["terraform", "fmt", "$FILE"],
       "requires": [{ "executable": "terraform" }]
-    },
-    {
-      "name": "latexindent",
-      "extensions": [".tex"],
-      "command": ["latexindent", "-w", "-s", "$FILE"],
-      "requires": [{ "executable": "latexindent" }]
     },
     {
       "name": "gleam",

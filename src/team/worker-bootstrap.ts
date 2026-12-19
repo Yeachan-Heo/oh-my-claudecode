@@ -3,7 +3,7 @@ import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import type { CliAgentType } from './model-contract.js';
-import { sanitizeName } from './tmux-session.js';
+import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
 import { teamStateRoot } from './state-paths.js';
 
@@ -109,6 +109,11 @@ export function renderRecoveryContinuationInstruction(instruction: RecoveryConti
 }
 
 /** Exit sentence shared by the worker overlay and the initial task inbox. */
+// A branch name is read from git and pasted into a command the worker runs: a name that is not a plain word is single-quoted.
+export function shellWord(value: string): string {
+  return /^[A-Za-z0-9._/-]+$/.test(value) ? value : shellQuote(value);
+}
+
 export function renderWorkerExitContract(agentType: CliAgentType, reviewerRole = false): string {
   const transitionTaskStatusCommand = formatOmcCliInvocation('team api transition-task-status');
   if (agentType === 'cursor' && reviewerRole) {
@@ -231,7 +236,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const publishSteps = prFlowBaseBranch === undefined ? [] : [
     '4. **Publish** the branch as a pull request (team PR flow is on):',
     '   - Push: `git push -u origin HEAD`',
-    `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${prFlowBaseBranch}\`.`,
+    `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
     '   - Put the PR URL on its own line in the completion result as `PR: <url>`.',
     '   - Never run `gh pr merge` and never push to the base branch; the leader merges.',
     `   - If \`gh\` fails, send its stderr to leader-fixed with \`${sendHelpCommand}\` and transition the task to failed.`,
@@ -258,11 +263,11 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
       'If no task is assigned, wait for an assignment without inventing a task; skip all numbered steps until a task is assigned.',
       persistentCursor
         ? 'Subject to the recovery and idle exceptions above, you MUST complete every applicable step. Transitioning the task does not end the session.'
-        : 'Subject to the recovery and idle exceptions above, you MUST complete every applicable step. For an assigned task, do NOT exit without step 4.',
+        : `Subject to the recovery and idle exceptions above, you MUST complete every applicable step. For an assigned task, do NOT exit without step ${transitionStep}.`,
       '',
       '1. **Claim** your task (run this command first):',
       `   \`${claimTaskCommand}\``,
-      '   Save the `claim_token` from the response — you need it for step 4.',
+      `   Save the \`claim_token\` from the response — you need it for step ${transitionStep}.`,
       '   For ordinary new tasks only: Only after a successful claim may you continue. If the claim fails, do not send the startup ACK or begin work; report the failure to leader-fixed and wait for instructions.',
       '2. **Send exactly one startup ACK** to the leader before work; do not repeat it for later tasks:',
       `   \`${sendAckCommand}\``,

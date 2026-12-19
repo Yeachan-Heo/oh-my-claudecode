@@ -20,7 +20,7 @@ class ProfileError extends Error {
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-local-service']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.

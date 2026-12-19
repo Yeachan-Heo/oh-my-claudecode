@@ -644,7 +644,8 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+  // plain: no global option (-C, -c, --git-dir, ...) and no xargs input: the words after the subcommand are all of its arguments.
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain: index === command.index + 1 && !command.xargs };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -943,19 +944,21 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-function destructiveLabel(tokens) {
+// topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
+// can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
+function destructiveLabel(tokens, topLevel = false) {
   const invocation = gitInvocation(tokens);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
 
-  const { subcommand, args, xargs } = invocation;
+  const { subcommand, args, xargs, plain } = invocation;
   // Under xargs a word of the input completes these subcommands into the destructive form, so the form is refused whatever the static words are.
   if (xargs && XARGS_LABELS.has(subcommand)) return XARGS_LABELS.get(subcommand);
   if (DESTRUCTIVE_SUBCOMMANDS.has(subcommand) && args.some((arg) => arg.includes(UNDECODED))) return UNDECODED_LABEL;
 
   if (subcommand === 'push') {
     // Under the team PR flow the worker's own branch is pushed by design; main has already refused every other push.
-    if (activePrFlow && pushAllowed(args, activePrFlow)) return null;
+    if (activePrFlow && topLevel && plain && pushAllowed(args, activePrFlow)) return null;
     const options = optionsBeforeSeparator(args, [
       '--repo',
       '--push-option',
@@ -1049,7 +1052,7 @@ function destructiveCommandLabel(command, cwd) {
     const tokens = commands[index];
     const nestedCommand = shellCommand(tokens);
     if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
-    const label = destructiveLabel(tokens);
+    const label = destructiveLabel(tokens, index < topLevel);
     if (label) {
       return index < topLevel
         ? destructiveTarget(label, tokens, location)

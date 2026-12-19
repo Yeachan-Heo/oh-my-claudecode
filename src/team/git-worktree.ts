@@ -136,6 +136,15 @@ function localBranchExists(repoRoot: string, branch: string): boolean {
   }
 }
 
+function originBranchExists(repoRoot: string, branch: string): boolean {
+  try {
+    git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isInsideGitRepo(repoRoot: string): boolean {
   try {
     git(repoRoot, ['rev-parse', '--show-toplevel']);
@@ -565,10 +574,13 @@ export function ensureWorkerWorktree(
   const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
   ensureDirWithMode(wtDir);
 
+  // A resumed branch that exists only on origin starts from its remote commit: the work the user named, not the leader's HEAD.
   const args = mode === 'named'
     ? (options.resumeBranch !== undefined && localBranchExists(repoRoot, branch)
       ? ['worktree', 'add', wtPath, branch]
-      : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
+      : options.resumeBranch !== undefined && originBranchExists(repoRoot, branch)
+        ? ['worktree', 'add', '-b', branch, wtPath, `origin/${branch}`]
+        : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
     : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
 

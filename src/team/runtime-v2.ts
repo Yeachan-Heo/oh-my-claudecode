@@ -160,6 +160,7 @@ import {
   renderRecoveryContinuationInstruction,
   renderCursorWorkerGuidance,
   renderWorkerExitContract,
+  shellWord,
 } from "./worker-bootstrap.js";
 import { queueInboxInstruction } from "./mcp-comm.js";
 import {
@@ -1478,7 +1479,7 @@ export function buildV2TaskInstruction(
     : [
         `4. Publish the branch as a pull request (team PR flow is on):`,
         `   - Push: \`git push -u origin HEAD\``,
-        `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${prFlowBaseBranch}\`.`,
+        `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
         `   - Never run \`gh pr merge\` and never push to the base branch; the leader merges.`,
         `   - If \`gh\` fails, send its stderr to leader-fixed and transition the task to failed.`,
       ];

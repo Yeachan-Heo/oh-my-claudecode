@@ -13,6 +13,8 @@ const MERGE = 'gh pr merge';
 const PUSH = 'git push outside the worker branch';
 const PUSH_AFTER_CHANGE = 'git push in the same command as a directory or repository change (split the push into its own command)';
 const PUSH_AFTER_BRANCH = 'git push in the same command as a branch change (split the push into its own command)';
+const PUSH_WRAPPED = 'git push behind a wrapper command (run the push as a plain git push)';
+const REMOTE = 'a change of a remote or of a URL rewrite (git remote, git config remote.* or url.*)';
 const MAX_DEPTH = 8;
 const PUSH_REMOTE = 'origin';
 // Git global options that take a value in the next word (the `=` forms carry it inline).
@@ -28,6 +30,10 @@ const EXPORTERS = new Set(['export', 'declare', 'typeset', 'local', 'readonly'])
 const BRANCH_MOVING = new Set(['checkout', 'switch', 'reset', 'rebase', 'merge', 'pull', 'am', 'cherry-pick', 'revert', 'update-ref', 'symbolic-ref', 'worktree']);
 // `git branch` moves or renames a branch only with one of these options. A listing, the creation of a branch and --show-current leave HEAD alone.
 const BRANCH_CHANGE_OPTIONS = new Set(['-m', '-M', '--move', '-c', '-C', '--copy', '-d', '-D', '--delete', '-f', '--force', '-u', '--set-upstream-to', '--unset-upstream']);
+// Subcommands of git remote that change a remote; git config changes one with a write option, or with two words (a key and a value).
+const REMOTE_SUBCOMMANDS = new Set(['set-url', 'add', 'rename', 'remove', 'rm', 'set-head']);
+const CONFIG_WRITE_OPTIONS = new Set(['--unset', '--unset-all', '--add', '--replace-all', '--rename-section', '--remove-section']);
+const REMOTE_CONFIG_KEY = /^(?:remote|url)\./i;
 // Push options that take a value in the next word.
 const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
 // Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
@@ -137,7 +143,8 @@ function branchMoves(args) {
   return args.some((arg) => BRANCH_CHANGE_OPTIONS.has(arg) || arg.startsWith('--set-upstream-to=') || /^-[A-Za-z]*[mMcCdDfu]/.test(arg));
 }
 
-function checkGit(words, ctx, out) {
+// `wrapped`: the git command runs behind a command this guard does not read (scanArgs), so a push of it is refused.
+function checkGit(words, ctx, out, wrapped = false) {
   let repoRedirect = false;
   let j = 0;
   while (j < words.length && words[j].text.startsWith('-')) {
@@ -154,8 +161,16 @@ function checkGit(words, ctx, out) {
   const args = words.slice(j + 1).map((w) => w.text);
   if (BRANCH_MOVING.has(subcommand) || (subcommand === 'branch' && branchMoves(args))) ctx.scan.branchMoved = true;
   if (subcommand === 'push') {
-    if (repoRedirect || !pushAllowed(args, ctx)) out.push(PUSH);
+    if (wrapped) out.push(PUSH_WRAPPED);
+    else if (repoRedirect || !pushAllowed(args, ctx)) out.push(PUSH);
     else ctx.scan.allowedPushes += 1;
+  }
+  // A persistent change of a remote or of a URL rewrite would send a later push elsewhere, so it is refused as a change.
+  if (subcommand === 'remote' && REMOTE_SUBCOMMANDS.has(args.find((a) => !a.startsWith('-')))) out.push(REMOTE);
+  if (subcommand === 'config') {
+    const positional = args.filter((a) => !a.startsWith('-'));
+    const writes = positional.length >= 2 || args.some((a) => CONFIG_WRITE_OPTIONS.has(a));
+    if (writes && positional.some((a) => REMOTE_CONFIG_KEY.test(a))) out.push(REMOTE);
   }
 }
 
@@ -167,11 +182,11 @@ function checkGh(words, ctx, out) {
     return;
   }
   const texts = words.map((w) => w.text);
+  // A flag may stand between pr and merge (gh pr -R owner/repo merge), so merge is read anywhere after pr; the API that merges is read by its path or mutation.
+  const pr = texts.indexOf('pr');
+  if (pr !== -1 && texts.indexOf('merge', pr + 1) !== -1) out.push(MERGE);
+  else if (texts.includes('api') && texts.some((t) => /merge/i.test(t))) out.push(MERGE);
   for (let k = 0; k + 1 < texts.length; k += 1) {
-    if (texts[k] === 'pr' && texts[k + 1] === 'merge') {
-      out.push(MERGE);
-      return;
-    }
     if (texts[k] === 'pr' && texts[k + 1] === 'checkout') ctx.scan.branchMoved = true;
   }
 }
@@ -225,12 +240,33 @@ function checkWords(tokens, src, ctx, out, depth) {
     || (EXPORTERS.has(name) && rest.some((w) => REDIRECT_VARIABLE.test(w.text)))) {
     ctx.scan.redirected = true;
   }
+  // git or gh under xargs: the input appends words to the command, so the command is not known.
+  if ((name === 'git' || name === 'gh') && words.slice(0, i).some((w) => basename(w.text) === 'xargs')) {
+    out.push(UNREADABLE);
+    return;
+  }
   if (name === 'git') checkGit(rest, ctx, out);
   else if (name === 'gh') checkGh(rest, ctx, out);
   else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
   else if (SHELLS.has(name)) {
     const option = rest.findIndex((w) => SHELL_TEXT_OPTION.test(w.text));
     if (option !== -1 && rest[option + 1] !== undefined) scanText(rest[option + 1].text, ctx, out, depth + 1);
+  } else scanArgs(rest, ctx, out);
+}
+
+// A command this guard does not read runs the git or gh words among its words: a wrapper it does not list (setsid, flock, stdbuf, doas, find -exec)
+// or a program it does not know. Each git or gh word starts its command, read as a direct command, but a push behind such a command is refused:
+// the wrapper may change what runs. A word that is not known next to push or merge makes the command unreadable.
+function scanArgs(rest, ctx, out) {
+  if (rest.some((w) => w.unknown) && rest.some((w) => w.text === 'push' || w.text === 'merge')) {
+    out.push(UNREADABLE);
+    return;
+  }
+  for (let k = 0; k < rest.length; k += 1) {
+    if (rest[k].unknown) continue;
+    const name = basename(rest[k].text);
+    if (name === 'git') checkGit(rest.slice(k + 1), ctx, out, true);
+    else if (name === 'gh') checkGh(rest.slice(k + 1), ctx, out);
   }
 }
 

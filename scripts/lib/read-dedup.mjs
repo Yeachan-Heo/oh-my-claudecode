@@ -166,11 +166,14 @@ export function recordReadDedup({ stateDir, sessionId, agentId = '', toolName, t
   }
 }
 
-function denyReason(displayPath) {
+// After a full read every targeted read is held, so another range is refused too: only the identical repeat goes through.
+function denyReason(displayPath, fullyResident) {
+  const way = fullyResident
+    ? 'repeat the identical call right away and it will be returned.'
+    : 'repeat the identical call right away and it will be returned, or read with a different offset and limit.';
   return (
     `[READ DEDUP] ${displayPath} is unchanged since your last Read in this conversation, so its content is still in the context. ` +
-    'Use the earlier result. If you no longer have it, repeat the identical call right away and it will be returned, ' +
-    'or read with a different offset and limit. Off switch: unset OMC_READ_DEDUP.'
+    `Use the earlier result. If you no longer have it, ${way} Off switch: unset OMC_READ_DEDUP.`
   );
 }
 
@@ -223,7 +226,7 @@ export function readDedupDenial({ stateDir, sessionId, agentId = '', toolInput, 
     }
     records[real] = { ...record, deniedKey: requestKey };
     saveRecords(file, records);
-    return denyReason(rawPath);
+    return denyReason(rawPath, record.residentFull === true);
   } catch {
     return null;
   }

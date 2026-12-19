@@ -340,17 +340,17 @@ export function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGE
       break;
     }
     const run = runFormatter(plan, root, deadline);
-    if (!run.ok) {
-      outcome.errors.push(`${entry.name}: ${run.error}`);
-      continue;
-    }
-    outcome.formatter = entry.name;
+    if (run.ok) outcome.formatter = entry.name;
+    else outcome.errors.push(`${entry.name}: ${run.error}`);
+    // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the digest is read after every run.
     try {
       outcome.changed = digest(readRegularFile(file)) !== before;
     } catch (error) {
       outcome.errors.push(`${entry.name}: cannot read the formatted file (${error?.code ?? 'error'})`);
+      return outcome;
     }
-    return outcome;
+    // A run that succeeded ends the loop, and so does one that rewrote the file: the next formatter must not run on the rewritten file.
+    if (run.ok || outcome.changed) return outcome;
   }
   return outcome;
 }
