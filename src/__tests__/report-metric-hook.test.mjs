@@ -69,6 +69,15 @@ const CHART = {
   rows: [{ label: 'opus', value: 10 }, { label: 'haiku', value: 5 }],
 };
 
+// Every .json file under the state directory of the test, sorted: an unsafe call must leave this list as it was.
+function jsonFiles() {
+  try {
+    return readdirSync(join(TMP, 'central'), { recursive: true }).map(String).filter((name) => name.endsWith('.json')).sort();
+  } catch {
+    return [];
+  }
+}
+
 // The file of an agent under the session directory of the state root (the layout of the root depends on the workspace).
 function metricFile(sid, key = 'main') {
   const found = readdirSync(join(TMP, 'central'), { recursive: true })
@@ -127,6 +136,25 @@ describe('report_metric hook: the PostToolUse verifier saves the chart', () => {
       { title: 'other', rows: [{ label: 'b', value: 2 }] },
       { title: 'same', rows: [{ label: 'a', value: 9 }] },
     ]);
+  });
+
+  it('a call with an agent_id writes the file of that agent beside main.json and leaves main.json as it was', async () => {
+    const p = newProject();
+    await run(postToolUse(p, TOOL, CHART), envFor());
+    const agentChart = { title: 'Subagent chart', rows: [{ label: 'x', value: 3 }] };
+    await run(postToolUse(p, TOOL, agentChart, { agent_id: 'a1' }), envFor());
+    expect(JSON.parse(readFileSync(metricFile(p.sid, 'a1'), 'utf8')).charts).toEqual([agentChart]);
+    expect(JSON.parse(readFileSync(metricFile(p.sid), 'utf8')).charts).toEqual([CHART]);
+  });
+
+  it.each([
+    ['agent_id', { agent_id: '../x' }],
+    ['session_id', { session_id: '../x' }],
+  ])('a call with an unsafe %s writes no file', async (_label, extra) => {
+    const p = newProject();
+    const before = jsonFiles();
+    await run(postToolUse(p, TOOL, CHART, extra), envFor());
+    expect(jsonFiles()).toEqual(before);
   });
 
   it('removes escape sequences and control characters from the title and labels', async () => {

@@ -1,16 +1,22 @@
 /**
- * report_metric charts: which charts the HUD shows (by the agent's completion time and the main thread's last update),
- * and which files are removed at session end (the ending session's metrics, files older than 14 days elsewhere).
+ * report_metric charts: which charts the HUD shows (by the agent's completion time and the main thread's last update), what
+ * the HUD reader returns from the files the hook writes, and which files are removed at session end (the ending session's
+ * metrics, files older than 14 days elsewhere).
  */
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  metricsDir,
   pruneReportMetricFiles,
+  readReportMetricCharts,
+  recordReportMetric,
+  REPORT_METRIC_FILE_MAX_BYTES,
   removeSessionReportMetrics,
   selectVisibleCharts,
 } from '../../scripts/lib/report-metric.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
@@ -35,6 +41,60 @@ describe('report_metric HUD visibility', () => {
   it('the main thread expires 30 minutes after its last update: 31 minutes gives no chart, 29 minutes does', () => {
     expect(selectVisibleCharts([agent('main', NOW - 31 * MIN)], NOW, completedAt)).toEqual([]);
     expect(selectVisibleCharts([agent('main', NOW - 29 * MIN)], NOW, completedAt)).toHaveLength(1);
+  });
+});
+
+describe('report_metric HUD reader', () => {
+  let root;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-report-metric-reader-'));
+  });
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('returns the charts the hook wrote, the main thread first, and the file of an agent after it', async () => {
+    vi.stubEnv('OMC_STATE_DIR', join(root, 'central'));
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', undefined);
+    const cwd = join(root, 'repo');
+    mkdirSync(cwd, { recursive: true });
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    const mainChart = { title: 'main', rows: [{ label: 'a', value: 1 }] };
+    const agentChart = { title: 'sub', rows: [{ label: 'b', value: 2 }] };
+    const tool = 'mcp__plugin_oh-my-claudecode_t__report_metric';
+    expect(await recordReportMetric({ tool_name: tool, tool_input: agentChart, session_id: 'rt-session', cwd, agent_id: 'a1' }, NOW)).toBe(true);
+    expect(await recordReportMetric({ tool_name: tool, tool_input: mainChart, session_id: 'rt-session', cwd }, NOW)).toBe(true);
+    expect(readReportMetricCharts(omcRoot, 'rt-session')).toEqual([
+      { agent: 'main', updated_at: NOW, charts: [mainChart] },
+      { agent: 'a1', updated_at: NOW, charts: [agentChart] },
+    ]);
+  });
+
+  it('skips an oversized file, a file of another version, a damaged file, a file without an update time and a refused chart', () => {
+    const omcRoot = join(root, 'skip');
+    const dir = metricsDir(omcRoot, 'skip-session');
+    mkdirSync(dir, { recursive: true });
+    const good = { version: 1, agent: 'main', updated_at: NOW, charts: [chart] };
+    const files = {
+      'main.json': good,
+      'big.json': { ...good, agent: 'big', pad: 'x'.repeat(REPORT_METRIC_FILE_MAX_BYTES) },
+      'old.json': { ...good, agent: 'old', version: 2 },
+      'no-time.json': { version: 1, agent: 'no-time', charts: [chart] },
+      'refused.json': { ...good, agent: 'refused', charts: [{ title: 't', rows: [{ label: 'a', value: -1 }] }] },
+    };
+    for (const [name, record] of Object.entries(files)) writeFileSync(join(dir, name), JSON.stringify(record));
+    writeFileSync(join(dir, 'broken.json'), '{not json');
+    expect(readReportMetricCharts(omcRoot, 'skip-session')).toEqual([{ agent: 'main', updated_at: NOW, charts: [chart] }]);
+  });
+
+  it('returns nothing for an unsafe session id or a session without metrics', () => {
+    const omcRoot = join(root, 'empty');
+    expect(readReportMetricCharts(omcRoot, 'no-such-session')).toEqual([]);
+    expect(readReportMetricCharts(omcRoot, '../x')).toEqual([]);
   });
 });
 

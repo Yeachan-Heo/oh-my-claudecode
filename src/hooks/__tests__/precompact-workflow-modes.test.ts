@@ -9,6 +9,10 @@ import { processPreCompact, type PreCompactInput } from '../pre-compact/index.js
 import { findLatestCheckpointForRestore, restorePreCompactCheckpoint } from '../pre-compact/restore.js';
 // @ts-expect-error Classic-hook helper is a JS module loaded directly by the tests.
 import { registryPath } from '../../../scripts/lib/jev-compaction-state.mjs';
+// @ts-expect-error SessionStart helper is a JS module loaded directly by the tests.
+import { preparePreCompactCheckpointRestore } from '../../../scripts/lib/precompact-restore.mjs';
+// @ts-expect-error Text cleaning module is a JS module loaded directly by the tests.
+import * as contextTextWriters from '../../../scripts/lib/context-text-sanitize.mjs';
 
 function makePreCompactInput(project: string, sessionId: string): PreCompactInput {
   return {
@@ -75,6 +79,18 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
     expect(restored).toMatchObject({ marker_status: 'written' });
     expect(restored?.text).toContain('G002-second');
     expect(restored?.text).toContain('.omc/ultragoal/goals.json');
+  });
+
+  it('restores the ultragoal story and plan artifact through the SessionStart helper, with and without the cleaning writers', async () => {
+    const sessionId = 'ultragoal-session-start';
+    writeUltragoalPlan(project);
+    expect(writeModeState('ultragoal', { active: true, session_id: sessionId }, project, sessionId)).toBe(true);
+    await processPreCompact(makePreCompactInput(project, sessionId));
+
+    const omcRoot = getOmcRoot(project);
+    const line = '- ultragoal (cycle 0) story G002-second artifact .omc/ultragoal/goals.json';
+    expect(preparePreCompactCheckpointRestore(omcRoot, sessionId, contextTextWriters).text).toContain(`${line}\n`);
+    expect(preparePreCompactCheckpointRestore(omcRoot, sessionId).text).toContain(`${line}\n`);
   });
 
   it('does not checkpoint the ultragoal plan for a session that did not start the ultragoal', async () => {
