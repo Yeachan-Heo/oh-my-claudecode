@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -90,11 +90,15 @@ function initLeaderRepo(dir: string, branch: string): void {
   git(['commit', '-q', '-m', 'Initial commit']);
 }
 
+const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+const PR_LINE = 'gh pr create --fill --base main';
+
 describe('runtime-v2 PR flow wiring', () => {
   let cwd = '';
   let home = '';
 
   beforeEach(async () => {
+    vi.clearAllMocks();
     home = await mkdtemp(join(tmpdir(), 'pr-flow-wiring-home-'));
     vi.stubEnv('HOME', home);
     vi.stubEnv('USERPROFILE', home);
@@ -226,5 +230,96 @@ describe('runtime-v2 PR flow wiring', () => {
 
     const config = await readTeamConfig('pr-flow-off', cwd);
     expect(config?.pr_flow_base_branch).toBeUndefined();
+  });
+
+  // The worker's start: the pane env, the overlay on disk and the startup instruction follow the team's stored decision.
+  it.each([
+    ['on', '1', true],
+    ['off', '', false],
+  ] as const)('starts the worker with the flow %s: pane env, overlay and instruction', async (_label, flow, expectedOn) => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', flow);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = `pr-flow-start-${expectedOn ? 'on' : 'off'}`;
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const paneConfig = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { envVars: Record<string, string | undefined> } | undefined;
+    const overlay = await readFile(join(cwd, '.omc', 'state', 'team', teamName, 'workers', 'worker-1', 'AGENTS.md'), 'utf8');
+    const instruction = mocks.queueInboxInstruction.mock.calls[0]?.[0]?.inbox as string | undefined;
+    expect(paneConfig?.envVars.OMC_TEAM_PR_FLOW).toBe(expectedOn ? '1' : undefined);
+    expect(overlay.includes(PR_LINE)).toBe(expectedOn);
+    expect(instruction).toBeDefined();
+    expect(instruction!.includes(PR_LINE)).toBe(expectedOn);
+  });
+
+  it('refuses OMC_TEAM_RESUME_BRANCH when the worktree mode is disabled', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', '');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-disabled',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH needs a worktree mode other than disabled');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  it('refuses OMC_TEAM_RESUME_BRANCH for a team of two workers', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-two',
+      workerCount: 2,
+      agentTypes: ['claude', 'claude'],
+      tasks: [{ subject: 'Task 1', description: 'Do it' }, { subject: 'Task 2', description: 'Do it too' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  // A recovered worker is started from the team's stored flow, not from the caller's environment: the stored flow wins both ways.
+  it.each([
+    ['stored on, caller off', '1', '', '1'],
+    ['stored off, caller on', '', '1', undefined],
+  ] as const)('the recovery pane env follows the stored flow (%s)', async (_label, storedFlow, callerFlow, expected) => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', storedFlow);
+    const { startTeamV2, buildRecoveryPaneContext } = await import('../runtime-v2.js');
+    const teamName = `pr-flow-recovery-${storedFlow ? 'on' : 'off'}`;
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    vi.stubEnv('OMC_TEAM_PR_FLOW', callerFlow);
+    const pending = await buildRecoveryPaneContext(
+      { teamName, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: INSTANCE_ID } as never,
+      { workerName: 'worker-1', recoveryId: 'recovery-1', replacementGeneration: 1 } as never,
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], working_dir: cwd } as never,
+      { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/claude', args: [] } as never,
+      { provider: 'tmux', providerTarget: 'demo-session:0', paneId: '%2', splitTarget: '', leaderPaneId: '%1', reservedPaneIds: [], source: 'adopted' } as never,
+      'attempt-1',
+      INSTANCE_ID as never,
+    );
+
+    expect(pending.gate.env?.OMC_TEAM_PR_FLOW).toBe(expected);
   });
 });

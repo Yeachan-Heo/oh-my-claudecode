@@ -29,6 +29,13 @@ function freePort() {
 // Every start appends "start <pid>" to the spawn log, so the test counts the starts and finds the pid of the server.
 // While a file named fail-next (or fail-forever) sits next to the spawn log, /models answers 500: fail-next is removed by the
 // first answer that fails, fail-forever stays.
+// A start script that runs the stub as its child and does not exec it, so the shell stays the parent of the server.
+function startScript(dir, stub, port, spawnLog, mode) {
+  const file = join(dir, 'start-llm.sh');
+  writeFileSync(file, `#!/bin/sh\n'${process.execPath}' '${stub}' '${port}' '${spawnLog}' '${mode}'\n`, { mode: 0o755 });
+  return file;
+}
+
 function stubServer(dir) {
   const file = join(dir, 'stub-llm.mjs');
   writeFileSync(file, [
@@ -75,18 +82,21 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   afterAll(() => tmp.cleanup());
 
   // A fresh fixture: profile with a localService, home, an original --settings file, the fake claude.
-  const fixture = async ({ mode = 'ok', idleStopMs = 1000, readyTimeoutMs = 5000, localService = {} } = {}) => {
+  // wrapper: the service command is a shell script that runs the stub without exec (see startScript).
+  const fixture = async ({ mode = 'ok', idleStopMs = 1000, readyTimeoutMs = 5000, localService = {}, wrapper = false } = {}) => {
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
     const port = await freePort();
     const stub = stubServer(dir);
     const spawnLog = join(dir, 'spawn.log');
     const baseUrl = `http://127.0.0.1:${port}`;
+    const command = wrapper
+      ? { command: '/bin/sh', args: [startScript(dir, stub, port, spawnLog, mode)] }
+      : { command: process.execPath, args: [stub, String(port), spawnLog, mode] };
     const p = writeProfile(dir, {
       baseUrl,
       localService: {
-        command: process.execPath,
-        args: [stub, String(port), spawnLog, mode],
+        ...command,
         readyTimeoutMs,
         idleStopMs,
         ...localService,
@@ -170,6 +180,27 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(stop.status, stop.stderr).toBe(0);
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
     expect(cli(f, 'logs').stdout).toContain('stub: listening');
+  });
+
+  // A start script that does not exec the model: the shell is the parent of the server. The service ends the model process itself, not
+  // only the shell, so the model does not keep its port and its memory.
+  it('(12) a start script that does not exec the server: the idle stop ends the server process, not only the script', async () => {
+    const f = await fixture({ wrapper: true, idleStopMs: 1000 });
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(await waitProcessGone(serverPid(f), 4000)).toBe(true);
+    expect(JSON.parse(cli(f, 'status').stdout)).toMatchObject({ healthy: false, server: 'stopped' });
+  });
+
+  it('(13) a start script that does not exec the server: the stop command ends the server process too', async () => {
+    const f = await fixture({ wrapper: true, idleStopMs: 0 });
+    const r = await launch(f, { args: ['--bg', '--name', 'x', '--settings', f.original, 'prompt'] });
+    expect(r.status, r.stderr).toBe(0);
+    await new Promise((done) => setTimeout(done, 1500));
+    expect(processAlive(serverPid(f))).toBe(true);
+    const stop = cli(f, 'stop');
+    expect(stop.status, stop.stderr).toBe(0);
+    expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
   });
 
   it('(5) a relative command: exit 2 before any start, the service is not started', async () => {

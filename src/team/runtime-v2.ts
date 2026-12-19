@@ -2825,7 +2825,7 @@ async function cleanupRecoveryPaneAttempt(
   return false;
 }
 
-async function buildRecoveryPaneContext(
+export async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
   worker: WorkerInfo,

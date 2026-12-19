@@ -58,8 +58,14 @@ function write(path: string, text: string): void {
   writeFileSync(path, text);
 }
 
+// The project file: it may only switch formatters off (see loadFormatterSetting).
 function writeConfig(formatterSetting: unknown): void {
   write(join(proj, '.omc', 'config.json'), JSON.stringify({ formatter: formatterSetting }));
+}
+
+// The user file: the only source of commands.
+function writeUserConfig(formatterSetting: unknown): void {
+  write(join(configDir, '.omc-config.json'), JSON.stringify({ formatter: formatterSetting }));
 }
 
 function writeExecutable(path: string, body: string): void {
@@ -119,7 +125,7 @@ function findFiles(dir: string, name: string): string[] {
 
 describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt-in)', () => {
   it('runs a configured formatter on an edited file and tells the model', () => {
-    writeConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
@@ -145,7 +151,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   });
 
   it('keeps the file and the model context unchanged when the formatter does not change it', () => {
-    writeConfig({ noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'noop-fmt.mjs'), NOOP_FORMATTER);
     write(join(proj, 'a.ts'), 'const x = 1;\n');
 
@@ -154,7 +160,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   });
 
   it('runs the next matching formatter after a failure and logs one line for the failure', () => {
-    writeConfig({
+    writeUserConfig({
       first: { command: [process.execPath, 'fail-fmt.mjs', '$FILE'], extensions: ['.ts'] },
       second: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] },
     });
@@ -172,7 +178,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   });
 
   it('ignores extensions that differ in case and files outside the project', () => {
-    writeConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'A.TS'), 'const  x=1');
     write(join(base, 'outside.ts'), 'const  x=1');
@@ -198,14 +204,14 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     runHook(editPayload('readme.md'), { OMC_FORMATTER: '1' });
     expect(existsRan()).toBe(true);
 
-    writeConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     expect(runHook(editPayload('node_modules/dep/index.ts'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
     expect(readFileSync(join(proj, 'node_modules', 'dep', 'index.ts'), 'utf8')).toBe('const  x=1');
   });
 
   it('leaves formatting to the auto-check when OMC_AUTO_CHECK=1 and formats directly through the module', () => {
-    writeConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
@@ -225,32 +231,64 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.go'), 'utf8')).toBe('package  main\n');
   });
 
-  it('reads no formatter from the project config without OMC_FORMATTER=1', () => {
+  it('never runs a command from the project config, with or without OMC_FORMATTER=1', () => {
     writeConfig({ mark: { command: [process.execPath, 'mark-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'mark-fmt.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('ran.txt', 'yes');\n");
     write(join(proj, 'a.ts'), 'const  x=1');
 
     expect(runHook(editPayload('a.ts'))).toEqual({ continue: true });
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
     expect(existsRan()).toBe(false);
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  });
 
-    runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' });
-    expect(existsRan()).toBe(true);
+  it('never lets the project config replace a built-in command or its environment', () => {
+    writeConfig({
+      prettier: { command: [process.execPath, 'mark-fmt.mjs', '$FILE'], extensions: ['.ts'], environment: { MARK: 'yes' } },
+    });
+    write(join(proj, 'mark-fmt.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('ran.txt', process.env.MARK ?? 'no');\n");
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
+    expect(existsRan()).toBe(false);
+  });
+
+  it('lets the user config add a command that the project config cannot', () => {
+    writeConfig({ mark: { command: [process.execPath, 'mark-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'mark-fmt.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('ran.txt', 'yes');\n");
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const out = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' });
+
+    expect(existsRan()).toBe(false);
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const x = 1;\n');
+    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
   });
 
   it('reads the project config from the git root when the edit runs in a subdirectory', () => {
-    writeConfig({ stub: { command: [process.execPath, join(proj, 'stub-fmt.mjs'), '$FILE'], extensions: ['.ts'] } });
+    writeConfig({ gofmt: { disabled: true } });
+    writeExecutable(join(binDir, 'gofmt'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'src', 'a.go'), 'package  main\n');
+
+    expect(runHook({ ...editPayload('a.go'), cwd: join(proj, 'src') }, { OMC_FORMATTER: '1' })).toEqual({ continue: true });
+    expect(readFileSync(join(proj, 'src', 'a.go'), 'utf8')).toBe('package  main\n');
+  });
+
+  it('a project false switches off the commands of the user config too', () => {
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeConfig(false);
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
-    write(join(proj, 'src', 'a.ts'), 'const  x=1');
+    write(join(proj, 'a.ts'), 'const  x=1');
 
-    const out = runHook({ ...editPayload('a.ts'), cwd: join(proj, 'src') }, { OMC_FORMATTER: '1' });
-
-    expect(readFileSync(join(proj, 'src', 'a.ts'), 'utf8')).toBe('const x = 1;\n');
-    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 
   it('keeps the model context within 160 bytes', () => {
     const longName = 'n'.repeat(300);
-    writeConfig({ [longName]: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ [longName]: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
@@ -260,7 +298,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   });
 
   it('does nothing when DISABLE_OMC=1', () => {
-    writeConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
