@@ -26,7 +26,7 @@ afterEach(() => {
 function fakeIo(overrides: Partial<WebchatRunIo> = {}): WebchatRunIo {
   return {
     buildPack: () => 'PACK',
-    copyClipboard: vi.fn(),
+    copyClipboard: vi.fn(() => 'wl-copy'),
     readClipboard: () => '',
     fileSignature: () => 'same',
     nextLine: vi.fn(async () => ''),
@@ -138,7 +138,7 @@ describe('omc webchat run', () => {
     expect(failures).toHaveLength(1);
   });
 
-  it('reads an empty clipboard as no text when a reader is installed and exits non-zero', () => {
+  it('reports a reader that is installed and exits non-zero as a failed read, not as an empty clipboard', () => {
     const bin = mkdtempSync(join(root, 'bin-'));
     writeFileSync(join(bin, 'wl-paste'), '#!/bin/sh\nexit 1\n');
     chmodSync(join(bin, 'wl-paste'), 0o755);
@@ -146,10 +146,32 @@ describe('omc webchat run', () => {
     delete process.env.OMC_WEBCHAT_PASTE_CMD;
     process.env.PATH = bin;
     try {
-      expect(readClipboardText(root)).toBe('');
+      expect(() => readClipboardText(root)).toThrow(/wl-paste exited with status 1/);
     } finally {
       process.env.PATH = previousPath;
     }
+  });
+
+  it('keeps running when the first read fails, and logs the failure once', async () => {
+    const io = fakeIo({
+      readClipboard: () => {
+        throw new Error('wl-paste exited with status 1');
+      },
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
+
+    const failures = vi.mocked(io.log).mock.calls.filter(([line]) => String(line).startsWith('Clipboard not read'));
+    expect(failures).toHaveLength(1);
+  });
+
+  it('names the OSC 52 fallback in the log, not the clipboard tool', async () => {
+    const io = fakeIo({ copyClipboard: vi.fn(() => 'OSC 52') });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 1 });
+
+    expect(io.log).toHaveBeenCalledWith(expect.stringContaining('OSC 52'));
+    expect(io.log).not.toHaveBeenCalledWith('Copied code context to clipboard');
   });
 
   it('refuses to read the clipboard when no reader is installed', () => {

@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -98,20 +99,44 @@ describe('omc-channel server', () => {
 
   it('truncates content to the channel byte limit on a character boundary', async () => {
     const { server, received } = await connect();
-    writeFileSync(
-      join(inbox, 'c.json'),
-      JSON.stringify({
-        content: '\u00e9'.repeat(CHANNEL_CONTENT_MAX_BYTES),
-        meta: { kind: 'note', file: 'c.py', line: 2 },
-      }),
-    );
+    // One ASCII byte first, so the limit falls inside a two-byte character: a cut at the byte limit alone would split it.
+    const content = `a${'\u00e9'.repeat(CHANNEL_CONTENT_MAX_BYTES)}`;
+    writeFileSync(join(inbox, 'c.json'), JSON.stringify({ content, meta: { kind: 'note', file: 'c.py', line: 2 } }));
 
     await deliverChannelInbox(server, inbox);
     await waitFor(() => received.length === 1);
 
     const params = received[0].params as { content: string };
     expect(Buffer.byteLength(params.content)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
-    expect(params.content.endsWith('\ufffd')).toBe(false);
+    expect(params.content).not.toContain('\ufffd');
+    // The longest whole-character prefix: 'a' and 999 two-byte characters, 1999 bytes.
+    expect(params.content).toBe(`a${'\u00e9'.repeat(999)}`);
+  });
+
+  it('sends an entry whose claim was left by a server that is no longer running', async () => {
+    const { server, received } = await connect();
+    // A pid that has exited: no server owns the claim any more.
+    const exited = spawnSync(process.execPath, ['-e', '']).pid as number;
+    writeFileSync(
+      join(inbox, `stranded.json.${exited}-0123456789ab.claim`),
+      JSON.stringify({ content: 'sent after a crash', meta: { kind: 'note' } }),
+    );
+
+    await deliverChannelInbox(server, inbox);
+    await waitFor(() => received.length === 1);
+
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['stranded.json']);
+  });
+
+  it('leaves a claim whose server is still running alone', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, `busy.json.${process.pid}-0123456789ab.claim`), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
+
+    await deliverChannelInbox(server, inbox);
+    await sleep(50);
+
+    expect(received).toHaveLength(0);
+    expect(existsSync(join(inbox, `busy.json.${process.pid}-0123456789ab.claim`))).toBe(true);
   });
 
   it('delivers an entry once when two servers poll the same inbox', async () => {

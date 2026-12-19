@@ -189,4 +189,31 @@ describe('startAiCommentWatch with the channel sink and the state root inside th
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('does not send an unquoted AI comment written into its own state directory', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-ai-comments-state-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const omcRoot = join(repo, '.omc');
+      mkdirSync(omcRoot, { recursive: true });
+      const inbox = () => (existsSync(channelInboxDir(omcRoot)) ? readdirSync(channelInboxDir(omcRoot)).filter((n) => n.endsWith('.json')) : []);
+      const watch = startAiCommentWatch({
+        root: repo,
+        omcRoot,
+        debounceMs: 50,
+        deliver: (delivery) => deliverToChannelInbox(omcRoot, delivery),
+      });
+      try {
+        // A state file in a format the comment detector would read: only the state guard keeps it from being sent.
+        writeFileSync(join(omcRoot, 'notes.py'), '# AI! do x\n');
+        await sleep(800);
+
+        expect(inbox()).toHaveLength(0);
+      } finally {
+        watch.close();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

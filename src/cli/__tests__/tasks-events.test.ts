@@ -103,6 +103,26 @@ describe('omc tasks events', () => {
     expect(names).toEqual(['000000000005.json', '000000000006.json', '000000000007.json', '000000000008.json', '000000000009.json']);
   });
 
+  it('follows a backlog of more records than one batch without waiting a second between full batches', async () => {
+    const since = L.readJournal(0, 1, env()).floor - 1;
+    const expected = L.readJournal(Math.max(since, 0), 1000, env()).records.length;
+    expect(expected).toBeGreaterThanOrEqual(3);
+    const stdin = new PassThrough();
+    const lines: string[] = [];
+    const started = Date.now();
+    const run = events(['tail'], { since: String(Math.max(since, 0)), limit: '2', follow: true, exitOnStdinEof: true, stdin, write: (text) => { lines.push(text); } });
+
+    while (lines.length < expected && Date.now() - started < 5000) await new Promise((resolve) => setTimeout(resolve, 10));
+    const elapsed = Date.now() - started;
+    stdin.end();
+    const result = await run;
+
+    expect(result.code).toBe(0);
+    expect(lines).toHaveLength(expected);
+    // Three batches of two: a sleep after each full batch would take two seconds.
+    expect(elapsed).toBeLessThan(1500);
+  });
+
   it('releases an open stdin when a follow run is refused for a checkpoint below the window', async () => {
     const stdin = new PassThrough();
     const endListeners = stdin.listenerCount('end');

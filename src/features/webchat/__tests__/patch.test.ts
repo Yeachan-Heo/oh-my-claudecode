@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { applyWebchatBlocks, parseWebchatBlocks } from '../patch.js';
 
 const FENCE = '```';
+const isRoot = process.getuid?.() === 0;
 
 let root: string;
 
@@ -73,6 +74,30 @@ describe('parseWebchatBlocks', () => {
 
   it('refuses a SEARCH section without the REPLACE marker', () => {
     expect(() => parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\none\n=======\nONE\n')).toThrow(/REPLACE/);
+  });
+
+  it('does not take a bold heading above a fence for a file path', () => {
+    expect(parseWebchatBlocks(`**Usage**\n\`\`\`bash\nnpm test\n\`\`\`\n`)).toEqual([]);
+  });
+
+  it('takes a bare name as a path only when that file exists in the repository', () => {
+    const text = `Makefile\n${FENCE}\nall:\n${FENCE}\n`;
+
+    expect(parseWebchatBlocks(text, { root })).toEqual([]);
+    writeFileSync(join(root, 'Makefile'), 'all:\n');
+    expect(parseWebchatBlocks(text, { root })).toEqual([{ kind: 'file', path: 'Makefile', content: 'all:\n' }]);
+  });
+
+  it('refuses a whole-file block that closes at a bare inner fence when another fence follows it without a path line', () => {
+    const text = `README.md\n${FENCE}\n# T\n${FENCE}\nls\n${FENCE}\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
+  });
+
+  it('keeps two whole-file blocks with consecutive path lines', () => {
+    const text = `a.ts\n${FENCE}\nx\n${FENCE}\nb.ts\n${FENCE}\ny\n${FENCE}\n`;
+
+    expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual(['a.ts', 'b.ts']);
   });
 });
 
@@ -195,13 +220,70 @@ describe('applyWebchatBlocks', () => {
     '.git/hooks/pre-commit',
     '.GIT/hooks/pre-commit',
     '.Claude/settings.json',
+    '.git./hooks/pre-commit',
+    '.claude./settings.json',
+    '.omc./state.json',
+    'id_rsa',
   ])('refuses to write %s, as the copy path does, and writes nothing', (path) => {
     writeFileSync(join(root, '.env'), 'SECRET=1\n');
+    // A bare name is a path only when that file exists (the answer's path line is read against the repository).
+    if (!path.includes('.')) writeFileSync(join(root, path), 'key\n');
     const existedBefore = existsSync(join(root, path));
-    const blocks = parseWebchatBlocks(`${path}\n${FENCE}\nCHANGED=1\n${FENCE}\n`);
+    const blocks = parseWebchatBlocks(`${path}\n${FENCE}\nCHANGED=1\n${FENCE}\n`, { root });
 
     expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/refused/);
     expect(readFileSync(join(root, '.env'), 'utf-8')).toBe('SECRET=1\n');
     expect(existsSync(join(root, path))).toBe(existedBefore);
+  });
+
+  it.skipIf(isRoot)('restores the mode of a file that the rollback writes back', () => {
+    writeFileSync(join(root, 'a.txt'), 'one\n');
+    chmodSync(join(root, 'a.txt'), 0o755);
+    mkdirSync(join(root, 'locked'));
+    writeFileSync(join(root, 'locked', 'b.txt'), 'two\n');
+    const blocks = [
+      ...parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n'),
+      ...parseWebchatBlocks('locked/b.txt\n<<<<<<< SEARCH\ntwo\n=======\nTWO\n>>>>>>> REPLACE\n'),
+    ];
+    chmodSync(join(root, 'locked'), 0o555);
+    try {
+      expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/nothing was left applied/);
+    } finally {
+      chmodSync(join(root, 'locked'), 0o755);
+    }
+    expect(statSync(join(root, 'a.txt')).mode & 0o777).toBe(0o755);
+  });
+
+  it('creates a new file with the mode the umask gives, not a private one', () => {
+    applyWebchatBlocks(root, parseWebchatBlocks(`new.txt\n${FENCE}\nx\n${FENCE}\n`), { dryRun: false });
+
+    const umask = process.umask();
+    expect(statSync(join(root, 'new.txt')).mode & 0o777).toBe(0o666 & ~umask);
+  });
+
+  it('refuses to edit a file that is not valid UTF-8, and writes nothing', () => {
+    const legacy = Buffer.from([0x61, 0xe9, 0x0a]); // "a" and e-acute in Latin-1
+    writeFileSync(join(root, 'legacy.txt'), legacy);
+    const blocks = parseWebchatBlocks('legacy.txt\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n');
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/not valid UTF-8/);
+    expect(readFileSync(join(root, 'legacy.txt'))).toEqual(legacy);
+  });
+
+  it('refuses to edit a file with a NUL byte, and writes nothing', () => {
+    const binary = Buffer.from([0x61, 0x00, 0x0a]);
+    writeFileSync(join(root, 'data.bin'), binary);
+    const blocks = parseWebchatBlocks('data.bin\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n');
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/binary/);
+    expect(readFileSync(join(root, 'data.bin'))).toEqual(binary);
+  });
+
+  it('keeps the byte order mark of a file that a whole-file answer replaces', () => {
+    writeFileSync(join(root, 'a.txt'), Buffer.from('\uFEFFold\n', 'utf8'));
+
+    applyWebchatBlocks(root, parseWebchatBlocks(`a.txt\n${FENCE}\nnew\n${FENCE}\n`), { dryRun: false });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('\uFEFFnew\n');
   });
 });

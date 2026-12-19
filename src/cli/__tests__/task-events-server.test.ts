@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
-import { tmpdir } from 'node:os';
+import { connect, type Socket } from 'node:net';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as L from '../../../scripts/lib/jev-task-list.mjs';
@@ -75,6 +76,32 @@ function open(port: number, path: string, headers: Record<string, string> = {}):
 
 const seqsOf = (body: string) => (JSON.parse(body).records as Array<{ seq: number }>).map((r) => r.seq);
 
+/** A raw request line, sent as it is (a client that is not a browser): the status line of the answer, or '' when the socket closes with none. */
+function rawRequest(port: number, requestLine: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    const socket: Socket = connect(port, '127.0.0.1', () => socket.write(`${requestLine}\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`));
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => { text += chunk; });
+    socket.on('error', (error) => { if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') resolve(text); else reject(error); });
+    socket.on('close', () => resolve(text));
+  });
+}
+
+/** A GET with the Host or Origin header given (the default Host is the loopback address of the port). */
+function getWithHeaders(port: number, path: string, headers: Record<string, string>): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res: IncomingMessage) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 beforeAll(async () => {
   TMP = mkdtempSync(join(tmpdir(), 'omc-task-events-server-'));
   LOGS = join(TMP, 'logs');
@@ -92,9 +119,40 @@ afterAll(async () => {
 });
 
 describe('omc tasks events serve', () => {
-  it('listens on loopback only, on the port it was given', () => {
+  it('listens on loopback only, on the port it was given', async () => {
     expect(server.port).toBeGreaterThan(0);
     expect(server.host).toBe('127.0.0.1');
+    // The socket itself is checked: a non-loopback address of this machine must refuse the connection.
+    const other = Object.values(networkInterfaces()).flat().find((i) => i?.family === 'IPv4' && !i.internal);
+    if (other) {
+      await expect(
+        new Promise((resolve, reject) => {
+          const probe = connect(server.port, other.address, () => { probe.destroy(); resolve('connected'); });
+          probe.on('error', (error) => reject(error));
+        }),
+      ).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+    }
+  });
+
+  it('answers an invalid request target with 400, and keeps serving the next request', async () => {
+    const first = await rawRequest(server.port, 'GET //% HTTP/1.1');
+
+    expect(first).toMatch(/^HTTP\/1\.1 400 /);
+    const next = await get(server.port, '/v0/tasks/events?since=5');
+    expect(next.status).toBe(200);
+  });
+
+  it('refuses a request whose Host header is not the loopback address of the port, with 403', async () => {
+    const reply = await getWithHeaders(server.port, '/v0/tasks/events?since=5', { Host: 'attacker.example' });
+
+    expect(reply.status).toBe(403);
+    expect(JSON.parse(reply.body)).toEqual({ code: 'forbidden_host' });
+  });
+
+  it('refuses a request that carries an Origin header, so a web page cannot read it, with 403', async () => {
+    const reply = await getWithHeaders(server.port, '/v0/tasks/events?since=5', { Origin: 'https://page.example' });
+
+    expect(reply.status).toBe(403);
   });
 
   it('answers a checkpoint below the retained window with 410 and the window', async () => {
