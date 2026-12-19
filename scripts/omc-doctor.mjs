@@ -1774,6 +1774,22 @@ const containedFs = () => {
   }
 };
 
+// `lsp-daemon` asks the bundled daemon for its state: whether its socket answers, and the pid it runs as.
+const lspDaemon = () => {
+  const entry = path.join(SCRIPT_ROOT, 'bridge', 'lsp-daemon.cjs');
+  if (!fs.existsSync(entry)) {
+    console.log(`lsp-daemon: bundle missing at ${entry}; run npm run build`);
+    return;
+  }
+  const result = childProcess.spawnSync(process.execPath, [entry, '--status'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+  if (result.status !== 0) {
+    console.log(`lsp-daemon: status check failed${result.stderr ? ': ' + result.stderr.trim() : ''}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`lsp-daemon: ${result.stdout.trim()}`);
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -1784,6 +1800,7 @@ const COMMANDS = {
   'cache-outdated': () => cacheRepair('outdated'),
   'cache-stale': () => cacheRepair('stale'),
   'contained-fs': containedFs,
+  'lsp-daemon': lspDaemon,
   guide,
 };
 const name = process.argv[2];

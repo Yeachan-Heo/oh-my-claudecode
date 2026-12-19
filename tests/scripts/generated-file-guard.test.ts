@@ -105,6 +105,22 @@ describe('generated-file guard through the production hook entry', () => {
     expect(run.denied, `no denial, reason: ${run.reason}`).toBe(false);
   });
 
+  it('denies an edit_file call whose section names api.pb.go', () => {
+    const EDIT_FILE = { tool_name: 'mcp__plugin_oh-my-claudecode_t__edit_file', tool_input: { input: '[api.pb.go#ABCD]\nPUT 1.=1:\n+x\n' } };
+    const run = runHook(EDIT_FILE, ON);
+    expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
+    expect(run.denied, 'permissionDecision is deny').toBe(true);
+    expect(run.reason).toContain('Cannot modify auto-generated file');
+  });
+
+  it('denies an edit_file MV whose quoted destination is a generated file', () => {
+    const EDIT_FILE = { tool_name: 'mcp__plugin_oh-my-claudecode_t__edit_file', tool_input: { input: '[notes.txt#ABCD]\nMV "api.pb.go"' } };
+    const run = runHook(EDIT_FILE, ON);
+    expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
+    expect(run.denied, 'permissionDecision is deny').toBe(true);
+    expect(run.reason).toContain('Cannot modify auto-generated file');
+  });
+
   it('without the variable the same five payloads are not refused', () => {
     const calls = [EDIT('api.pb.go'), EDIT('a.ts'), EDIT('b.ts'), EDIT('c.py'), WRITE('fresh.ts')];
     const refused = calls.map((call) => runHook(call)).filter((run) => run.denied);

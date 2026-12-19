@@ -82,6 +82,8 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  edit: 2600,
+  debug: 3800,
   artifact: 1800,
 };
 
