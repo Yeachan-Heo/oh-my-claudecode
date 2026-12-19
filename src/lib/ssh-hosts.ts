@@ -154,3 +154,17 @@ export function loadSshHosts(): SshHost[] {
   if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
   return [...hosts.values()];
 }
+
+const changeListeners = new Set<() => void>();
+
+/** Calls `listener` after a registry file or a host-info file changed. Returns the function that removes it. */
+export function onSshHostsChanged(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+export function notifySshHostsChanged(): void {
+  for (const listener of changeListeners) listener();
+}
