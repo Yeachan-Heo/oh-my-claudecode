@@ -98,7 +98,7 @@ describe('unified MCP registry sync', () => {
     expect(mode(omcConfigDir)).toBe(0o700);
   });
 
-  it.skipIf(process.platform === 'win32')('sets 0600 on existing registry and Claude config files that were readable by others', () => {
+  it.skipIf(process.platform === 'win32')('sets 0600 on an existing registry and leaves the mode of an existing Claude config alone', () => {
     const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
     mkdirSync(dirname(registryPath), { recursive: true });
     writeFileSync(registryPath, '{}\n');
@@ -110,9 +110,66 @@ describe('unified MCP registry sync', () => {
     addUnifiedMcpRegistryEntry('acme-plain', { command: 'npx', args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'] });
 
     expect(statSync(registryPath).mode & 0o777).toBe(0o600);
-    expect(statSync(getClaudeMcpConfigPath()).mode & 0o777).toBe(0o600);
+    expect(statSync(getClaudeMcpConfigPath()).mode & 0o777).toBe(0o644);
     expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
       'acme-plain': { command: 'npx', args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'] },
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves an existing Codex config.toml mode alone', () => {
+    process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'omc-config', 'mcp-registry.json');
+    writeFileSync(getCodexConfigPath(), '');
+    chmodSync(getCodexConfigPath(), 0o644);
+
+    addUnifiedMcpRegistryEntry('acme-codex', { command: 'npx', args: ['-y', '@acme/codex'] });
+
+    expect(statSync(getCodexConfigPath()).mode & 0o777).toBe(0o644);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses an entry with neither command nor url and leaves the registry unchanged', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '{\n  "keep": { "command": "keep-cmd" }\n}';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-empty', { args: [] } as never)).toThrow(/needs a command or a url/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a name the Codex config cannot hold and leaves the registry unchanged', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '{}';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme.mailer', { command: 'npx' })).toThrow(/letters, digits, "-" and "_"/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a registry file that is not a JSON object and keeps its bytes', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '[1, 2]';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'npx' })).toThrow(/must hold a JSON object/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces an existing entry of the same name', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({ 'acme-plain': { command: 'old' }, other: { command: 'other' } }));
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    addUnifiedMcpRegistryEntry('acme-plain', { command: 'new' });
+
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
+      'acme-plain': { command: 'new' },
+      other: { command: 'other' },
     });
   });
 
