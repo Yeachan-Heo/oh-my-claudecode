@@ -48,11 +48,12 @@ try {
   throw e;
 }
 const profile = loaded.profile;
-// The main session does not yet run a translated wire format: the tool-use probe for a local model (docs/PROVIDER-WORKERS.md, "Local
-// OpenAI-compatible endpoints") is not on record. Background tasks and workers keep the translation. OMC_PROVIDER_TRANSLATED_MAIN=1 is
-// the switch for that probe only; it is read here and removed from the session by the variable allow-list.
+// A main session refuses a translated wire format by default (exit 2): the tool-use probe for a local model (docs/PROVIDER-WORKERS.md,
+// "Local OpenAI-compatible endpoints") sets OMC_PROVIDER_TRANSLATED_MAIN=1 for its own session, and this launcher reads that variable here.
+// Nothing records a probe result; the owner sets the variable to allow a translated main session. Background tasks and workers keep the
+// translation. The variable is removed from the session by the variable allow-list.
 if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.models).some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
-  fail(2, 'a model with wireApi other than anthropic is not allowed in the main session until the tool-use probe is on record; start aborted');
+  fail(2, 'a model with wireApi other than anthropic is not allowed in the main session without OMC_PROVIDER_TRANSLATED_MAIN=1 (set by the tool-use probe for its own session); start aborted');
 }
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);

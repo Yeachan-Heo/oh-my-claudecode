@@ -5,8 +5,9 @@
 //
 //   OMC_PROVIDER_PROFILES_FILE=<file> OMC_PROVIDER_PROFILE=<name> node scripts/provider/probe-main-session-tools.cjs
 //
-// The probe starts the loopback proxy and the session launcher in a temporary HOME, in a temporary project whose README.md has a
-// known first line. Opening result: the answer holds that line. Closing result: proxy.log has at least two POST /v1/messages lines,
+// The probe starts the loopback proxy and the session launcher in a temporary HOME and a temporary state directory (the profile's stateDir
+// is not used, so the owner's gateway is never touched), in a temporary project whose README.md has a known first line. A key file given as
+// `~/...`, or a key from an environment variable, does not reach that sandbox: use an absolute key file path in the profile. Opening result: the answer holds that line. Closing result: proxy.log has at least two POST /v1/messages lines,
 // the request with the tool call and the request with the tool result. Prints one JSON line with `ran` and the observations.
 // Exit 0 when both results hold, 1 otherwise, 2 when the environment is not set.
 'use strict';
@@ -15,7 +16,8 @@ const { spawnSync } = require('node:child_process');
 const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { loadProfile, stateDirOf } = require('./lib/profile.cjs');
+const { ProfileError, loadProfile, stateDirOf } = require('./lib/profile.cjs');
+const { usesTranslation } = require('./lib/wire.cjs');
 
 const PROXY = join(__dirname, 'provider-proxy.mjs');
 const LAUNCH = join(__dirname, 'provider-launch.cjs');
@@ -37,10 +39,24 @@ function main(env) {
   writeFileSync(join(project, 'README.md'), `${MARKER}\nsecond line\n`);
   const settings = join(root, 'settings.json');
   writeFileSync(settings, '{}\n', { mode: 0o600 });
-  // Only the variables the probe needs; the key stays in the helper, read by the proxy and the launcher.
-  const sandbox = { PATH: env.PATH, HOME: home, OMC_PROVIDER_PROFILES_FILE: file, OMC_PROVIDER_PROFILE: name };
+  // Only the variables the probe needs; the key stays in the helper, read by the proxy and the launcher. The state directory is the
+  // sandbox's own (a fresh one, so the proxy log starts empty and every line in it is from this run).
+  const sandbox = { PATH: env.PATH, HOME: home, OMC_PROVIDER_PROFILES_FILE: file, OMC_PROVIDER_PROFILE: name, OMC_PROVIDER_STATE_DIR: join(root, 'state') };
   if (env.OMC_PROVIDER_CLAUDE_BIN) sandbox.OMC_PROVIDER_CLAUDE_BIN = env.OMC_PROVIDER_CLAUDE_BIN;
-  const profile = loadProfile(sandbox).profile;
+  let profile;
+  try {
+    profile = loadProfile(sandbox).profile;
+  } catch (error) {
+    if (!(error instanceof ProfileError)) throw error;
+    process.stderr.write(`probe: ${error.message}\n`);
+    rmSync(root, { recursive: true, force: true });
+    return 2;
+  }
+  if (!usesTranslation(profile.models)) {
+    process.stderr.write('probe: the profile has no translated wireApi (chat-completions or responses); the probe needs one\n');
+    rmSync(root, { recursive: true, force: true });
+    return 2;
+  }
   const proxyLog = join(stateDirOf(profile, sandbox), 'proxy', 'proxy.log');
   const result = { ran: 'fail', marker: MARKER, opening: false, closing: false, requests: 0 };
 

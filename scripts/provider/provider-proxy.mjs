@@ -464,7 +464,7 @@ function resolveOptions(parsed, env) {
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
   const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
-  if (opts.pool && profile.accountPool.fallbackProfile) checkFallbackStateDir(profile, env);
+  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
   return opts;
 }
 
@@ -1105,6 +1105,7 @@ function startServer(opts, auth, clientToken, onReady) {
     port,
     upstream: opts.upstream.target,
     translation: translationOf(opts),
+    values: valuesOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -1233,7 +1234,7 @@ function startServer(opts, auth, clientToken, onReady) {
       };
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: payload, xlate: route, route: mainRoute, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+          req, res, body: payload, source: body.body, xlate: route, route: mainRoute, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
           agent: req.headers['x-claude-code-agent-id'],
         });
         status = outcome.status;
@@ -1442,14 +1443,15 @@ function startServer(opts, auth, clientToken, onReady) {
   }
 
   // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
-  // translates, and the request goes to the fallback upstream. Null when the fallback cannot take it.
-  function toFallback(pool, body, ctx, session, req) {
+  // translates, and the request goes to the fallback upstream. `source` is the client's body before the translation and before any
+  // profile extraBody was merged, so the fallback profile adds only its own fields. Null when the fallback cannot take it.
+  function toFallback(pool, source, ctx, session, req) {
     if (!fallbackRoute) return null;
-    const doc = parseBody(body);
+    const doc = parseBody(source);
     if (doc === null || typeof doc.model !== 'string') return null;
     const model = mapModel(pool.view(), fallbackRoute.pool.view(), doc.model);
     if (model === null || hasThinkingBlock(doc)) return null;
-    const rewritten = replaceModel(body, model);
+    const rewritten = replaceModel(source, model);
     if (rewritten === null) return null;
     let translated = null;
     try {
@@ -1488,7 +1490,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // twice on the account, then once on the next account without a bench, then answered. When no account is free, the request
   // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. `xlate` is
   // the translation of the request (null when it goes to the provider unchanged). Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, xlate, ctx, abort, session, agent, route, allowFallback = true }) {
+  async function poolRequest({ req, res, body, source, xlate, ctx, abort, session, agent, route, allowFallback = true }) {
     // env is the environment of the route: the fallback profile's own when the request is on the fallback route.
     const { pool, gateOf, env } = route;
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1512,10 +1514,10 @@ function startServer(opts, auth, clientToken, onReady) {
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session, req) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, source, ctx, session, req) : null;
         if (via) {
           const nested = await poolRequest({
-            req, res, body: via.body, xlate: via.xlate, ctx: via.ctx, abort, session, agent, route: via.route, allowFallback: false,
+            req, res, body: via.body, source, xlate: via.xlate, ctx: via.ctx, abort, session, agent, route: via.route, allowFallback: false,
           });
           return { ...nested, attempts: attempts + nested.attempts };
         }
@@ -1713,6 +1715,7 @@ function fallbackEnvOf(env) {
 }
 
 // Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+// Returns the loaded fallback profile.
 function checkFallbackStateDir(profile, env) {
   const fallbackEnv = fallbackEnvOf(env);
   let fallback;
@@ -1725,6 +1728,7 @@ function checkFallbackStateDir(profile, env) {
   if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
+  return fallback;
 }
 
 function serve(opts, env) {
@@ -1922,6 +1926,21 @@ const translationOf = (opts) => {
   return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
 };
 
+// The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
+// its fallback profile. A running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while
+// both profiles keep their defaults, so a server that predates this field matches them. Only the digest reaches the health document.
+const valuesOf = (opts) => {
+  if (!opts.profile) return '';
+  const profiles = [opts.profile, opts.fallbackProfile ?? null];
+  const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
+    && profile.sessionAffinityHeader === null && !isKeyless(profile);
+  if (profiles.every((profile) => profile === null || plain(profile))) return '';
+  const shape = (profile) => (profile === null ? null : {
+    extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
+  });
+  return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
+};
+
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
 function checkKeys(opts, env) {
@@ -1952,6 +1971,10 @@ async function commandStart(opts, env) {
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     if (health && (health.translation ?? '') !== translationOf(opts)) {
+      await stopServer(dir, state);
+      return false;
+    }
+    if (health && (health.values ?? '') !== valuesOf(opts)) {
       await stopServer(dir, state);
       return false;
     }

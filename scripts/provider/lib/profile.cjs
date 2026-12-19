@@ -256,13 +256,6 @@ const TIER = {
   description: rule.str,
   contextWindow: rule.int(1),
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
-  // USD per million tokens. The gateway does not use the prices; the cost reports read them.
-  pricing: {
-    input: rule.num(0, 1000000),
-    output: rule.num(0, 1000000),
-    cacheWrite: rule.num(0, 1000000),
-    cacheRead: rule.num(0, 1000000),
-  },
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
@@ -541,6 +534,11 @@ function checkFallback(profile, name, profiles) {
   if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
     throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
   }
+  // The fallback pool needs a key for each account: a keyless account (apiKey none) cannot take the fallback route.
+  const keyless = target.apiKey?.none === true || (Array.isArray(target.accounts) && target.accounts.some((entry) => entry?.key?.none === true));
+  if (keyless) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile may not use apiKey none (its account pool needs a key)`);
+  }
   const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
   if (other !== undefined && other !== null) {
     throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);
@@ -590,6 +588,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   requireFields(profile, chosen);
   checkFallback(profile, chosen, doc.profiles);
   checkEndpoint(profile, chosen);
+  checkKeylessPool(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -648,6 +647,13 @@ function checkEndpoint(profile, chosen) {
     return;
   }
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
+}
+
+// The account pool rotates keys: with accountPool.enabled every account needs a key source, so apiKey none is refused there.
+function checkKeylessPool(profile, chosen) {
+  if (profile.accountPool.enabled && accountsOf(profile).some((entry) => entry.key.none === true)) {
+    fail(`profiles.${chosen}.accounts`, 'a key source for every account while accountPool.enabled is true (apiKey none is not allowed with the pool)');
+  }
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
