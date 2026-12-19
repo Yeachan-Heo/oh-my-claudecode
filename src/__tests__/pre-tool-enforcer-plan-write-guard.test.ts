@@ -161,7 +161,8 @@ describe('planner write guard and the patch and text writers', () => {
   });
 
   it('denies apply_patch from the planner through a Delete File header that names a source file', () => {
-    const input = { input: ['*** Begin Patch', '*** Delete File: src/a.js', '*** End Patch'].join('\n') };
+    // The plan file is named first, so only the Delete File header can deny the call.
+    const input = { input: ['*** Begin Patch', '*** Update File: .omc/plans/a.md', '@@', '-x', '+y', '*** Delete File: src/a.js', '*** End Patch'].join('\n') };
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
   });
 

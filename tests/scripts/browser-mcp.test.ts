@@ -115,7 +115,10 @@ wss.on('connection', (socket) => {
     }
   });
 });
-server.listen(port, '127.0.0.1');
+// FAKE_CHROME_BIND_DELAY_MS: bind the port later, as a slow Chrome does, so another start can see it still free.
+const bindDelay = Number(process.env.FAKE_CHROME_BIND_DELAY_MS ?? 0);
+if (bindDelay > 0) setTimeout(() => server.listen(port, '127.0.0.1'), bindDelay);
+else server.listen(port, '127.0.0.1');
 process.on('SIGTERM', () => process.exit(0));
 `);
   }
@@ -1344,17 +1347,20 @@ setInterval(() => {}, 1000);
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 60_000);
 
-  it('two managed profiles that start at once take different ports', async () => {
+  it('a second profile that starts while the first Chrome is still binding takes a different port', async () => {
     const sb = makeSandbox({ chrome: true });
+    // The first Chrome binds its port one second after it starts. The second start comes 300 ms later, while that port is
+    // still free: only the shared ports lock makes it wait for the first Chrome to answer before it picks a port.
+    const env = sandboxEnv(sb, { FAKE_CHROME_BIND_DELAY_MS: '1000' });
     const savedHome = process.env.HOME;
     process.env.HOME = sb.home;
     try {
-      const [first, second] = await Promise.all([
-        acquireBrowser({ profile: managedProfile('pa'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 20_000 }),
-        acquireBrowser({ profile: managedProfile('pb'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 20_000 }),
-      ]);
+      const first = acquireBrowser({ profile: managedProfile('pa'), ownerPid: process.pid, env, lockTimeoutMs: 20_000 });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const second = acquireBrowser({ profile: managedProfile('pb'), ownerPid: process.pid, env, lockTimeoutMs: 20_000 });
+      const [firstBrowser, secondBrowser] = await Promise.all([first, second]);
       const portOf = (endpoint: string) => new URL(endpoint.replace(/^ws/, 'http')).port;
-      expect(portOf(first.wsEndpoint)).not.toBe(portOf(second.wsEndpoint));
+      expect(portOf(firstBrowser.wsEndpoint)).not.toBe(portOf(secondBrowser.wsEndpoint));
       await releaseBrowser({ profile: managedProfile('pa'), ownerPid: process.pid });
       await releaseBrowser({ profile: managedProfile('pb'), ownerPid: process.pid });
     } finally {

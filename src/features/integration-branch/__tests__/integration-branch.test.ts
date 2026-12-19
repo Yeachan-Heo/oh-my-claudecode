@@ -619,10 +619,14 @@ describe('carries_supplied through later syncs', () => {
     git(repo, 'checkout', '-q', '-b', 'teammate', builtHead);
     const upstreamHead = commitFile(repo, 'team.txt', 'team\n', 'teammate commit');
     git(repo, 'push', '-q', 'origin', `${upstreamHead}:refs/heads/integration`);
+
+    // The base moves before the reconciling sync, so the candidate merges the new base into the upstream. Its head holds a
+    // commit that a rebuild from a later base does not contain, so only the flag keeps the rebuild from refusing.
     git(repo, 'checkout', '-q', 'main');
+    commitFile(repo, 'base1.txt', 'base1\n', 'base moves first');
     expect(syncIntegrationBranch({ repoPath: repo, execute: true }).candidate_source).toBe('remote_reconciled');
 
-    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves again');
     expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
   });
 
