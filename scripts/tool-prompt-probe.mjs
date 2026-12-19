@@ -20,7 +20,9 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -167,32 +169,39 @@ const RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
 const RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
 const EMPTY_RAW_OUTPUT = '(no output)';
 
+// Each sample runs in an empty directory, so the sampled agent cannot read the repository the schema came from.
+// The directory is removed after the answer is read.
 async function askOnce(askBin, provider, prompt) {
-  let stdout;
+  const sandbox = mkdtempSync(join(tmpdir(), 'tool-prompt-probe-'));
   try {
-    ({ stdout } = await execFileAsync(
-      askBin,
-      ['ask', provider, '--read-only', '--prompt', prompt],
-      { maxBuffer: MAX_BUFFER_BYTES, timeout: ASK_TIMEOUT_MS },
-    ));
-  } catch (error) {
-    const detail = String(error.stderr ?? '').trim().slice(0, 300) || String(error.code ?? error.signal ?? 'failed');
-    throw new ProbeError(`ask ${provider} failed: ${detail}`);
+    let stdout;
+    try {
+      ({ stdout } = await execFileAsync(
+        askBin,
+        ['ask', provider, '--read-only', '--prompt', prompt],
+        { cwd: sandbox, maxBuffer: MAX_BUFFER_BYTES, timeout: ASK_TIMEOUT_MS },
+      ));
+    } catch (error) {
+      const detail = String(error.stderr ?? '').trim().slice(0, 300) || String(error.code ?? error.signal ?? 'failed');
+      throw new ProbeError(`ask ${provider} failed: ${detail}`);
+    }
+    const artifactPath = String(stdout).trim().split('\n').pop().trim();
+    if (artifactPath === '') throw new ProbeError(`ask ${provider} printed no artifact path`);
+    let artifact;
+    try {
+      artifact = readFileSync(resolve(sandbox, artifactPath), 'utf8');
+    } catch {
+      throw new ProbeError(`ask ${provider} printed a path that cannot be read: ${artifactPath}`);
+    }
+    const open = artifact.indexOf(RAW_OUTPUT_OPEN);
+    const close = open === -1 ? -1 : artifact.indexOf(RAW_OUTPUT_CLOSE, open);
+    if (close === -1) throw new ProbeError(`ask ${provider} artifact has no Raw output block: ${artifactPath}`);
+    const text = artifact.slice(open + RAW_OUTPUT_OPEN.length, close).trim();
+    if (text === '' || text === EMPTY_RAW_OUTPUT) throw new ProbeError(`ask ${provider} returned an empty answer`);
+    return text;
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
   }
-  const artifactPath = String(stdout).trim().split('\n').pop().trim();
-  if (artifactPath === '') throw new ProbeError(`ask ${provider} printed no artifact path`);
-  let artifact;
-  try {
-    artifact = readFileSync(artifactPath, 'utf8');
-  } catch {
-    throw new ProbeError(`ask ${provider} printed a path that cannot be read: ${artifactPath}`);
-  }
-  const open = artifact.indexOf(RAW_OUTPUT_OPEN);
-  const close = open === -1 ? -1 : artifact.indexOf(RAW_OUTPUT_CLOSE, open);
-  if (close === -1) throw new ProbeError(`ask ${provider} artifact has no Raw output block: ${artifactPath}`);
-  const text = artifact.slice(open + RAW_OUTPUT_OPEN.length, close).trim();
-  if (text === '' || text === EMPTY_RAW_OUTPUT) throw new ProbeError(`ask ${provider} returned an empty answer`);
-  return text;
 }
 
 function parseSamples(value) {

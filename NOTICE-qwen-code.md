@@ -18,6 +18,8 @@ with their upstream path only.
 | `skills/agent-reproduce-feature/scripts/run_with_mitm.sh` | `agent-reproduce-feature/scripts/run_with_mitm.sh` |
 | `skills/agent-reproduce-align/references/alignment-workflow.md` | `agent-reproduce-align/references/alignment-workflow.md` |
 | `skills/agent-reproduce-feature/references/capture-workflow.md` | `agent-reproduce-feature/references/capture-workflow.md` |
+| `skills/agent-reproduce-align/SKILL.md` | `agent-reproduce-align/SKILL.md` |
+| `skills/agent-reproduce-feature/SKILL.md` | `agent-reproduce-feature/SKILL.md` |
 | `skills/repo-hygiene/SKILL.md` | `repo-hygiene/SKILL.md` |
 | `skills/find-simplifications/SKILL.md` | `find-simplifications/SKILL.md` |
 | `skills/repo-hygiene/references/scan.md` | `repo-hygiene/references/scan.md` |

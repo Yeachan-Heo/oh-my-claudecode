@@ -19,12 +19,12 @@ Read the selected recipe before following it. Report its named unavailable-host 
 
 | You are here | Skill |
 |---|---|
-| External work arrived (issues, PRs, reports) | `harbor` |
-| A non-engineer handed you a chat log as requirements | `intent` |
-| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator` |
+| External work arrived (issues, PRs, reports) | `harbor`; run `/oh-my-claudecode:harbor` manually |
+| A non-engineer handed you a chat log as requirements | `intent`; run `/oh-my-claudecode:intent` manually |
+| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator`; run `/oh-my-claudecode:ask-navigator` manually |
 | Vague idea; questions must come before anything else | `deep-interview` |
 | Requirements are clear; you need a plan | `plan` (multi-perspective consensus: `ralplan`) |
-| Approved plan; decompose and ship end to end with human checkpoints | `launch` |
+| Approved plan; decompose and ship end to end with human checkpoints | `launch`; run `/oh-my-claudecode:launch` manually |
 | One task; persistence until verified complete | `ralph` |
 | Hands-off idea-to-code | `autopilot` |
 | Work needs coordinated parallel workers | `team` |
@@ -37,7 +37,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Something claims to be done | `verify` |
 | Work is landing as a PR | `pr` |
 | An open PR needs driving to merge-ready | `babysit` |
-| The run taught the environment something | `refit` |
+| The run taught the environment something | `refit`; run `/oh-my-claudecode:refit` manually |
 
 ## On-ramps (off the main loop)
 
@@ -55,18 +55,18 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
 | Roles should run on chosen models | `models` |
 | Tests should drive the implementation | `tdd` |
-| A test lane is redundant, weak, or unbreakable and needs pruning | `test-audit` |
-| The codebase is getting harder to change | `architecture-survey` |
-| Runnable behavior needs hostile end-to-end QA before it ships | `adversarial-qa` |
+| A test lane is redundant, weak, or unbreakable and needs pruning | `test-audit`; run `/oh-my-claudecode:test-audit` manually |
+| The codebase is getting harder to change | `architecture-survey`; run `/oh-my-claudecode:architecture-survey` manually |
+| Runnable behavior needs hostile end-to-end QA before it ships | `adversarial-qa`; run `/oh-my-claudecode:adversarial-qa` manually |
 | The repo has accumulated debt and needs a ranked, cited audit | `tech-debt-audit`; run `/oh-my-claudecode:tech-debt-audit` manually |
 | Code or exports nothing consumes is piling up | `find-simplifications`; run `/oh-my-claudecode:find-simplifications` manually |
 | The repo needs a sweep for defects provable from its own code | `repo-hygiene`; run `/oh-my-claudecode:repo-hygiene scan` manually |
-| A reference agent's behavior must be reproduced or compared | `agent-reproduce-feature` (capture), then `agent-reproduce-align` (parity) |
+| A reference agent's behavior must be reproduced or compared | `agent-reproduce-feature` (capture), then `agent-reproduce-align` (parity); run `/oh-my-claudecode:agent-reproduce-feature` and `/oh-my-claudecode:agent-reproduce-align` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
-| A structural refactor needs a code map, test assessment, and checked steps | `refactor` |
+| A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
-| A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft` |
+| A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |

@@ -35,7 +35,11 @@ session="repro-$(date +%Y%m%d-%H%M%S)-$$"
 printf '%q ' "$@" > "${out_dir}/command.txt"
 echo >> "${out_dir}/command.txt"
 
-tmux new-session -d -s "${session}" "$@"
+# The session starts as a shell, remain-on-exit is set while that shell is alive, and the command starts
+# after that. A command that exits within REPRO_TMUX_SETTLE_SECONDS therefore leaves its pane for capture.
+tmux new-session -d -s "${session}"
+tmux set-option -w -t "${session}" remain-on-exit on
+tmux respawn-pane -k -t "${session}" "$@"
 cleanup() {
   if [[ "${REPRO_TMUX_KEEP_SESSION:-0}" != "1" ]]; then
     tmux kill-session -t "${session}" >/dev/null 2>&1 || true

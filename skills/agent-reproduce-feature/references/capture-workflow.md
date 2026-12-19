@@ -115,6 +115,8 @@ mitmproxy intercepts TLS with its own CA. The wrapped CLI must trust that CA; ot
 4. Do not turn off certificate verification in the CLI under test to make a capture work. Trust the CA instead.
 5. Read the trace as product behavior only after the handshake succeeds and requests appear in `http.jsonl`.
 
+`run_with_mitm.sh` keeps upstream certificate verification on. `REPRO_MITM_INSECURE=1` turns it off for a local debugging run only. Never set it on a network you do not trust: the capture then carries the real API credentials over an unverified connection.
+
 ## Terminal Capture
 
 Run:

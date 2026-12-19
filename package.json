@@ -50,6 +50,7 @@
     ".mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE-qwen-code.md",
     "native"
   ],
   "scripts": {

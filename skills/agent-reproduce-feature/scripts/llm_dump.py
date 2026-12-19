@@ -82,6 +82,10 @@ TOKEN_PATTERNS = (
         "-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----",
     ),
 )
+# A quoted "key": "value" pair in text that is not complete JSON: a body cut at MAX_BODY, or an SSE stream.
+QUOTED_PAIR_RE = re.compile(r'"([^"\\]+)"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
+# A whole body of key=value pairs, as an application/x-www-form-urlencoded request or an OAuth token call sends.
+FORM_BODY_RE = re.compile(r"[A-Za-z0-9_.%+-]+=[^&\s]*(?:&[A-Za-z0-9_.%+-]+=[^&\s]*)*")
 INTERESTING_PATH_HINTS = (
     "/chat/completions",
     "/responses",
@@ -108,6 +112,24 @@ def _redact_text(text: str) -> str:
     for pattern, replacement in TOKEN_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def _redact_pairs(text: str) -> str:
+    # Names are exact, as in _redact_json: max_tokens stays, client_secret is replaced.
+    def replace(match: re.Match[str]) -> str:
+        if match.group(1).lower() in SENSITIVE_BODY_KEYS:
+            return f'"{match.group(1)}"{match.group(2)}"[REDACTED]"'
+        return match.group(0)
+
+    return QUOTED_PAIR_RE.sub(replace, text)
+
+
+def _redact_form(text: str) -> str:
+    # Form names are matched by substring, like headers: refresh_token and client_secret both match.
+    pairs = parse_qsl(text, keep_blank_values=True)
+    return urlencode(
+        [(key, "[REDACTED]" if SENSITIVE_KEY_RE.search(key) else value) for key, value in pairs]
+    )
 
 
 def _redact_json(value: Any, key: str | None = None) -> Any:
@@ -153,7 +175,11 @@ def _decode(content: bytes | None) -> dict[str, Any]:
         parsed = _redact_json(json.loads(text))
         redacted_text = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
     except json.JSONDecodeError:
-        redacted_text = _redact_text(text)
+        # Not complete JSON: a form body, a truncated body or an SSE stream. Key rules still apply.
+        if FORM_BODY_RE.fullmatch(text):
+            redacted_text = _redact_form(text)
+        else:
+            redacted_text = _redact_text(_redact_pairs(text))
     return {
         "kind": "text",
         "text": redacted_text,

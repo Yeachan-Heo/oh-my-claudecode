@@ -53,6 +53,7 @@ SENSITIVE_PATH_PARTS = {
     "cache",
     "cert",
     "certificate",
+    "claude.json",
     "conversation",
     "conversations",
     "cookie",
@@ -91,10 +92,17 @@ SENSITIVE_PATH_PARTS = {
     "transcripts",
 }
 
+# `token` followed by a plural `s` is a count, not a credential: maxTokens, MAX_THINKING_TOKENS,
+# CLAUDE_CODE_MAX_OUTPUT_TOKENS. Singular names such as refresh_token still match.
 SENSITIVE_KEY_PATTERN = (
     r"[A-Za-z0-9_.-]*(?:api[_-]?key|authorization|cookie|password|secret|"
-    r"token|credential|access[_-]?token|refresh[_-]?token|"
+    r"token(?!s\b)|credential|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret)[A-Za-z0-9_.-]*"
+)
+# A sensitive flag in an argument list: `--api-key sk-...`, `--token=...`, or TOML `["--token", "..."]`.
+SENSITIVE_FLAG_VALUE_RE = re.compile(
+    r"(?i)(--[A-Za-z0-9_-]*(?:api[-_]?key|token(?!s\b)|secret|password|credential|cookie)[A-Za-z0-9_-]*)"
+    r"(=|[\"']?\s*,\s*[\"']?|\s+)([^\"'\s,\]]+)"
 )
 QUOTED_KEY_QUOTED_VALUE_RE = re.compile(
     rf"(?i)([\"'])({SENSITIVE_KEY_PATTERN})\1(\s*:\s*)([\"'])(.*?)\4"
@@ -160,10 +168,10 @@ def is_sensitive_path(rel_path: str) -> bool:
     lower = rel_path.lower()
     parts = lower.split("/")
     basename = parts[-1] if parts else lower
-    if basename in SENSITIVE_PATH_PARTS:
-        return True
-    stem = basename.rsplit(".", 1)[0] if "." in basename else basename
-    if stem and stem in SENSITIVE_PATH_PARTS:
+    # A dot-prefixed basename is the same file without the dot: `.credentials.json` is `credentials.json`.
+    bare = basename.lstrip(".")
+    stem = bare.rsplit(".", 1)[0] if "." in bare else bare
+    if {basename, bare, stem} & SENSITIVE_PATH_PARTS:
         return True
     for part in parts:
         if part in SENSITIVE_PATH_PARTS:
@@ -193,6 +201,7 @@ def redact_text(text: str) -> str:
         "-----BEGIN PRIVATE KEY-----<redacted>-----END PRIVATE KEY-----",
         text,
     )
+    text = SENSITIVE_FLAG_VALUE_RE.sub(r"\1\2<redacted>", text)
 
     def replace_quoted_key_quoted_value(match: re.Match[str]) -> str:
         return (

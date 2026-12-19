@@ -14,6 +14,8 @@ metadata:
 
 This skill hunts correct code that nobody needs: surface that shipped and then lost its reason. It is repo-wide and evidence-first. Every candidate names the surface, names every consumer, and says what breaks when it goes. A candidate whose consumers cannot all be named is dropped, not downgraded.
 
+Maintainer-only: targets this repo's `dev` branch and paths.
+
 Not for a diff you just wrote (`ai-slop-cleaner`), not for defects (`repo-hygiene`), not for module depth (`architecture-survey`).
 
 Read one phase document before acting: `references/survey.md` to find and file candidates, or `references/land.md` to land one approved candidate.

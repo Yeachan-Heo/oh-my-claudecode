@@ -39,15 +39,38 @@ fi
 : > "${http_out}"
 : > "${mitm_log}"
 
-# --set ssl_insecure=true disables upstream TLS verification so mitmproxy
-# can intercept HTTPS calls from the wrapped command. Intended for local
-# dev only; do NOT run this script on shared or untrusted networks.
+# Interception works because the wrapped command trusts the mitmproxy CA (NODE_EXTRA_CA_CERTS and
+# SSL_CERT_FILE below). Upstream TLS verification stays on. REPRO_MITM_INSECURE=1 turns it off, for a
+# local debugging run only: the real API credentials then travel an unverified upstream connection.
+insecure_args=()
+if [[ "${REPRO_MITM_INSECURE:-0}" == "1" ]]; then
+  echo "WARNING: REPRO_MITM_INSECURE=1 disables upstream TLS verification; credentials are exposed to a network attacker." >&2
+  insecure_args=(--set ssl_insecure=true)
+fi
+
+# A listener that is already there would answer the readiness probe for the wrong process, and the
+# capture would go to its output directory. Refuse to start instead.
+port_listening() {
+  python3 - "$1" <<'PY' >/dev/null 2>&1
+import socket
+import sys
+
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.2):
+    pass
+PY
+}
+
+if port_listening "${port}"; then
+  echo "127.0.0.1:${port} is already in use; a leftover mitmdump may hold it. Stop it or set REPRO_PROXY_PORT." >&2
+  exit 1
+fi
+
 REPRO_CAPTURE_OUT="${http_out}" \
   mitmdump \
     --listen-host 127.0.0.1 \
     --listen-port "${port}" \
     --set block_global=false \
-    --set ssl_insecure=true \
+    ${insecure_args[@]+"${insecure_args[@]}"} \
     -s "${script_dir}/llm_dump.py" \
     >"${mitm_log}" 2>&1 &
 
@@ -65,14 +88,7 @@ for _attempt in {1..50}; do
     cat "${mitm_log}" >&2
     exit 1
   fi
-  if python3 - "${port}" <<'PY' >/dev/null 2>&1
-import socket
-import sys
-
-with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.2):
-    pass
-PY
-  then
+  if port_listening "${port}"; then
     proxy_ready=1
     break
   fi

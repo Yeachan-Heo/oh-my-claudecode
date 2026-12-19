@@ -1,6 +1,13 @@
 # Example for repositories that use oh-my-claudecode. It is not run by this repository.
 # Copy it to .github/workflows/ in your own repository, set ANTHROPIC_API_KEY as a
 # repository secret, and install the oh-my-claudecode plugin on the runner.
+#
+# Three jobs keep the write token away from the model:
+#   scan    reads the repository, writes findings; no write scope.
+#   fix     the model edits and commits in a checkout; no write scope, no GitHub token.
+#           It exports its commits as patch files.
+#   publish the only job with a write scope. It runs no model and no repository code:
+#           it applies the patch files to a fresh checkout with git am and pushes.
 name: repo-hygiene
 
 on:
@@ -16,6 +23,8 @@ jobs:
     # contents: read lets actions/checkout clone a private repository; no write scope.
     permissions:
       contents: read
+    env:
+      WORKDIR: ${{ runner.temp }}/hygiene
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,25 +35,31 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          mkdir -p .hygiene
-          claude -p "/oh-my-claudecode:repo-hygiene scan. Work dir: .hygiene" --allowedTools "Read" "Grep" "Glob" "Write"
+          set -euo pipefail
+          mkdir -p "$WORKDIR"
+          claude -p "/oh-my-claudecode:repo-hygiene scan. Work dir: $WORKDIR" --allowedTools "Read" "Grep" "Glob" "Write"
       - uses: actions/upload-artifact@v4
         with:
           name: hygiene-findings
-          path: .hygiene/
+          path: ${{ runner.temp }}/hygiene/
           include-hidden-files: true
           if-no-files-found: error
 
   fix:
     needs: scan
     runs-on: ubuntu-latest
+    # No write scope. This job runs the model, so it must not hold a token that can push.
     permissions:
-      contents: write
+      contents: read
+    env:
+      WORKDIR: ${{ runner.temp }}/hygiene
+    outputs:
+      base: ${{ steps.branch.outputs.base }}
+      commits: ${{ steps.export.outputs.commits }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          # Keeps the write token out of .git/config, where the fix phase's git commands could read it.
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -55,7 +70,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: hygiene-findings
-          path: .hygiene/
+          path: ${{ runner.temp }}/hygiene/
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code
       - name: Create the fix branch
@@ -64,23 +79,85 @@ jobs:
           set -euo pipefail
           git config user.name "repo-hygiene"
           git config user.email "repo-hygiene@users.noreply.github.com"
-          branch="repo-hygiene/${GITHUB_RUN_ID}"
-          git checkout -b "$branch"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          # Commits do not run hooks; a hook the model writes later is not trusted by the publish job.
+          git config core.hooksPath /dev/null
+          git checkout -b "repo-hygiene/${GITHUB_RUN_ID}"
           echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Fix phase (this step has no GitHub token)
+      - name: Fix phase (no GitHub token; the allowed commands can read ANTHROPIC_API_KEY)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
-          claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: .hygiene" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git:*)" "Bash(npx:*)" "Bash(npm run lint:*)"
-      - name: Push the fix branch
+          claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: $WORKDIR" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git add:*)" "Bash(git commit:*)" "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(npx tsc:*)" "Bash(npx vitest run:*)" "Bash(npm run lint:*)"
+      - name: Export the fix commits as patches
+        id: export
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          BRANCH: ${{ steps.branch.outputs.branch }}
           BASE: ${{ steps.branch.outputs.base }}
         run: |
           set -euo pipefail
-          if [ "$(git rev-parse HEAD)" != "$BASE" ]; then
-            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/$BRANCH"
-          fi
+          mkdir -p "$WORKDIR/patches"
+          git format-patch "$BASE..HEAD" -o "$WORKDIR/patches" > /dev/null
+          echo "commits=$(git rev-list --count "$BASE..HEAD")" >> "$GITHUB_OUTPUT"
+      - name: Upload the patches and the PR text
+        if: steps.export.outputs.commits != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hygiene-fix
+          path: |
+            ${{ runner.temp }}/hygiene/patches/
+            ${{ runner.temp }}/hygiene/pr-title.txt
+            ${{ runner.temp }}/hygiene/pr-body.md
+          if-no-files-found: error
+
+  publish:
+    needs: fix
+    if: needs.fix.outputs.commits != '0'
+    runs-on: ubuntu-latest
+    # The only write scope in the pipeline. This job runs no model and no repository code.
+    permissions:
+      contents: write
+    env:
+      WORKDIR: ${{ runner.temp }}/hygiene
+      BASE: ${{ needs.fix.outputs.base }}
+      BRANCH: repo-hygiene/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hygiene-fix
+          path: ${{ runner.temp }}/hygiene/
+      - name: Refuse patches that touch .github/
+        run: |
+          set -euo pipefail
+          for patch in "$WORKDIR"/patches/*.patch; do
+            if grep -qE '^(diff --git|rename (from|to)|copy (from|to)|---|\+\+\+) .*\.github/' "$patch"; then
+              echo "refusing $patch: it touches .github/" >&2
+              exit 1
+            fi
+          done
+      - name: Apply the patches on a fresh branch
+        run: |
+          set -euo pipefail
+          git config user.name "repo-hygiene"
+          git config user.email "repo-hygiene@users.noreply.github.com"
+          git checkout -b "$BRANCH" "$BASE"
+          git -c core.hooksPath=/dev/null am "$WORKDIR"/patches/*.patch
+      - name: Push the fix branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/$BRANCH"
+      - name: Publish the PR text in the job summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Proposed pull request"
+            echo
+            cat "$WORKDIR/pr-title.txt"
+            echo
+            cat "$WORKDIR/pr-body.md"
+          } >> "$GITHUB_STEP_SUMMARY"
