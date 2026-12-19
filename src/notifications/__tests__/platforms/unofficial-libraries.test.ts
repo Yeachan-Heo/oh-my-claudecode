@@ -140,6 +140,14 @@ describe("whatsapp over Baileys (fake module)", () => {
     expect(fake.ended).toBe(1);
   });
 
+  it("sends a text longer than 4096 characters as messages of at most 4096 characters", async () => {
+    const fake = fakeBaileys();
+    const env = { OMC_WHATSAPP_AUTH_DIR: dir, OMC_WHATSAPP_HOME_CHANNEL: "15550001@s.whatsapp.net" };
+    const result = await sendWhatsApp({ event: "session-stop", sessionId: "s", message: "a".repeat(5000) } as never, env, async () => fake.module);
+    expect(result).toEqual({ platform: "whatsapp", success: true });
+    expect(fake.sent.map((item) => item.content.text.length)).toEqual([4096, 904]);
+  });
+
   it("reports a clear error when the package cannot be loaded", async () => {
     const env = { OMC_WHATSAPP_AUTH_DIR: dir, OMC_WHATSAPP_HOME_CHANNEL: "15550001@s.whatsapp.net" };
     const result = await sendWhatsApp(
