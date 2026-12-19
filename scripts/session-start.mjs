@@ -21,10 +21,30 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import {
+  markStarReminderShown,
+  readStarReminderState,
+  refreshStarReminderState,
+  starReminderNeedsCheck,
+  STAR_REMINDER_MESSAGE,
+} from './lib/star-reminder.mjs';
+import {
+  mcpHealthNotice,
+  MCP_HEALTH_MAX_AGE_MS,
+  readMcpHealth,
+  refreshMcpHealth,
+  requiredMcpServers,
+  toolSearchDisabled,
+} from './lib/mcp-health.mjs';
+import { childEnv } from './lib/windows-search.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
+const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
+// Detached MCP health refresh: argv flag, then the project directory.
+const REFRESH_MCP_HEALTH_FLAG = '--refresh-mcp-health';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1473,6 +1493,52 @@ async function refreshUpdateCacheAndExit() {
   process.exit(0);
 }
 
+// Star-reminder check: the GitHub lookup is blocking, so it runs in a detached child, never in the hook.
+function checkStarReminderAndExit() {
+  try { refreshStarReminderState(Date.now()); } catch {}
+  process.exit(0);
+}
+
+function checkStarReminderInBackground() {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, CHECK_STAR_REMINDER_FLAG], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The star request is advisory and must never affect hook output.
+  }
+}
+
+// MCP health refresh: `claude mcp list` can take seconds, so it runs in a detached child keyed by the project directory.
+function checkMcpHealthInBackground(directory) {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, REFRESH_MCP_HEALTH_FLAG, directory], {
+      cwd: directory,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: childEnv({ ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' }),
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The MCP notice is advisory and must never affect hook output.
+  }
+}
+
+// Detached child entrypoint: store the current `claude mcp list` result for the directory, then exit.
+function refreshMcpHealthAndExit(directory) {
+  try { if (directory) refreshMcpHealth(directory, Date.now()); } catch {}
+  process.exit(0);
+}
+
 // Check if HUD is properly installed (with retry for race conditions)
 async function checkHudInstallation(retryCount = 0) {
   const hudDir = join(configDir, 'hud');
@@ -1906,6 +1972,24 @@ async function main() {
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
+    // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
+    // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
+    let starReminderLine = null;
+    try {
+      const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
+      const topLevel = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER;
+      if (starConfig?.starReminder === true && data.source === 'startup' && topLevel) {
+        const starState = readStarReminderState();
+        if (starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
+        if (starState.starred === false && !starState.shownAt) {
+          starReminderLine = STAR_REMINDER_MESSAGE;
+          userMessages.push(starReminderLine);
+        }
+      }
+    } catch {
+      // The star request is advisory and must never affect hook output.
+    }
+
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       try {
@@ -1937,6 +2021,25 @@ async function main() {
 
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
+    }
+
+    // MCP health (opt-in, OMC_MCP_HEALTH=1): the stored `claude mcp list` result. A missing or day-old result is
+    // refreshed in a detached child, so the notice shows from the next session on.
+    if (process.env.OMC_MCP_HEALTH === '1') {
+      try {
+        const health = readMcpHealth(directory, MCP_HEALTH_MAX_AGE_MS);
+        if (health) {
+          const notice = mcpHealthNotice(health, {
+            required: requiredMcpServers(readJsonFile(join(configDir, '.omc-config.json'))),
+            toolSearchOff: toolSearchDisabled(process.env),
+          });
+          if (notice) messages.push(notice);
+        } else {
+          checkMcpHealthInBackground(directory);
+        }
+      } catch {
+        // The MCP notice is advisory and must never affect hook output.
+      }
     }
 
     // Check for ralph loop state
@@ -2338,6 +2441,10 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
+      // Recorded only after the line reached the output: a cut line is asked again at the next startup.
+      if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
+        try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
+      }
       if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
@@ -2367,6 +2474,10 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   purgeLegacyToolFailureState(omcRoot, waitMs)
     .catch(() => {})
     .finally(() => process.exit(0));
+} else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
+  checkStarReminderAndExit();
+} else if (process.argv[2] === REFRESH_MCP_HEALTH_FLAG) {
+  refreshMcpHealthAndExit(process.argv[3]);
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {
