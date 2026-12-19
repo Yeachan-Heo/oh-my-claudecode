@@ -5,15 +5,22 @@
 //
 // Requests with a debug-tool behaviour: launch, attach, configurationDone, setBreakpoints (line 99 is not verified),
 // setFunctionBreakpoints, continue (stops at a breakpoint), threads, stackTrace, evaluate, next, stepIn, stepOut, pause,
-// instruction and data breakpoints, disassemble, writeMemory, modules, loadedSources, x-echo and disconnect.
+// instruction and data breakpoints, disassemble, writeMemory, modules, loadedSources, scopes, variables, x-echo and disconnect.
+// Program names: noisy.py emits 200 KB of output, chatty.py a short coloured line, short.py ends with a terminated event on continue.
+// Flags (passed after the script path in the adapter's args): --conditional (supportsConditionalBreakpoints),
+// --no-function-breakpoints, --no-configuration-done, --initialized-after-launch (initialized comes after the launch response),
+// --keep-alive (the adapter ignores the end of its stdin, so only a disconnect, a signal or a kill ends it).
+// FAKE_DAP_PID_FILE: the file the adapter writes its pid to when it starts.
 // Requests for the DAP client tests: x-exit (answers, then exits at once) and x-reverse (answers, sends a reverse
 // request, and emits reverse-answered with the success of its answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
 const logPath = process.env.FAKE_DAP_LOG;
+if (process.env.FAKE_DAP_PID_FILE) writeFileSync(process.env.FAKE_DAP_PID_FILE, String(process.pid));
+if (args.includes('--keep-alive')) setInterval(() => {}, 2 ** 30);
 function option(name) {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : undefined;
@@ -43,8 +50,9 @@ function serve(input, output) {
     switch (request.command) {
       case 'initialize':
         respond(request, {
-          supportsConfigurationDoneRequest: true,
-          supportsFunctionBreakpoints: true,
+          supportsConfigurationDoneRequest: !args.includes('--no-configuration-done'),
+          supportsFunctionBreakpoints: !args.includes('--no-function-breakpoints'),
+          supportsConditionalBreakpoints: args.includes('--conditional'),
           supportsInstructionBreakpoints: true,
           supportsDataBreakpoints: true,
           supportsDisassembleRequest: true,
@@ -53,7 +61,7 @@ function serve(input, output) {
           supportsLoadedSourcesRequest: true,
           supportsReadMemoryRequest: args.includes('--memory'),
         });
-        emit('initialized');
+        if (!args.includes('--initialized-after-launch')) emit('initialized');
         return;
       case 'launch':
         programPath = request.arguments.program;
@@ -61,6 +69,10 @@ function serve(input, output) {
         if (programPath.endsWith('noisy.py')) {
           emit('output', { category: 'stdout', output: '\u001b[31m' + 'z'.repeat(200 * 1024) + '\u001b[0m\n' });
         }
+        if (programPath.endsWith('chatty.py')) {
+          emit('output', { category: 'stdout', output: 'hello from chatty\n\u001b[32mdone\u001b[0m\n' });
+        }
+        if (args.includes('--initialized-after-launch')) setTimeout(() => emit('initialized'), 20);
         return;
       case 'attach':
         respond(request, {});
@@ -83,6 +95,10 @@ function serve(input, output) {
         return;
       case 'continue':
         respond(request, { allThreadsContinued: true });
+        if (programPath.endsWith('short.py')) {
+          setTimeout(() => emit('terminated'), 20);
+          return;
+        }
         if ([...breakpoints.values()].some((list) => list.length > 0)) {
           setTimeout(() => emit('stopped', { reason: 'breakpoint', threadId: 1, allThreadsStopped: true }), 20);
         }
@@ -92,6 +108,16 @@ function serve(input, output) {
         return;
       case 'stackTrace':
         respond(request, { stackFrames: [{ id: 1, name: '<module>', line: 3, column: 1, source: { name: 'prog.py', path: programPath }, instructionPointerReference: args.includes('--memory') ? 'ip-1' : undefined }], totalFrames: 1 });
+        return;
+      case 'scopes':
+        respond(request, { scopes: [{ name: 'Locals', variablesReference: 1000, expensive: false }] });
+        return;
+      case 'variables':
+        respond(request, {
+          variables: request.arguments.variablesReference === 1000
+            ? [{ name: 'x', value: '1', type: 'int', variablesReference: 2000 }, { name: 'y', value: '2', variablesReference: 0 }]
+            : [{ name: 'inner', value: '3', variablesReference: 0 }],
+        });
         return;
       case 'evaluate':
         if (request.arguments.expression === 'boom') {
