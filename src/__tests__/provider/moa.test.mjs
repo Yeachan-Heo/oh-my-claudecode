@@ -1,4 +1,4 @@
-/* global process, Buffer, URL, setTimeout, clearTimeout */
+/* global process, Buffer, URL, AbortController, setTimeout, clearTimeout */
 // Acceptance tests of the mixture-of-agents presets in the local provider proxy. Each case
 // starts a real detached server against a fake provider on 127.0.0.1 and talks to it over HTTP.
 // The fake provider records every request; reference models, the aggregator and the model list
