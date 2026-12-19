@@ -10,9 +10,10 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import type { Rubric } from '../../scripts/rubric-score.mjs';
-import { beginPair, loadRun, loadRunRubric, RefineError } from './ledger.js';
+import { assertRubricUnchanged, beginPair, loadRun, loadRunRubric, RefineError } from './ledger.js';
 
-export const MAX_PROMPT_BYTES = 100_000;
+// A prompt is one argument of the advisor's spawn: Windows limits a command line to about 32 KB (cmd.exe to 8 KB), so the limit is lower there.
+export const MAX_PROMPT_BYTES = process.platform === 'win32' ? 24_000 : 100_000;
 export const JUDGE_TIMEOUT_MS = 300_000;
 
 // Token-shaped values that must never leave the machine in a prompt. The scan runs over the whole prompt.
@@ -100,21 +101,42 @@ export function parseJudgeResponse(text: string, rubric: Rubric): { criteria: Ju
   return { criteria: typed, blockers };
 }
 
-/** Production sender: runs `omc ask <provider> --read-only <prompt>` with the same entry point as this process. */
+/**
+ * Production sender: runs `omc ask <provider> --read-only --prompt <prompt>` with the same entry point as this process. `omc ask` prints the path of
+ * its artifact, not the reply: the reply is in the artifact's sidecar (.json), which OMC_ASK_ARTIFACT_JSON=1 writes (as extragoal reads it).
+ */
 export function askWithOmc(provider: string, prompt: string): Promise<string> {
   const entry = process.argv[1];
   if (!entry) return Promise.reject(new Error('no omc entry point is known'));
   return new Promise((resolve, reject) => {
     execFile(
       process.execPath,
-      [entry, 'ask', provider, '--read-only', prompt],
-      { timeout: JUDGE_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
+      [entry, 'ask', provider, '--read-only', '--prompt', prompt],
+      { timeout: JUDGE_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' } },
       (error, stdout) => {
-        if (error) reject(new Error(error.killed ? 'timeout' : `${provider} failed`));
-        else resolve(stdout);
+        if (error) {
+          reject(new Error(error.killed ? 'timeout' : `${provider} failed`));
+          return;
+        }
+        const reply = replyOf(stdout);
+        if (reply === null) reject(new Error(`${provider} gave no reply`));
+        else resolve(reply);
       },
     );
   });
+}
+
+/** The reply of the last artifact `omc ask` printed: its sidecar's stdout, or null when there is no sidecar or the provider run failed. */
+function replyOf(stdout: string): string | null {
+  const artifact = stdout.split('\n').map((line) => line.trim()).filter((line) => line.endsWith('.md')).at(-1);
+  if (!artifact) return null;
+  try {
+    const sidecar = JSON.parse(readFileSync(artifact.replace(/\.md$/, '.json'), 'utf8')) as { stdout?: unknown; exitCode?: unknown };
+    if (sidecar.exitCode !== 0 || typeof sidecar.stdout !== 'string') return null;
+    return sidecar.stdout;
+  } catch {
+    return null;
+  }
 }
 
 export interface JudgePairOptions {
@@ -129,6 +151,7 @@ export interface JudgePairOptions {
 export async function runJudgePair(options: JudgePairOptions): Promise<JudgePairAssessment> {
   const { runDir, pairId, candidatePath, providers, ask } = options;
   const run = loadRun(runDir);
+  assertRubricUnchanged(runDir, loadRunRubric(runDir));
   const bytes = readFileSync(candidatePath);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const prompt = buildJudgePrompt({

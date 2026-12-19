@@ -2763,12 +2763,13 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      const idleQuotaNote = quotaHorizonNote({ omcRoot, sessionId });
-      const notes = [idleQuotaNote ? `${idleQuotaNote}\n\n` : '', listNotes.text, ...taskSizeNotes].filter(Boolean);
+      const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
+      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      idleQuota?.commit();
       return;
     }
 
@@ -2822,9 +2823,9 @@ async function main() {
       }
     }
 
-    // The quota horizon goes first; it is recorded as sent only here, where the context is answered.
-    const quotaNote = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [quotaNote ? `${quotaNote}\n\n` : '', listNotes.text, ...taskSizeNotes].filter(Boolean);
+    // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
+    const quota = quotaHorizonNote({ omcRoot, sessionId });
+    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -2836,6 +2837,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      quota?.commit();
       return;
     }
 
@@ -2846,6 +2848,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      quota?.commit();
       return;
     }
   } catch (error) {

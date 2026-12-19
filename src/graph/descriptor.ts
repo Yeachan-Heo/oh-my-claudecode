@@ -332,6 +332,14 @@ function validateOutgoingContracts(
           `gate node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route gate_failed`,
         );
       }
+      // A gate result creates its next activation without the join's branch accounting (applyGateResult), so an edge into a join is refused.
+      for (const edge of edges) {
+        if (nodes.get(edge.to)?.kind === "join") {
+          issues.push(
+            `gate node ${node.id} must not point at join ${edge.to}: a gate result would skip the join's branch accounting`,
+          );
+        }
+      }
       continue;
     }
     if (node.kind === "join") {

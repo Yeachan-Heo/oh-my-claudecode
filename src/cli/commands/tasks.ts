@@ -61,7 +61,8 @@ function compareKeys(a: string, b: string): number {
 /** `blocked: <type>` for a task whose gate is not satisfied yet; '' otherwise. */
 function gateBlock(item: TaskListItem): string {
   const gate = (item as { gate?: { type?: string; state?: string } }).gate;
-  return gate !== undefined && gate.state !== 'satisfied' ? `  blocked: ${gate.type}` : '';
+  if (gate === undefined || gate.state === 'satisfied') return '';
+  return `  blocked: ${gate.type}${gate.state === 'failed' ? ' (failed)' : ''}`;
 }
 
 function renderList(record: TaskListRecord): string {

@@ -220,6 +220,11 @@ export function beginPair(dir: string, pairId: string, now: Date = new Date()): 
   appendRow(dir, CALLS_FILE, { pairId, reserved: CALLS_PER_PAIR, at: now.toISOString() });
 }
 
+/** Whether beginPair reserved this pair (judge calls are paid for only through a reservation). */
+export function isPairReserved(dir: string, pairId: string): boolean {
+  return rowsOf<{ pairId: string }>(dir, CALLS_FILE).some((row) => row.pairId === pairId);
+}
+
 export function runStatus(dir: string, now: Date = new Date()): RunStatus {
   const run = loadRun(dir);
   const used = callsUsed(dir);
@@ -271,7 +276,8 @@ export function correctRubric(dir: string, options: CorrectionOptions): RunRecor
   renameSync(join(dir, 'rubric.lock'), join(dir, `rubric-v${version}.lock`));
   freezeRubric(dir, rubric);
 
-  const kept = rowsOf<{ kept?: boolean }>(dir, ITERATIONS_FILE).some((row) => row.kept === true);
+  // Only a kept candidate has a best to rescore; the kept original is the baseline, and it is rescored in any case.
+  const kept = rowsOf<{ kept?: boolean; kind?: string }>(dir, ITERATIONS_FILE).some((row) => row.kept === true && row.kind !== 'original');
   run.rubricSha256 = newSha;
   run.rubricVersion = version + 1;
   run.rescoreRequired = kept ? ['original', 'best'] : ['original'];

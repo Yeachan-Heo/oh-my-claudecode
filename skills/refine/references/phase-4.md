@@ -38,8 +38,9 @@ rejected the copy, so report it as written, not paraphrased.
 
 The controller stops the run itself when a rule fires. `omc refine status <run-id>` shows the stop reason and the rest of the limits:
 
-- `target_met`: the verdict is `pass` and the conservative score reaches the goal. The copy's bytes are the ones
-  scored, because the sha256 was checked against the file.
+- `target_met`: the copy was kept (its row has `kept: true`), its verdict is `pass` and the conservative score reaches
+  the goal. The copy's bytes are the ones scored, because the sha256 was checked against the file. A rejected copy with
+  a high score does not stop the run.
 - `rounds`: the candidate count reached `--max-rounds`.
 - `stall`: two candidate rounds in a row made no progress.
 - `budget`: the next pair would exceed `--max-calls`.

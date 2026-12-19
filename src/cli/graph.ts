@@ -272,6 +272,9 @@ async function runAction(
         message,
         projectPath: process.cwd(),
         reason: 'graph gate',
+        // No approval reference: a chat reply is not an approval decision, so it must not be typed into the pane that runs the graph.
+        tmuxPaneId: '',
+        tmuxSession: '',
       });
     },
   });

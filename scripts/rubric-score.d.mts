@@ -36,3 +36,5 @@ export function loadRubrics(): RubricsFile;
 export function profileRubric(profile: string, rubrics?: RubricsFile): Rubric;
 export function scoreRubric(rubric: Rubric, scores: readonly (number | null)[]): RubricResult;
 export function freezeRubric(runDir: string, rubric: Rubric): { sha256: string; created: boolean };
+/** Whether argv1 is the file of this module (realpath, file name rubric-score.mjs): the omc bundle does not count as its entry point. */
+export function isEntryPoint(argv1: string | undefined, moduleUrl: string): boolean;

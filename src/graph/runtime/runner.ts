@@ -89,6 +89,8 @@ interface PendingGate {
   readonly request: GateRequest;
   readonly prompter: GatePrompter;
   readonly pollMs: number;
+  /** The time of the next poll: a gate is polled once per pollMs, not on every pass of the loop. */
+  nextPollAt: number;
 }
 
 /** A human-ask question the runner is waiting on. */
@@ -1329,10 +1331,14 @@ export async function runGraph(
           request,
           prompter,
           pollMs: options.gatePollIntervalMs ?? node.poll_interval_ms,
+          nextPollAt: now(),
         });
       }
       for (const [activationId, pending] of pendingGates) {
-        const outcome = pending.prompter.poll(pending.request, now());
+        const at = now();
+        if (at < pending.nextPollAt) continue;
+        pending.nextPollAt = at + pending.pollMs;
+        const outcome = pending.prompter.poll(pending.request, at);
         if (outcome !== null) {
           await commitGateResult(activationId, pending, outcome);
           return true;

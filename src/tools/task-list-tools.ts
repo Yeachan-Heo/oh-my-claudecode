@@ -69,7 +69,7 @@ const taskListSchema = {
       until: z.string().max(64).optional().describe('timer: ISO time the task is unblocked at'),
       id: z.string().max(18).optional().describe('gh_run: GitHub Actions run number'),
       number: z.number().int().min(1).max(2147483647).optional().describe('gh_pr: pull request number'),
-    }).optional().describe('Blocks the task until the event happens; a gated task is not open work for the Stop reminder'),
+    }).optional().describe('Blocks the task until the event happens (only with OMC_GRAPH_WAITS=1; a timer with a valid ISO time counts from that time); a gated task is not open work for the Stop reminder'),
   })).optional().describe('The whole list in order; replaces the previous one'),
   advance: z.boolean().optional().describe('Complete the task in progress and start the next pending one'),
   done: z.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe('Tasks to mark completed: 1-based numbers, or the text of the task'),
@@ -80,11 +80,13 @@ const taskListSchema = {
 type TaskListItem = { content?: unknown; status?: unknown; note?: unknown; phase?: unknown; gate?: unknown };
 
 // A gate as the task list accepts it: a timer with its time, a run with its number, or a pull request with its number (the state is never taken from a call).
+// Gates need the switch of gate nodes (OMC_GRAPH_WAITS=1): without it the list ignores them, so a refused gate says so here.
 const gateOk = (gate: unknown): boolean => {
   if (gate === undefined) return true;
+  if (process.env.OMC_GRAPH_WAITS !== '1') return false;
   if (typeof gate !== 'object' || gate === null) return false;
   const g = gate as { type?: unknown; until?: unknown; id?: unknown; number?: unknown };
-  if (g.type === 'timer') return typeof g.until === 'string' && g.until.length <= 64;
+  if (g.type === 'timer') return typeof g.until === 'string' && g.until.length <= 64 && Number.isFinite(Date.parse(g.until));
   if (g.type === 'gh_run') return typeof g.id === 'string' && /^\d{1,18}$/.test(g.id);
   if (g.type === 'gh_pr') return Number.isInteger(g.number) && (g.number as number) >= 1;
   return false;

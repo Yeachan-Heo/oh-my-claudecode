@@ -1680,7 +1680,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
   ]);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wiki, summary, quota, ...(await runs)].filter(Boolean), tree };
+  return { advisories: [wiki, summary, quota?.text, ...(await runs)].filter(Boolean), tree, quota };
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -2297,7 +2297,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories, tree, quota } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
@@ -2315,6 +2315,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       messages = [...messages, ...treeDelivered];
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
+
+    // The quota packet is recorded as sent only when the final context carries it: a packet cut by the start budget goes out again.
+    if (quota && additionalContext.includes(quota.text)) quota.commit();
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {

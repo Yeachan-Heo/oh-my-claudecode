@@ -100,7 +100,7 @@ const gateRepoSchema = z
   .string()
   .max(200)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/, "must be owner/repo");
-const gateSpecSchema = z.discriminatedUnion("type", [
+export const gateSpecSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("timer"), wait_ms: z.number().int().min(1_000).max(2_592_000_000) }).strict(),
   z
     .object({

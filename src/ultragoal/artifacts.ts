@@ -803,8 +803,11 @@ function validateQualityGate(value: unknown): UltragoalQualityGate {
 // The packet written when a start is refused as stale: the basis the caller gave, the current basis and packet.
 const HORIZON_RECOVERY = 'horizon-recovery.json';
 
+// The horizon reads the goals of the legacy layout (.omc/ultragoal/goals.json) and the session's quota state. The session is the host's
+// (the CLI runs as a Bash command of it, where the host sets CLAUDE_CODE_SESSION_ID), so the packet is the one the hooks computed.
 async function assertCurrentHorizonBasis(cwd: string, basis: string): Promise<void> {
-  const horizon = currentHorizon({ omcRoot: getOmcRoot(cwd) });
+  const sessionId = resolveSessionId({ context: 'cli' }) ?? resolveHostBashSessionId() ?? '';
+  const horizon = currentHorizon({ omcRoot: getOmcRoot(cwd), sessionId });
   if (horizon?.basis === basis) return;
   const recoveryPath = join(ultragoalDir(cwd), HORIZON_RECOVERY);
   await mkdir(ultragoalDir(cwd), { recursive: true });
@@ -819,6 +822,10 @@ async function assertCurrentHorizonBasis(cwd: string, basis: string): Promise<vo
 
 export async function startNextUltragoal(cwd: string, options: StartNextOptions = {}): Promise<{ plan: UltragoalPlan; goal: UltragoalItem | null; resumed: boolean; done: boolean }> {
   const plan = await readUltragoalPlan(cwd, options.planId);
+  // The basis covers the legacy goals only: a plan of --plan-id is not what the packet describes, so a basis cannot be checked against it.
+  if (options.basis !== undefined && options.planId !== undefined) {
+    throw new UltragoalError('--basis checks the legacy ultragoal layout only; start the plan without --basis or --plan-id.');
+  }
   if (options.basis !== undefined) await assertCurrentHorizonBasis(cwd, options.basis);
   const now = iso(options.now);
   const named = options.goalId ? plan.goals.find((goal) => goal.id === options.goalId) : undefined;

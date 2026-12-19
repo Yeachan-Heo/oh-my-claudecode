@@ -43,6 +43,7 @@ import {
 import { publishAnswerFiles, removePublishedFiles, sourceFileValue } from "./human-ask-files.js";
 import { defaultGhRunner, type GhRunner } from "../../factory/map-ingest.js";
 import { evaluateGate, type GateSpec } from "../gates.js";
+import { gateSpecSchema } from "../schema.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 import type { DirectoryOperations } from "./contained-fd.js";
@@ -674,7 +675,9 @@ export function createGatePrompter(options: GatePrompterOptions): GatePrompter {
       const decision = readDecisionFile(runDir, request.activation_id);
       if (decision !== null && isGateDecision(decision)) return "satisfied";
       const pending = readGateRecord(runDir, request.activation_id);
-      const startedAtMs = pending === null ? nowMs : Date.parse(pending.created_at);
+      // A start time that does not parse is read as now: the pending file was written by this runner, so this is only a damaged file.
+      const parsedStart = pending === null ? NaN : Date.parse(pending.created_at);
+      const startedAtMs = Number.isFinite(parsedStart) ? parsedStart : nowMs;
       const evaluation = evaluateGate(
         { gate: request.gate, timeout_ms: request.timeout_ms },
         nowMs,
@@ -735,13 +738,17 @@ export function listOpenGates(runsRoot: string): OpenGate[] {
             ) {
               continue;
             }
+            // `omc gate check` acts on these files unattended: the gate is read with the schema of the runner, and a start time that
+            // does not parse would make every elapsed comparison false (a timer never fires, a gh gate never expires).
+            const gate = gateSpecSchema.safeParse(parsed.gate);
+            if (!gate.success || !Number.isFinite(Date.parse(parsed.created_at))) continue;
             gates.push({
               run_id: parsed.run_id,
               node_id: parsed.node_id,
               activation_id: parsed.activation_id,
               title: parsed.title,
               created_at: parsed.created_at,
-              gate: { gate: parsed.gate, timeout_ms: parsed.timeout_ms },
+              gate: { gate: gate.data, timeout_ms: parsed.timeout_ms },
             });
           } catch {
             continue;

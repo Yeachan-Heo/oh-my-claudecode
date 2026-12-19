@@ -13,7 +13,9 @@ import { scoreRubric, type Rubric, type RubricResult } from '../../scripts/rubri
 import type { JudgeAssessment } from './judges.js';
 import {
   appendRow,
+  assertRubricUnchanged,
   clearRescore,
+  isPairReserved,
   ITERATIONS_FILE,
   loadRun,
   loadRunRubric,
@@ -111,9 +113,11 @@ interface IterationRow {
   at: string;
 }
 
+// The incumbent is the last kept candidate or rescored best; the original is the incumbent only while no candidate has been kept. Rescoring the
+// original after a correction therefore cannot change which copy is the incumbent.
 function lastKept(rows: IterationRow[]): (Incumbent & { sha256: string }) | null {
   const kept = rows.filter((row) => row.kept && row.conservative !== null);
-  const row = kept[kept.length - 1];
+  const row = kept.filter((entry) => entry.kind !== 'original').at(-1) ?? kept.at(-1);
   if (!row) return null;
   return { conservative: row.conservative as number, failing: row.failing as number, blockers: row.blockers as number, sha256: row.sha256 };
 }
@@ -157,7 +161,16 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
   const now = options.now ?? new Date();
   const run = loadRun(runDir);
   if (run.stop) throw new RefineError(run.stop.reason, `run is stopped: ${run.stop.reason}`);
+  // The scores are read against the rubric the run froze; a rubric edited by hand is refused, and only a correction changes it.
+  assertRubricUnchanged(runDir, loadRunRubric(runDir));
   if (assessment.judges.length !== 2) throw new RefineError('judges', 'two judge responses are required');
+  for (const judge of assessment.judges) {
+    if (typeof judge?.ok !== 'boolean' || (judge.ok && (!Array.isArray(judge.criteria) || !Array.isArray(judge.blockers)))) {
+      throw invalid('a judge result has no criteria or blockers');
+    }
+  }
+  // Only a pair that beginPair reserved is scored, once: the call budget and the secret scan were paid for it.
+  if (!isPairReserved(runDir, assessment.pairId)) throw new RefineError('invalid-assessment', `pair ${assessment.pairId} was not reserved`);
 
   const candidateSha = createHash('sha256').update(readFileSync(candidatePath)).digest('hex');
   if (candidateSha !== assessment.sha256) {
@@ -165,11 +178,20 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
   }
 
   const rows = readRows<IterationRow>(runDir, ITERATIONS_FILE);
+  if (rows.some((row) => row.pairId === assessment.pairId)) throw new RefineError('duplicate-pair', `pair ${assessment.pairId} was already recorded`);
   const kind: IterationRow['kind'] = round === 0 ? 'original' : (options.kind ?? 'candidate');
-  if (kind === 'original' && rows.some((row) => row.kind === 'original') && !run.rescoreRequired.includes('original')) {
+  // A complete original is recorded once per rubric; an incomplete one (a judge timed out) is not, so the baseline can be scored again.
+  if (kind === 'original' && rows.some((row) => row.kind === 'original' && row.verdict !== 'incomplete') && !run.rescoreRequired.includes('original')) {
     throw new RefineError('duplicate-round', 'the original is already scored under this rubric');
   }
+  if (kind === 'original' && candidateSha !== run.originalSha256) {
+    throw new RefineError('sha256-mismatch', 'the baseline must be the original file the run started from');
+  }
   if (run.reviewOnly && kind !== 'original') throw new RefineError('review-only', 'this run is review-only: it scores the original and does not accept candidates');
+  // A candidate is not scored while a correction waits for its rescore: the incumbent would be measured under the old rubric.
+  if (kind === 'candidate' && run.rescoreRequired.length > 0) {
+    throw new RefineError('rescore-required', `rescore first: ${run.rescoreRequired.join(', ')}`);
+  }
   const incumbent = lastKept(rows);
   if (kind !== 'original' && !incumbent) throw new RefineError('no-baseline', 'score the original before any candidate');
   if (kind === 'best' && incumbent && incumbent.sha256 !== candidateSha) {
@@ -228,10 +250,13 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
       blockers: baseline.blockers,
     };
   } else {
-    decision = judgeRound({ incumbent: incumbent as Incumbent, judges: scored, guardsPassed });
+    const judged = judgeRound({ incumbent: incumbent as Incumbent, judges: scored, guardsPassed });
+    // A candidate with the incumbent's bytes is no progress, whatever the judges give: the judges' noise is not a gain.
+    decision = candidateSha === incumbent?.sha256 ? { ...judged, kept: false, progress: false, reason: 'unchanged' } : judged;
   }
 
-  const targetMet = decision.verdict === 'pass' && decision.conservative >= run.goal;
+  // The goal is met by a kept copy only: a rejected candidate with a high score does not stop the run as a success.
+  const targetMet = decision.kept && decision.verdict === 'pass' && decision.conservative >= run.goal;
   const row: IterationRow & { judges: unknown[] } = {
     ...base,
     verdict: decision.verdict,

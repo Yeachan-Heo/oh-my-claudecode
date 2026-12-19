@@ -38,9 +38,11 @@ export function evaluateGate(
     if (elapsed >= gate.wait_ms) return { status: "satisfied" };
     return { status: elapsed >= spec.timeout_ms ? "expired" : "open" };
   }
+  // A diagnosed open (gh failed or unreadable) still expires: the deadline is checked before the diagnosis is returned.
   const observed = observeGh(gate, run);
-  if (observed.status !== "open" || observed.diagnosis !== undefined) return observed;
-  return { status: elapsed >= spec.timeout_ms ? "expired" : "open" };
+  if (observed.status !== "open") return observed;
+  if (elapsed < spec.timeout_ms) return observed;
+  return observed.diagnosis === undefined ? { status: "expired" } : { status: "expired", diagnosis: observed.diagnosis };
 }
 
 function observeGh(gate: GhGateSpec, run: GhRunner): GateEvaluation {

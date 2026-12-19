@@ -19,6 +19,8 @@ export const CONVERGE_AFTER = 2;
 export type BordaSums = Record<BordaLabel, number>;
 
 export function bordaSums(rankings: string[][]): BordaSums {
+  // An empty panel (a broken run of the judges) is not a ranking: without this it would give 0/0/0, and A would win it.
+  if (rankings.length === 0) throw new RefineError('invalid-ranking', 'the panel gave no ranking');
   const sums: BordaSums = { A: 0, AB: 0, B: 0 };
   for (const ranking of rankings) {
     const sorted = [...ranking].sort();

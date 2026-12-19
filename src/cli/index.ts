@@ -1430,8 +1430,8 @@ Examples:
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
 
-// Refinement controller: frozen rubric, two blind judges, acceptance on conservative gain.
-refineCommand(program);
+// Refinement controller: frozen rubric, two blind judges, acceptance on conservative gain. Off by default: the command spends judge calls and writes run state.
+if (process.env.OMC_REFINE === '1') refineCommand(program);
 
 /**
  * Setup command - Official CLI entry point for omc-setup

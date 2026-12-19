@@ -353,9 +353,11 @@ const refOf = (value, byText) => {
 // One item: { content, status, note?, phase?, id? } or null when the content is missing.
 // The gate of a task, in the form the task list tool takes: a timer until a time, a GitHub Actions run, or a pull request (graph gate nodes).
 // The state a gate gets from `omc gate check --tasks` is not read from a call, so an agent cannot mark its own gate satisfied.
+export const gatesOn = (env = process.env) => env.OMC_GRAPH_WAITS === '1';
+
 export function gateOf(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  if (raw.type === 'timer' && typeof raw.until === 'string' && raw.until.length <= 64) return { type: 'timer', until: raw.until };
+  if (raw.type === 'timer' && typeof raw.until === 'string' && raw.until.length <= 64 && Number.isFinite(Date.parse(raw.until))) return { type: 'timer', until: raw.until };
   if (raw.type === 'gh_run' && typeof raw.id === 'string' && /^\d{1,18}$/.test(raw.id)) return { type: 'gh_run', id: raw.id };
   if (raw.type === 'gh_pr' && Number.isInteger(raw.number) && raw.number >= 1) return { type: 'gh_pr', number: raw.number };
   return null;
@@ -367,7 +369,8 @@ function itemOf(raw, noteField) {
   if (!content) return null;
   const status = STATUSES.has(raw.status) ? raw.status : 'pending';
   const item = { content, status };
-  const gate = gateOf(raw.gate);
+  // Gates are read only by the task list tool, and only with the switch of gate nodes (OMC_GRAPH_WAITS=1, the one that registers `omc gate check`).
+  const gate = noteField && gatesOn() ? gateOf(raw.gate) : null;
   if (gate) item.gate = gate;
   const note = noteField ? raw[noteField] : undefined;
   if (typeof note === 'string' && note.trim()) item.note = cut(note, NOTE_MAX);
@@ -425,7 +428,10 @@ export function applyUpdate(items, input, noteField, opts = {}) {
     const old = new Map(list.map((x) => [x.content, x]));
     list = shape.items.map((raw) => itemOf(raw, noteField)).filter(Boolean).map((x) => {
       const before = old.get(x.content);
-      return before?.note && !x.note && before.status === 'in_progress' && x.status === 'in_progress' ? { ...x, note: before.note } : x;
+      let item = before?.note && !x.note && before.status === 'in_progress' && x.status === 'in_progress' ? { ...x, note: before.note } : x;
+      // The state of a gate is set by `omc gate check --tasks`: a task sent again with the same gate keeps it, so a whole-list call does not reopen it.
+      if (before?.gate?.state && x.gate && before.gate.type === x.gate.type && (before.gate.until ?? before.gate.id ?? before.gate.number) === (x.gate.until ?? x.gate.id ?? x.gate.number)) item = { ...item, gate: { ...x.gate, state: before.gate.state } };
+      return item;
     });
   }
   const done = (shape.done ?? []).map((ref) => namedTask(list, ref));
@@ -848,7 +854,7 @@ function boundedValue(value) {
 // A gate is an object, which boundedValue does not keep, so it is kept in the validated form gateOf gives (the same form the list stores).
 const boundedTask = (raw) => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return boundedValue(raw);
-  const gate = gateOf(raw.gate);
+  const gate = gatesOn() ? gateOf(raw.gate) : null;
   return {
     ...Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])])),
     ...(gate ? { gate } : {}),
@@ -1099,6 +1105,55 @@ export function syncList(sessionId, key, env = process.env) {
     remove(f.absorbed);
   }, env, SYNC_STALE_MS);
   return ok ? saved : false;
+}
+
+// The list file as a fold of its file and its events (no lock, no write), or null when there is no list. `omc gate check --tasks` reads it to decide
+// the gate states before it takes the lock of the file.
+export function readListFile(path, env = process.env) {
+  try {
+    return fold(path, basename(path, '.json'), env).record;
+  } catch {
+    return null;
+  }
+}
+
+// `omc gate check --tasks`: sets the gate state of the gated items of a list file in the list's own storage. Under the list lock the file is folded
+// with its events; the state is set in items and in base, so a later fold keeps it, and the file is published as syncList publishes it (rev bumped,
+// generation checked, the events that went into base removed). stateOf(gate) gives the state of a gate, or undefined to leave it as it is. Returns
+// true when the file was written, false when the lock was not taken, the file has no list, or no state changed.
+export function setGateStates(path, stateOf, env = process.env) {
+  const key = basename(path, '.json');
+  let written = false;
+  withFileLock(path, (owned) => {
+    const f = fold(path, key, env);
+    if (!f.record) return;
+    const current = () => owned() && generationOf(readRecord(path)) === f.generation;
+    if (!current()) return;
+    let changed = false;
+    const withStates = (list) => {
+      if (!list || !Array.isArray(list.items)) return list;
+      return {
+        ...list,
+        items: list.items.map((x) => {
+          const state = x.gate ? stateOf(x.gate) : undefined;
+          if (state === undefined || x.gate.state === state) return x;
+          changed = true;
+          return { ...x, gate: { ...x.gate, state } };
+        }),
+      };
+    };
+    const next = foldedRecord(f);
+    const record = { ...next, items: withStates(next).items, base: withStates(next.base) };
+    if (!changed) return;
+    record.rev = revOf(readRecord(path).record) + 1;
+    if (!publishJson(path, record, current, env)) return;
+    written = true;
+    for (const name of f.absorbed) {
+      if (!owned()) return;
+      try { unlinkSync(join(eventsDir(path), name)); } catch { /* removed by an earlier fold */ }
+    }
+  }, env, SYNC_STALE_MS);
+  return written;
 }
 
 // Saves the list change of one PostToolUse call: the event first (no lock), then a fold under the lock. Returns the folded record (also

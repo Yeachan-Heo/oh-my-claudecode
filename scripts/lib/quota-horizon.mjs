@@ -4,8 +4,8 @@
 // it reads the session HUD statusline cache and the usage cache, never the network. Switch: OMC_QUOTA_HORIZON=1 (default off).
 
 import { createHash } from 'node:crypto';
-import { readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { readRegularFile } from './regular-file.mjs';
@@ -31,9 +31,9 @@ export function quotaHorizonEnabled(env = process.env) {
   return String(env.OMC_QUOTA_HORIZON ?? '').trim() === '1';
 }
 
-/** The session id the HUD itself would use: the first non-empty of the two session-id variables, else ''. */
+/** The session id the HUD itself would use: the first non-empty of the session-id variables (the host sets CLAUDE_CODE_SESSION_ID in Bash), else ''. */
 export function sessionIdFromEnv(env = process.env) {
-  for (const name of ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID']) {
+  for (const name of ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID']) {
     const value = String(env[name] ?? '').trim();
     if (value) return value;
   }
@@ -182,20 +182,31 @@ function sentBasis(statePath) {
   }
 }
 
+// The record of what a session was sent: one per session, so a new session in the same project gets the packet too.
+function sentPath(omcRoot, sessionId) {
+  return join(omcRoot, 'state', 'sessions', SESSION_ID_PATTERN.test(sessionId) ? sessionId : 'no-session', 'quota-horizon.json');
+}
+
 /**
- * The text a hook adds to the context, or '' when there is nothing to add: the switch is off, the posture is ample, or the basis
- * was already sent (`.omc/state/quota-horizon.json`). The sent basis is recorded here, before the hook answers.
+ * The text a hook adds to the context, as { text, commit() }, or null when there is nothing to add: the switch is off, the posture is ample, or
+ * the basis was already sent in this session. The record of the send is written by commit(), which the hook calls once the text is in the
+ * context it answers with. A text the hook drops (a context budget, an error before the answer) is not recorded and goes out again.
  */
 export function quotaHorizonNote({ omcRoot, sessionId = sessionIdFromEnv(), now = Date.now(), env = process.env }) {
-  if (!quotaHorizonEnabled(env)) return '';
+  if (!quotaHorizonEnabled(env)) return null;
   const horizon = currentHorizon({ omcRoot, sessionId, now });
-  if (!horizon || horizon.posture === 'ample') return '';
-  const statePath = join(omcRoot, 'state', 'quota-horizon.json');
-  if (sentBasis(statePath) === horizon.basis) return '';
-  try {
-    atomicWriteFileSync(statePath, `${JSON.stringify({ basis: horizon.basis, sentAt: new Date(now).toISOString() })}\n`);
-  } catch {
-    // The packet still goes out; without the record the next prompt sends it again.
-  }
-  return horizon.text;
+  if (!horizon || horizon.posture === 'ample') return null;
+  const statePath = sentPath(omcRoot, sessionId);
+  if (sentBasis(statePath) === horizon.basis) return null;
+  return {
+    text: horizon.text,
+    commit() {
+      try {
+        mkdirSync(dirname(statePath), { recursive: true });
+        atomicWriteFileSync(statePath, `${JSON.stringify({ basis: horizon.basis, sentAt: new Date(now).toISOString() })}\n`);
+      } catch {
+        // The packet went out; without the record the next prompt sends it again.
+      }
+    },
+  };
 }

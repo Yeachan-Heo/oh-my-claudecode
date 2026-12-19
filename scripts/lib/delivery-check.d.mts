@@ -7,7 +7,12 @@ export interface DeliveryVerdict {
   reason: string;
 }
 
-/** Milliseconds the check may run: OMC_DELIVERY_CHECK_TIMEOUT_S, default 300 s, capped at 540 s. */
+/** The most seconds the check may run; with six git calls of GIT_TIMEOUT_MS before it, the hook stays inside its 600 s budget. */
+export const MAX_TIMEOUT_S: number;
+/** The longest one git call of the check may take, in milliseconds. */
+export const GIT_TIMEOUT_MS: number;
+
+/** Milliseconds the check may run: OMC_DELIVERY_CHECK_TIMEOUT_S, default 300 s, capped at MAX_TIMEOUT_S (480 s). */
 export function deliveryCheckTimeoutMs(env?: NodeJS.ProcessEnv): number;
 
 /** Reason text with control characters removed, cut to 400 characters. */

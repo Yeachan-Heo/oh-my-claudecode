@@ -1093,11 +1093,16 @@ function moveLocation(location, tokens, grouped) {
 // or a merge in a chain such as `npm test && git push`. It never blocks anything: the guard above keeps its own verdict.
 export const MERGE_LABEL = 'gh pr merge';
 
+// gh options that take the repository as the next word (or with =): -R and --repo.
+const GH_VALUE_OPTIONS = new Set(['-R', '--repo']);
+
+// `gh pr merge` behind the wrappers (env, sudo, time, command) and before gh's global options (-R o/r, --repo=o/r).
 function isGhPrMerge(tokens) {
-  let index = 0;
-  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) index += 1;
-  const executable = tokens[index]?.split(/[\\/]/).pop().toLowerCase();
-  return (executable === 'gh' || executable === 'gh.exe') && tokens[index + 1] === 'pr' && tokens[index + 2] === 'merge';
+  const command = commandStart(tokens);
+  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return false;
+  let index = command.index + 1;
+  while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
+  return tokens[index] === 'pr' && tokens[index + 1] === 'merge';
 }
 
 export function commandLabels(command) {
@@ -1115,6 +1120,32 @@ export function commandLabels(command) {
   }
   add(parsedDestructiveLabel(command));
   return labels;
+}
+
+// The pushes and merges of a command, each with the directory it runs in: { stage, dir, targetUncertain }, stage push or merge. The directory is read
+// as destructiveCommandLabel reads the directory of a destructive command (cd, pushd, git -C). A push or merge nested in a shell text, or one after a
+// command that moves the directory in a way this reading does not follow, has an uncertain directory. The delivery check (delivery-check-hook.mjs)
+// runs its check in each of these directories.
+export function deliveryTargets(command, cwd) {
+  const found = [];
+  const commands = shellCommands(command);
+  const topLevel = commands.length;
+  const grouped = /[()|]/.test(command);
+  let location = { dir: cwd, uncertain: false };
+  for (let index = 0; index < commands.length; index += 1) {
+    const tokens = commands[index];
+    const nestedCommand = shellCommand(tokens);
+    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
+    const nested = index >= topLevel;
+    if (destructiveLabel(tokens) === LABELS.push) {
+      const target = nested ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
+      found.push({ stage: 'push', dir: target.dir, targetUncertain: target.targetUncertain });
+    } else if (isGhPrMerge(tokens)) {
+      found.push({ stage: 'merge', dir: location.dir, targetUncertain: nested || location.uncertain });
+    }
+    if (!nested) location = moveLocation(location, tokens, grouped);
+  }
+  return found;
 }
 
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.

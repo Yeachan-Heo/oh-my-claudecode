@@ -59,11 +59,11 @@ Write `report.md` and summarise it in the reply:
 - every `unverified` criterion by name, with what would be needed to check it;
 - whether the loop ended on `pass`, the round limit or the no-gain rule.
 
-Applying the best copy over the original is the user's decision. Do not apply it here.
+Steps 0-4 are the manual procedure. When `omc` is on PATH, use the controller below instead, for every run.
 
 ## Controller: omc refine
 
-For a run the controller can drive, use `omc refine` instead of doing the bookkeeping by hand. The controller keeps the
+When `omc` is on PATH, use `omc refine` for the whole run instead of doing the bookkeeping by hand. The controller keeps the
 call budget, the absolute deadline, the frozen rubric and the acceptance rule; you only write the copies and the guards.
 It runs in phases. Read each reference on demand, when you reach its phase:
 

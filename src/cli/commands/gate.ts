@@ -6,20 +6,20 @@
  * from `omc cron`. Registered only with OMC_GRAPH_WAITS=1.
  */
 
-import { readFileSync, writeFileSync } from "fs";
-
 import { Command } from "commander";
 
 import { defaultGhRunner, type GhRunner } from "../../factory/map-ingest.js";
 import { evaluateGate, type GateSpec } from "../../graph/gates.js";
 import { listOpenGates, writeGateDecision } from "../../graph/runtime/remote-approval.js";
+// The list storage of the task list hooks (scripts/lib/jev-task-list.mjs): the gate state is written there, under the lock of the list.
+import { readListFile, setGateStates } from "../../../scripts/lib/jev-task-list.mjs";
 
 export interface GateCheckOptions {
   readonly runsRoot: string;
   /** Clock in epoch milliseconds (default Date.now). */
   readonly now?: number;
   readonly ghRunner?: GhRunner;
-  /** Task list file (`{ items: [...] }`) whose gated tasks get their state written back. */
+  /** Task list file (`<logdir>/lists/<session>/<agent>.json`) whose gated tasks get their state written back. */
   readonly tasksFile?: string;
 }
 
@@ -36,30 +36,35 @@ type TaskGate =
   | { readonly type: "gh_run"; readonly id: string }
   | { readonly type: "gh_pr"; readonly number: number };
 
-/** Satisfied when the event happened, open otherwise (a closed-unmerged pull request stays open here). */
-function taskGateState(gate: TaskGate, now: number, ghRunner: GhRunner): "satisfied" | "open" {
+/** Satisfied when the event happened, failed when a run or a pull request ended without it, open otherwise. */
+type TaskGateState = "satisfied" | "failed" | "open";
+
+function taskGateState(gate: TaskGate, now: number, ghRunner: GhRunner): TaskGateState {
   if (gate.type === "timer") return Date.parse(gate.until) <= now ? "satisfied" : "open";
   const spec: GateSpec =
     gate.type === "gh_run" ? { type: "gh_run", run_id: gate.id } : { type: "gh_pr", number: gate.number };
-  return evaluateGate({ gate: spec, timeout_ms: Number.MAX_SAFE_INTEGER }, now, now, ghRunner).status === "satisfied"
-    ? "satisfied"
-    : "open";
+  const status = evaluateGate({ gate: spec, timeout_ms: Number.MAX_SAFE_INTEGER }, now, now, ghRunner).status;
+  return status === "satisfied" || status === "failed" ? status : "open";
 }
 
+// The state of a gate is looked up by the gate itself, without a state field that an earlier check may have written.
+const gateKey = (gate: object): string => JSON.stringify({ ...gate, state: undefined });
+
 function checkTasks(file: string, now: number, ghRunner: GhRunner): { file: string; satisfied: number; open: number } {
-  const data = JSON.parse(readFileSync(file, "utf8")) as { items?: unknown };
-  if (!Array.isArray(data.items)) throw new Error(`task list ${file} has no items array`);
+  const record = readListFile(file);
+  if (record === null || !Array.isArray(record.items)) throw new Error(`task list ${file} has no items array`);
+  const states = new Map<string, TaskGateState>();
   let satisfied = 0;
   let open = 0;
-  for (const item of data.items as Record<string, unknown>[]) {
-    const gate = item.gate as TaskGate | undefined;
+  for (const item of record.items as { gate?: unknown }[]) {
+    const gate = item.gate;
     if (typeof gate !== "object" || gate === null) continue;
-    const state = taskGateState(gate, now, ghRunner);
-    item.gate = { ...gate, state };
-    if (state === "satisfied") satisfied += 1;
+    const key = gateKey(gate);
+    if (!states.has(key)) states.set(key, taskGateState(gate as TaskGate, now, ghRunner));
+    if (states.get(key) === "satisfied") satisfied += 1;
     else open += 1;
   }
-  writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+  setGateStates(file, (gate) => states.get(gateKey(gate)));
   return { file, satisfied, open };
 }
 
@@ -67,6 +72,8 @@ function checkTasks(file: string, now: number, ghRunner: GhRunner): { file: stri
 export function runGateCheck(options: GateCheckOptions): GateCheckResult {
   const now = options.now ?? Date.now();
   const ghRunner = options.ghRunner ?? defaultGhRunner;
+  // The task list is checked first: a file that cannot be read stops the run before any graph decision is written.
+  const tasks = options.tasksFile === undefined ? undefined : checkTasks(options.tasksFile, now, ghRunner);
   const satisfied: { run_id: string; activation_id: string }[] = [];
   let stillOpen = 0;
   for (const gate of listOpenGates(options.runsRoot)) {
@@ -83,7 +90,6 @@ export function runGateCheck(options: GateCheckOptions): GateCheckResult {
       stillOpen += 1;
     }
   }
-  const tasks = options.tasksFile === undefined ? undefined : checkTasks(options.tasksFile, now, ghRunner);
   return { satisfied, still_open: stillOpen, ...(tasks !== undefined && { tasks }) };
 }
 
@@ -93,13 +99,23 @@ export function gateCommand(): Command {
     .command("check")
     .description("Satisfy open gates whose event happened; no model is involved, so omc cron can run it")
     .option("--runs-root <dir>", "Directory holding per-run state", ".omc/graph-runs")
-    .option("--tasks <file>", "Task list file whose gated tasks get their state written back")
+    .option(
+      "--tasks <file>",
+      "Task list file (<logdir>/lists/<session>/<agent>.json) whose gated tasks get their state written back; gh calls resolve the repository from the working directory, so run it inside the repository",
+    )
     .option("--json", "Print the result as JSON", false)
     .action((options: { runsRoot: string; tasks?: string; json: boolean }) => {
-      const result = runGateCheck({
-        runsRoot: options.runsRoot,
-        ...(options.tasks !== undefined && { tasksFile: options.tasks }),
-      });
+      let result: GateCheckResult;
+      try {
+        result = runGateCheck({
+          runsRoot: options.runsRoot,
+          ...(options.tasks !== undefined && { tasksFile: options.tasks }),
+        });
+      } catch (error) {
+        console.error(`omc gate check: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+        return;
+      }
       console.log(
         options.json
           ? JSON.stringify(result, null, 2)

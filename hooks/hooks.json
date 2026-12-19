@@ -101,9 +101,8 @@
           {
             "type": "command",
             "command": "node",
-            "if": "Bash(git push *)",
+            "if": "Bash(git *)",
             "timeout": 600,
-            "onFailure": "block",
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
@@ -112,9 +111,8 @@
           {
             "type": "command",
             "command": "node",
-            "if": "Bash(gh pr merge *)",
+            "if": "Bash(gh *)",
             "timeout": 600,
-            "onFailure": "block",
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"

@@ -14,7 +14,10 @@ import { dirname, isAbsolute, sep } from 'node:path';
 
 const SCHEMA = 'omc.delivery-check/v1';
 const DEFAULT_TIMEOUT_S = 300;
-const MAX_TIMEOUT_S = 540;
+// The hook runs inside run.cjs with a budget of 600 s (hooks.json). Before the check the hook makes six git calls of at most GIT_TIMEOUT_MS each, so the
+// check gets at most 480 s: the sum stays under the budget, and run.cjs never times out first (its fail-open exit would let the push through).
+export const MAX_TIMEOUT_S = 480;
+export const GIT_TIMEOUT_MS = 10_000;
 const REASON_MAX_CHARS = 400;
 const VERDICTS = new Set(['accepted', 'pending', 'repair', 'refused']);
 
@@ -38,8 +41,9 @@ function refused(reason) {
   return { verdict: 'refused', reason: sanitizeReason(reason) };
 }
 
+// A git call that does not end within GIT_TIMEOUT_MS throws, and the check refuses.
 function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GIT_TIMEOUT_MS }).trim();
 }
 
 function repositoryTop(cwd) {

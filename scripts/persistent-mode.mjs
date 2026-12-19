@@ -1882,6 +1882,15 @@ async function nativeIncompleteTaskIds(sessionId) {
   }
 }
 
+// A task behind a gate waits for its event: it is not open work until the gate is satisfied (omc gate check sets the state). A failed gate is open
+// work again, and a timer whose time has come counts at read time, so a timer does not wait for a cron run. The gate is read only with OMC_GRAPH_WAITS=1.
+function gateWaits(gate) {
+  if (process.env.OMC_GRAPH_WAITS !== "1" || gate === undefined) return false;
+  if (gate.state === "satisfied" || gate.state === "failed") return false;
+  if (gate.type === "timer" && Date.parse(gate.until) <= Date.now()) return false;
+  return true;
+}
+
 // The reason of the task-list Stop reminder, or null when this Stop is released. The reminders are counted in the marks of the session per
 // version of the main list (its `updates`), so a change of the list starts the count again and one version gets at most STOP_REMINDERS_MAX blocks.
 async function taskListStopReminder(data, sessionId) {
@@ -1898,8 +1907,7 @@ async function taskListStopReminder(data, sessionId) {
   let native = null;
   for (const [index, item] of record.items.entries()) {
     if (item.status !== "pending" && item.status !== "in_progress") continue;
-    // A task behind a gate waits for an outside event: it is not open work until the gate is satisfied.
-    if (item.gate !== undefined && item.gate.state !== "satisfied") continue;
+    if (gateWaits(item.gate)) continue;
     if (item.id !== undefined) {
       native ??= await nativeIncompleteTaskIds(sessionId);
       if (!native.has(item.id)) continue;

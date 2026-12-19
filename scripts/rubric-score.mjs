@@ -21,12 +21,10 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
-
-hardenWindowsExeSearch();
 
 const RUBRICS_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'refine', 'references', 'rubrics.json');
 const USAGE = "usage: node rubric-score.mjs --run-dir <dir> --profile <name> --scores '<json array>'";
@@ -149,12 +147,20 @@ function runCli(argv) {
   }
 }
 
-// realpath on both sides: when the script is reached through a symlink, argv[1] is the link path.
-const isMain = (() => {
+// realpath on both sides: when the script is reached through a symlink, argv[1] is the link path. The file name is checked too: the omc bundle
+// (bridge/cli.cjs, built by scripts/build-cli.mjs) replaces import.meta.url with its own URL, so the path test alone is true for every omc command.
+export function isEntryPoint(argv1, moduleUrl) {
   try {
-    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    if (argv1 === undefined) return false;
+    const script = realpathSync(argv1);
+    return basename(script) === 'rubric-score.mjs' && script === fileURLToPath(moduleUrl);
   } catch {
     return false;
   }
-})();
-if (isMain) process.exitCode = runCli(process.argv.slice(2));
+}
+const isMain = isEntryPoint(process.argv[1], import.meta.url);
+// The hardening changes process.env, so only the CLI runs it: a module that the omc CLI imports must not change the environment of every command.
+if (isMain) {
+  hardenWindowsExeSearch();
+  process.exitCode = runCli(process.argv.slice(2));
+}
