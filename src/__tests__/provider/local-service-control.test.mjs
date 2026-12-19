@@ -64,7 +64,9 @@ describe('managed local service: supervisor control', () => {
 
   // The idle stop is decided, the mark is written, then the lease count is read again: a launcher that took its lease in between keeps the server.
   it('gives way to a lease taken after the idle decision: the mark is cleared and the server keeps running', () => {
-    const sup = control({ leaseCount: () => 1 });
+    // No lease when the tick decides, one when the decision re-reads the lease count: the lease arrives in between.
+    let reads = 0;
+    const sup = control({ leaseCount: () => (reads++ === 0 ? 0 : 1) });
     sup.answered(true);
     clock = 1100;
     sup.tick();
