@@ -5,9 +5,10 @@
 // never stored in this repository: only their names, paths and hashes are.
 //
 // Usage:
-//   node scripts/figma-skills.mjs fetch --accept-figma-terms --dest <dir> [--lock <file>]
-//   node scripts/figma-skills.mjs status --dest <dir> [--lock <file>]
-//   node scripts/figma-skills.mjs path <module> --dest <dir> [--lock <file>]
+//   node scripts/figma-skills.mjs fetch --accept-figma-terms [--dest <dir>] [--lock <file>]
+//   node scripts/figma-skills.mjs status [--dest <dir>] [--lock <file>]
+//   node scripts/figma-skills.mjs path <module> [--dest <dir>] [--lock <file>]
+// --dest defaults to $CLAUDE_PLUGIN_DATA/figma-skills, or ~/.claude/plugins/data/oh-my-claudecode-omc/figma-skills.
 //   node scripts/figma-skills.mjs lock --from <checkout> --repo <url> --revision <sha> --skills <a,b> [--out <file>]
 // Exit 0 = done; 1 = failure (hash mismatch, not fetched, unknown module); 2 = usage or missing terms consent.
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -23,7 +24,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -225,27 +226,38 @@ function writeLock(options) {
   return 0;
 }
 
+// --dest wins. Otherwise the modules go to figma-skills under the plugin data directory, so the skill text never has to
+// expand a variable that the Bash tool does not receive.
+function destDirectory(options) {
+  if (options.has('dest')) {
+    const dest = options.get('dest');
+    if (!dest) throw new UsageError('--dest needs a directory');
+    return resolve(dest);
+  }
+  const data = process.env.CLAUDE_PLUGIN_DATA ?? join(homedir(), '.claude', 'plugins', 'data', 'oh-my-claudecode-omc');
+  if (!data) throw new UsageError('CLAUDE_PLUGIN_DATA is empty; pass --dest');
+  return join(resolve(data), 'figma-skills');
+}
+
 function fetchCommand(options, lockFile) {
   if (options.get('accept-figma-terms') !== true) {
     console.error(`Figma Developer Terms apply to these materials: ${TERMS_URL}`);
     console.error('Ask the user to accept them, then re-run with --accept-figma-terms.');
     return 2;
   }
-  const dest = options.get('dest');
-  if (!dest) throw new UsageError('fetch needs --dest');
+  const dest = destDirectory(options);
   const lock = readLock(lockFile);
   const contents = fetchVerified(lock);
-  install(resolve(dest), lock, contents);
+  install(dest, lock, contents);
   console.log(`fetched ${lock.revision}`);
   console.log(`modules: ${lock.skills.join(' ')}`);
   return 0;
 }
 
 function statusCommand(options, lockFile) {
-  const dest = options.get('dest');
-  if (!dest) throw new UsageError('status needs --dest');
+  const dest = destDirectory(options);
   const lock = readLock(lockFile);
-  if (!isFetched(resolve(dest), lock)) {
+  if (!isFetched(dest, lock)) {
     console.log('not fetched');
     return 0;
   }
@@ -256,14 +268,13 @@ function statusCommand(options, lockFile) {
 
 function pathCommand(positional, options, lockFile) {
   const [module] = positional;
-  const dest = options.get('dest');
-  if (!module || !dest) throw new UsageError('path needs <module> and --dest');
+  if (!module) throw new UsageError('path needs <module>');
   const lock = readLock(lockFile);
   if (!lock.skills.includes(module)) {
     console.error(`figma-skills: unknown module ${module}`);
     return 1;
   }
-  const resolvedDest = resolve(dest);
+  const resolvedDest = destDirectory(options);
   if (!isFetched(resolvedDest, lock)) {
     console.error('figma-skills: not fetched; run fetch after the user accepts the Figma terms');
     return 1;

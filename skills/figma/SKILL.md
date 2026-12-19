@@ -16,8 +16,8 @@ This skill is a router. Figma's own module text is not bundled here. It is fetch
 ## Before any Figma tool call
 
 1. Pick the module from the tables below.
-2. Read it: `node "${CLAUDE_PLUGIN_ROOT}/scripts/figma-skills.mjs" path <module> --dest "${CLAUDE_PLUGIN_DATA}/figma-skills"`. It prints the absolute path of the module's `SKILL.md`. Read that file.
-3. If `path` reports `not fetched`, run `status` with the same `--dest`. Ask the user to accept the Figma Developer Terms (https://www.figma.com/legal/developer-terms/). Run `fetch --accept-figma-terms --dest <same dir>` only after a clear yes. Never pass the flag without that yes.
+2. Read it: `node "${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}/scripts/figma-skills.mjs" path <module>`. It prints the absolute path of the module's `SKILL.md` in the plugin data directory. Read that file.
+3. If `path` reports `not fetched`, run `node "${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}/scripts/figma-skills.mjs" status`. Ask the user to accept the Figma Developer Terms (https://www.figma.com/legal/developer-terms/). Run the same script with `fetch --accept-figma-terms` only after a clear yes. Never pass the flag without that yes.
 4. Pass the module names you read in the tool call's `skillNames` argument.
 
 If Claude Code lists skills supplied by the Figma MCP server, use those instead of the fetched modules.

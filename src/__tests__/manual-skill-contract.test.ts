@@ -7,7 +7,8 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 
 // Manual-only skills: disable-model-invocation true, with a SKILL.md size ceiling in bytes.
-// One entry per line, sorted by name.
+// One entry per line, sorted by name. The list holds the manual skills that opted in: each skill's owner adds its own
+// entry, so a manual-only skill without an entry is not checked here.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },

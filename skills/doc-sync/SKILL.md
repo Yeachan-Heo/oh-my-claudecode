@@ -23,9 +23,10 @@ Use this mode when the change is not committed yet. The start point is the uncom
 
 1. Read the change: `git status --short`, then `git diff --stat`, then `git diff` for the files that matter. A new untracked file is part of the change; read it directly.
 2. Derive the documentation impact from the diff: new or renamed commands and flags, `OMC_*` keys, default values, hooks, skills and agents. Map each one to its page with [references/surface-impact.md](references/surface-impact.md).
-3. A doc that `git status --short` already lists as modified before this run belongs to someone else. Name it in the report and do not edit it. Apply Step 2 to the other mapped pages.
-4. Do not use the scanner in this mode. Its `stale` list compares committed history with the base, so it cannot see uncommitted changes.
-5. Steps 3 to 6 apply unchanged. Step 7 applies unchanged: commit only with approval.
+3. Run the scanner command from Step 1 with `--base HEAD` appended, so no base lookup can fail. Use only its `dirty`, `risky_sections` and `capped` fields. Ignore `stale`: it compares committed history with the base and cannot see uncommitted changes. The `warning` about an empty diff is expected in this mode and does not stop the run.
+4. A mapped doc with `dirty: true` belongs to someone else: name it in the report and do not edit it. A mapped doc with a heading in `risky_sections`: do not edit that section; Step 3 asks the user about it.
+5. Apply Step 2 to the mapped pages from item 2 in place of the `stale` list: update the rows and counts that name the changed item, quoting the new value from the diff. Step 2's other rules stay as written.
+6. Steps 3 to 6 apply unchanged. Step 7 applies unchanged: commit only with approval, and its `pr-section` call is the one scanner use after item 3.
 
 ## Step 1: Scan
 
@@ -38,7 +39,7 @@ node "$H/scripts/doc-sync-scan.mjs" scan
 
 The base is `HEAD~1` on `main` or `master`. On any other branch it is the merge base with the first of `main`, `master`, `origin/HEAD`, `origin/main`, `origin/master` that exists. If no base exists, the scanner exits 1 before anything is edited. Tell the user to fetch the default branch and rerun. Do not guess a base.
 
-If the output has a `warning`, stop: the diff is empty, so the scan says nothing about the change. Ask the user for the base and rerun with `--base REF`. Do not report the docs as clean.
+Outside `--worktree` mode, if the output has a `warning`, stop: the diff is empty, so the scan says nothing about the change. Ask the user for the base and rerun with `--base REF`. Do not report the docs as clean.
 
 The output has `base`, `diff_stat`, `capped`, and `docs`, and `warning` when the diff is empty. Each doc has `path`, `dirty`, `risky_sections`, and `stale`. Each `stale` entry is `{kind, old, new}`, where `kind` is `path` (a renamed or deleted file mentioned in backticks, quotes, or a link) or `version` (an old version string that changed in `package.json`, `pyproject.toml`, `Cargo.toml`, or `VERSION`).
 
