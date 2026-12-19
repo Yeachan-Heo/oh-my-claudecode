@@ -1,11 +1,12 @@
 /* global process, URL */
 // Account command: the listing, the session commands (pin, auto, reset, next) and the terminal-only add and remove.
-// Each case runs the command as a process with a profile file, a state directory and, for a session, CLAUDE_CODE_SESSION_ID.
+// Each case runs the command as a process with a profile file, a state directory and, for a session, CLAUDE_CODE_SESSION_ID;
+// the settings-copy cases call the entry in this process (inProcess), which needs no gateway: disable never starts one.
 // Key files are written by the test and never printed; labels carry a mail-like text to check that it stays out of the model's output.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, runNode } from './_helpers.mjs';
 
@@ -14,6 +15,8 @@ const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.
 const CLI = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
 const accounts = require(join(LIB, 'accounts.cjs'));
 const { loadProfile } = require(join(LIB, 'profile.cjs'));
+const settingsLib = require(join(LIB, 'settings.cjs'));
+const { main: cliMain } = require(CLI);
 
 const HOUR = 3600_000;
 const LABEL_A = 'ana@example.com';
@@ -164,6 +167,32 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     expect(cli(['pin', 'beta', '--session', 'term-1', '--global'], c.env).status).toBe(2);
   });
 
+  it('status reads failures.jsonl: the last three failures of each account, newest first, with the account the session was on; a torn row is skipped', () => {
+    const c = setup();
+    const accounts = join(c.dir, 'state', 'accounts');
+    mkdirSync(accounts, { recursive: true, mode: 0o700 });
+    const state = { version: 1, sessions: {}, globalPin: null, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
+    state.sessions['f-1'] = { account: 'alpha', lastSeen: 1 };
+    state.sessions['f-2'] = { account: 'beta', lastSeen: 1 };
+    writeFileSync(c.stateFile, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+    const failure = (session, error, at) => JSON.stringify({ t: new Date(at).toISOString(), session_id: session, error, error_details: '' });
+    writeFileSync(join(accounts, 'failures.jsonl'), [
+      failure('f-1', 'rate_limit', 1000), failure('f-1', 'rate_limit', 2000), failure('f-1', 'overloaded', 3000), failure('f-1', 'rate_limit', 4000),
+      failure('f-2', 'billing', 2500), '{ torn',
+    ].join('\n') + '\n', { mode: 0o600 });
+    const status = JSON.parse(cli(['status', '--json'], c.env).stdout);
+    expect(status.failures).toEqual([
+      { account: 'alpha', t: new Date(4000).toISOString(), error: 'rate_limit', session: 'f-1' },
+      { account: 'alpha', t: new Date(3000).toISOString(), error: 'overloaded', session: 'f-1' },
+      { account: 'alpha', t: new Date(2000).toISOString(), error: 'rate_limit', session: 'f-1' },
+      { account: 'beta', t: new Date(2500).toISOString(), error: 'billing', session: 'f-2' },
+    ]);
+    const text = cli(['status'], c.env).stdout;
+    expect(text).toMatch(/failures:\n[^\n]*ACCOUNT[^\n]*ERROR/);
+    expect(text).toMatch(/alpha\s+\S+\s+overloaded/);
+    expect(cli(['list', '--json'], c.env).stdout).not.toContain('failures');
+  });
+
   it('reset clears the bench of an account at once: the listing shows the bench, then the account is free', () => {
     const c = setup();
     const profile = loadProfile(c.env).profile;
@@ -273,4 +302,188 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     expect(cli(['remove', 'alpha'], c.env).status).toBe(2);
     expect(loadProfile(c.env).profile.accounts.map((a) => a.id)).toEqual(['alpha']);
   });
+
+  describe('enable and disable of the settings copy of a running session', () => {
+    const TOKEN = 'abcdef0123456789';
+    const PORT = 41777;
+    const GUARD_SCRIPT = 'provider-bash-guard.cjs';
+    const ACCOUNT_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
+    const USER_HOOK = { matcher: 'Read', hooks: [{ type: 'command', command: 'node user-hook.cjs' }] };
+
+    // The copy the launcher writes for a session: the user's model, key and hook, with the seven account keys and the guard hook added by addAccountsSession.
+    function settingsCopy(c, name = 'work-accounts.json') {
+      const dir = join(c.dir, 'state', 'accounts', 'settings');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const { profile } = loadProfile(c.env);
+      const copy = settingsLib.addAccountsSession({ model: 'sonnet', env: { KEEP: '1' }, hooks: { PreToolUse: [USER_HOOK] } }, {
+        profile,
+        baseUrl: `http://127.0.0.1:${PORT}`,
+        port: PORT,
+        token: TOKEN,
+        accountsDir: join(c.dir, 'state', 'accounts'),
+        proxyDir: join(c.dir, 'state', 'proxy'),
+        guardPath: join(LIB, '..', GUARD_SCRIPT),
+      });
+      const file = join(dir, name);
+      writeFileSync(file, `${JSON.stringify(copy, null, 2)}\n`, { mode: 0o600 });
+      chmodSync(file, 0o600);
+      return file;
+    }
+    const settingsOf = (file) => JSON.parse(readFileSync(file, 'utf8'));
+
+    // Runs the command in this process; returns the exit status and what it printed.
+    function inProcess(argv, env) {
+      const printed = [];
+      const capture = (chunk) => {
+        printed.push(String(chunk));
+        return true;
+      };
+      const spies = [vi.spyOn(process.stdout, 'write').mockImplementation(capture), vi.spyOn(process.stderr, 'write').mockImplementation(capture)];
+      try {
+        return { status: cliMain(argv, env), text: printed.join('') };
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+    }
+
+    it('closing result (default): enable writes nothing and prints the command that resumes the session through the launcher', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const before = readFileSync(file, 'utf8');
+      const run = inProcess(['enable', '--settings', file], c.session('sess-7'));
+      expect(run.status).toBe(0);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+      expect(run.text).toContain("OMC_PROVIDER_PROFILE='acme'");
+      expect(run.text).toContain('provider-accounts-launch.cjs');
+      expect(run.text).toContain("--resume 'sess-7'");
+    });
+
+    it('closing result: enable of a settings copy that does not exist is a usage error, not a resume command that fails later', () => {
+      const c = setup();
+      const file = join(c.dir, 'state', 'accounts', 'settings', 'missing-accounts.json');
+      expect(inProcess(['enable', '--settings', file], c.session('sess-7')).status).toBe(2);
+    });
+
+    it('closing result: a session copy (session-<pid>.json) is resumed without --settings, since the launcher makes a new copy for the resumed session', () => {
+      const c = setup();
+      const dir = join(c.dir, 'state', 'accounts', 'settings');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, 'session-4711.json');
+      writeFileSync(file, `${JSON.stringify({ env: {} })}\n`, { mode: 0o600 });
+      const run = inProcess(['enable', '--settings', file], c.session('sess-7'));
+      expect(run.status).toBe(0);
+      expect(run.text).toContain("--resume 'sess-7'");
+      expect(run.text).not.toContain('--settings');
+    });
+
+    it('closing result: the resume command names the settings copy, so the resumed session keeps its own settings', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const run = inProcess(['enable', '--settings', file], c.session('sess-7'));
+      expect(run.status).toBe(0);
+      expect(run.text).toContain(`--settings '${file}'`);
+    });
+
+    it('disable removes exactly the seven account keys and the guard hook: the user keys and hook stay, the mode stays 0600, no temporary file is left, a second disable changes nothing', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      expect(Object.keys(settingsOf(file).env).sort()).toEqual(['KEEP', ...ACCOUNT_KEYS].sort());
+      expect(settingsOf(file).hooks.PreToolUse).toHaveLength(2);
+      const run = inProcess(['disable', '--settings', file], c.session('sess-7'));
+      expect(run.status).toBe(0);
+      expect(run.text).not.toMatch(/^disabled$/m);
+      expect(run.text).toMatch(/may keep the gateway until it ends/);
+      expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' }, hooks: { PreToolUse: [USER_HOOK] } });
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dirname(file)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+      const after = readFileSync(file, 'utf8');
+      expect(inProcess(['disable', '--settings', file], c.session('sess-7')).status).toBe(0);
+      expect(readFileSync(file, 'utf8')).toBe(after);
+    });
+
+    it('a terminal names the session with --session; a missing session or settings file is a usage error', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const before = readFileSync(file, 'utf8');
+      const named = inProcess(['enable', '--settings', file, '--session', 'sess-8'], c.env);
+      expect(named.status).toBe(0);
+      expect(named.text).toContain("--resume 'sess-8'");
+      expect(inProcess(['enable', '--settings', file], c.env).status).toBe(2);
+      expect(inProcess(['enable'], c.session('sess-7')).status).toBe(2);
+      expect(inProcess(['disable'], c.session('sess-7')).status).toBe(2);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+    });
+
+    it('enable and disable refuse a file outside the accounts settings directory: exit 2, the file is byte-identical', () => {
+      const c = setup();
+      const outside = join(c.dir, 'user-settings.json');
+      writeFileSync(outside, `${JSON.stringify({ model: 'sonnet', env: { KEEP: '1' }, hooks: { PreToolUse: [USER_HOOK] } })}\n`, { mode: 0o600 });
+      const before = readFileSync(outside, 'utf8');
+      expect(inProcess(['enable', '--settings', outside], c.session('sess-7')).status).toBe(2);
+      expect(inProcess(['disable', '--settings', outside], c.session('sess-7')).status).toBe(2);
+      expect(readFileSync(outside, 'utf8')).toBe(before);
+    });
+
+    it('a ".." spelling that returns to the accounts settings directory names the same copy: it is disabled (the .. is written by hand, path.join would drop it)', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const spelled = `${dirname(file)}/../settings/${basename(file)}`;
+      expect(spelled).toContain('/../');
+      expect(inProcess(['disable', '--settings', spelled], c.session('sess-7')).status).toBe(0);
+      expect(settingsOf(file).env).toEqual({ KEEP: '1' });
+    });
+
+    it('a ".." spelling that leaves the accounts settings directory is refused: exit 2, the copy is byte-identical', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const before = readFileSync(file, 'utf8');
+      const spelled = `${dirname(file)}/../x/${basename(file)}`;
+      expect(inProcess(['disable', '--settings', spelled], c.session('sess-7')).status).toBe(2);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+    });
+
+    it('a symlink to the accounts settings directory names the same copy: it is disabled', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const link = join(c.dir, 'settings-link');
+      symlinkSync(dirname(file), link);
+      expect(inProcess(['disable', '--settings', join(link, basename(file))], c.session('sess-7')).status).toBe(0);
+      expect(settingsOf(file).env).toEqual({ KEEP: '1' });
+    });
+
+    it('a symlink directory that points outside the accounts settings directory is refused: exit 2, the target is left as it was', () => {
+      const c = setup();
+      const outsideDir = join(c.dir, 'elsewhere');
+      mkdirSync(outsideDir, { recursive: true });
+      const target = join(outsideDir, 'work-accounts.json');
+      writeFileSync(target, `${JSON.stringify({ model: 'sonnet', env: { KEEP: '1' } })}\n`, { mode: 0o600 });
+      const before = readFileSync(target, 'utf8');
+      mkdirSync(join(c.dir, 'state', 'accounts'), { recursive: true });
+      symlinkSync(outsideDir, join(c.dir, 'state', 'accounts', 'settings-out'));
+      expect(inProcess(['disable', '--settings', join(c.dir, 'state', 'accounts', 'settings-out', 'work-accounts.json')], c.session('sess-7')).status).toBe(2);
+      expect(readFileSync(target, 'utf8')).toBe(before);
+    });
+
+    it('disable refuses a copy that is not plain JSON or not a JSON object: exit 2, the file is left as it was', () => {
+      const c = setup();
+      const dir = join(c.dir, 'state', 'accounts', 'settings');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const broken = join(dir, 'broken-accounts.json');
+      const array = join(dir, 'array-accounts.json');
+      writeFileSync(broken, '{ not json', { mode: 0o600 });
+      writeFileSync(array, '[1,2]', { mode: 0o600 });
+      expect(inProcess(['disable', '--settings', broken], c.session('sess-7')).status).toBe(2);
+      expect(inProcess(['disable', '--settings', array], c.session('sess-7')).status).toBe(2);
+      expect(readFileSync(broken, 'utf8')).toBe('{ not json');
+      expect(readFileSync(array, 'utf8')).toBe('[1,2]');
+    });
+
+    it('the account keys are the seven keys the launcher writes into a session settings copy', () => {
+      const c = setup();
+      const { profile } = loadProfile(c.env);
+      const written = settingsLib.addAccountsSession({}, { profile, baseUrl: `http://127.0.0.1:${PORT}`, port: PORT, token: TOKEN, accountsDir: join(c.dir, 'state', 'accounts'), proxyDir: join(c.dir, 'state', 'proxy'), guardPath: join(LIB, '..', GUARD_SCRIPT) });
+      expect(Object.keys(written.env).sort()).toEqual([...ACCOUNT_KEYS].sort());
+    });
+  });
+
 });

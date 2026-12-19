@@ -6,7 +6,8 @@
 // `omc team api`, npx claude-code), also by absolute path and by the path of a versioned binary, and the launcher files of this package (`.cjs`) by name,
 // by path and through `node` or a shell (`node provider-launch.cjs`); (2) printing the environment (`env`, `printenv`,
 // `export -p`, /proc/*/environ); (3) reading credential files (.credentials.json, copies of the --settings file, the profile and key files named in the configuration).
-// It works only when the process env has OMC_PROVIDER set (the marker from the --settings copy); in other processes it does nothing. The parsing is a
+// It works only when the process env has OMC_PROVIDER set (the marker from the --settings copy) or OMC_ACCOUNT_POOL set (an account session, which
+// applies the credential rules only, see guardConfig); in other processes it does nothing. The parsing is a
 // heuristic: it does not see commands hidden in scripts, interpreters with an expansion (python -c, node -e), variables, or a program that reads its commands from a pipe
 // (ssh host, su, make -f -, a literal sed e or awk program, a pipe into a shell), so it is not a security boundary; the forms that need unusual syntax are
 // named residuals in docs/HOOKS.md.
@@ -45,10 +46,18 @@ const { COMMAND_NAMES } = require('./lib/settings.cjs');
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const GENERAL_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s;|&]*\\/environ|\\.claude\\.json';
 const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*\\/environ|\\.claude\\.json';
+// The path as a file tool resolves it: the real path of an existing file, else the normalised path.
+const realOf = (p) => { try { return realpathSync(p); } catch { return normalize(p); } };
+// A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
+const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
+const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
 const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
+// Scope: a provider session (OMC_PROVIDER) applies every rule of the executor; an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER) reads
+// OMC_ACCOUNTS_GUARD and applies only the credential rules (credentialReason, fileReason). The account session is started by the user or the lead.
 function guardConfig(env = process.env) {
+  const scope = !env.OMC_PROVIDER && env.OMC_ACCOUNT_POOL ? 'credentials' : 'worker';
   let raw = {};
-  try { const parsed = JSON.parse(env.OMC_PROVIDER_GUARD || '{}'); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed; } catch { /* bad JSON: general values */ }
+  try { const parsed = JSON.parse((scope === 'credentials' ? env.OMC_ACCOUNTS_GUARD : env.OMC_PROVIDER_GUARD) || '{}'); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed; } catch { /* bad JSON: general values */ }
   const list = (v, fallback) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : fallback);
   const blocked = new Set(list(raw.blockedCommands, [...GUARD_BLOCKED]));
   const allowed = new Set(list(raw.allowedCommands, []));
@@ -56,16 +65,38 @@ function guardConfig(env = process.env) {
   const derived = [];
   if (env.OMC_PROVIDER_STATE_DIR) derived.push(ESCAPE_RE(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')));
   if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(ESCAPE_RE(env.OMC_PROVIDER_SETTINGS_FILE));
+  // The accounts directory (the state of the pool and the settings copies), as the absolute path and as written under the home directory.
+  if (scope === 'credentials' && env.OMC_ACCOUNTS_STATE_DIR) {
+    const dir = env.OMC_ACCOUNTS_STATE_DIR;
+    derived.push(ESCAPE_RE(dir));
+    const home = (env.HOME || homedir()).replace(/\/+$/, '');
+    if (home && dir.startsWith(`${home}/`)) {
+      const rest = dir.slice(home.length);
+      derived.push(ESCAPE_RE(`~${rest}`), ESCAPE_RE(`$HOME${rest}`), ESCAPE_RE(`\${HOME}${rest}`));
+    }
+  }
   const extra = [...derived.map(compilePattern), ...list(raw.extraProtectedPatterns, []).map(compilePattern)];
   const extraPaths = list(raw.extraProtectedPaths, []);
+  // An account session: the paths a file tool must not reach through a parent directory (a search or a listing of the parent returns the files in it). The
+  // key and profile files and the host config directory with its login file are reached by their parents; the accounts directory and the gateway proxy
+  // directory are reached by their parents and by everything under them. The paths are resolved as the file tools resolve them.
+  const protectedPaths = scope === 'credentials' ? [
+    ...list(raw.protectedFiles, []).map((path) => ({ path: realOf(path), inside: false })),
+    ...list(raw.protectedDirs, []).map((path) => ({ path: realOf(path), inside: true })),
+    ...(env.OMC_ACCOUNTS_STATE_DIR ? [{ path: realOf(env.OMC_ACCOUNTS_STATE_DIR), inside: true }] : []),
+    { path: realOf(env.CLAUDE_CONFIG_DIR?.trim() || join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude')), inside: false },
+    { path: realOf(join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude.json')), inside: false },
+  ] : [];
   const names = [...blocked].map(ESCAPE_RE).join('|');
   const launchers = [...blocked].filter((n) => COMMAND_NAMES.includes(n)).map(ESCAPE_RE).join('|'); // only the launcher files this package ships have a .cjs form
   return {
+    scope,
     blocked,
     allowed,
     credentials: [new RegExp(GENERAL_CREDENTIAL_PATTERN), ...extra],
     fileCredentials: [new RegExp(GENERAL_FILE_CREDENTIAL_PATTERN), ...extra],
     extraPaths,
+    protectedPaths,
     ownPane: /\S/.test(env.TMUX ?? '') && /\S/.test(env.TMUX_PANE ?? ''), // TMUX_PANE names the pane of the worker and TMUX the server that holds it; a capture without a target needs both (the pairing is the guard's reading of tmux, not checked against its source)
     binary: names ? new RegExp(`(^|\\/)(${names})$` + (launchers ? `|(^|\\/)(${launchers})\\.cjs$` : '')) : /(?!)/,
   };
@@ -156,17 +187,44 @@ const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-
 // e "show the environment after command"), which holds the provider key. The option words are the words with a leading dash and the bare letter words; an
 // argument or a word of another statement is not read, so ps -o pid,comm passes; ps aux | grep node passes too (no pipe rule). The price is that a harmless option word holding e is refused too, so ps -ef is refused as well.
 const PS_WORD = /(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\s)-[A-Za-z]{1,8}))ps(?:\.exe)?(?![A-Za-z0-9_-])/i;
-const psEnvironmentHit = (text) => {
-  for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
-    const words = statement.trim().split(/\s+/).filter(Boolean);
-    let psSeen = false;
-    for (const w of words) {
-      if (!psSeen) { if (PS_WORD.test(w)) psSeen = true; continue; }
-      if ((w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w)) return true;
+// In the account scope (commandOnly) the ps word must be the command of its statement: the first word, or the word after a wrapper; `docker ps --filter x` names ps as an argument and is no process listing of this shell.
+const PS_WRAPPERS = new Set(['command', 'exec', 'sudo', 'nohup', 'time', 'nice', 'env']);
+// The options of ps that take a value (ps -o FORMAT, ps -C NAME, ps -p PID): the next word is that value, not an option.
+const PS_VALUE_OPTIONS = new Set(['-C', '-G', '-g', '-O', '-o', '-p', '-q', '-s', '-t', '-U', '-u']);
+const PS_UNIX_LETTERS = new Set(['e', 'f', 'l', 'o', 'p']);
+// The arguments of ps (the words after the ps word) show the environment of the processes when one of them holds the environment option. In the BSD form the
+// letter e is that option (ps e, ps auxe, ps eww). A dash word of the UNIX form is read by its letters: -e (all processes) with -f, -l, -o and -p prints no environment
+// (ps -ef, ps -eo pid,args), any other letter with e (ps -eww, ps -axe) is refused. A value option takes the next word, so `-o etime` is no hit. Long options are no hit.
+const psArgumentsPrint = (args) => {
+  let value = false;
+  for (const w of args) {
+    if (value) { value = false; continue; }
+    if (PS_VALUE_OPTIONS.has(w)) { value = true; continue; }
+    if (w.startsWith('--')) continue;
+    if (w.startsWith('-')) {
+      const letters = [...w.slice(1).toLowerCase()];
+      const unix = letters.every((ch) => PS_UNIX_LETTERS.has(ch));
+      if (!unix && letters.includes('e')) return true;
+      if (unix && (letters.includes('o') || letters.includes('p'))) value = true;
+      continue;
     }
+    if (/^[A-Za-z][A-Za-z0-9]*$/.test(w) && /e/i.test(w)) return true;
   }
   return false;
 };
+// The worker scope refuses every ps option word with an e (ps -e, ps -ef, PS -ef are pinned as refused there); the account scope reads the options as above.
+const psWorkerPrint = (args) => args.some((w) => (w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w));
+// `commandOnly` is the account scope: there the ps word is read as the command of its statement, and its options by psArgumentsPrint.
+const psEnvironmentHit = (text, commandOnly = false) => {
+  for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
+    const words = statement.trim().split(/\s+/).filter(Boolean);
+    const at = words.findIndex((w, index) => PS_WORD.test(w) && (!commandOnly || index === 0 || PS_WRAPPERS.has(base(words[index - 1]).toLowerCase())));
+    if (at >= 0 && (commandOnly ? psArgumentsPrint(words.slice(at + 1)) : psWorkerPrint(words.slice(at + 1)))) return true;
+  }
+  return false;
+};
+// The environment rule: a word that prints or names the environment, the token name, a glob in /proc, the process listing with an environment option.
+const envHit = (text, winText = text) => (ENV_WORD.test(text) || ENV_OTHER.some((re) => re.test(text)) || psEnvironmentHit(text) || (winText !== text && psEnvironmentHit(winText)) ? ENV_MESSAGE : null);
 const stopHit = (text, winText = text) => {
   const stop = STOP_WORD.exec(text);
   if (stop) return STOP_MESSAGE(stop[0]);
@@ -176,7 +234,7 @@ const stopHit = (text, winText = text) => {
   if (windows) return WINDOWS_STOP_MESSAGE(windows);
   const initCall = INIT_CALL.exec(text);
   if (initCall) return STOP_MESSAGE('init');
-  return ENV_WORD.test(text) || ENV_OTHER.some((re) => re.test(text)) || psEnvironmentHit(text) || (winText !== text && psEnvironmentHit(winText)) ? ENV_MESSAGE : null;
+  return envHit(text, winText);
 };
 // One statement of a chain: a literal environment assignment that prints nothing is no hit; `env NAME=value command` is judged by the command behind it, and a real command it must be: the first word holds no = and does not start with -.
 const quietEnvStatement = (statement) => {
@@ -313,11 +371,18 @@ const groupPathDenial = (plain) => {
 // a masked character may be a bracket with a dot, so it may start the name. A brace group that spells the dot of a name is not read here (residue in docs).
 const CREDENTIAL_FILE_NAMES = ['.credentials.json', '.claude.json'];
 const CREDENTIAL_GLOB_MESSAGE = 'a glob builds the name of a credential file (.credentials.json, .claude.json) in a member of a path (~/.claude/.cr*.json, ~/.c*.json), and the glob can read the login of the host, so the guard refuses it; instead name the file literally, or ask the lead for the value you need';
+// A listing (ls, stat) names the files a glob matches and prints no contents, so a glob that spells a credential name is ordinary work in such a statement.
+// Not when the text pipes or substitutes into another command (ls .c* | xargs cat reads the names), which is then judged as a whole.
+const LISTING_PROGRAMS = new Set(['ls', 'stat']);
 const credentialGlobDenial = (plain) => {
-  for (const word of maskGlobs(plain).split(/[\s;&|()<>{}`=]+/)) {
-    if (!/[\uE000\uE001]/.test(word)) continue;
-    for (const member of word.split(/[/\\]/)) {
-      if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
+  const listing = !/[|`]|\$\(|\bxargs\b/.test(plain);
+  for (const statement of plain.split(/&&|\|\||[;&\n()]/)) {
+    if (listing && LISTING_PROGRAMS.has(base(statement.trim().split(/\s+/)[0] ?? ''))) continue;
+    for (const word of maskGlobs(statement).split(/[\s;&|()<>{}`=]+/)) {
+      if (!/[\uE000\uE001]/.test(word)) continue;
+      for (const member of word.split(/[/\\]/)) {
+        if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
+      }
     }
   }
   return null;
@@ -450,11 +515,198 @@ const programDenial = (text) => {
   }
   return builtWordDenial(words.join(' '));
 };
+// The credential rules of an account session: credential files and key files of the profile, globs that build a credential name, the environment of
+// processes. The executor rules (launch, stop, git, paths, supervision) do not apply to a session that the user or the lead runs.
+const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the user for the value you need';
+// The environment rule of an account session. A command that prints the environment is refused where it is run: env with no command after its options and
+// assignments, printenv, export or declare with -p or no name, set with no argument, and the PowerShell forms (Get-Variable, GetEnvironmentVariable, Env:).
+// A token variable is refused by its reference ($ANTHROPIC_CUSTOM_HEADERS, ${ANTHROPIC_AUTH_TOKEN}, %ANTHROPIC_API_KEY%), and an indirect expansion ${!x} and a glob in /proc
+// by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
+// so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
+const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command, printenv, export or declare with -p or no name, set with no argument, Env:, ps with an environment option) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
+const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|\$env:ANTHROPIC_/i, /\/proc\/[^\s;|&]*[*?[{]/];
+const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
+const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
+// The printing forms: env prints when no command follows its options and assignments; env takes options that carry an argument (-u NAME, -C DIR, --unset NAME,
+// --chdir DIR); -S carries a whole command line, so it is refused. The first other word is the command that env runs and is judged the same way, so
+// env -u HOME printenv and env FOO=1 printenv print the environment. export, declare and typeset print with -p or with no name; set prints with no argument.
+const ENV_OPTIONS_WITH_ARGUMENT = new Set(['-u', '--unset', '-C', '--chdir']);
+const printsEnvironment = (name, args) => {
+  if (name === 'env') {
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i];
+      if (w === '-S' || w === '--split-string') return true;
+      if (ENV_OPTIONS_WITH_ARGUMENT.has(w)) { i++; continue; }
+      if (w.startsWith('-') || isAssignment(w)) continue;
+      const command = base(w).toLowerCase();
+      return printsCommand(command, args.slice(i + 1));
+    }
+    return true;
+  }
+  if (name === 'export' || name === 'declare' || name === 'typeset') return args.every((w) => w.startsWith('-')) || args.includes('-p');
+  if (name === 'set') return args.length === 0;
+  return true;
+};
+// The value options of each wrapper: the word after one of them is its value, not the command word (sudo -u USER, nice -n N, time -f FORMAT). A flag that takes
+// no value (sudo -n, sudo -S, command -p, time -p, flock -n) leaves the next word as the command word. A wrapper not listed has no value option.
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['sudo', ['-u', '--user', '-g', '--group', '-C', '-D', '-p', '-r', '-t', '-T', '-U']],
+  ['nice', ['-n', '--adjustment']],
+  ['xargs', ['-I', '-n', '-L', '-P', '-s', '-d', '-a', '-E']],
+  ['timeout', ['-s', '--signal', '-k', '--kill-after']],
+  ['time', ['-f', '--format', '-o', '--output']],
+  ['exec', ['-a']],
+  ['ionice', ['-c', '-n', '-p', '-P', '-u']],
+  ['su', ['-c', '-s', '-g', '-G']],
+  ['script', ['-c', '--command']],
+  ['flock', ['-w', '--timeout', '-E', '--conflict-exit-code']],
+  ['stdbuf', ['-i', '-o', '-e']],
+  ['watch', ['-n', '--interval']],
+  ['strace', ['-o', '-e', '-p', '-s', '-u', '-E']],
+  ['ltrace', ['-o', '-e', '-p', '-s', '-u', '-E']],
+  ['doas', ['-u', '-C']],
+]);
+// The command word of a statement: the first word that is no assignment, shell word, number, option (with its value of the wrapper before it) or wrapper.
+// flock takes a lock file before its command, so the word after flock is skipped too.
+const commandWordAt = (words) => {
+  let lockFile = false;
+  let wrapper = null;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    if (w.startsWith('-')) { if (WRAPPER_VALUE_OPTIONS.get(wrapper)?.includes(w)) i += 1; continue; }
+    if (isAssignment(w) || SHELLS.has(base(w)) || /^\d+[smhd]?$/.test(w)) continue;
+    if (base(w) === 'time' || (WRAPPERS.has(base(w)) && base(w) !== 'env')) { wrapper = base(w); if (wrapper === 'flock') lockFile = true; continue; }
+    if (SHELL_WORDS.has(w)) continue;
+    if (lockFile) { lockFile = false; continue; }
+    return i;
+  }
+  return -1;
+};
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// A statement prints the environment when its command word is a printer; find prints when the command of its -exec prints.
+// Words of a statement without its redirections: a word that starts with a redirection (2>f, >>f, &>f, 2>&1) is dropped, and a bare operator (>, 2>>,
+// >&) takes the next word with it as its target. A redirection does not change the command that runs, so `env > f` prints the environment like `env`.
+const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
+const REDIRECTION_OPERATOR = /^(?:\d*|&)[<>]+&?$/;
+const withoutRedirections = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    if (REDIRECTION_OPERATOR.test(words[i])) { i += 1; continue; }
+    if (!REDIRECTION_WORD.test(words[i])) out.push(words[i]);
+  }
+  return out;
+};
+// A command with its arguments prints the environment: the printers of the shell and the PowerShell forms, and ps with the environment option.
+const printsCommand = (name, args) => (CREDENTIAL_ENV_PRINTERS.has(name) ? printsEnvironment(name, args) : name === 'ps' && psArgumentsPrint(args));
+const statementPrints = (text) => {
+  const words = withoutRedirections(text.trim().split(/\s+/).filter(Boolean));
+  const at = commandWordAt(words);
+  if (at < 0) return false;
+  const name = base(words[at]).toLowerCase();
+  if (name === 'find') return words.some((w, k) => FIND_EXEC.has(w) && statementPrints(words.slice(k + 1).join(' ')));
+  return printsCommand(name, words.slice(at + 1));
+};
+// A here-document with a quoted delimiter holds no expansion: its body is removed before the text is read as commands or as expansions. A body that a shell
+// reads (bash <<'EOF', cat <<'EOF' | sh) is read again as a shell body (shellHeredocBodies), so its commands are judged.
+const QUOTED_HEREDOC = /<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g;
+const withoutQuotedHeredocs = (quoted) => quoted.replace(QUOTED_HEREDOC, '');
+const SHELL_LINE = /(?:^|[\s;&|(/])(?:bash|sh|zsh|dash|ksh|eval|source)(?=[\s;&|)]|$)/;
+const shellHeredocBodies = (quoted) => {
+  const bodies = [];
+  for (const m of quoted.matchAll(QUOTED_HEREDOC)) {
+    const lineStart = quoted.lastIndexOf('\n', m.index) + 1;
+    const lineEnd = quoted.indexOf('\n', m.index);
+    if (!SHELL_LINE.test(quoted.slice(lineStart, lineEnd < 0 ? quoted.length : lineEnd))) continue;
+    bodies.push(m[0].slice(m[0].indexOf('\n') + 1, m[0].length - m[2].length - 1));
+  }
+  return bodies;
+};
+// The text the shell takes literally: a single-quoted string holds no expansion either.
+const literalText = (quoted) => withoutQuotedHeredocs(quoted).replace(/'[^']*'/g, "''");
+// The text outside every quoted string: a message, an argument in quotes, a here-document body.
+const unquotedText = (quoted) => literalText(quoted).replace(/"[^"]*"/g, '""');
+// The statements of a command text for the environment rule, read with the quotes: a quoted string is one word and its separators ( ) | & ; and newline
+// do not split it, so `git commit -m "fix(env): x"` is one statement whose command is git. A command substitution inside double quotes ($(...) and backticks)
+// and a backtick outside them still split, because they run commands. A backslash escapes the next character outside single quotes. The quotes and
+// backslashes are dropped from the returned statements; `open` tells whether a quote is still open at the end of the text.
+const commandStatements = (quoted) => {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let substitutions = 0; // open $( ... ) inside double quotes: each ) closes one
+  for (let i = 0; i < quoted.length; i += 1) {
+    const c = quoted[i];
+    if (c === '\\' && quote !== "'") { cur += quoted[i + 1] ?? ''; i += 1; continue; }
+    if (quote === "'") { if (c === "'") quote = null; else cur += c; continue; }
+    if (quote === '"') {
+      if (c === '"') { quote = null; continue; }
+      if (c === '$' && quoted[i + 1] === '(') { out.push(cur); cur = ''; substitutions += 1; i += 1; continue; }
+      if (c === '`' || (c === ')' && substitutions > 0)) { if (c === ')') substitutions -= 1; out.push(cur); cur = ''; continue; }
+      cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; continue; }
+    if (/[()|&;\n`]/.test(c)) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return { statements: out.map((statement) => statement.replace(/["'\\]/g, '')), open: quote !== null };
+};
+// The bodies of shell strings: a quoted argument that follows -c (bash -c '...', sudo sh -c "...", su -c '...') or eval is a command text of its own.
+const SHELL_BODY_COMMANDS = new Set([...SHELLS, 'su', 'sudo', 'xargs', 'script', 'eval', 'env']);
+const shellBodies = (quoted) => {
+  const bodies = [];
+  const re = /'([^']*)'|"((?:[^"\\]|\\.)*)"/g;
+  for (let m = re.exec(quoted); m !== null; m = re.exec(quoted)) {
+    const before = quoted.slice(0, m.index);
+    if (!/(?:^|\s)(?:-[A-Za-z]*c|eval)\s*$/.test(before)) continue;
+    const segment = before.split(/[;&|()\n`]/).pop();
+    if (!segment.trim().split(/\s+/).some((w) => SHELL_BODY_COMMANDS.has(base(w)))) continue;
+    bodies.push(m[1] ?? m[2]);
+  }
+  return bodies;
+};
+const ENV_NESTING_MESSAGE = 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation';
+// The environment rule of the credential scope: `plain` is the text with the quotes removed (the token references and the /proc globs are read there, as the
+// shell expands them), `quoted` is the text with the quotes (the statements and the shell bodies are read there).
+const credentialEnvHit = (plain, quoted, depth = 0) => {
+  if (depth > 4) return ENV_NESTING_MESSAGE; // fail-closed
+  if (CREDENTIAL_ENV_TEXT.some((re) => re.test(plain))) return CREDENTIAL_ENV_MESSAGE;
+  if (/\$\{!/.test(literalText(quoted)) || /(?<![\w./-])env:/i.test(unquotedText(quoted))) return CREDENTIAL_ENV_MESSAGE;
+  const first = commandStatements(withoutQuotedHeredocs(quoted));
+  // An unterminated quote: the rest of the text is judged unquoted as well, so a quote cannot hide a command (fail-closed).
+  const statements = first.open ? [...first.statements, ...commandStatements(withoutQuotedHeredocs(quoted).replace(/["']/g, '')).statements] : first.statements;
+  if (statements.some(statementPrints)) return CREDENTIAL_ENV_MESSAGE;
+  for (const body of [...shellBodies(quoted), ...shellHeredocBodies(quoted)]) {
+    const inner = credentialEnvHit(body.replace(/["'\\]/g, ''), body, depth + 1);
+    if (inner !== null) return inner;
+  }
+  return null;
+};
+// The text that reads the environment of the process of an interpreter (process.env, os.environ, ENVIRON, getenv), and the programs that run such text.
+const ENV_READER = /process\.env|Deno\.env|Bun\.env|os\.environ|\bENVIRON\b|\bgetenv\s*\(|\bENV\[|System\.getenv|\$ENV\{|\$_ENV\b/i;
+// An interpreter that reads the environment is judged per statement, read with its quotes: a quoted string is one word (a commit message or a printed
+// string does not split it), a quoted here-document is data, and only a statement whose program word is an interpreter and that names the environment counts.
+const interpreterReadsEnv = (quoted) => commandStatements(withoutQuotedHeredocs(quoted)).statements.some((statement) => ENV_READER.test(statement) && programWords(statement).some((w) => INTERPRETER_PROGRAM.test(base(w))));
+const INTERPRETER_PROGRAM = /^(?:node|nodejs|bun|deno|perl|ruby|php|lua|awk|gawk|mawk|pwsh|powershell|python[\d.]*)$/i;
+function credentialReason(raw, config) {
+  const joined = raw.replace(/\\\n/g, '');
+  const plain = decodeAnsiC(joined).replace(/["'\\]/g, '');
+  if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
+  if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
+  if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
+  if (psEnvironmentHit(plain, true)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
+  if (interpreterReadsEnv(decodeAnsiC(joined))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
+  // A glob or a brace in an argument is no command (ls src/s*, git add src/e*.ts): only the program position is read for the built names (programDenial).
+  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
+}
+
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
   if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
+  if (config.scope === 'credentials') return credentialReason(raw, config);
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
@@ -624,10 +876,15 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const raw = typeof t.file_path === 'string' && t.file_path ? t.file_path : typeof t.notebook_path === 'string' && t.notebook_path ? t.notebook_path : typeof t.path === 'string' && t.path ? t.path : '';
   if (!raw) return null;
   const root = taskDirectory(env);
-  const absolute = isAbsolute(raw) ? raw : root ? join(root, raw) : null;
+  const base = root || (config.scope === 'credentials' ? process.cwd() : null); // an account session resolves a relative path against the directory of the hook
+  const absolute = isAbsolute(raw) ? raw : base ? join(base, raw) : null;
   if (!absolute) return null;
   let path; try { path = realpathSync(absolute); } catch { path = normalize(absolute); }
   if (config.fileCredentials.some((re) => re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
+  if (config.scope === 'credentials') { // an account session: the path rules are the executor's, but a parent of a credential file is refused
+    if (config.protectedPaths.some((entry) => reaches(path, entry))) return 'a directory that holds credential files (the login of the host, the provider key and profile files, the gateway token, the accounts directory); read the file by its own name';
+    return null;
+  }
   if (!root) return null; // a session without executor variables: no path restriction (credentials checked above); writes to the supervision and .git are blocked by the write rule in guardResponse
   if (!underDirectory(path, root)) return `path outside the task directory (${root})`;
   const relative = path.slice(String(root).replace(/\/+$/, '').length).replace(/^\/+/, '');
@@ -646,17 +903,20 @@ function guardResponse(data, env = process.env) {
     let fileRule = false;
     if (tool === 'Bash') {
       const command = String(input?.tool_input?.command ?? '');
-      w = reason(command, config) || bashWritesSupervision(command, config);
+      w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
     } else if (FILE_TOOLS.has(tool)) {
       const path = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '');
       const writeTool = tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob'; // Edit, Write, MultiEdit, NotebookEdit: the supervision rule
-      if (writeTool && path && (writesSupervision(path) || inExtraPaths(path, config))) w = `write to the supervision configuration (${path})`;
-      if (!w && writeTool && path && writesGit(path)) w = `write to a .git component of the repository (${path}); a hook written by the worker would run at the lead's next commit`; // also by file tools in sessions without a base
+      const executorWrite = writeTool && config.scope === 'worker'; // the write rules are the executor's; an account session keeps the credential rules only
+      if (executorWrite && path && (writesSupervision(path) || inExtraPaths(path, config))) w = `write to the supervision configuration (${path})`;
+      if (!w && executorWrite && path && writesGit(path)) w = `write to a .git component of the repository (${path}); a hook written by the worker would run at the lead's next commit`; // also by file tools in sessions without a base
       if (!w) w = fileReason(input, config, env);
       fileRule = w !== null;
     }
     if (!w) return null;
     const supervision = w.startsWith('write to the supervision configuration');
+    // An account session is the user's own session: its denial names the credential rules and is addressed to the user, not to a lead.
+    if (config.scope === 'credentials') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Account session: blocked (${w}). This session refuses reading credential files and the environment of processes; use another command, or ask the user for the value.` } };
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
       permissionDecisionReason: supervision
         ? `NEED: write to the supervision configuration of the provider session (${w}). Protected: the host settings files, hooks and plugins directories and the OMC jev state; the lead changes these files in a session of the host, not the provider worker.`
@@ -682,7 +942,7 @@ module.exports = { blockedCommand, reason, guardConfig, guardResponse, writesSup
 
 if (require.main === module) {
   if (process.env.OMC_PROVIDER === 'test-fail-closed') { installFailClosed(); process.nextTick(() => { throw new Error('simulated guard failure'); }); } // failure test mode (deny from the handler)
-  else if (!process.env.OMC_PROVIDER) process.exit(0);
+  else if (!process.env.OMC_PROVIDER && !process.env.OMC_ACCOUNT_POOL) process.exit(0);
   else {
     let data = '';
     process.stdin.setEncoding('utf8');
