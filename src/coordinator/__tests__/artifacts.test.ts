@@ -44,6 +44,13 @@ beforeEach(() => {
 });
 
 describe('read_artifacts', () => {
+  it('masks a secret that a session wrote into an artifact before the controller reads it', async () => {
+    writeFileSync(join(repo, '.omc', 'artifacts', 'leak.txt'), 'token ghp_abcdefghijklmnop123 in the notes\n');
+    const result = await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/leak.txt' }, CALL);
+    expect(result).toMatchObject({ ok: true });
+    expect(JSON.stringify(result)).not.toContain('ghp_abcdefghijklmnop');
+  });
+
   it('lists the files under artifacts and plans of the session worktree', async () => {
     const result = await callCoordinatorTool('read_artifacts', { session: KEY }, CALL);
     expect(result).toMatchObject({ ok: true });

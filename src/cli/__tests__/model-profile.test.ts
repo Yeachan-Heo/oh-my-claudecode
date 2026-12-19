@@ -131,4 +131,26 @@ describe("omc model-profile", () => {
 
     expect(existsSync(projectConfig)).toBe(false);
   });
+
+  it("refuses a user-scope --use of a name that only the project config defines, and writes nothing", () => {
+    writeUser(`{ "modelProfiles": { "eco": {} } }`);
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(projectConfig, `{ "modelProfiles": { "local": {} } }`);
+    const before = readFileSync(userConfig, "utf-8");
+
+    const result = runModelProfileCommand("local", { use: true }, tempDir, undefined);
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr[0]).toMatch(/--project/);
+    expect(readFileSync(userConfig, "utf-8")).toBe(before);
+  });
+
+  it("lists and shows a config whose activeModelProfile is not defined, with exit 2 and the bad name", () => {
+    writeUser(`{ "activeModelProfile": "ghost", "modelProfiles": { "eco": {} } }`);
+
+    const listed = runModelProfileCommand(undefined, { list: true }, tempDir, undefined);
+
+    expect(listed.exitCode).toBe(2);
+    expect(listed.stderr[0]).toMatch(/ghost/);
+  });
 });

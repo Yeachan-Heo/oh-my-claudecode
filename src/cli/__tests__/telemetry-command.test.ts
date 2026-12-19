@@ -68,6 +68,32 @@ describe('omc telemetry', { timeout: 30_000 }, () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining('disabled'));
   });
 
+  it('status reports enabled after on', async () => {
+    await run('on');
+    const { log } = await run('status');
+
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('enabled'));
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining('disabled'));
+  });
+
+  it('status says disabled and names OMC_DISABLE_TELEMETRY when the env override wins over enabled: true', async () => {
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ telemetry: { enabled: true } }));
+    vi.stubEnv('OMC_DISABLE_TELEMETRY', '1');
+
+    const { log } = await run('status');
+
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('disabled'));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('OMC_DISABLE_TELEMETRY'));
+  });
+
+  it('on exits 1 and leaves a config file that is not valid JSON byte for byte unchanged', async () => {
+    const text = '{ "silentAutoUpdate": true,, }\n';
+    writeFileSync(join(configDir, '.omc-config.json'), text);
+
+    await expect(run('on')).rejects.toThrow('exit 1');
+    expect(readFileSync(join(configDir, '.omc-config.json'), 'utf-8')).toBe(text);
+  });
+
   it('rejects an unknown action with exit code 1 and writes nothing', async () => {
     await expect(run('maybe')).rejects.toThrow('exit 1');
     expect(existsSync(join(configDir, '.omc-config.json'))).toBe(false);
