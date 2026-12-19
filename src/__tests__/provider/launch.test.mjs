@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, stubProxyProcess, waitProcessGone, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
+const PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
 const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
 const limitWeek = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime: Date.now() + 3 * 86400_000 });
@@ -482,6 +483,20 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
       expect(u.env.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe('33177');
       expect(JSON.stringify(u)).not.toContain(PLACEHOLDER_KEY);
     } finally { await stub.stop(); }
+  });
+
+  it('the window probe: both levels get CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 in the env block of the settings the session reads, and the m-big window', () => {
+    const f = fixture();
+    const stub = join(f.dir, 'probe-claude');
+    writeFileSync(stub, `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--settings" ]; then cp "$2" "${f.dir}/seen-$$.json"; fi; shift; done\n`, { mode: 0o755 });
+    const r = spawnSync('bash', [PROBE], { encoding: 'utf8', env: { PATH: process.env.PATH, OMC_PROVIDER_PROFILES_FILE: f.file, OMC_PROVIDER_CLAUDE_BIN: stub } });
+    expect(r.status, r.stderr).toBe(0);
+    const seen = readdirSync(f.dir).filter((n) => /^seen-\d+\.json$/.test(n)).map((n) => JSON.parse(readFileSync(join(f.dir, n), 'utf8')));
+    expect(seen).toHaveLength(2);
+    for (const copy of seen) {
+      expect(copy.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
+      expect(copy.modelSettings['m-big'].autoCompactWindow).toBe(150000);
+    }
   });
 
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {

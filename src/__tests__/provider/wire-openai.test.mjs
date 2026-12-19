@@ -422,6 +422,36 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('a running server is replaced when the wireApi of a tier changes; a start with the same translation leaves it alone', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const plain = { opus: { id: 'chat-model' }, sonnet: { id: 'resp-model' }, haiku: { id: 'plain-model' } };
+    const c = newCase('identity', { models: plain });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const setModels = (models) => writeFileSync(c.file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: 'https://llm.acme.example/v1', apiKey: { file: c.keyFile }, models } } }, null, 2)}\n`, { mode: 0o600 });
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const plainPid = pid();
+      setModels(MODELS);
+      const translated = await run(args, c.env);
+      expect(translated.code, translated.err).toBe(0);
+      expect(translated.out).not.toContain('already running');
+      const translatedPid = pid();
+      expect(translatedPid).not.toBe(plainPid);
+      const same = await run(args, c.env);
+      expect(same.out).toContain('already running');
+      expect(pid()).toBe(translatedPid);
+      setModels(plain);
+      const back = await run(args, c.env);
+      expect(back.out).not.toContain('already running');
+      expect(pid()).not.toBe(translatedPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
   it('an unknown wireApi value is refused with the name of the field', async () => {
     const c = newCase('bogus', { models: { ...MODELS, sonnet: { id: 'resp-model', wireApi: 'bogus' } } });
     const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);
