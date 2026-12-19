@@ -177,7 +177,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const dir = join(tmp.dir, 'guard-once');
     mkdirSync(dir, { recursive: true });
     const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
-    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts') };
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy') };
     const once = settings.addAccountsSession({}, { ...opts, guardPath: join(dir, 'old', 'provider-bash-guard.cjs') });
     const again = settings.addAccountsSession(once, { ...opts, guardPath: join(dir, 'new', 'provider-bash-guard.cjs') });
     expect(again.hooks.PreToolUse.filter((entry) => JSON.stringify(entry).includes('provider-bash-guard.cjs'))).toHaveLength(1);
