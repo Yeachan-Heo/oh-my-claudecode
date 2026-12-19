@@ -114,6 +114,7 @@ describe("explicit event notification verbosity", () => {
         question: "Which option?",
       }),
       undefined,
+      undefined,
     );
   });
 });
