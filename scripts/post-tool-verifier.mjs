@@ -27,7 +27,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
-import { contentRulesEnabled, openContentRules, postToolContentDecision } from './lib/content-rules.mjs';
+import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1386,15 +1386,18 @@ async function main() {
 
     // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): matched on the original result here, and their text joins the
     // message inside composeToolOutput, before the masking.
+    // A failure of the content rules never skips the rest of this hook (the message, the redaction).
     let contentRules = null;
     if (contentRulesEnabled()) {
-      const contentSession = await openContentRules({
-        directory,
-        sessionId,
-        agentId: data.agent_id || data.agentId || '',
-        stateDir: join(await resolveOmcStateRoot(directory), 'state'),
-      });
-      if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseText: toolOutput });
+      try {
+        const contentSession = await openContentRules({
+          directory,
+          sessionId,
+          agentId: data.agent_id || data.agentId || '',
+          stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+        });
+        if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
+      } catch { /* the content rules are skipped for this call */ }
     }
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)

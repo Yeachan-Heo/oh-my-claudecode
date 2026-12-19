@@ -34,10 +34,14 @@ export function contentRulesEnabled(env = process.env) {
   return env.OMC_CONTENT_RULES === '1';
 }
 
+/** The exports of the rules injector that the content rules call. A dist built before them is treated as missing. */
+const INJECTOR_EXPORTS = ['collectContentRuleFiles', 'loadContentRule', 'matchContentRules'];
+
 let injectorPromise = null;
-/** The rules injector module from dist/, or null when dist is not built. Loaded once per process. */
+/** The rules injector module from dist/, or null when dist is not built or predates the content-rule exports. Loaded once per process. */
 function loadRulesInjector() {
   injectorPromise ??= import(pathToFileURL(join(runtimeBase(), 'dist', 'hooks', 'rules-injector', 'index.js')).href)
+    .then((module) => (INJECTOR_EXPORTS.every((name) => typeof module[name] === 'function') ? module : null))
     .catch(() => null);
   return injectorPromise;
 }
@@ -52,14 +56,39 @@ function safeRegexCheck() {
   }
 }
 
-/** The text a PreToolUse rule reads: the known text fields of the tool input, or the whole input when it has none. */
-const TOOL_INPUT_TEXT_FIELDS = ['command', 'file_path', 'content', 'new_string', 'old_string', 'pattern', 'prompt', 'url', 'query'];
+function collectStrings(value, out) {
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectStrings(item, out);
+  else if (value && typeof value === 'object') for (const item of Object.values(value)) collectStrings(item, out);
+  return out;
+}
+
+/**
+ * The text a PreToolUse rule reads: every string value of the tool input, nested ones too (the edits of MultiEdit, the new_source of
+ * NotebookEdit, the description of Bash), one per line. The JSON of the input when it has no string value.
+ */
 export function toolInputText(toolInput) {
   if (typeof toolInput === 'string') return toolInput;
   if (!toolInput || typeof toolInput !== 'object') return '';
-  const parts = TOOL_INPUT_TEXT_FIELDS.filter((key) => typeof toolInput[key] === 'string').map((key) => toolInput[key]);
-  if (parts.length > 0) return parts.join('\n');
-  return JSON.stringify(toolInput) ?? '';
+  const strings = collectStrings(toolInput, []);
+  return strings.length > 0 ? strings.join('\n') : (JSON.stringify(toolInput) ?? '');
+}
+
+/**
+ * The texts a PostToolUse rule reads from a tool response: a string as it is; an object's stdout, stderr and result (each one
+ * text, so a long stdout does not cut off the stderr after it); the text blocks of a list. Key names and flags of the object are
+ * not text. Other values are read as String(value).
+ */
+const TOOL_RESPONSE_TEXT_FIELDS = ['stdout', 'stderr', 'result'];
+export function toolResponseTexts(response) {
+  if (typeof response === 'string') return [response];
+  if (Array.isArray(response)) {
+    return response.filter((block) => block && typeof block.text === 'string').map((block) => block.text);
+  }
+  if (response && typeof response === 'object') {
+    return TOOL_RESPONSE_TEXT_FIELDS.map((key) => response[key]).filter((text) => typeof text === 'string' && text.length > 0);
+  }
+  return [String(response ?? '')];
 }
 
 /** The first `bytes` bytes of text, cut at a character boundary. */
@@ -250,18 +279,23 @@ export function preToolContentDecision(session, { toolName, toolInput }) {
 }
 
 /**
- * PostToolUse decision: the text of the tool-output rules that match the tool response. The action of a rule does not
- * apply here: a match adds its text, once per session unless `repeat: always`.
+ * PostToolUse decision: the text of the tool-output rules that match one of the tool response texts (toolResponseTexts). Each
+ * text is matched on its own, so a rule that matches any of them counts once. The action of a rule does not apply here: a match
+ * adds its text, once per session unless `repeat: always`.
  */
-export function postToolContentDecision(session, { toolName, toolInput, toolResponseText }) {
+export function postToolContentDecision(session, { toolName, toolInput, toolResponseTexts }) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const matches = matchRules(session, {
-    on: 'tool-output',
-    toolName,
-    filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
-    text: toolResponseText,
-  });
-  return remindOf(session, matches);
+  const matched = new Set();
+  for (const text of toolResponseTexts) {
+    if (!text) continue;
+    for (const rule of matchRules(session, {
+      on: 'tool-output',
+      toolName,
+      filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
+      text,
+    })) matched.add(rule);
+  }
+  return remindOf(session, [...matched]);
 }
 
 /**

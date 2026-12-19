@@ -662,13 +662,15 @@ Never force push. Ask the user first.
 Fields:
 
 - `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas.
-- `on`: `tool-input` (default; the text is the `command`, `file_path`, `content`, `new_string`, `old_string`, `pattern`, `prompt`, `url` and `query` fields of the tool input, or the whole input when it has none), `tool-output` (the tool response, PostToolUse) or `final-text` (the last assistant message, Stop and SubagentStop).
+- `on`: `tool-input` (default; the text is every string value of the tool input, nested ones too, such as the `edits` of `MultiEdit` and the `new_source` of `NotebookEdit`, one per line; the JSON of the input when it has no string value), `tool-output` (the tool response, PostToolUse: the `stdout`, `stderr` and `result` fields of an object response, each matched on its own, or the text blocks of a list; key names and flags are not text) or `final-text` (the last assistant message, Stop and SubagentStop).
 - `tools`: tool names the rule applies to (default: all).
 - `globs` or `paths`: optional; the rule applies only when the `file_path` of the call matches.
 - `action`: `deny` refuses the call with `[RULE <path>] <text>` as the reason (`on: tool-input` only); `remind` (default) adds the text to the context of the call and lets it pass.
 - `repeat`: `once` (default) adds a remind text once per session and agent; `always` adds it on every match.
 
-A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error.
+A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error. A SubagentStop content block is decided before the subagent tracker records the stop: the agent stays running and its completion gate is not counted for that stop.
+
+The Stop content block runs inside `context-guard-stop.mjs`, so `OMC_SKIP_HOOKS=context-guard-stop` also switches off the final-text rules (Stop and SubagentStop), and a Stop content block runs only when the context check lets the stop continue.
 
 Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms and all conditions of one call 500 ms; a rule that runs out of time is disabled for the rest of the session (row `timeout`). `safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`); a pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes. A rule with `condition` is never a path rule: the path injector does not inject it.
 
