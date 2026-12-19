@@ -1,0 +1,198 @@
+/**
+ * Role Bash guard of scripts/pre-tool-enforcer.mjs (OMC_ROLE_BASH_GUARD=shadow|deny, OMC_ROLE_BASH_GUARD_ROLES).
+ * Every hook run gets its own temporary home, state and log directories.
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+vi.unmock('child_process');
+vi.unmock('node:child_process');
+
+import { spawnSync } from 'child_process';
+
+const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
+const EXPLORE = 'oh-my-claudecode:explore';
+const SCIENTIST = 'oh-my-claudecode:scientist';
+const VERIFIER = 'oh-my-claudecode:verifier';
+
+let tmp = '';
+let homeDir = '';
+let projectDir = '';
+let stateDir = '';
+let logDir = '';
+let logPath = '';
+
+beforeAll(() => {
+  tmp = mkdtempSync(join(tmpdir(), 'role-bash-guard-'));
+  homeDir = join(tmp, 'home');
+  projectDir = join(tmp, 'project');
+  stateDir = join(tmp, 'state');
+  logDir = join(tmp, 'logs');
+  logPath = join(logDir, 'role-bash-guard.jsonl');
+  for (const dir of [join(homeDir, '.claude'), projectDir, stateDir, logDir]) {
+    mkdirSync(dir, { recursive: true });
+  }
+});
+
+afterAll(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const base = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key)),
+  );
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    CLAUDE_CONFIG_DIR: join(homeDir, '.claude'),
+    OMC_STATE_DIR: stateDir,
+    OMC_JEV_LOG_DIR: logDir,
+    OMC_JEV_QUIET: '1',
+  };
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+function runHook(payload: Record<string, unknown>, extra: Record<string, string | undefined> = {}) {
+  return spawnSync(process.execPath, [SCRIPT_PATH], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'ses-role-bash', cwd: projectDir, ...payload }),
+    env: hookEnv(extra),
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+}
+
+function callBash(command: string, agentType: string | null = EXPLORE, extraEnv: Record<string, string | undefined> = {}) {
+  return callTool('Bash', { command }, agentType, extraEnv);
+}
+
+function callTool(toolName: string, toolInput: Record<string, unknown>, agentType: string | null, extraEnv: Record<string, string | undefined> = {}) {
+  const payload: Record<string, unknown> = {
+    tool_name: toolName,
+    tool_input: toolInput,
+    tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
+  };
+  if (agentType !== null) {
+    payload.agent_id = 'agent-1';
+    payload.agent_type = agentType;
+  }
+  return runHook(payload, { OMC_ROLE_BASH_GUARD: 'deny', ...extraEnv });
+}
+
+function parseOutput(result: ReturnType<typeof runHook>): Record<string, any> | null {
+  const text = result.stdout.trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  }
+}
+
+function verdictOf(result: ReturnType<typeof runHook>): 'allow' | 'deny' {
+  expect(result.status, result.stderr).toBe(0);
+  return parseOutput(result)?.hookSpecificOutput?.permissionDecision === 'deny' ? 'deny' : 'allow';
+}
+
+function logRows(): Array<Record<string, any>> {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function resetLog() {
+  rmSync(logPath, { force: true });
+}
+
+describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
+  it('does nothing when OMC_ROLE_BASH_GUARD is off or unset, and writes no row', () => {
+    resetLog();
+    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: undefined }))).toBe('allow');
+    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'on' }))).toBe('allow');
+    expect(logRows()).toEqual([]);
+  });
+
+  it('shadow: lets an explore rm through and leaves one would-deny row', () => {
+    resetLog();
+    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'shadow' }))).toBe('allow');
+    const rows = logRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ point: 'role-bash-guard', agent_type: EXPLORE, profile: 'readonly', decision: 'would-deny' });
+  });
+
+  it('shadow: a call without agent_type passes without a row', () => {
+    resetLog();
+    expect(verdictOf(callBash('rm -rf x', null, { OMC_ROLE_BASH_GUARD: 'shadow' }))).toBe('allow');
+    expect(logRows()).toEqual([]);
+  });
+
+  it('deny: refuses an explore rm with the role message and a deny row', () => {
+    resetLog();
+    const result = callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'deny' });
+    expect(verdictOf(result)).toBe('deny');
+    const reason = parseOutput(result)?.hookSpecificOutput?.permissionDecisionReason as string;
+    expect(reason).toMatch(/^\[ROLE BASH\] oh-my-claudecode:explore runs with a read-only shell: rm is not read-only\. Allowed: /);
+    expect(logRows()[0]).toMatchObject({ decision: 'deny' });
+  });
+
+  it('deny: a parse error is refused', () => {
+    expect(verdictOf(callBash('echo $(rm x)', EXPLORE))).toBe('deny');
+  });
+
+  it('deny: lets a read-only command through and writes an allow row', () => {
+    resetLog();
+    expect(verdictOf(callBash('git log --oneline -5', EXPLORE))).toBe('allow');
+    expect(logRows()[0]).toMatchObject({ decision: 'allow' });
+  });
+
+  it('deny: a role outside the default map is not guarded', () => {
+    expect(verdictOf(callBash('rm -rf x', 'oh-my-claudecode:executor'))).toBe('allow');
+  });
+
+  it('deny: OMC_ROLE_BASH_GUARD_ROLES replaces the map', () => {
+    const roles = { OMC_ROLE_BASH_GUARD_ROLES: 'oh-my-claudecode:executor=readonly' };
+    expect(verdictOf(callBash('rm x', 'oh-my-claudecode:executor', roles))).toBe('deny');
+    expect(verdictOf(callBash('rm x', EXPLORE, roles))).toBe('allow');
+  });
+
+  it('deny: the verify profile runs the tests and refuses the removals', () => {
+    expect(verdictOf(callBash('npm test', VERIFIER))).toBe('allow');
+    expect(verdictOf(callBash('rm -rf dist', SCIENTIST))).toBe('deny');
+  });
+
+  it('deny: refuses NotebookEdit, MultiEdit and ast_grep_replace with dryRun false for the read-only profile only', () => {
+    expect(verdictOf(callTool('NotebookEdit', { notebook_path: 'a.ipynb' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('MultiEdit', { file_path: 'a.md' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__ast_grep_replace', { dryRun: false }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__ast_grep_replace', { dryRun: false }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__ast_grep_replace', { dryRun: true }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__ast_grep_replace', { dryRun: false }, SCIENTIST))).toBe('allow');
+  });
+
+  it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
+    expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
+  });
+
+  it('deny: PowerShell is refused in both profiles', () => {
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('deny');
+  });
+
+  it('deny: the Monitor command is read like a Bash command', () => {
+    expect(verdictOf(callTool('Monitor', { command: 'rm x' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('Monitor', { command: 'tail -f log.txt' }, EXPLORE))).toBe('allow');
+  });
+});

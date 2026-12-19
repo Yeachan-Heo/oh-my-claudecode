@@ -52,6 +52,10 @@ function zodTypeToJsonSchema(zodType) {
         result.type = 'string';
         result.enum = zodType._def?.values;
     }
+    else if (zodType instanceof z.ZodUnion) {
+        // a union of primitives (a task number or a task text) is the list of the JSON types of its options
+        result.type = zodType._def.options.map((option) => zodTypeToJsonSchema(option).type);
+    }
     else if (zodType instanceof z.ZodObject) {
         return zodToJsonSchema(zodType.shape);
     }
