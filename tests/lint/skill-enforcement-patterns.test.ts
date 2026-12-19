@@ -166,4 +166,10 @@ describe("enforcement patterns reference", () => {
       "figure-it-out: SKILL.md does not carry an Iron Law",
     ]);
   });
+
+  it("keeps the default prompts of skillify and figure-it-out free of the reference", () => {
+    for (const skill of ["skillify", "figure-it-out"]) {
+      expect(readSkill(REPO_ROOT, skill), `${skill} SKILL.md must not load ${REFERENCE_NAME} by default`).not.toContain(REFERENCE_NAME);
+    }
+  });
 });
