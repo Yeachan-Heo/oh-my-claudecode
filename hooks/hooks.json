@@ -115,38 +115,6 @@
             ]
           }
         ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "async": true,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/herdr-report.mjs"
-            ]
-          }
-        ]
-      }
-    ],
-    "Notification": [
-      {
-        "matcher": "permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "async": true,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/herdr-report.mjs"
-            ]
-          }
-        ]
       }
     ],
     "PostToolUse": [

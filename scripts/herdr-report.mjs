@@ -2,10 +2,11 @@
 /* global process */
 
 /**
- * Herdr status hook for PermissionRequest and Notification. Those events arrive
- * before the work they gate, so they cannot wait for the hooks that run with
- * the work: this process reports the blocked or idle state the event carries.
- * Registered async in hooks/hooks.json; prints nothing. See scripts/lib/herdr-bridge.mjs.
+ * Herdr status hook for Notification. A Notification arrives before the work it
+ * announces and no OMC hook runs on it, so this process reports the blocked or idle
+ * state the notification carries. It is not registered in hooks/hooks.json: a user
+ * who wants it registers it (see docs/HOOKS.md, Herdr status bridge). Prints nothing.
+ * See scripts/lib/herdr-bridge.mjs.
  */
 
 import { readStdin } from './lib/stdin.mjs';

@@ -9,6 +9,10 @@ export interface EvidenceUploadOptions {
   env?: Record<string, string | undefined>;
   /** The GitHub origin; the default is https://github.com. */
   baseUrl?: string;
+  /** The project: the files must lie inside it or in the state directory. The default is the working directory. */
+  cwd?: string;
+  /** The OMC state directory; the default is resolved from `cwd`. */
+  stateRoot?: string;
   stdout?: TextSink;
   stderr?: TextSink;
 }

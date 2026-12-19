@@ -6,18 +6,23 @@
  *
  *   OMC_PR_EVIDENCE_UPLOAD=1 OMC_GH_WEB_COOKIE_FILE=<cookie file> node scripts/pr-evidence-upload.mjs <pr-url> <file>... [--reviewed]
  *
- * Exit codes: 0 uploaded; 1 failed (usage, network, unexpected answer, no web session); 2 the switch is off; 3 an image was not
- * marked --reviewed; 4 the cookie file is readable by others than its owner.
+ * Exit codes: 0 uploaded; 1 failed (usage, network, unexpected answer, no web session, a file outside the project and the OMC
+ * state directory, a file under a dot directory of the project); 2 the switch is off; 3 an image was not marked --reviewed; 4 the
+ * cookie file is readable by others than its owner.
+ *
+ * A file must lie inside the project (the working directory) or the OMC state directory. Its real path is checked, so a symlink
+ * whose target leaves both is refused.
  *
  * The upload flow (the page, the policy, the storage host, the finish request) is not documented by GitHub. Its fields are read
  * from the answers as they are and checked for shape; scripts/pr-evidence-probe.mjs prints the field names of a live answer.
  * Cookies go only to the GitHub origin of the PR. The storage host gets the bytes and no cookie. Stdout and stderr never carry a
  * cookie, a token or a form field value.
  */
-import { readFileSync, statSync } from 'node:fs';
-import { basename, extname } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from './lib/jev-mask.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
 const SWITCH = 'OMC_PR_EVIDENCE_UPLOAD';
 const COOKIE_FILE = 'OMC_GH_WEB_COOKIE_FILE';
@@ -62,6 +67,33 @@ function pullPath(prUrl, base) {
     throw fail(EXIT.failed, 'the PR argument must be <github-url>/<owner>/<repo>/pull/<number>');
   }
   return `/${match[1]}/${match[2]}/pull/${match[3]}`;
+}
+
+function realPathOrNull(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function isInside(file, dir) {
+  const rel = relative(dir, file);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+// A file may lie in the project or in the OMC state directory. Its real path decides, so a symlink whose target leaves both is
+// refused. A dot directory of the project (credentials, tool config) is refused even when it lies inside the project.
+function assertLocation(file, { project, stateRoot }) {
+  const name = basename(file);
+  const real = realPathOrNull(file);
+  if (real === null) throw fail(EXIT.failed, `${name}: the file cannot be read`);
+  const state = realPathOrNull(stateRoot);
+  if (state !== null && isInside(real, state)) return;
+  if (!isInside(real, project)) throw fail(EXIT.failed, `${name}: the file is outside the project and the OMC state directory`);
+  if (relative(project, real).split(sep).some((part) => part.startsWith('.'))) {
+    throw fail(EXIT.failed, `${name}: files under a dot directory are not uploaded`);
+  }
 }
 
 // A text file is masked before it leaves the machine. An image cannot be scanned, so it needs --reviewed, which the agent sets after
@@ -183,6 +215,8 @@ export async function runPrEvidenceUpload({
   argv,
   env = process.env,
   baseUrl = DEFAULT_BASE_URL,
+  cwd = process.cwd(),
+  stateRoot,
   stdout = process.stdout,
   stderr = process.stderr,
 }) {
@@ -193,10 +227,14 @@ export async function runPrEvidenceUpload({
     if (!prUrl || paths.length === 0) throw fail(EXIT.failed, 'usage: pr-evidence-upload.mjs <pr-url> <file>... [--reviewed]');
     const base = new URL(baseUrl);
     const pathName = pullPath(prUrl, base);
-    const files = paths.map((path) => readEvidence(path, reviewed));
+    const project = realpathSync(resolve(cwd));
+    const omcStateRoot = stateRoot ?? await resolveOmcStateRoot(project);
+    const files = paths.map((path) => resolve(project, path));
+    for (const file of files) assertLocation(file, { project, stateRoot: omcStateRoot });
+    const evidence = files.map((file) => readEvidence(file, reviewed));
     const cookie = readCookie(env[COOKIE_FILE]);
     const context = await pageContext(base, cookie, pathName);
-    for (const file of files) {
+    for (const file of evidence) {
       const policy = await requestPolicy(base, cookie, context, file);
       assertPolicy(policy);
       await sendBytes(base, policy, file);

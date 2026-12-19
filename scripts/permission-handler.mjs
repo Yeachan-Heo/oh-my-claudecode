@@ -9,6 +9,7 @@ async function main() {
 
   try {
     const data = JSON.parse(input);
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PermissionRequest', data), () => {});
     const { processPermissionRequest } = await import('../dist/hooks/permission-handler/index.js');
     const result = await processPermissionRequest(data);
     console.log(JSON.stringify(result));

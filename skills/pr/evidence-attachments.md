@@ -4,7 +4,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 
 ## Rules
 
-- Evidence files stay in `/tmp` or in an untracked directory. Never commit screenshots, logs with secrets, cookies or tokens.
+- Evidence files stay in an untracked directory of the project or in the OMC state directory. The script refuses any other location, a file under a dot directory of the project, and a symlink whose target leaves those places. Never commit screenshots, logs with secrets, cookies or tokens.
 - Attach files through the GitHub web upload only. Do not use GitHub Releases or any external file host.
 - The upload needs a logged-in github.com browser session. A token from `gh` is not enough: GitHub's attachment endpoints accept the web session cookie.
 - Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine.
@@ -35,7 +35,7 @@ Stdout has one line per uploaded file: the attachment URL `https://github.com/us
 ## Exit codes
 
 - 0: all files uploaded.
-- 1: a failure. Usage, network, an unexpected answer, or no web session (the PR page shows no login).
+- 1: a failure. Usage, network, an unexpected answer, no web session (the PR page shows no login), or a file outside the project and the OMC state directory (also a symlink that leaves them, or a file under a dot directory of the project). Nothing was sent.
 - 2: `OMC_PR_EVIDENCE_UPLOAD` is not set to 1.
 - 3: an image was passed without `--reviewed`. Nothing was sent.
 - 4: the cookie file is readable by others. Nothing was sent.
