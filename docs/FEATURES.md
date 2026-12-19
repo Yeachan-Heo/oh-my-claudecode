@@ -428,13 +428,14 @@ Internal library: the speech engine runner. Nothing calls `speak()` yet, so no r
 
 - `omc voice status`: switch, engine, chosen voice.
 - `omc voice list [limit]`: up to 50 voices, 12 by default.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
 
 ### Variables
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` ; the caller passes the voice (no CLI sets one yet); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE` | unset | Set to `1` to switch the voice conversation on. In this release only `omc voice status` reads it (it prints `on` or `off`); the Stop hook that speaks replies is added later. |
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}`; the caller passes the voice, and the saved `voice.voiceId` is not passed to it yet; run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
 
 The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
