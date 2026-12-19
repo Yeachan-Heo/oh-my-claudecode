@@ -5,7 +5,6 @@ import type { DiscordGatewayAdapterLibraryMethods } from '@discordjs/voice';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   startDiscordVoice,
-  type AdapterCreator,
   type DiscordLibs,
   type DiscordVoiceConfig,
   type GatewayEvent,
