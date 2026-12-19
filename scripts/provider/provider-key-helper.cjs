@@ -14,6 +14,8 @@ const { readFileSync } = require('node:fs');
 const { accountsOf, loadProfile, testBaseUrl, ProfileError, expandHome } = require('./lib/profile.cjs');
 
 const COMMAND_TIMEOUT_MS = 10000;
+// A keyless account (apiKey none) has no secret. Claude Code still needs a token value to start, and the endpoint ignores this one.
+const NO_KEY_TOKEN = 'provider-no-key';
 
 // Rules: surrounding whitespace is dropped, an empty result or whitespace inside the key is an error.
 function clean(text) {
@@ -24,6 +26,7 @@ function clean(text) {
 }
 
 function readSource(source, env) {
+  if (source.none) return { key: NO_KEY_TOKEN };
   if (source.file) {
     try {
       return clean(readFileSync(expandHome(source.file), 'utf8'));
