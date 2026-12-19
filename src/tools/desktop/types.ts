@@ -58,8 +58,11 @@ export interface ActRequest {
 }
 
 export interface DesktopBackend {
-  /** Finds the window by title and returns its tree. Throws DesktopError (target_ambiguous, backend_unavailable). */
-  snapshot(window: string): Promise<WindowSnapshot>;
+  /**
+   * Finds the window by title and returns its tree, down to maxDepth levels when given (the window is level 1).
+   * Throws DesktopError (target_ambiguous, backend_unavailable).
+   */
+  snapshot(window: string, maxDepth?: number): Promise<WindowSnapshot>;
   /** Performs one action on an element the caller has checked against the current revision. */
   act(request: ActRequest): Promise<void>;
 }

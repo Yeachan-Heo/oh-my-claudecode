@@ -168,8 +168,8 @@ export function createAtspiBackend(options: AtspiBackendOptions = {}): DesktopBa
   const snapshotTimeoutMs = options.snapshotTimeoutMs ?? SNAPSHOT_TIMEOUT_MS;
   const actTimeoutMs = options.actTimeoutMs ?? ACT_TIMEOUT_MS;
   return {
-    async snapshot(window: string): Promise<WindowSnapshot> {
-      const result = await runHelper('dump', { window }, snapshotTimeoutMs, () =>
+    async snapshot(window: string, maxDepth?: number): Promise<WindowSnapshot> {
+      const result = await runHelper('dump', { window, maxDepth }, snapshotTimeoutMs, () =>
         new DesktopError('backend_unavailable', `The AT-SPI helper did not finish in ${snapshotTimeoutMs / 1000} s; the window may be too large.`),
       );
       if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);

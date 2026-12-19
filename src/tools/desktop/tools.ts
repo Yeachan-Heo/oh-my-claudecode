@@ -14,6 +14,13 @@ import { DesktopError, type DesktopAction, type DesktopBackend } from './types.j
 
 const observeSchema = {
   window: z.string().min(1).max(200).describe('Title of the top-level window to observe.'),
+  maxDepth: z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe('Levels to read, the window counting as level 1: 2 gives the window and its children. Default: the whole tree.'),
 };
 
 const actSchema = {
@@ -91,17 +98,23 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const observe: ToolDefinition<typeof observeSchema> = {
     name: 'desktop_observe',
     description:
-      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements with an action, or focusable or editable, carry a token; pass it to desktop_act. A text longer than 1000 characters, or a name longer than 200, is cut: its element carries textTruncated or nameTruncated, and a digest of the whole value. A tree of more than 2000 nodes, or one whose child could not be read, gives complete:false: that tree has no tokens and is no base for a diff. A helper that does not finish in 10 s is an error backend_unavailable with the message "did not finish", not a tree. An observation over 512 KiB is refused with error too_large.',
+      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements with an action, or focusable or editable, carry a token; pass it to desktop_act. A text longer than 1000 characters, or a name longer than 200, is cut: its element carries textTruncated or nameTruncated, and a digest of the whole value. A tree of more than 2000 nodes, or one whose child could not be read, gives complete:false: that tree has no tokens and is no base for a diff. A helper that does not finish in 10 s is an error backend_unavailable with the message "did not finish", not a tree. An observation over 512 KiB is refused with error too_large: observe again with maxDepth. maxDepth (optional, 1 to 100) reads only that many levels, the window counting as level 1, so 2 gives the window and its children; without it the whole tree is read.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: true, openWorldHint: false },
     schema: observeSchema,
     handler: async (args) => {
       try {
-          const result = deps.engine.observe(args.window, await deps.backend().snapshot(args.window));
+        const result = deps.engine.observe(args.window, await deps.backend().snapshot(args.window, args.maxDepth));
         const body = JSON.stringify(result);
         if (Buffer.byteLength(body) > MAX_RESULT_BYTES) {
           deps.engine.forget(args.window);
-          return text({ error: 'too_large', message: 'The window has too much accessibility data for one observation.' }, true);
+          return text(
+            {
+              error: 'too_large',
+              message: 'The window has too much accessibility data for one observation. Observe again with maxDepth, a smaller number of levels below the window.',
+            },
+            true,
+          );
         }
         return text(body);
       } catch (error) {

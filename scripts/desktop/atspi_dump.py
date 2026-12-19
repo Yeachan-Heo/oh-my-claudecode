@@ -2,7 +2,7 @@
 # Helper of the desktop tools (Linux X11, AT-SPI). Reads one JSON request on stdin and writes one JSON answer on stdout.
 #
 # Commands:
-#   dump  {"window": title}                      -> {"root", "complete", "nodes"}: the tree of one top-level window
+#   dump  {"window": title, "maxDepth"?: n}     -> {"root", "complete", "nodes"}: the tree of one top-level window, n levels at most
 #   act   {"identity", "role", "name", "nameDigest", "action", "foreground"} -> {"ok": true}: one action on one element,
 #         after a role and name check (the name is compared through nameDigest when the dump cut it)
 #
@@ -170,11 +170,14 @@ def dump(request, Atspi):
     nodes = []
     complete = True
     budget = TEXT_BUDGET
+    # The levels to read: the window is level 1, so maxDepth 2 gives the window and its children. Without maxDepth the walk
+    # reads the whole tree. A node at the last level is listed, but its children are not read.
+    max_depth = request.get("maxDepth")
     # Depth-first walk: a parent is listed before its children, as the revision engine expects. The owner is the same
     # for every node of the window, so a node names its parent by path only.
-    stack = [(root, root_path, None)]
+    stack = [(root, root_path, None, 1)]
     while stack:
-        acc, path, parent = stack.pop()
+        acc, path, parent, depth = stack.pop()
         if len(nodes) >= MAX_NODES:
             complete = False
             break
@@ -192,10 +195,12 @@ def dump(request, Atspi):
             complete = False
             continue
         nodes.append(node)
+        if max_depth is not None and depth >= max_depth:
+            continue
         children, children_read = _children(acc, path)
         complete = complete and children_read
         for child, child_path in reversed(children):
-            stack.append((child, child_path, path))
+            stack.append((child, child_path, path, depth + 1))
     return {"root": {"owner": owner, "path": root_path}, "complete": complete, "nodes": nodes}
 
 
