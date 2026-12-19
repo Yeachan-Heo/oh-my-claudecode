@@ -80,11 +80,12 @@ are in scope.
    - mergeability unknown → wait one interval and re-read; it is never an
      error
    - draft or missing review → report what is missing; do not self-approve
-   - when `OMC_FLEET=1`, record the round after the lane ran or the wait ended:
+   - when `OMC_FLEET=1`, record the round only after a lane ran (a `waiting` or `ready` poll is not recorded: every recorded round counts toward the limit):
      `omc fleet record --repo <owner/repo> --pr <N> --round <K> --verdict <verdict>`.
-     Verdicts: `progress` (a fix lane pushed), `waiting`, `ready`, `blocked` (still
-     blocked and nothing pushed), `failed` (a lane errored). Three failed rounds in a
-     row, or `OMC_FLEET_MAX_ROUNDS` records (default 8), escalate the PR with
+     Verdicts: `progress` (a fix lane pushed), `blocked` (a lane ran and nothing was
+     pushed), `failed` (a lane errored). `blocked` and `failed` both count as failed
+     rounds. Three failed rounds in a row, or `OMC_FLEET_MAX_ROUNDS` records (default 8),
+     escalate the PR with
      `omc:needs-human` and a comment. When the record reports the escalation, stop the
      loop and report it. A person clears the escalation with
      `omc fleet rearm --repo <owner/repo> --pr <N>`. `omc fleet list` shows the PRs under

@@ -731,7 +731,7 @@ OMC_FLEET=1 omc fleet sweep [--repo owner/repo]
 OMC_FLEET=1 omc fleet rearm --repo owner/repo --pr 123
 ```
 
-- `record` takes the PR over (`omc:takeover`). After `OMC_FLEET_MAX_ROUNDS` rounds (default 8), or three failed rounds in a row, the PR gets `omc:needs-human` and one comment
+- `record` takes the PR over (`omc:takeover`). After `OMC_FLEET_MAX_ROUNDS` recorded rounds (default 8), or three failed rounds in a row, the PR gets `omc:needs-human` and one comment. `blocked` and `failed` both count as failed rounds; every recorded round counts toward `OMC_FLEET_MAX_ROUNDS`, so a poll that only waits is not recorded
 - `sweep` releases takeovers of PRs stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3), at most three per run; `omc:needs-human` stays
 - `rearm` clears an escalation after a person has looked at the PR
 - The registry is `pr-fleet.json` in the OMC state directory; a corrupt file is an error, not a reset
