@@ -422,12 +422,14 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
+
 ### Commands
 
 - `omc voice status`: switch, engine, chosen voice.
 - `omc voice list [limit]`: up to 50 voices, 12 by default.
 - `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
 
 ### Variables
 
