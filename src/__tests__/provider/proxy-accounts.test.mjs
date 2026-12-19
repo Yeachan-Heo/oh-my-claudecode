@@ -3,7 +3,7 @@
 // upstream is a fake provider on 127.0.0.1. The fake recognizes the account by the key the gateway sends. Account
 // ids are "alpha" and "beta"; the keys live in key files and never on a command line.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -16,6 +16,7 @@ const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.
 const accounts = require(join(LIB, 'accounts.cjs'));
 const { loadProfile } = require(join(LIB, 'profile.cjs'));
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
+const ACCOUNTS_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
 
 const HOUR = 3600_000;
 const KEYS = { alpha: 'FAKE-KEY-ALPHA-0001', beta: 'FAKE-KEY-BETA-0002' };
@@ -401,6 +402,37 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     c.writeProfile(['beta']);
     expect((await call(c)).status).toBe(200);
     expect(fake.seen.at(-1).account).toBe('beta');
+  });
+
+  // The account command, run as a process next to the live gateway, reaches the gateway without a restart.
+  function accountsCli(c, args, extraEnv = {}) {
+    const run = spawnSync(process.execPath, [ACCOUNTS_CLI, ...args], { env: { ...c.env, ...extraEnv }, encoding: 'utf8' });
+    return { code: run.status, out: run.stdout, err: run.stderr };
+  }
+
+  it('(15) with the gateway running: reset clears a bench for the next new session, a pin sends its session to the pinned account, and a removed account gets no request', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'command');
+    expect((await start(c)).code).toBe(0);
+    const profile = loadProfile(c.env).profile;
+
+    accounts.markFailure(profile, c.env, { session: 'bench-setup', account: 'alpha', reason: 'quota', resetAt: Date.now() + HOUR });
+    expect((await call(c, { session: 'cmd-1' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+
+    expect(accountsCli(c, ['reset', 'alpha'], { CLAUDE_CODE_SESSION_ID: 'cmd-9' }).code).toBe(0);
+    expect((await call(c, { session: 'cmd-2' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+
+    expect(accountsCli(c, ['pin', 'beta'], { CLAUDE_CODE_SESSION_ID: 'cmd-3' }).code).toBe(0);
+    expect((await call(c, { session: 'cmd-3' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+
+    const seenBeforeRemove = fake.seen.length;
+    expect(accountsCli(c, ['remove', 'beta']).code).toBe(0);
+    expect((await call(c, { session: 'cmd-3' })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('alpha');
+    expect(fake.seen.slice(seenBeforeRemove).some((r) => r.account === 'beta')).toBe(false);
   });
 
   it('(14) the client token may come in x-omc-accounts-token; that header is not sent to the provider', async () => {
