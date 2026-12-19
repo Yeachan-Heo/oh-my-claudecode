@@ -18,6 +18,9 @@ const { mkdirSync } = require('node:fs');
 const { loadProfile, ProfileError, statePath } = require('./lib/profile.cjs');
 const { mask } = require('./lib/redact.cjs');
 const { holdSlots, POLL_MS, sessionLimit } = require('./lib/slots.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const NAME = 'provider-slot-hold';
 const fail = (code, text) => { console.error(`${NAME}: ${mask(text)}`); process.exit(code); };
