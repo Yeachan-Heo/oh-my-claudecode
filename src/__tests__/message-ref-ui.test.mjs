@@ -66,6 +66,12 @@ describe('message-ref UI module', () => {
     expect(calls.fill).toEqual(['#a3f9c21 ', '#a3f9c21 ']);
   });
 
+  it('adds no second tag to a row another copy already tagged', async () => {
+    const { $ } = fakeDollar();
+    const tagged = { tag: 'Box', props: {}, children: ['ROW', { tag: 'Text', props: { dimColor: true }, children: ['#a3f9c21'] }] };
+    expect(await handlers()['ui.render:AssistantMessage']($, { requestId: 'msg_A-t0', props: { text: 'hello' } }, async () => tagged)).toBe(tagged);
+  });
+
   it('leaves other rows alone', async () => {
     const { $ } = fakeDollar();
     const h1 = handlers();
