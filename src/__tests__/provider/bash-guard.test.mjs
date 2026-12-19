@@ -295,7 +295,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     symlinkSync(outside, join(wt, 'out-link'));
     const sp = (tool, input, env = {}) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt, HOME: home, ...env });
     // .git through a link (file tool and Bash redirect)
-    expect(deniedRun(sp('Write', { file_path: join(wt, 'g', 'hooks', 'pre-commit') })), 'Write into .git through a link').toBe(true);
+    const gitWrite = run({ tool_name: 'Write', tool_input: { file_path: join(wt, 'g', 'hooks', 'pre-commit') } }, { ...ENV, HOME: home }); // no task directory: only the .git rule applies
+    expect(deniedRun(gitWrite), 'Write into .git through a link').toBe(true);
+    expect(JSON.parse(gitWrite.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the .git component').toMatch(/write to a \.git component/);
     expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'g', 'config')}` })), 'Bash redirect into .git through a link').toBe(true);
     // an extra protected directory (extraProtectedPaths) inside the task directory, reached through a link
     const extraEnv = { OMC_PROVIDER_GUARD: js({ ...JSON.parse(ENV.OMC_PROVIDER_GUARD), extraProtectedPaths: [join(wt, 'keep')] }) };
@@ -313,8 +315,48 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp('Write', { file_path: join(wtAlias, 'sub', 'new.txt') }, aliasEnv).stdout, 'a new file under a symlinked task directory passes').toBe('');
     expect(deniedRun(sp('Write', { file_path: `${wtAlias}/../outside-links/y.txt` }, aliasEnv)), 'a file outside a symlinked task directory refused').toBe(true);
     // a symlinked HOME: the settings are refused through it, the task directory still passes
-    expect(deniedRun(sp('Write', { file_path: join(homeAlias, '.claude', 'settings.json') }, { HOME: homeAlias })), 'a write to the settings through a symlinked HOME refused').toBe(true);
+    const aliasSettings = run({ tool_name: 'Write', tool_input: { file_path: join(homeAlias, '.claude', 'settings.json') } }, { ...ENV, HOME: homeAlias }); // no task directory: only the supervision rule applies
+    expect(deniedRun(aliasSettings), 'a write to the settings through a symlinked HOME refused').toBe(true);
+    expect(JSON.parse(aliasSettings.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
     expect(sp('Write', { file_path: join(wt, 'sub', 'new.txt') }, { HOME: homeAlias }).stdout, 'the task directory passes with a symlinked HOME').toBe('');
+  });
+  it('(22e-config-link) a supervision file or directory that is itself a link (a dotfiles layout) is matched by its own name: a Bash redirect, a Bash cp and a Write into the linked settings.json and hooks/ are refused under HOME, also without a task directory', () => {
+    const home = join(tmp.dir, 'home-config-link');
+    const dots = join(tmp.dir, 'dots-config-link');
+    const settingsPath = join(home, '.claude', 'settings.json');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(join(dots, 'hooks'), { recursive: true });
+    writeFileSync(join(dots, 'settings.json'), '{}');
+    symlinkSync(join(dots, 'settings.json'), settingsPath);
+    symlinkSync(join(dots, 'hooks'), join(home, '.claude', 'hooks'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: home }); // no task directory: only the supervision rule applies
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const redirect = sp('Bash', { command: `echo '{}' > ${settingsPath}` });
+    expect(deniedRun(redirect), 'Bash redirect into the linked settings.json').toBe(true);
+    expect(reasonOfRun(redirect), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const copy = sp('Bash', { command: `cp ${join(home, 'x.py')} ${join(home, '.claude', 'hooks', 'x.py')}` });
+    expect(deniedRun(copy), 'cp into the linked hooks directory').toBe(true);
+    expect(reasonOfRun(copy), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const write = sp('Write', { file_path: settingsPath });
+    expect(deniedRun(write), 'Write of the linked settings.json').toBe(true);
+    expect(reasonOfRun(write), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Write', { file_path: join(home, '.claude', 'hooks', 'x.py') })), 'Write into the linked hooks directory').toBe(true);
+  });
+  it('(22e-git-link) a .git that is itself a link is matched by its own name: a Bash redirect into it and a Write without a task directory are refused', () => {
+    const wt = join(tmp.dir, 'wt-git-link');
+    const gitDir = join(tmp.dir, 'gitdir-link');
+    const home = join(tmp.dir, 'home-git-link');
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(join(gitDir, 'hooks'), { recursive: true });
+    symlinkSync(gitDir, join(wt, '.git'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: home }); // no task directory: only the .git rule applies
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const redirect = sp('Bash', { command: `echo x >> ${join(wt, '.git', 'config')}` });
+    expect(deniedRun(redirect), 'Bash redirect into a .git that is a link').toBe(true);
+    expect(reasonOfRun(redirect), 'the reason names the .git component').toMatch(/write to a \.git component/);
+    const write = sp('Write', { file_path: join(wt, '.git', 'hooks', 'pre-commit') });
+    expect(deniedRun(write), 'Write into a .git that is a link').toBe(true);
+    expect(reasonOfRun(write), 'the reason names the .git component').toMatch(/write to a \.git component/);
   });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
