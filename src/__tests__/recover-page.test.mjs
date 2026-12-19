@@ -1,4 +1,4 @@
-/* global process, Response, TextEncoder */
+/* global Response, TextEncoder */
 import { describe, expect, it } from 'vitest';
 import process from 'process';
 import { spawnSync } from 'node:child_process';
