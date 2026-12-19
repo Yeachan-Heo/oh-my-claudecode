@@ -3,7 +3,8 @@
 // The state lives in <stateDir>/accounts/ (directory mode 0700):
 //   state.json        session -> account, own pin (soft or strict) and away flag, a global pin, benches per account and per
 //                     model, last usage, throttle and 403 counters, worker leases
-//   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
+//   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease, and one row per session
+//                     whose request went to the fallback profile; rotated at journalMaxBytes
 //   agents/<session>/<agent>.json  role of a subagent, written by its start hook (agent-role.cjs), removed with the session
 //   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
 //                     that a pool with no free account gives to its clients
@@ -307,7 +308,7 @@ function transact(profile, env, at, apply) {
   const attempt = (state) => {
     const draft = structuredClone(state);
     const out = apply(draft, at);
-    return { draft, out, changed: JSON.stringify(draft) !== JSON.stringify(state) };
+    return { draft, out, changed: out.rows.length > 0 || JSON.stringify(draft) !== JSON.stringify(state) };
   };
   const first = attempt(readState(dir));
   if (!first.changed) return first.out.result;
@@ -439,6 +440,17 @@ function refuse(profile, env, { session = null, account, reason, now = Date.now(
     const rows = benchAccount(state, at, { session: name, account, model: null, reason: benchReason, until, source: 'refuse' });
     return { result: { benched: true, until }, rows };
   });
+}
+
+// A request of a session went to the fallback profile because no account of this pool was free: one journal row. The
+// session keeps its account; the caller records only the first such request of a session.
+function recordFallback(profile, env, { session = null, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkNow(now);
+  transact(profile, env, now, (state, at) => ({
+    result: null,
+    rows: [journalRow(at, { session: name, reason: ACCOUNT_REASONS.FALLBACK_PROFILE, source: 'fallback' })],
+  }));
 }
 
 // Body-pattern quota answers of an account since its last success (they lengthen the next quota bench).
@@ -692,6 +704,7 @@ module.exports = {
   pin,
   unpin,
   clearBench,
+  recordFallback,
   lease,
   releaseLease,
   withAccountsLock,
