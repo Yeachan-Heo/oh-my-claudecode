@@ -1,0 +1,94 @@
+// The /clear pointer to the last premise audit: a start with source `clear` shows the verdict once.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+const STATE_ROOT = fileURLToPath(new URL('../../scripts/lib/state-root.mjs', import.meta.url));
+
+let tempDir: string;
+let home: string;
+let project: string;
+let stateDir: string;
+let auditsRoot: string;
+
+function latestPath(): string {
+  return join(auditsRoot, 'latest.json');
+}
+
+function writeLatest(consumed: boolean): void {
+  mkdirSync(auditsRoot, { recursive: true });
+  writeFileSync(latestPath(), JSON.stringify({
+    sessionId: 'sess-audited',
+    verdictPath: join(auditsRoot, 'sess-audited', 'verdict.md'),
+    verdict: 'ITERATE',
+    consumed,
+  }));
+}
+
+function startSession(source: string | undefined): string {
+  const payload: Record<string, unknown> = { hook_event_name: 'SessionStart', session_id: 'sess-next', cwd: project };
+  if (source) payload.source = source;
+  const stdout = execFileSync(process.execPath, [SESSION_START], {
+    input: JSON.stringify(payload),
+    encoding: 'utf-8',
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: home,
+      USERPROFILE: home,
+      OMC_STATE_DIR: stateDir,
+      OMC_NOTIFY: '0',
+      OMC_HOOK_BACKGROUND_CHILD: '1',
+    },
+    timeout: 20000,
+  });
+  const parsed = JSON.parse(stdout) as { hookSpecificOutput?: { additionalContext?: string } };
+  return parsed.hookSpecificOutput?.additionalContext ?? '';
+}
+
+beforeAll(() => {
+  tempDir = mkdtempSync(join(tmpdir(), 'audit-pointer-'));
+  home = join(tempDir, 'home');
+  project = join(tempDir, 'project');
+  stateDir = join(tempDir, 'state');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: project });
+  // The state root the hook resolves for this project: the same resolver, run with the same OMC_STATE_DIR.
+  const resolved = spawnSync(process.execPath, ['-e', `import(${JSON.stringify(STATE_ROOT)}).then((m) => m.resolveOmcStateRoot(${JSON.stringify(project)})).then((root) => process.stdout.write(root));`], {
+    encoding: 'utf-8',
+    env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, OMC_STATE_DIR: stateDir },
+    timeout: 20000,
+  });
+  auditsRoot = join(resolved.stdout.trim(), 'audits');
+});
+
+afterAll(() => {
+  rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('session audit pointer after /clear', () => {
+  it('shows [SESSION AUDIT] with the verdict path once after a clear start and marks it consumed', () => {
+    writeLatest(false);
+    const context = startSession('clear');
+    expect(context).toContain('[SESSION AUDIT]');
+    expect(context).toContain(join(auditsRoot, 'sess-audited', 'verdict.md'));
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(true);
+  });
+
+  it('does not show the pointer again on a second clear start', () => {
+    const context = startSession('clear');
+    expect(context).not.toContain('[SESSION AUDIT]');
+  });
+
+  it('does not show the pointer on a startup start and leaves consumed unchanged', () => {
+    writeLatest(false);
+    const context = startSession('startup');
+    expect(context).not.toContain('[SESSION AUDIT]');
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(false);
+  });
+
+});
