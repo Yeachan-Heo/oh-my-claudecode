@@ -298,7 +298,7 @@ def main():
     if p is None:
         return 0
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read().decode('utf-8', 'replace')   # the event is UTF-8 JSON whatever the locale: a text read would use the code page of a Windows pipe
         ev = json.loads(raw) if raw.strip() else {}
     except Exception:
         ev = {}

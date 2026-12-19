@@ -22,7 +22,7 @@ Three scripts and one small module they share, Python 3 standard library only:
 | Script | Role |
 |---|---|
 | `five-hour-guard.py` | the guard: a process that reads the usage cache and writes or removes the pause file |
-| `five-hour-guard-hook.py` | the `PreToolUse` hook: waits while the pause file says "paused" |
+| `five-hour-guard-hook.py` | the `PreToolUse` hook: waits while the pause file says "paused"; it reads the event from stdin as UTF-8 whatever the locale, so a non-ASCII path or session id in it is read as written |
 | `five-hour-guard-settings.py` | `add`, `remove` and `check` the hook entry in `settings.json` |
 | `five_hour_guard_entry.py` | the one definition of the hook entry command and of how the entry is recognised in `settings.json` (by a marker); loaded by the guard and the settings tool from their own directory (the hook does not need it) |
 
