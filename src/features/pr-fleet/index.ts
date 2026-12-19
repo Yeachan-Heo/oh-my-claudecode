@@ -337,6 +337,7 @@ function hasFleetLabels(labels: Array<{ name: string }>): boolean {
  * run. Each candidate's labels are read again right before the change.
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
+  assertFleetEnabled(ctx);
   const state = readFleetState(ctx.stateDir);
   const listed = parseJson<Array<{ number: number; labels: Array<{ name: string }> }>>(
     run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,labels']),
@@ -356,28 +357,36 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   let released = 0;
   for (const candidate of candidates) {
     if (released >= AUTO_RELEASE_LIMIT) break;
-    const live = parseJson<{ labels?: Array<{ name: string }> }>(
-      run(ctx, ['pr', 'view', String(candidate.pr), '--repo', repo, '--json', 'labels']),
-      `pr view ${repo}#${candidate.pr}`,
-    );
-    if (!hasFleetLabels(live.labels ?? [])) {
-      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
-      continue;
-    }
-    editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
-    const body = [
-      AUTO_RELEASE_MARKER,
-      '',
-      `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
-    ].join('\n');
-    run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
+    try {
+      const live = parseJson<{ labels?: Array<{ name: string }> }>(
+        run(ctx, ['pr', 'view', String(candidate.pr), '--repo', repo, '--json', 'labels']),
+        `pr view ${repo}#${candidate.pr}`,
+      );
+      if (!hasFleetLabels(live.labels ?? [])) {
+        outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
+        continue;
+      }
+      // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
+      // later sweep lists it and retries. A duplicate comment on retry is harmless; a missing one is not.
+      const body = [
+        AUTO_RELEASE_MARKER,
+        '',
+        `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+      ].join('\n');
+      run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
+      editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
 
-    const key = prKey(repo, candidate.pr);
-    updateFleetState(ctx, (current) => {
-      current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
-    });
-    released++;
-    outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
+      const key = prKey(repo, candidate.pr);
+      updateFleetState(ctx, (current) => {
+        current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+      });
+      released++;
+      outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
+    } catch (error) {
+      // One PR's failing gh call does not stop the sweep: the candidates after it are still tried.
+      if (!(error instanceof FleetError)) throw error;
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: error.message.split('\n')[0] });
+    }
   }
   return outcomes;
 }
