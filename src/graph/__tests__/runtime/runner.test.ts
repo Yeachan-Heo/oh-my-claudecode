@@ -641,6 +641,20 @@ describe("runGraph", () => {
   });
 });
 
+/** Answers never arrive; the clock jumps past the deadline on the first poll. */
+function expiringPrompter(): { prompter: HumanAskPrompter; clock: { now: number } } {
+  const clock = { now: 0 };
+  const prompter: HumanAskPrompter = {
+    open: (_request, nowMs) => nowMs + 60_000,
+    close: () => undefined,
+    poll: () => {
+      clock.now = 61_000;
+      return null;
+    },
+  };
+  return { prompter, clock };
+}
+
 describe("runGraph human-ask waiting", () => {
   beforeEach(() => {
     process.env.OMC_GRAPH_WAITS = "1";
@@ -725,20 +739,6 @@ describe("runGraph human-ask expiry and suspension", () => {
   afterEach(() => {
     delete process.env.OMC_GRAPH_WAITS;
   });
-
-  /** Answers never arrive; the clock jumps past the deadline on the first poll. */
-  function expiringPrompter(): { prompter: HumanAskPrompter; clock: { now: number } } {
-    const clock = { now: 0 };
-    const prompter: HumanAskPrompter = {
-      open: (_request, nowMs) => nowMs + 60_000,
-      close: () => undefined,
-      poll: () => {
-        clock.now = 61_000;
-        return null;
-      },
-    };
-    return { prompter, clock };
-  }
 
   it("follows the timeout edge with outcome expired when no answer arrives in time", async () => {
     const runsRoot = makeRunsRoot();
@@ -849,5 +849,160 @@ describe("runGraph human-ask expiry and suspension", () => {
     expect(rerun.terminal).toBe("failed");
     expect(rerun.exit_code).toBe(EXIT_CODES.CORRUPT_JOURNAL);
     expect(executor.calls).toEqual([]);
+  });
+});
+
+describe("runGraph resumes a human-ask resolution that is already journaled", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  /** Answers at once; `opened` counts how often the question is opened. */
+  function answeringPrompter(opened: { count: number }): HumanAskPrompter {
+    return {
+      open: (_request, nowMs) => {
+        opened.count += 1;
+        return nowMs + 600_000;
+      },
+      close: () => undefined,
+      poll: () => ({ env: "staging" }),
+    };
+  }
+
+  /**
+   * Aborts the run as soon as the question's resolution is journaled. The abort
+   * is seen at the top of the next scheduler step, before any node after the
+   * question is dispatched. The owner lock is then released, as a stale reap would.
+   */
+  async function interruptAfterResolution(
+    sealed: ReturnType<typeof sealGraphDescriptor>,
+    runsRoot: string,
+    askPrompter: HumanAskPrompter,
+    now: () => number,
+  ): Promise<void> {
+    const controller = new AbortController();
+    await expect(
+      runGraph(sealed, {
+        runsRoot,
+        executors: [allSucceed()],
+        prompter: { prompt: async () => "approved" },
+        askPrompter,
+        askPollIntervalMs: 1,
+        now,
+        signal: controller.signal,
+        reporter: {
+          onEvent: (event) => {
+            if (event.type === "node_result" && event.node_id === "ask") controller.abort();
+          },
+        },
+      }),
+    ).rejects.toThrow(/aborted/);
+    const journaled = await new FileJournal(runsRoot, sealed.run_id).readAll();
+    expect(journaled.some((record) => record.transition.node_id === "ask")).toBe(true);
+    rmSync(join(runsRoot, sealed.run_id, "owner.lock"), { force: true });
+  }
+
+  async function expectSameProjection(runsRootA: string, runsRootB: string, runId: string): Promise<void> {
+    const snapshotA = await new FileProjectionStore(runsRootA, runId).load();
+    const snapshotB = await new FileProjectionStore(runsRootB, runId).load();
+    expect(snapshotA).not.toBeNull();
+    expect(canonicalJson(snapshotB?.projection)).toBe(canonicalJson(snapshotA?.projection));
+  }
+
+  it("resumes after an answer is journaled: same projection as an uninterrupted run, and the question is not opened again", async () => {
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const runsRootA = makeRunsRoot();
+    const runsRootB = makeRunsRoot();
+    const uninterrupted = await runGraph(sealed, {
+      runsRoot: runsRootA,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: answeringPrompter({ count: 0 }),
+      askPollIntervalMs: 1,
+    });
+    expect(uninterrupted.terminal).toBe("succeeded");
+
+    const opened = { count: 0 };
+    const askPrompter = answeringPrompter(opened);
+    await interruptAfterResolution(sealed, runsRootB, askPrompter, () => Date.now());
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot: runsRootB,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      askPollIntervalMs: 1,
+    });
+
+    expect(resumed.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["deploy", "term"]);
+    expect(opened.count).toBe(1);
+    await expectSameProjection(runsRootA, runsRootB, sealed.run_id);
+  });
+
+  it("resumes after a timeout is journaled: the timeout branch runs once, and the projection matches an uninterrupted run", async () => {
+    const sealed = sealGraphDescriptor(humanAskDescriptor());
+    const runsRootA = makeRunsRoot();
+    const runsRootB = makeRunsRoot();
+    const expiredA = expiringPrompter();
+    await runGraph(sealed, {
+      runsRoot: runsRootA,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredA.prompter,
+      now: () => expiredA.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    const expiredB = expiringPrompter();
+    await interruptAfterResolution(sealed, runsRootB, expiredB.prompter, () => expiredB.clock.now);
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot: runsRootB,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredB.prompter,
+      now: () => expiredB.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(resumed.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["notify_timeout", "term"]);
+    await expectSameProjection(runsRootA, runsRootB, sealed.run_id);
+  });
+
+  it("resumes after a timeout without an edge is journaled: the run stays failed and no node runs", async () => {
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const runsRootA = makeRunsRoot();
+    const runsRootB = makeRunsRoot();
+    const expiredA = expiringPrompter();
+    await runGraph(sealed, {
+      runsRoot: runsRootA,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredA.prompter,
+      now: () => expiredA.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    const expiredB = expiringPrompter();
+    await interruptAfterResolution(sealed, runsRootB, expiredB.prompter, () => expiredB.clock.now);
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot: runsRootB,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredB.prompter,
+      now: () => expiredB.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(resumed.terminal).toBe("failed");
+    expect(resumed.exit_code).toBe(EXIT_CODES.FAILED_TERMINAL);
+    expect(executor.calls).toEqual([]);
+    await expectSameProjection(runsRootA, runsRootB, sealed.run_id);
   });
 });

@@ -555,6 +555,43 @@ describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
     ).toThrow(/exceed the 10485760 byte limit/);
   });
 
+  it("lists and counts a published file whose own name contains .tmp.", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const bytes = Buffer.alloc(1024, 3);
+    writeFileSync(join(projectRoot, "x.tmp.txt"), bytes);
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "x.tmp.txt" }, projectRoot });
+
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({ size: 1024, sha256: sha256Hex(bytes) });
+  });
+
+  it("lists a published file named like a temp file, so it cannot hide from the cap", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const bytes = Buffer.alloc(64, 4);
+    writeFileSync(join(projectRoot, "x.tmp.abcdef123456"), bytes);
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "x.tmp.abcdef123456" }, projectRoot });
+
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({ size: 64, sha256: sha256Hex(bytes) });
+  });
+
+  it("counts a published file named like a temp file against the per-run cap", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open({ ...ASK(FILE_FIELDS, ["report"]), activation_id: "ask-act0" }, Date.now());
+    prompter.open({ ...ASK(FILE_FIELDS, ["report"]), activation_id: "ask-act1" }, Date.now());
+    writeFileSync(join(projectRoot, "big.tmp.bin"), Buffer.alloc(PUBLISH_LIMIT_BYTES - 100, 1));
+    writeFileSync(join(projectRoot, "small.txt"), Buffer.alloc(200, 2));
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "big.tmp.bin" }, projectRoot });
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act1", input: { report: "small.txt" }, projectRoot }),
+    ).toThrow(/exceed the 10485760 byte limit/);
+  });
+
   it("parses answer decisions and keeps approval decisions unchanged", () => {
     expect(parseDecisionArtifact('{"kind":"answer","answer":{"env":"prod"}}')).toMatchObject({
       kind: "answer",

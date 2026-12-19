@@ -258,7 +258,34 @@ describe('cron registration (crontab)', () => {
     expect(create).toBeDefined();
     expect(create).toContain('/TN');
     expect(create![create!.indexOf('/TN') + 1]).toMatch(/^OMC Cron disk [0-9a-f]{12}$/);
+    // The scheduler starts the task with a bare environment: the switch that registers `cron` must be in the /TR command.
+    const runCommand = create![create!.indexOf('/TR') + 1];
+    expect(runCommand.startsWith('cmd /c "set OMC_CRON=1&& ')).toBe(true);
+    expect(runCommand).toContain('cron run disk --cwd');
     expect(host.calls.some((call) => call.cmd === 'crontab')).toBe(false);
+  });
+
+  it('deletes the Windows task it created and keeps another project\'s task with the same job name', () => {
+    const host = fakeHost('');
+    const env = { runner: host.runner, platform: 'win32' as const, execPath: 'C:\\node.exe', cliPath: 'C:\\omc.js' };
+    const otherCwd = mkdtempSync(join(sandbox, 'project-'));
+    writeScript('.omc/cron-scripts/disk.sh', 'true\n');
+    mkdirSync(join(otherCwd, '.omc', 'cron-scripts'), { recursive: true });
+    writeFileSync(join(otherCwd, '.omc', 'cron-scripts', 'disk.sh'), 'true\n');
+
+    expect(cron.addCronJob({ cwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh' }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd: otherCwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh' }, env).exitCode).toBe(0);
+    const taskNames = host.state.schtasks
+      .filter((args) => args[0] === '/Create')
+      .map((args) => args[args.indexOf('/TN') + 1]);
+    expect(taskNames).toHaveLength(2);
+    expect(taskNames[0]).not.toBe(taskNames[1]);
+
+    expect(cron.removeCronJob({ cwd, name: 'disk' }, env).exitCode).toBe(0);
+    expect(host.state.schtasks.filter((args) => args[0] === '/Delete')).toEqual([
+      ['/Delete', '/TN', taskNames[0], '/F'],
+    ]);
+    expect(cron.listCronJobs(otherCwd).map((job) => job.name)).toEqual(['disk']);
   });
 });
 
