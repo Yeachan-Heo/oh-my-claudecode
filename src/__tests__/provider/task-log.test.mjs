@@ -40,7 +40,7 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
   // Builds one synthetic task in the fixture: the task file, rows of workers.jsonl (appended: there may be more tasks), the transcript, advisor.jsonl.
   const buildTask = (f, {
     turns = 3, text = true, model = 'acme-small[1m]', ordered = 'haiku', status = 'success',
-    startAgoS = 60, intervalTsMs = 1000, secret = false, consultations = 0,
+    startAgoS = 60, intervalTsMs = 1000, secret = false, consultations = 0, withVerdict = true,
   } = {}) => {
     const id = randomUUID().replace(/-/g, '').slice(0, 8);
     const team = `ptask-${id}`;
@@ -50,7 +50,7 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     mkdirSync(projectDir, { recursive: true });
     const start = new Date(Date.now() - startAgoS * 1000).toISOString();
     const endTs = new Date(Date.now() - (startAgoS - 10) * 1000).toISOString();
-    writeFileSync(join(f.state, 'tasks', `${id}.json`), JSON.stringify({ id, team, start, cwd: f.dir, verdict: { status } }) + '\n');
+    writeFileSync(join(f.state, 'tasks', `${id}.json`), JSON.stringify({ id, team, start, cwd: f.dir, ...(withVerdict ? { verdict: { status } } : {}) }) + '\n');
     const rows = [
       { ts: start, point: 'team-worker', role: 'executor', name: `${team}/executor`, team, provider: 'acme', session_id: sid, started_with: { model: ordered, effort: 'high' } },
       { ts: endTs, point: 'team-worker', name: `${team}/executor`, team, result: 'end', exit_code: status === 'success' ? 0 : 1, ...(status === 'success' ? {} : { class: 'other' }) },
@@ -239,16 +239,22 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.equal(run(['no-such-id']).status, 1);
   });
 
-  it('(11) git in named mode on a fake git: success_without_changes, change counts, header; no branch = null fields', () => {
+  it('(11) git in named mode on a fake git: an empty diff counts 0 files, success_without_changes only with a success verdict, change counts, header; no branch = null fields', () => {
     const f = fixture();
     const gitFake = fakeGit(f);
     const { taskRow, resultHeader } = logModule();
-    const z = buildTask(f, {});
+    const z = buildTask(f, { withVerdict: false });
     const w = taskRow(z.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: gitFake, GIT_SCENARIO: 'empty' } });
     assert.equal(w.branch, `omc-team/${z.team}/executor`);
     assert.equal(w.base_sha, '0123456789ab');
-    assert.equal(w.files_changed, null);
-    assert.ok(w.warnings.includes('success_without_changes'), 'no success_without_changes');
+    assert.equal(w.files_changed, 0);
+    assert.equal(w.added, 0);
+    assert.equal(w.removed, 0);
+    assert.ok(!w.warnings.includes('success_without_changes'), 'the warning needs the verdict status success');
+    const zs = buildTask(f, {});
+    const ws = taskRow(zs.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: gitFake, GIT_SCENARIO: 'empty' } });
+    assert.equal(ws.files_changed, 0);
+    assert.ok(ws.warnings.includes('success_without_changes'), 'no success_without_changes with a success verdict');
     const w2 = taskRow(z.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: gitFake, GIT_SCENARIO: 'changes' } });
     assert.equal(w2.files_changed, 3);
     assert.equal(w2.added, 120);

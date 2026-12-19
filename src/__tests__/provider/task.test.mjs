@@ -477,6 +477,30 @@ process.exit(code);
     check(z.verdict && z.verdict.status === 'success' && z.verdict.evidence === w.evidence && !('result_raw' in z.verdict) && !('header' in z.verdict) && z.verdict_ts, js(z.verdict));
   });
 
+  it('(L8b) result of a named-mode task whose branch has an empty diff, with a valid Status success and no verdict in the task file: the first result is unknown with success_without_changes (not success), and the saved verdict is the same', () => {
+    const f = fixture();
+    const id = 'e0000040';
+    const team = `ptask-${id}-x`;
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_exit_code: 0 });
+    writeFileSync(join(f.state, 'workers.jsonl'), `${js({ ts: '2026-11-14T10:00:01.000Z', point: 'team-worker', role: 'executor', name: `${team}/executor`, team, session_id: '5e5e5e5e-0000-4000-8000-000000000040', started_with: { model: 'haiku' } })}\n`);
+    const gitFake = join(f.dir, 'git-empty-diff.cjs');
+    writeFileSync(gitFake, [`#!${process.execPath}`,
+      "const args = process.argv.slice(2);",
+      "if (args[0] === 'rev-parse') process.exit(0);",
+      "if (args[0] === 'merge-base') { console.log('0123456789abcdef0123456789abcdef01234567'); process.exit(0); }",
+      "if (args[0] === 'diff') process.exit(0);",
+      'process.exit(1);',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const scenario = f.scenario({
+      listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-1', subject: `ptask-${id} Test the empty diff`, status: 'completed', owner: 'worker-1' }] } },
+      readTask: { 'task-1': { id: 'task-1', status: 'completed', owner: 'worker-1', result: 'Summary: nothing to change.\nStatus: success' } },
+    });
+    const rr = f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE, OMC_PROVIDER_TASK_GIT_BIN: gitFake });
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'unknown' && w.handoff === true && w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(f.task(id).verdict && f.task(id).verdict.status === 'unknown', js(f.task(id).verdict));
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');
