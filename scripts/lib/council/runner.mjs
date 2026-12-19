@@ -7,8 +7,9 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { join } from 'path';
 import { untrustedEnvelope } from '../context-text-sanitize.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
-import { debatePrompt, elaboratePrompt, roundTag, seatLabel } from './debate.mjs';
+import { STYLES, debatePrompt, elaboratePrompt, roundTag, seatLabel } from './debate.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
+import { GOALS, PERSONAS, VETO_ROLES } from './panel.mjs';
 import { FLAG_SCORE, PASS_SCORE, qualityScore } from './quality.mjs';
 
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -168,9 +169,10 @@ function usageOf(usage) {
   );
 }
 
-function seatPrompt(seat, task, evidence, body) {
+function seatPrompt(seat, task, evidence, body, persona) {
   return [
     `You are seat ${seat} on an advisory council. Work read-only and do not modify files.`,
+    ...(persona ? [`Persona: ${persona}. ${PERSONAS[persona]}`] : []),
     '',
     'Task:',
     task,
@@ -187,13 +189,22 @@ function chairPrompt(task, answers) {
 }
 
 const REJECTED = new Set(['invalid-ungrounded', 'blind']);
+const VETO_VERDICT = /VERDICT:\s*REJECT\b/i;
 
-// Runs one round and writes summary.json into request.runDir.
+// The first line of a ratification answer that is not the verdict; it names the reason of a veto.
+function reasonOf(text) {
+  const line = text.split('\n').map((item) => item.trim()).find((item) => item !== '' && !/^VERDICT:/i.test(item));
+  return (line ?? '').slice(0, 300);
+}
+
+// Runs one round and writes summary.json into request.runDir. With request.panel the run follows the panel depth:
+// goal and style shape the advice, critique runs from standard, revision on deep, and veto roles ratify the chair.
 export async function runCouncil(request) {
   if (request.mode === 'debate') return runDebate(request);
-  const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, chairFallbackMax, grounding } = request;
+  const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, chairFallbackMax, grounding, panel = null } = request;
   const pool = poolOf(limits);
-  const seats = roster.map((provider, index) => ({ seat: SEAT_LETTERS[index], provider }));
+  const seats = roster.map((provider, index) => ({ seat: SEAT_LETTERS[index], provider, persona: panel ? panel.personas[index] : null }));
+  const quorumNeeded = panel ? panel.quorumMin : QUORUM_MIN;
   const { files, evidence } = evidenceOf(contextFiles);
   const diff = readDiff(cwd, grounding.diffBase);
   const sources = [
@@ -209,30 +220,48 @@ export async function runCouncil(request) {
     pool,
   );
 
+  // Research (panel, optional): the first seat lists the facts that the advice phase checks against the evidence.
+  let research = null;
+  if (panel?.researchFirst) {
+    const [first] = seats;
+    research = answerOf(await dispatchSeat('research', first, seatPrompt(first.seat, task, evidence, 'Phase: research. List the facts the panel needs to check the task, with their sources in the evidence. Give no opinion.', first.persona)));
+  }
+
   // Advice: every seat answers the task on its own.
-  const adviceResults = await phase('advice', seats, (seat) => seatPrompt(seat.seat, task, evidence, 'Phase: advice. Give your independent answer to the task.'));
+  const styleText = panel?.style ? STYLES[panel.style] : null;
+  const adviceBody = [
+    `Phase: advice. ${panel ? GOALS[panel.goal] : GOALS.advice}`,
+    ...(styleText ? [`Style: ${styleText}`] : []),
+    ...(research ? ['', 'Research notes (check them against the evidence):', research] : []),
+  ].join('\n');
+  const adviceResults = await phase('advice', seats, (seat) => seatPrompt(seat.seat, task, evidence, adviceBody, seat.persona));
   const advice = new Map(seats.map((seat, i) => [seat.seat, answerOf(adviceResults[i])]));
   const active = seats.filter((seat) => advice.get(seat.seat) !== null);
+  // A panel that lost its quorum after advice keeps the advice artifacts and runs no further phase.
+  const stopped = panel !== null && active.length < quorumNeeded;
+  const critiqueRuns = !stopped && (panel === null || panel.depth !== 'quick');
+  const revisionRuns = !stopped && (panel === null || panel.depth === 'deep');
 
   // Critique: every seat with an answer reviews the other answers.
   const othersOf = (letter) => active
     .filter((seat) => seat.seat !== letter)
     .map((seat) => `Seat ${seat.seat}:\n${advice.get(seat.seat)}`)
     .join('\n\n');
-  const critiqueResults = await phase('critique', active, (seat) => seatPrompt(
+  const critiqueResults = critiqueRuns ? await phase('critique', active, (seat) => seatPrompt(
     seat.seat,
     task,
     evidence,
     `Phase: critique. Review the other seats' answers and name their weakest claims.\n\n${othersOf(seat.seat)}`,
-  ));
-  const critique = new Map(active.map((seat, i) => [seat.seat, answerOf(critiqueResults[i])]));
+    seat.persona,
+  )) : [];
+  const critique = new Map(critiqueRuns ? active.map((seat, i) => [seat.seat, answerOf(critiqueResults[i])]) : []);
 
   // Revision: each seat revises its answer against the critiques written by the other seats.
   const critiquesOf = (letter) => [...critique]
     .filter(([writer, text]) => writer !== letter && text !== null)
     .map(([writer, text]) => `Critique by seat ${writer}:\n${text}`)
     .join('\n\n');
-  const revisionResults = await phase('revision', active, (seat) => seatPrompt(
+  const revisionResults = revisionRuns ? await phase('revision', active, (seat) => seatPrompt(
     seat.seat,
     task,
     evidence,
@@ -245,16 +274,25 @@ export async function runCouncil(request) {
       'Critiques:',
       critiquesOf(seat.seat) || '(none)',
     ].join('\n'),
-  ));
-  const finalText = new Map(active.map((seat, i) => [seat.seat, answerOf(revisionResults[i]) ?? advice.get(seat.seat)]));
+    seat.persona,
+  )) : [];
+  const finalText = new Map(active.map((seat, i) => [seat.seat, (revisionRuns ? answerOf(revisionResults[i]) : null) ?? advice.get(seat.seat)]));
   const grades = new Map(active.map((seat) => [seat.seat, check(finalText.get(seat.seat))]));
+  if (panel !== null) {
+    mkdirSync(join(runDir, 'answers'), { recursive: true });
+    for (const seat of active) writeFileSync(join(runDir, 'answers', `${seat.seat}.md`), `${finalText.get(seat.seat)}\n`);
+  }
 
   // Chair: the first seats with a final answer synthesize, in roster order. A failed dispatch or a rejected
   // answer moves on to the next candidate, up to 1 + chairFallbackMax dispatches.
   const candidates = active.filter((seat) => !REJECTED.has(grades.get(seat.seat).status));
+  // A panel prefers advisors as chair, so that veto roles ratify the synthesis rather than write it.
+  const ordered = panel
+    ? [...candidates.filter((seat) => seat.persona === 'advisor'), ...candidates.filter((seat) => seat.persona !== 'advisor')]
+    : candidates;
   const chairAnswers = candidates.map((seat) => `Seat ${seat.seat}:\n${finalText.get(seat.seat)}`).join('\n\n');
   const chair = { seat: null, text: null, grounding: null, attempts: 0 };
-  for (const candidate of candidates.slice(0, 1 + chairFallbackMax)) {
+  for (const candidate of stopped ? [] : ordered.slice(0, 1 + chairFallbackMax)) {
     chair.attempts += 1;
     const text = answerOf(await dispatchSeat('chair', candidate, chairPrompt(task, chairAnswers)));
     if (text === null) continue;
@@ -265,6 +303,23 @@ export async function runCouncil(request) {
   }
   if (chair.text !== null) writeFileSync(join(runDir, 'chair.txt'), `${chair.text}\n`);
 
+  // Ratification: veto roles answer the chair synthesis. A REJECT verdict is a veto and is recorded with its reason.
+  const vetoes = [];
+  if (panel !== null && chair.text !== null) {
+    const ratifiers = active.filter((seat) => VETO_ROLES.has(seat.persona));
+    const ratified = await phase('ratify', ratifiers, (seat) => seatPrompt(
+      seat.seat,
+      task,
+      evidence,
+      `Phase: ratify. The chair synthesis is below. Give your reason first, then VERDICT: APPROVE to ratify it or VERDICT: REJECT to veto it.\n\nChair synthesis:\n${chair.text}`,
+      seat.persona,
+    ));
+    ratifiers.forEach((seat, i) => {
+      const text = answerOf(ratified[i]);
+      if (text !== null && VETO_VERDICT.test(text)) vetoes.push({ seat: seat.seat, persona: seat.persona, reason: reasonOf(text) });
+    });
+  }
+
   const seatRecords = seats.map((seat, i) => {
     if (!adviceResults[i].ok) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
     const grade = grades.get(seat.seat);
@@ -273,12 +328,13 @@ export async function runCouncil(request) {
       provider: seat.provider,
       status: REJECTED.has(grade.status) ? 'blind' : 'valid',
       grounding: grade,
+      ...(panel ? { persona: seat.persona, answer: finalText.has(seat.seat) ? `answers/${seat.seat}.md` : null } : {}),
     };
   });
   const valid = seatRecords.filter((seat) => seat.status === 'valid').length;
   const failed = seatRecords.filter((seat) => seat.status === 'failed').map((seat) => seat.seat);
   const blind = seatRecords.filter((seat) => seat.status === 'blind').map((seat) => seat.seat);
-  const met = valid >= QUORUM_MIN;
+  const met = valid >= quorumNeeded;
   const summary = {
     command,
     run_id: runId,
@@ -291,6 +347,7 @@ export async function runCouncil(request) {
       status: chair.grounding ? chair.grounding.status : 'failed',
       attempts: chair.attempts,
     },
+    ...(panel ? { goal: panel.goal, depth: panel.depth, vetoes } : {}),
     usage: usageOf(usage),
   };
   writeJson(join(runDir, 'summary.json'), summary);
