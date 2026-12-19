@@ -16,7 +16,8 @@ export type NotificationEvent =
   | "session-idle"
   | "ask-user-question"
   | "agent-call"
-  | "approval-request";
+  | "approval-request"
+  | "compact-start";
 
 /** Supported notification platforms */
 export type NotificationPlatform =
@@ -186,6 +187,7 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    "compact-start"?: EventNotificationConfig;
   };
 }
 
@@ -223,6 +225,8 @@ export interface NotificationPayload {
   iteration?: number;
   /** Max iterations (for stop events) */
   maxIterations?: number;
+  /** Trigger of a compaction (compact-start), as the host reports it */
+  compactTrigger?: "manual" | "auto";
   /** Approval-gate correlation for approval-request events */
   approval?: {
     /** Absolute runs root holding the run directory */
