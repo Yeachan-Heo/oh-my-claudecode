@@ -114,6 +114,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -257,7 +258,7 @@ const TIER = {
   contextWindow: rule.int(1),
   maxOutput: rule.int(1),
   input: rule.int(1),
-  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses', 'kiro'),
   // USD per million tokens. The gateway does not use the prices; the cost reports read them.
   pricing: {
     input: rule.num(0, 1000000),
@@ -387,6 +388,7 @@ const SCHEMA = {
   accountPool: {
     enabled: rule.bool,
     transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
@@ -556,6 +558,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     const raw = nonEmpty(env[variable]);
     if (raw) setPath(profile, dotted, check(raw, variable));
   }
+  // The Kiro wire is a switch of its own: a profile with a kiro model needs OMC_KIRO=1 (docs/PROVIDER-WORKERS.md, "Kiro").
+  if (env.OMC_KIRO !== '1' && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" uses wireApi kiro: set OMC_KIRO=1 to allow it`);
+  }
   const keyFile = nonEmpty(env.OMC_PROVIDER_API_KEY_FILE);
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
@@ -608,7 +614,6 @@ function accountsOf(profile) {
 function hasSubscriptionAccount(profile) {
   return accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
-
 // True when no account of the profile carries a key (apiKey none): the gateway then sends no credential.
 function isKeyless(profile) {
   return accountsOf(profile).every((entry) => entry.key.none === true);
@@ -626,6 +631,7 @@ function checkEndpoint(profile, chosen) {
     return;
   }
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
+
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with

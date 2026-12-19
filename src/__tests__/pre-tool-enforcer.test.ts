@@ -9,6 +9,7 @@ vi.unmock('node:child_process');
 import { execFileSync } from 'child_process';
 // @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { evaluateAgentHeavyPreflight } from '../../scripts/lib/pre-tool-enforcer-preflight.mjs';
+import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -3415,5 +3416,83 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(String(hookOutputOf(readFullFile(over, 'session-rb-default')).additionalContext)).toContain(
       'budget 1500',
     );
+  });
+});
+
+describe('pre-tool-enforcer task list status prefix', () => {
+  const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+  let tempDir: string;
+  let logDir: string;
+
+  beforeEach(() => {
+    tempDir = makeGitTemp('pte-task-list-');
+    logDir = join(tempDir, 'task-list-logs');
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const switchOn = () => ({ OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+  const saveList = (sid: string, items: Array<{ content: string; status: string }>, agentId?: string) =>
+    L.recordListCall(
+      { session_id: sid, tool_name: LIST_TOOL, tool_input: { items }, ...(agentId ? { agent_id: agentId } : {}) },
+      switchOn(),
+    );
+  const bashInput = (sid: string, extra: Record<string, unknown> = {}) => ({
+    session_id: sid,
+    cwd: tempDir,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    tool_input: { command: 'ls' },
+    ...extra,
+  });
+  const advisoryOf = (output: Record<string, unknown>) =>
+    String((output.hookSpecificOutput as Record<string, unknown> | undefined)?.additionalContext ?? '');
+
+  it('starts the advisory with the counts of the main list when the switch is on', () => {
+    const sid = 'pte-task-list-main';
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'in_progress' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), switchOn());
+
+    expect(advisoryOf(output).startsWith('[1 active, 1 pending] ')).toBe(true);
+  });
+
+  it('counts the list of the subagent that made the call, not the main list', () => {
+    const sid = 'pte-task-list-agent';
+    saveList(sid, [
+      { content: 'Alpha', status: 'in_progress' },
+      { content: 'Beta', status: 'pending' },
+    ]);
+    saveList(sid, [{ content: 'Sub', status: 'pending' }], 'a1');
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid, { agent_id: 'a1' }), switchOn());
+
+    // The subagent list call auto-starts its first pending task, so it has one active task.
+    expect(advisoryOf(output).startsWith('[1 active, 0 pending] ')).toBe(true);
+  });
+
+  it('adds no counts without the switch, even when a list exists', () => {
+    const sid = 'pte-task-list-off';
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), { OMC_TASK_LIST: '' });
+
+    expect(advisoryOf(output)).toContain('Use parallel execution for independent tasks');
+    expect(advisoryOf(output)).not.toMatch(/\[\d+ active, \d+ pending\] /);
+  });
+
+  it('stays silent for Bash under OMC_QUIET=1, as before', () => {
+    const sid = 'pte-task-list-quiet';
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), { ...switchOn(), OMC_QUIET: '1' });
+
+    expect(advisoryOf(output)).toBe('');
   });
 });

@@ -21,10 +21,10 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). With `apiKey: { "none": true }` a private network address (`10/8`, `172.16/12`, `192.168/16`) may also use `http`. |
 | `accounts` | non-empty array of account entries | required, or `apiKey` | Pool of accounts of the profile. Each entry: `id` (1 to 64 letters, digits, `_` or `-`, unique in the profile), `label`, `type` (`api-key` or `oauth-token`), `key` (object with exactly one of `file`, `env`, `command`), and optionally `priority` (whole number), `maxUsedPercent` (0 to 100), `roles` (string[]). An unknown field in an entry is an error (exit 2). |
 | `apiKey` | object with exactly one of `file`, `env`, `command`, or `none: true` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. `none: true`: no key; the base URL must be a loopback or private network address, the gateway sends no credential, and the key helper prints a placeholder token that the endpoint ignores. |
-| `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
+| `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `ranking` (`balanced`, or `earliest-reset`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
-| `models.<tier>.wireApi` | `anthropic`, `chat-completions` or `responses` | `anthropic` | Wire format of that model at the provider. `anthropic` sends the request unchanged. The other two translate requests and answers (text, tools, images, streams) through the gateway; a context overflow becomes a 400 `invalid_request_error` with `capability_rejected: prompt_too_long`. No auto-detection; any other value is a profile error that names the field. |
+| `models.<tier>.wireApi` | `anthropic`, `chat-completions`, `responses` or `kiro` | `anthropic` | Wire format of that model at the provider. `anthropic` sends the request unchanged. The other three translate requests and answers (text, tools, images, streams) through the gateway; a context overflow becomes a 400 `invalid_request_error` with `capability_rejected: prompt_too_long`. `kiro` is the AWS event stream of Kiro (`baseUrl` `https://runtime.<region>.kiro.dev/`, key `ksk_...`); it needs `OMC_KIRO=1`, and the first use prints a one-time notice that its requests carry the Kiro CLI identity. No auto-detection; any other value is a profile error that names the field. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
 | `models.<tier>.pricing` | `{ input, output, cacheWrite, cacheRead }`, numbers from 0 | absent | USD per million tokens. The gateway does not use them; cost reports read them. |
 | `extraHeaders` | object of header names to strings | `{}` | Headers added to each provider request. `authorization`, `x-api-key`, `host` and `content-length` are refused (exit 2). |
@@ -122,6 +122,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_PROXY_LOG_MAX_BYTES` | 8 MiB | Proxy: size at which `proxy.log` rotates. |
 | `OMC_PROVIDER_PROXY_CLIENT_TOKEN` | `auto` | Proxy: `auto`, `none` or a token of at least 8 characters. |
 | `OMC_PROVIDER_PROXY_NON_RETRYABLE_PATTERNS` | none | Proxy: JSON array of regular expressions of bodies that are not retried. |
+| `OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE` | none | Proxy: file that gets one JSON row per provider answer to `POST /v1/messages`, with the status and the retry and rate-limit headers only. |
 | `OMC_PROVIDER_PROXY_TEST_UPSTREAM` | none | Test only: upstream override, a loopback address. |
 | `OMC_PROVIDER_BASE_URL` | none | Test only: loopback base URL (`127.0.0.1`, `localhost` or `[::1]`). Requires `OMC_PROVIDER_API_KEY_FILE`. |
 | `OMC_PROVIDER_API_KEY_FILE` | none | Test only: key file read by `provider-key-helper.cjs`. Requires a loopback `OMC_PROVIDER_BASE_URL`. |
@@ -379,6 +380,8 @@ The launcher also starts the gateway, so the account launcher is the one excepti
 
 A profile with a subscription account (`type: "oauth-token"`) is never started without the gateway: `provider-launch.cjs` and the provider worker exit with code 3 before a key is read, because a key in a settings copy is visible to every child process of the session.
 
+Account notices (`scripts/accounts-notice.mjs`, hooks `Stop`, `UserPromptSubmit` and `StopFailure`). They run only when `OMC_ACCOUNTS_STATE_DIR` is set, and end with no output otherwise. `Stop` and `UserPromptSubmit` return a `systemMessage` with each account change of the session once (a cursor per session in `accounts/cursors/`), in ids only, for example `account changed from a to b, reason: limit, reset: <time>`. `UserPromptSubmit` restarts the gateway when it is down (`provider-proxy.mjs start --profile <OMC_ACCOUNTS_PROFILE>`; the port is fixed, so the session address stays valid) and says so. `StopFailure` appends one row to `accounts/failures.jsonl` under the pool lock and returns only a `terminalSequence` (OSC 777, OSC 9 and BEL) with a fixed text, because Claude Code drops any other output of that event. The status line shows the account of the session, its mode (`auto`, `pinned (soft)`, `pinned (hard)`), its bench, the last change and `account gateway down` when `proxy.pid` names no running process. In an account session the status line does not call the usage API, does not read or write the credential file, does not use the `rate_limits` of stdin and does not show the login account label.
+
 The Bash guard applies to an account session when `OMC_ACCOUNT_POOL` is set and `OMC_PROVIDER` is not. It applies only the credential rules: reading the key and profile files, the accounts directory (`OMC_ACCOUNTS_STATE_DIR`, also written as `~` or `$HOME`), the environment of processes (`env`, `printenv`, `/proc/*/environ`, and the token name). The executor rules (launching `claude`, stopping processes, `git push`, the task directory and the supervision files) do not apply to the session the user runs.
 
 A loopback gateway counts as Anthropic (no non-Claude provider, no forced inherit, no stderr line) only when the session carries `OMC_ACCOUNT_POOL=anthropic`, the port in `OMC_ALLOW_LOOPBACK_PROXY_PORT`, and `ANTHROPIC_BASE_URL` equal to `http://127.0.0.1:<that port>`. The same rule is in `src/config/models.ts`, `scripts/pre-tool-enforcer.mjs`, `scripts/session-start.mjs`, `templates/hooks/session-start.mjs` and `scripts/provider/lib/env.cjs`.
@@ -405,6 +408,26 @@ Two small opt-in changes outside `scripts/provider/` let a provider session work
 
 - `OMC_PROVIDER_MODEL_PREFIXES` (comma-separated, case-insensitive): model ids that start with a listed prefix and end with an optional context suffix such as `[1m]` are accepted by the model gate of `scripts/pre-tool-enforcer.mjs` under forceInherit when the process talks to a non-Claude provider other than Bedrock and Vertex. The session settings set it from `modelIdPrefixes`. Without it the gate is unchanged.
 - `OMC_ALLOW_LOOPBACK_PROXY_PORT` (integer 1-65535): `src/config/models.ts` accepts `http://127.0.0.1:<port>` or `http://localhost:<port>` with exactly that port as `ANTHROPIC_BASE_URL` without the SSRF Guard line on stderr. The session settings set it while the local proxy is used. Other loopback addresses, other ports, `https`, credentials in the URL and metadata paths stay blocked; `validateUrlForSSRF` is unchanged.
+
+## Account command
+
+`scripts/provider/provider-accounts.cjs` manages the accounts of the `accounts` list of a profile. The `/oh-my-claudecode:accounts` slash command runs it from a session.
+
+```
+provider-accounts.cjs list | status [--json] [--labels]
+provider-accounts.cjs pin <id> [--session <id>]
+provider-accounts.cjs auto [--session <id>]
+provider-accounts.cjs reset <id>
+provider-accounts.cjs next [--session <id>]
+provider-accounts.cjs add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]
+provider-accounts.cjs remove <id>
+```
+
+- The output of `list` and `status` has the id, type, state, reset time and last reason of each account. It has no labels, key paths or tokens. `--labels` adds the labels; a session cannot use it (exit 2).
+- With `OMC_KIRO=1` and a profile that has a `kiro` model, `status` adds the Kiro credits of each account: the plan credits with their monthly reset, the bonus grants and add-ons with their expiry, and the overage. They come from `GetUsageLimits` on the management host of the region, with the account key in the Authorization header only. An account whose credits cannot be read gets one `credits of <id> unavailable` line. Without the switch nothing is sent.
+- The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`.
+- `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
+- Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
 
 ## Security notes
 
@@ -480,6 +503,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | `--response-header-timeout-ms` | `300000` | Time between sending a request and receiving response headers. Response bodies have no total timeout. |
 | `--stop-grace-ms` | `2000` | Time that requests in flight get when the server is told to stop. |
 | `--log-max-bytes` | 8 MiB | Size at which `proxy.log` is rotated (one previous file is kept). |
+| `--record-headers-file` | none | File that gets one JSON row per provider answer to `POST /v1/messages`: time, status, the request agent id, whether a session id was sent, and the `retry-after`, `x-should-retry` and `anthropic-ratelimit-*` headers of the answer. No other header and no secret is written. Off when unset. |
 | `--client-token` | `auto` | `auto`, `none`, or a token of at least 8 characters. See below. |
 | `--non-retryable-pattern` | none | Case-insensitive regular expression, repeatable. A 429/5xx body that matches is not retried. |
 | `--no-host-check` | host check on | Accept any `Host` header. |
@@ -520,6 +544,7 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - 5xx or a transport failure: retried twice on the account, then once on the next account, then answered.
 - Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider.
 - Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
+- A new account (a session that starts, or whose account is benched) is taken by `priority` first; an account over its `maxUsedPercent` goes behind the others. Then `accountPool.ranking`: `balanced` takes the lowest used percent, `earliest-reset` takes the earliest reset first. Without usage the order is `priority`, then the account whose last bench ended first. The usage is read from the answer headers named in `USAGE_HEADERS` (`scripts/provider/lib/accounts.cjs`); until those names are recorded from a real answer, no usage is known and only the order without usage applies.
 - `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
 
 ### Limits of what the proxy guarantees

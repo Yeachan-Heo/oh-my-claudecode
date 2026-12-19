@@ -154,6 +154,7 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(profile.loadProfile(env).profile.accountPool).toEqual({
       enabled: false,
       transport: 'gateway',
+      ranking: 'balanced',
       quotaRetryAfterSeconds: 60,
       quotaBodyPatterns: [],
       throttleBenchAfter: 3,
