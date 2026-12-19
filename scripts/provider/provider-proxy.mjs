@@ -65,6 +65,7 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const vision = require('./lib/vision.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
@@ -72,6 +73,7 @@ const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 const wire = require('./lib/wire.cjs');
 const routerLib = require('./lib/router.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
+const { SETTINGS_FILE, parseTimeoutMs, readVisionSettings } = vision;
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -98,6 +100,7 @@ const INT_OPTIONS = {
   responseHeaderTimeoutMs: ['--response-header-timeout-ms', 'RESPONSE_HEADER_TIMEOUT_MS', 1, 2 ** 31],
   stopGraceMs: ['--stop-grace-ms', 'STOP_GRACE_MS', 0, 2 ** 31],
   logMaxBytes: ['--log-max-bytes', 'LOG_MAX_BYTES', 1, 2 ** 40],
+  visionTimeoutMs: ['--vision-timeout', 'VISION_TIMEOUT', 1, 2 ** 31],
 };
 
 const DEFAULTS = Object.freeze({
@@ -115,6 +118,7 @@ const DEFAULTS = Object.freeze({
   responseHeaderTimeoutMs: 300000,
   stopGraceMs: 2000,
   logMaxBytes: 8 * MIB,
+  visionTimeoutMs: 30000,
 });
 
 const STRING_FLAGS = {
@@ -128,6 +132,8 @@ const STRING_FLAGS = {
   '--client-token-file': 'clientTokenFile',
   '--profiles-file': 'profilesFile',
   '--record-headers-file': 'recordHeadersFile',
+  '--timeout': 'timeout',
+  '--model': 'model',
 };
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
 const ENV_PREFIX = 'OMC_PROVIDER_PROXY_';
@@ -405,6 +411,7 @@ function resolveOptions(parsed, env) {
     responseHeaderTimeoutMs: profileProxy.responseHeaderTimeoutMs,
     stopGraceMs: profileProxy.stopGraceMs,
     logMaxBytes: profileProxy.logMaxBytes,
+    visionTimeoutMs: profile ? profile.vision.timeoutMs : undefined,
   };
   for (const [name, [flag, suffix, min, max]] of Object.entries(INT_OPTIONS)) {
     const raw = parsed.flags[name] ?? nonEmpty(env[ENV_PREFIX + suffix]);
@@ -720,7 +727,10 @@ function sendJson(res, status, body, headers = {}) {
 const errorBody = (message) => ({ type: 'error', error: { type: 'proxy_error', message } });
 const wireErrorBody = (status, message) => ({ type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message } });
 
-// --- wire translation (profile models with wireApi other than anthropic) ------------------------------
+// wire translation (profile models with wireApi other than anthropic) ------------------------------
+
+// The model entries of a profile as the wire translation reads them: the tiers and the extra models (lib/wire.cjs entriesOf).
+const routeModels = (profile) => ({ ...profile.models, extra: profile.extraModels });
 
 // The translation of one client request, or null when the request goes to the provider unchanged.
 function wireRoute(models, method, pathOnly, body, ids) {
@@ -777,23 +787,26 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
 function streamTranslated(res, upstreamRes, translator) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    let last = Date.now();
     let closed = false;
+    // The ping timer is armed on every write, so a ping is due PING_INTERVAL_MS after the last output (a fixed interval
+    // would fire before that whenever the first output comes late in its period).
+    let pingTimer = null;
+    const armPing = () => {
+      clearTimeout(pingTimer);
+      pingTimer = setTimeout(() => write(wire.PING_FRAME), PING_INTERVAL_MS);
+    };
     const write = (text) => {
       if (!text || closed) return;
-      last = Date.now();
+      armPing();
       if (!res.write(text)) {
         upstreamRes.pause();
         res.once('drain', () => upstreamRes.resume());
       }
     };
-    const timer = setInterval(() => {
-      if (Date.now() - last >= PING_INTERVAL_MS) write(wire.PING_FRAME);
-    }, PING_INTERVAL_MS);
     const close = () => {
       if (closed) return;
       closed = true;
-      clearInterval(timer);
+      clearTimeout(pingTimer);
       res.end();
       done();
     };
@@ -1050,12 +1063,13 @@ function startServer(opts, auth, clientToken, onReady) {
     };
   };
   // The routes a pool request can take: the profile's own pool and, when set, the fallback profile's pool with its upstream.
-  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, env } : null;
+  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, env, models: routeModels(opts.profile) } : null;
   const fallbackRoute = fallback ? {
     pool: fallback.pool,
     gateOf: accountGateOf(fallback.profile.accountPool.maxConcurrencyPerAccount),
     upstream: fallback.upstream,
     env: fallback.env,
+    models: routeModels(fallback.profile),
     name: fallback.profile.name,
     models: fallback.profile.models,
     extraHeaders: fallback.profile.extraHeaders,
@@ -1135,7 +1149,7 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     return ids;
   };
-  const models = opts.profile ? opts.profile.models : null;
+  const models = opts.profile ? routeModels(opts.profile) : null;
   const extraBody = opts.profile ? opts.profile.extraBody : {};
   const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
 
@@ -1229,6 +1243,23 @@ function startServer(opts, auth, clientToken, onReady) {
           clientBody = routed.body;
           virtualModel = routed.from;
           counters.routes++;
+        }
+      }
+      // Image turns (router.visionModel or OMC_PROVIDER_VISION=1): the turn goes to the vision model, see lib/vision.cjs.
+      if (opts.profile && opts.profile.router.visionModel) {
+        let turn = null;
+        try {
+          turn = await vision.prepareTurn(clientBody, opts.profile, { env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs });
+        } catch (error) {
+          if (!(error instanceof vision.VisionError)) throw error;
+          logger.line(`vision refused: status=${error.status}`);
+          status = error.status;
+          sendJson(res, error.status, wireErrorBody(error.status, error.message));
+          return;
+        }
+        if (turn !== null) {
+          clientBody = turn.body;
+          if (virtualModel === null) virtualModel = turn.virtualModel;
         }
       }
       let route = null;
@@ -2055,6 +2086,31 @@ async function commandStart(opts, env) {
   }
 }
 
+// vision --timeout <value> [--model <extra model>]: the timeout of the vision bridge. The running gateway reads the file at each
+// bridge call, so the value applies to the next call. Without --model it is the timeout of every model; with it, of that model.
+async function commandVision(parsed, env) {
+  const profile = loadProfileOption(parsed, env);
+  const dir = resolveStateDir(parsed, env, profile);
+  const timeoutMs = parseTimeoutMs(parsed.flags.timeout);
+  if (timeoutMs === null) {
+    throw new OptionError('--timeout must be a whole number of seconds, or a whole number with s or ms, up to 2147483647 ms');
+  }
+  const model = nonEmpty(parsed.flags.model);
+  if (model !== null && !(profile && Object.hasOwn(profile.extraModels, model))) {
+    throw new OptionError('--model must name an extra model of the profile');
+  }
+  const saved = readVisionSettings(dir);
+  if (model === null) {
+    saved.timeoutMs = timeoutMs;
+  } else {
+    saved.models = { ...(saved.models ?? {}), [model]: timeoutMs };
+  }
+  mkdirSync(join(dir, 'route'), { recursive: true, mode: 0o700 });
+  writeAtomic(join(dir, SETTINGS_FILE), `${JSON.stringify(saved)}\n`);
+  process.stdout.write(`vision timeout ${timeoutMs} ms${model === null ? '' : ` for ${model}`}\n`);
+  return EXIT.OK;
+}
+
 async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
@@ -2092,10 +2148,11 @@ async function commandStatus(dir, json) {
 async function main(argv, env) {
   let parsed;
   try {
-    if (!['start', 'stop', 'status', '_serve'].includes(argv[0])) {
-      throw new OptionError('usage: provider-proxy.mjs start|stop|status [--json] [options]');
+    if (!['start', 'stop', 'status', 'vision', '_serve'].includes(argv[0])) {
+      throw new OptionError('usage: provider-proxy.mjs start|stop|status|vision [--json] [options]');
     }
     parsed = parseArgs(argv);
+    if (parsed.command === 'vision') return await commandVision(parsed, env);
     if (parsed.command === 'stop' || parsed.command === 'status') {
       const profile = loadProfileOption(parsed, env);
       const dir = resolveStateDir(parsed, env, profile);
