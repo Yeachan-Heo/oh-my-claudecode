@@ -3,7 +3,7 @@
 // The gateway is a stub process with the marker tokens and state files (the real server is covered by proxy-accounts.test.mjs).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -13,10 +13,13 @@ const require = createRequire(import.meta.url);
 const ACCOUNTS_LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-accounts-launch.cjs', import.meta.url));
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const { loadProfile, statePath } = require('../../../scripts/provider/lib/profile.cjs');
+const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
+const GUARD = fileURLToPath(new URL('../../../scripts/provider/provider-bash-guard.cjs', import.meta.url));
 const TOKEN = 'client-token-0123456789';
 const KEY = 'FAKE-TOKEN-abcdefghijklmnop';
 const PORT = 41777;
-const TARGET = 'https://llm.acme.example/anthropic';
+const ANTHROPIC_TARGET = 'https://api.anthropic.com';
+const FOREIGN_TARGET = 'https://llm.acme.example/anthropic';
 const json = JSON.stringify;
 
 describe.skipIf(process.platform === 'win32')('account session launcher', () => {
@@ -39,7 +42,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
   afterAll(() => tmp.cleanup());
 
   // A fresh case: profile file with one oauth-token account (key file holds KEY), the pool switch as given, the settings file of the launcher.
-  function fixture({ pool = true, accounts } = {}) {
+  function fixture({ pool = true, accounts, baseUrl = ANTHROPIC_TARGET } = {}) {
     counter += 1;
     const dir = join(tmp.dir, `c${counter}`);
     const home = join(dir, 'home');
@@ -48,7 +51,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     writeFileSync(keyFile, `${KEY}\n`, { mode: 0o600 });
     const providers = join(dir, 'providers.jsonc');
     const profile = {
-      baseUrl: TARGET,
+      baseUrl,
       accounts: accounts ?? [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }],
       accountPool: { enabled: pool },
       stateDir: join(dir, 'state'),
@@ -74,7 +77,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       try { seen = JSON.parse(readFileSync(join(home, 'fake.json'), 'utf8')); } catch { /* claude not called */ }
       return { status: r.status, stdout: r.stdout, stderr: r.stderr, called: seen !== null, argv: seen?.argv ?? null, env: seen?.env ?? null };
     };
-    return { dir, home, keyFile, original, providers, env, accountsDir, proxyDir, run, profile: loaded };
+    return { dir, home, keyFile, original, providers, env, accountsDir, proxyDir, baseUrl, run, profile: loaded };
   }
 
   // A stub gateway: the live marker process and the state files the client reads (pid, port, target, client token).
@@ -83,7 +86,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     mkdirSync(f.proxyDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(f.proxyDir, 'proxy.pid'), `${stub.pid}\n`);
     writeFileSync(join(f.proxyDir, 'proxy.port'), `${PORT}\n`);
-    writeFileSync(join(f.proxyDir, 'proxy.target'), `${TARGET}\n`);
+    writeFileSync(join(f.proxyDir, 'proxy.target'), `${f.baseUrl}\n`);
     writeFileSync(join(f.proxyDir, 'client-token'), `${TOKEN}\n`, { mode: 0o600 });
     return stub;
   }
@@ -131,7 +134,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.called).toBe(true);
       // the copy: next to nothing of the user's, under the state directory
       const copy = r.argv[r.argv.indexOf('--settings') + 1];
-      expect(copy).toBe(join(f.accountsDir, 'settings', 'lane-accounts.json'));
+      expect(copy).toMatch(/\/settings\/lane-[^/]*-accounts\.json$/);
       expect(statSync(copy).mode & 0o777).toBe(0o600);
       const settings = JSON.parse(readFileSync(copy, 'utf8'));
       const added = Object.keys(settings.env).filter((name) => name !== 'SESSION_ROLE').sort();
@@ -177,6 +180,98 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(copy.startsWith(join(f.accountsDir, 'settings', 'session-'))).toBe(true);
       expect(existsSync(copy)).toBe(false);
       expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(8) a profile whose upstream is not Anthropic: exit 2, claude not called (the gateway would send Claude model names to a foreign provider)', async () => {
+    const f = fixture({ baseUrl: FOREIGN_TARGET });
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/Anthropic/);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(9) --settings=<file> is refused: exit 2, claude not called (the apiKeyHelper check reads only the separate form)', async () => {
+    const f = fixture();
+    writeFileSync(f.original, json({ apiKeyHelper: '/usr/bin/true', env: {} }));
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', `--settings=${f.original}`, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/--settings=/);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(10) a start sweeps the session copies of dead processes only: a copy of a live process stays whatever its age', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const dead = join(settingsDir, 'session-999999999.json');
+      const live = join(settingsDir, `session-${process.pid}.json`);
+      writeFileSync(dead, '{}', { mode: 0o600 });
+      writeFileSync(live, '{}', { mode: 0o600 });
+      const old = (Date.now() - 2 * 86400_000) / 1000;
+      utimesSync(live, old, old);
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(dead)).toBe(false);
+      expect(existsSync(live)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(11) two --settings files with the same name in different directories get different copies', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      mkdirSync(join(f.dir, 'a'), { recursive: true });
+      mkdirSync(join(f.dir, 'b'), { recursive: true });
+      const first = join(f.dir, 'a', 'lane.json');
+      const second = join(f.dir, 'b', 'lane.json');
+      writeFileSync(first, json({ env: { SESSION_ROLE: 'a' } }));
+      writeFileSync(second, json({ env: { SESSION_ROLE: 'b' } }));
+      const copyOf = (source) => {
+        const r = f.run(['--bg', '--settings', source, 'prompt']);
+        expect(r.status, r.stderr).toBe(0);
+        return r.argv[r.argv.indexOf('--settings') + 1];
+      };
+      const copyA = copyOf(first);
+      const copyB = copyOf(second);
+      expect(copyA).not.toBe(copyB);
+      expect(JSON.parse(readFileSync(copyA, 'utf8')).env.SESSION_ROLE).toBe('a');
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12) a --settings copy under the accounts settings directory (what the printed resume command names) is rewritten in place: one guard hook, the user keys stay', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const copy = join(settingsDir, 'lane-copy.json');
+      const seeded = settingsLib.addAccountsSession({ env: { SESSION_ROLE: 'lane' } }, { profile: f.profile, baseUrl: f.baseUrl, port: PORT, token: TOKEN, accountsDir: f.accountsDir, guardPath: GUARD });
+      writeFileSync(copy, json(seeded), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', copy, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.argv[r.argv.indexOf('--settings') + 1]).toBe(copy);
+      const settings = JSON.parse(readFileSync(copy, 'utf8'));
+      expect(settings.env.SESSION_ROLE).toBe('lane');
+      expect(settings.hooks.PreToolUse).toHaveLength(1);
     } finally {
       await stub.stop();
     }
