@@ -1,6 +1,18 @@
 import { createHash } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { applyPatch } from '../apply.js';
@@ -39,6 +51,28 @@ const resolver: PatchTargetResolver = (file, mustExist) => {
   if (mustExist && !exists) throw new PatchError(`No such file: ${file}`);
   return { path, exists };
 };
+
+describe('undo record retention', () => {
+  it('keeps the 50 newest records and removes the oldest when a newer patch is saved', () => {
+    // Fifty records from earlier patches, each saved a second after the one before it.
+    const older = Array.from({ length: 50 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`);
+    older.forEach((id, i) => {
+      mkdirSync(join(undoDir, id), { recursive: true });
+      const manifest = join(undoDir, id, 'manifest.json');
+      writeFileSync(manifest, JSON.stringify({ version: 1, files: [] }));
+      const when = new Date(1_000_000_000_000 + i * 1000);
+      utimesSync(manifest, when, when);
+    });
+
+    const { id } = applyPatch(patch(['*** Add File: fresh.txt', '+x']), { root, undoDir, resolve: resolver });
+
+    const kept = readdirSync(undoDir);
+    expect(kept).toHaveLength(50);
+    expect(kept).toContain(id ?? '');
+    expect(kept).not.toContain(older[0]);
+    expect(kept).toContain(older[49]);
+  });
+});
 
 describe('undoPatch after the files were edited again', () => {
   it('refuses to restore a changed file and leaves the later edit and the record in place', () => {
