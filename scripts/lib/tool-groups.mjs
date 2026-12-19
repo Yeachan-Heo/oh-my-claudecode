@@ -34,6 +34,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'desktop': 'desktop',
+  'binary': 'binary',
   'artifact': 'artifact',
 };
 
@@ -50,6 +51,7 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'binary',
   'artifact',
 ];
 
