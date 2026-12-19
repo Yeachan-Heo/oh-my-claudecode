@@ -10,7 +10,7 @@
 import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { loadBrowserPackage } from './browser-packages.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
@@ -120,6 +120,26 @@ export function selectProfile(profiles, name) {
     throw new Error(`Unknown browser profile "${name}": declare it under browser.profiles in .claude/omc.jsonc`);
   }
   return profile;
+}
+
+/**
+ * How to start npx: `{ command, prefix }`, where the arguments go after `prefix`, or null when npx cannot be found. On POSIX
+ * that is `npx` on PATH. On Windows npx is npx.cmd, which Node 20.12+ refuses to spawn without a shell, and a shell would
+ * let the arguments (allowedOrigins, a cdpUrl) inject commands. So there npm's npx-cli.js runs under the node that runs
+ * the launcher; a standard Node install keeps node.exe next to npm.
+ */
+export function resolveNpx({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  exists = existsSync,
+} = {}) {
+  if (platform !== 'win32') {
+    const npx = findOnPath('npx', env);
+    return npx === null ? null : { command: npx, prefix: [] };
+  }
+  const cli = join(dirname(execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js');
+  return exists(cli) ? { command: execPath, prefix: [cli] } : null;
 }
 
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {

@@ -149,8 +149,10 @@ export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, c
   if (!crlf) return out;
   return out.map((line, i) => {
     const last = i === out.length - 1;
-    const lineEnd = !last || keepEnd ? '\r' : '';
-    if (origins[i] === 'patch') return line + lineEnd;
+    if (origins[i] === 'patch') return !last || keepEnd ? line + '\r' : line;
+    // A file line that was not last carried its line break's carriage return. As the last line of a file without a
+    // final newline that carriage return would dangle, so it goes.
+    if (last && !keepEnd && origins[i] === 'file' && line.endsWith('\r')) return line.slice(0, -1);
     if (origins[i] === 'last' && !last && !line.endsWith('\r')) return line + '\r';
     return line;
   });

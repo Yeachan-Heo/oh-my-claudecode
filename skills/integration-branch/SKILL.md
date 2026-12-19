@@ -22,7 +22,7 @@ export OMC_INTEGRATION_BRANCH=1
 2. `omc integration-branch status [--refresh-remotes]`
    Prints `in_sync`, or `drifted` with `drift_reasons`: `never_synced`, `base_ref_moved`, `source_ref_moved`, `source_set_changed`, `integration_head_changed`, `integration_branch_missing`, `integration_remote_head_moved`. `--refresh-remotes` fetches only the configured remote-tracking refs.
 3. `omc integration-branch sync [--candidate-ref <commit>] [--refresh-remotes] [--execute]`
-   Without `--execute` it builds the candidate in a temporary worktree and reports `candidate_sha` and `candidate_tree_sha`. With `--execute` it moves the local integration branch only after every merge succeeded, then writes and reads back the receipt. `--candidate-ref` uses a manually resolved commit, accepted only when it contains the base, every exact source head and the integration upstream.
+   Without `--execute` it builds the candidate in a temporary worktree and reports `candidate_sha` and `candidate_tree_sha`. With `--execute` it moves the local integration branch only after every merge succeeded, then writes and reads back the receipt. `--candidate-ref` uses a manually resolved commit, accepted only when it contains the base, every exact source head and the integration upstream. Execution also refuses to move the branch off its current head unless the candidate contains that head, so a commit made on the branch after the last sync is never dropped: the preview reports it as `dropped_integration_sha`. Merge that head into a candidate and pass the candidate with `--candidate-ref`.
 
 ## Reading the result
 

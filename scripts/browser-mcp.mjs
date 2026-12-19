@@ -19,11 +19,11 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import {
   buildPlaywrightArgs,
   DEFAULT_PROFILE_NAME,
-  findOnPath,
   profileWarnings,
   readBrowserProfiles,
   redactUrl,
   resolveExecutable,
+  resolveNpx,
   selectProfile,
   browserDataDir,
 } from './lib/browser-profiles.mjs';
@@ -64,6 +64,12 @@ async function chooseProfile(options, env, cwd) {
 }
 
 async function runSession({ profile, env }) {
+  // Resolve npx before a browser is started, so a missing npx starts nothing that then has to be released.
+  const npx = resolveNpx({ env });
+  if (npx === null) {
+    console.error('omc-browser: npx not found; install Node.js with npm (on Windows, npm\'s npx-cli.js must sit next to node.exe)');
+    return 1;
+  }
   const ownerPid = process.ppid;
   const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
 
@@ -76,7 +82,7 @@ async function runSession({ profile, env }) {
     return null;
   });
 
-  const child = spawn('npx', buildPlaywrightArgs({ profile, wsEndpoint }), { stdio: 'inherit', env });
+  const child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
   const forward = (signal) => () => child.kill(signal);
   process.on('SIGINT', forward('SIGINT'));
   process.on('SIGTERM', forward('SIGTERM'));
@@ -94,6 +100,10 @@ async function runSession({ profile, env }) {
 }
 
 function registerServer(env) {
+  // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
+  // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
+  const previous = spawnSync('claude', ['mcp', 'remove', SERVER_NAME], { stdio: 'ignore', env });
+  if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
   return spawnSync('claude', ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, 'run'], {
     stdio: 'inherit',
     env,
@@ -104,7 +114,7 @@ function unregisterServer(env) {
   return spawnSync('claude', ['mcp', 'remove', SERVER_NAME], { stdio: 'inherit', env });
 }
 
-async function deepCheck({ profile, env, out }) {
+async function deepCheck({ profile, env, out, npx }) {
   const { Client } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/stdio.js');
   const ownerPid = process.pid;
@@ -112,8 +122,8 @@ async function deepCheck({ profile, env, out }) {
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
-      command: 'npx',
-      args: buildPlaywrightArgs({ profile, wsEndpoint }),
+      command: npx.command,
+      args: [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })],
       env,
       stderr: 'ignore',
     }));
@@ -146,9 +156,9 @@ async function doctor({ profile, deep, env, out }) {
     report('ok', 'chrome', 'not needed: profile attaches to a running browser');
   }
 
-  const npx = findOnPath('npx', env);
-  if (npx) report('ok', 'npx', npx);
-  else report('fail', 'npx', 'not found on PATH');
+  const npx = resolveNpx({ env });
+  if (npx === null) report('fail', 'npx', 'not found (on PATH; on Windows next to node.exe as npx-cli.js)');
+  else report('ok', 'npx', [npx.command, ...npx.prefix].join(' '));
 
   if (profile.mode === 'attach') {
     try {
@@ -170,7 +180,7 @@ async function doctor({ profile, deep, env, out }) {
 
   if (deep && !failed) {
     try {
-      await deepCheck({ profile, env, out });
+      await deepCheck({ profile, env, out, npx });
     } catch (error) {
       report('fail', 'tools/list', error.message);
     }

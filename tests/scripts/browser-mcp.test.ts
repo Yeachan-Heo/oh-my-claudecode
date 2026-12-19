@@ -97,7 +97,7 @@ const fs = require('fs');
 const path = require('path');
 const args = process.argv.slice(2);
 const root = process.env.FAKE_ROOT;
-fs.appendFileSync(path.join(root, 'claude-calls.log'), JSON.stringify(args) + '\n');
+fs.appendFileSync(path.join(root, 'claude-calls.log'), JSON.stringify(args) + '\\n');
 const registry = path.join(root, 'claude-registry.json');
 const names = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')) : [];
 if (args[0] === 'mcp' && args[1] === 'add') {

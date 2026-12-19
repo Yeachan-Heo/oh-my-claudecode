@@ -4,6 +4,14 @@
  * blocked-page-recovery skill and the recover-page script; it fetches nothing.
  * Callers gate it on OMC_PAGE_RECOVERY=1.
  */
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Absolute paths: Claude Code expands ${CLAUDE_PLUGIN_ROOT} only in skill, command and agent markdown, not in a hook's
+// text, and the model's Bash shell has no such variable. This file sits in scripts/lib, so the plugin root is two up.
+const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const RECOVER_SCRIPT = join(PLUGIN_ROOT, 'scripts', 'recover-page.mjs');
+const RECOVERY_SKILL = join(PLUGIN_ROOT, 'skills', 'blocked-page-recovery', 'SKILL.md');
 
 // Status words and wall markers count only in a short body; a long article can quote them.
 const SHORT_BODY_BYTES = 3072;
@@ -35,7 +43,7 @@ function targetHost(toolInput) {
 function recoveryHint(host) {
   return (
     'Blocked page: the WebFetch of ' + host + ' was refused or walled. Archive copies may exist. ' +
-    'Read skills/blocked-page-recovery/SKILL.md, then run node ${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs <url> --json. ' +
+    'Read ' + RECOVERY_SKILL + ', then run node "' + RECOVER_SCRIPT + '" <url> --json. ' +
     'The page address goes to archive.org and archive.today (and Jina with JINA_API_KEY). ' +
     'Cite archived copies with their date.'
   );

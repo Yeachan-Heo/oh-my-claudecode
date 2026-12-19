@@ -568,6 +568,8 @@ export interface SyncPayload {
   error?: string;
   conflicted_files?: string[];
   integration_unchanged?: boolean;
+  /** The integration head that the candidate lacks; set on a preview, and execution refuses to move the branch past it. */
+  dropped_integration_sha?: string | null;
   status_packet: StatusPayload;
   write_boundary?: string;
 }
@@ -729,6 +731,20 @@ function resolveSuppliedCandidate(repo: string, candidateRef: string, resolved: 
   return candidateSha;
 }
 
+/**
+ * The integration head that the candidate would drop, or null. A head that the last sync produced is rebuilt freely, and
+ * a missing branch has nothing to drop. Any other head may hold commits no source has, so the candidate must contain it.
+ */
+function droppedIntegrationHead(
+  repo: string,
+  receipt: SyncReceipt | null,
+  head: string | null,
+  candidateSha: string,
+): string | null {
+  if (head === null || head === receipt?.integration_sha) return null;
+  return isAncestor(repo, head, candidateSha) ? null : head;
+}
+
 /** Fail when a plan, base, source or upstream ref moved while the candidate was being built. */
 function assertInputsUnchanged(repo: string, planPath: string, plan: IntegrationPlan, resolved: ResolvedState): void {
   if (!isDeepStrictEqual(readPlan(repo, planPath), plan)) {
@@ -880,6 +896,7 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
     candidateSource = plan.source;
   }
   const candidateTreeSha = resolveTree(repo, candidateSha);
+  const droppedSha = droppedIntegrationHead(repo, status.plan.last_sync, resolved.integration.sha, candidateSha);
   if (!execute) {
     return {
       ok: true,
@@ -890,9 +907,16 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
       candidate_sha: candidateSha,
       candidate_tree_sha: candidateTreeSha,
       candidate_source: candidateSource,
+      dropped_integration_sha: droppedSha,
       status_packet: status,
       write_boundary: 'candidate commit only; integration and source branches unchanged',
     };
+  }
+  if (droppedSha !== null) {
+    throw new IntegrationBranchError(
+      `integration branch \`${status.plan.integration_branch}\` head \`${droppedSha}\` is not in the candidate, ` +
+        'so the sync would drop its commits; merge that head into a candidate and pass it with --candidate-ref',
+    );
   }
 
   assertInputsUnchanged(repo, status.plan_file, status.plan, resolved);
