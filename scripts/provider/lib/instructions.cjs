@@ -675,10 +675,10 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   // keeps the same set of the paths it has visited and has no other limit on the number of imports.
   // The queue is ordered by depth, so the first occurrence of a text is the shallowest one.
   const queued = new Set();
-  const enqueue = (file, depth, chain, above) => {
+  const enqueue = (file, depth, chain, above, chainDir) => {
     if (queued.has(file)) return false;
     queued.add(file);
-    queue.push({ file, depth, chain, above });
+    queue.push({ file, depth, chain, above, chainDir });
     return true;
   };
   const configDirectory = configDir || join(home || homedir(), '.claude');
@@ -729,12 +729,12 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   // The chain walks the physical working directory (realCwd), like the host: a working directory
   // named through a link must not carry the instruction files of the ancestors of the link.
   for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
-    for (const name of INSTRUCTION_NAMES) enqueue(join(dir, name), 0, true, aboveTask(dir));
+    for (const name of INSTRUCTION_NAMES) enqueue(join(dir, name), 0, true, aboveTask(dir), dir);
   }
   let total = 0; // bytes of UTF-8 of the sections carried so far, against the budget
   const beyondDepth = []; // the import targets beyond the depth limit, summarized in one line
   for (let i = 0; i < queue.length; i++) {
-    const { file, depth, chain, above } = queue[i];
+    const { file, depth, chain, above, chainDir } = queue[i];
     let real = null;
     try {
       if (!existsSync(file)) continue; // a missing file: silently, like the host (no refusal line for what is not there)
@@ -771,7 +771,9 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped; move the file out of the directory named safe or inline its text in an instruction file outside it`); seen.add(real); continue; }
       if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped; rename the file (or the target of the link) to an ordinary document name or inline its text`); seen.add(real); continue; }
       if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped; use a file with one of these extensions or inline its text`); seen.add(real); continue; }
-      if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped; move or copy the file into the working directory or inline its text`); seen.add(real); continue; }
+      // A chain file above the task directory is bounded by the directory it sits in (chainDir, physical like the
+      // chain): its link target must stay there too, or a link to a file outside the task would carry that file.
+      if (!withinArea(real, chain && above ? [chainDir] : area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped; move or copy the file into the working directory or inline its text`); seen.add(real); continue; }
       // From here the file is settled for this run: every later reference to the same resolved path is
       // skipped without reopening it (one warning per path, one open per path), also when the budget
       // is already full or the read itself refuses the file (a NUL byte, a size over the per-file
