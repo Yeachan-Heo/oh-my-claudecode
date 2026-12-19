@@ -4,7 +4,7 @@
 // one file per subagent, named by its agent id, to accounts/agents/<session>/. The gateway recording (--record-headers-file)
 // holds the agent id that each provider request carried in x-claude-code-agent-id. The probe compares the two sets.
 //
-// Usage: node scripts/provider/sonda-p5.cjs <recording.jsonl> <accounts/agents/<session> directory>
+// Usage: node scripts/provider/probe-agent-id.cjs <recording.jsonl> <accounts/agents/<session> directory>
 // Every recording row with a non-empty string field agentId counts. Output: one JSON line with the verdict and the counts.
 //   equal  the hook ids and the header ids are the same set: the role mapping works as written
 //   affix  every header id is the hook id with one constant prefix and suffix: the gateway must normalize that rule
@@ -28,7 +28,7 @@ function affixOf(hookIds, headerIds) {
 function main(argv) {
   const [recording, dir] = argv;
   if (!recording || !dir) {
-    console.error('usage: sonda-p5.cjs <recording.jsonl> <accounts/agents/<session> directory>');
+    console.error('usage: probe-agent-id.cjs <recording.jsonl> <accounts/agents/<session> directory>');
     return 2;
   }
   const headerIds = [...new Set(

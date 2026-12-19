@@ -1139,7 +1139,7 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     const upstreamRes = result.res;
     const code = upstreamRes.statusCode;
-    // The pool path records its answers too, so the probe sonda-p5.cjs can read them from a pool gateway.
+    // The pool path records its answers too, so the probe probe-agent-id.cjs can read them from a pool gateway.
     if (options.recordHeadersFile && req.method === 'POST' && ctx.target.split('?')[0] === '/v1/messages') {
       recordAnswer(options.recordHeadersFile, secretsOf(), logger, req.headers, code, upstreamRes.headers);
     }
