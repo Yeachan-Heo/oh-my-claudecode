@@ -1286,6 +1286,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TLON_CODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TLON_SHIP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TLON_TARGET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TLON_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },

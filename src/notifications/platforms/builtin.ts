@@ -25,6 +25,7 @@ import { weixinAdapter } from "./weixin.js";
 import { whatsAppAdapter } from "./whatsapp.js";
 import { zaloPersonalAdapter } from "./zalo-personal.js";
 import { zaloBotAdapter } from "./zalo-bot.js";
+import { tlonAdapter } from "./tlon.js";
 
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   ntfyAdapter,
@@ -51,4 +52,5 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   qqBotAdapter,
   whatsAppAdapter,
   zaloPersonalAdapter,
+  tlonAdapter,
 ];
