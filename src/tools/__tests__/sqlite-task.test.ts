@@ -100,6 +100,8 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     // A virtual table whose module is missing stays in sqlite_master, and SELECT COUNT(*) on it fails.
     const path = fixture(`ghost-${engine}.db`, (db) => {
       db.exec('CREATE TABLE ok (id INTEGER PRIMARY KEY); INSERT INTO ok VALUES (1), (2);');
+      // better-sqlite3 runs in defensive mode, which refuses writes to sqlite_master; unsafe mode allows this fixture.
+      db.unsafeMode(true);
       db.pragma('writable_schema = ON');
       db.exec(
         "INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'ghost', 'ghost', 0, 'CREATE VIRTUAL TABLE ghost USING nosuchmodule(x)')",
