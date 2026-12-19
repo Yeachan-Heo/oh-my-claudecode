@@ -1,9 +1,9 @@
-// Tests of skills/learn-codebase/scripts/list-sources.mjs: the manifest of every text source file split into pages, and
-// the progress file that lets an agent resume reading after a context compaction. Each case builds a temporary
-// directory without a git repository, so the script walks the tree itself. Nothing is mocked: the script runs in a
-// child process.
+// Tests of skills/learn-codebase/scripts/list-sources.mjs: the manifest header, the pages of the text files that --next
+// returns in bounded batches, and the progress file that lets an agent resume reading after a context compaction. Each
+// case builds a temporary directory without a git repository, so the script walks the tree itself. Nothing is mocked:
+// the script runs in a child process.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,10 @@ function makeRepo(): string {
   return dir;
 }
 
+function addNotes(dir: string, count: number): void {
+  for (let i = 0; i < count; i += 1) writeFileSync(join(dir, `note-${String(i).padStart(3, '0')}.md`), 'x\n');
+}
+
 function run(cwd: string, args: string[]) {
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8' });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
@@ -37,7 +41,15 @@ function run(cwd: string, args: string[]) {
 
 type Manifest = {
   header: { files_text: number; files_binary: number; files_empty: number; bytes_text: number; tokens_estimate: number; page_lines: number };
-  files: Array<{ path: string; kind: string; bytes: number; lines: number; pages: number[][] }>;
+  binary: string[];
+  empty: string[];
+};
+
+type Next = {
+  files_text: number;
+  read: number;
+  remaining: number;
+  next: Array<{ path: string; lines: number; pages: number[][] }>;
 };
 
 function manifestOf(cwd: string): Manifest {
@@ -46,33 +58,17 @@ function manifestOf(cwd: string): Manifest {
   return JSON.parse(r.stdout) as Manifest;
 }
 
-function fileEntry(m: Manifest, path: string) {
-  const entry = m.files.find((f) => f.path === path);
-  expect(entry, `${path} is listed`).toBeDefined();
-  return entry!;
+function nextOf(cwd: string, args: string[] = ['--next']): Next {
+  const r = run(cwd, args);
+  expect(r.status, r.stderr).toBe(0);
+  return JSON.parse(r.stdout) as Next;
 }
 
 describe('learn-codebase list-sources.mjs --manifest', () => {
-  it('splits a text file into pages of 500 lines and reports its line count', () => {
-    const m = manifestOf(makeRepo());
-    expect(fileEntry(m, 'a.ts')).toMatchObject({ kind: 'text', lines: 1200, pages: [[1, 500], [501, 1000], [1001, 1200]] });
-    expect(fileEntry(m, 'c.md')).toMatchObject({ kind: 'text', lines: 3, pages: [[1, 3]] });
-  });
-
-  it('classifies a file with a NUL byte as binary and an empty file as empty', () => {
-    const m = manifestOf(makeRepo());
-    expect(fileEntry(m, 'b.bin').kind).toBe('binary');
-    expect(fileEntry(m, 'empty.txt').kind).toBe('empty');
-  });
-
-  it('lists a file whose name contains a space', () => {
-    const m = manifestOf(makeRepo());
-    expect(fileEntry(m, 'my notes.md').kind).toBe('text');
-  });
-
-  it('counts text files in the header and estimates tokens as ceil(bytes / 4) over text bytes', () => {
-    const m = manifestOf(makeRepo());
-    const textBytes = m.files.filter((f) => f.kind === 'text').reduce((sum, f) => sum + f.bytes, 0);
+  it('counts the files by kind and estimates tokens as ceil(bytes / 4) over text bytes', () => {
+    const dir = makeRepo();
+    const m = manifestOf(dir);
+    const textBytes = ['a.ts', 'c.md', 'my notes.md'].reduce((sum, f) => sum + statSync(join(dir, f)).size, 0);
     expect(m.header.files_text).toBe(3);
     expect(m.header.files_binary).toBe(1);
     expect(m.header.files_empty).toBe(1);
@@ -80,24 +76,89 @@ describe('learn-codebase list-sources.mjs --manifest', () => {
     expect(m.header.tokens_estimate).toBe(Math.ceil(textBytes / 4));
     expect(m.header.page_lines).toBe(500);
   });
+
+  it('names the binary and empty files and does not list text files', () => {
+    const m = manifestOf(makeRepo());
+    expect(m.binary).toEqual(['b.bin']);
+    expect(m.empty).toEqual(['empty.txt']);
+    expect(Object.keys(m)).toEqual(['header', 'binary', 'empty']);
+  });
+
+  it('stays small however many text files there are', () => {
+    const dir = makeRepo();
+    addNotes(dir, 300);
+    const r = run(dir, ['--manifest']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.length).toBeLessThan(1000);
+    expect((JSON.parse(r.stdout) as Manifest).header.files_text).toBe(303);
+  });
 });
 
-describe('learn-codebase list-sources.mjs --done and --remaining', () => {
-  it('--remaining lists every unread text file and drops a file marked with --done', () => {
+describe('learn-codebase list-sources.mjs --next', () => {
+  it('splits a text file into pages of 500 lines and reports its line count', () => {
+    const n = nextOf(makeRepo());
+    expect(n.next.find((f) => f.path === 'a.ts')).toEqual({ path: 'a.ts', lines: 1200, pages: [[1, 500], [501, 1000], [1001, 1200]] });
+    expect(n.next.find((f) => f.path === 'c.md')).toEqual({ path: 'c.md', lines: 3, pages: [[1, 3]] });
+  });
+
+  it('lists text files in manifest order, without binary or empty files', () => {
+    const n = nextOf(makeRepo());
+    expect(n.next.map((f) => f.path)).toEqual(['a.ts', 'c.md', 'my notes.md']);
+    expect(n).toMatchObject({ files_text: 3, read: 0, remaining: 3 });
+  });
+
+  it('returns at most N files and the count still remaining, so a batch can be read and marked before the next', () => {
+    const dir = makeRepo();
+    const first = nextOf(dir, ['--next', '2']);
+    expect(first.next.map((f) => f.path)).toEqual(['a.ts', 'c.md']);
+    expect(first.remaining).toBe(3);
+    expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
+    expect(run(dir, ['--done', 'c.md']).status).toBe(0);
+    expect(nextOf(dir, ['--next', '2'])).toMatchObject({ read: 2, remaining: 1, next: [{ path: 'my notes.md' }] });
+  });
+
+  it('returns 20 files by default and its output stays bounded when there are hundreds of files', () => {
+    const dir = makeRepo();
+    addNotes(dir, 300);
+    const r = run(dir, ['--next']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.length).toBeLessThan(4000);
+    const n = JSON.parse(r.stdout) as Next;
+    expect(n.next).toHaveLength(20);
+    expect(n.remaining).toBe(303);
+  });
+
+  it('drops a file marked with --done, and does not list the progress file', () => {
     const dir = makeRepo();
     expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
-
-    const r = run(dir, ['--remaining']);
-    expect(r.status, r.stderr).toBe(0);
-    const paths = (JSON.parse(r.stdout).remaining as Array<{ path: string }>).map((f) => f.path);
-    expect(paths).toContain('c.md');
-    expect(paths).toContain('my notes.md');
-    expect(paths).not.toContain('a.ts');
-    expect(paths).not.toContain('b.bin');
-    expect(paths).not.toContain('empty.txt');
+    const n = nextOf(dir);
+    const paths = n.next.map((f) => f.path);
+    expect(paths).toEqual(['c.md', 'my notes.md']);
+    expect(n).toMatchObject({ read: 1, remaining: 2 });
     expect(paths).not.toContain(PROGRESS.replaceAll('\\', '/'));
   });
 
+  it('refuses a count outside 1 to 100', () => {
+    const dir = makeRepo();
+    for (const count of ['0', '101', 'x']) {
+      const r = run(dir, ['--next', count]);
+      expect(r.status, count).toBe(2);
+    }
+  });
+});
+
+describe('learn-codebase SKILL.md', () => {
+  // Each bash call runs in a fresh shell, so a call that uses $H must set it itself.
+  it('starts every bash block that runs the script with the locator line', () => {
+    const skill = readFileSync(fileURLToPath(new URL('../../skills/learn-codebase/SKILL.md', import.meta.url)), 'utf8');
+    const blocks = [...skill.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+    const calls = blocks.filter((block) => block.includes('node "$H/scripts/list-sources.mjs"'));
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    for (const block of calls) expect(block).toContain('for H in');
+  });
+});
+
+describe('learn-codebase list-sources.mjs --done', () => {
   it('records a file once however many times it is marked done', () => {
     const dir = makeRepo();
     expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
@@ -106,7 +167,7 @@ describe('learn-codebase list-sources.mjs --done and --remaining', () => {
     expect(progress.done).toEqual(['a.ts']);
   });
 
-  it('refuses --done for a path that is not a text file in the manifest', () => {
+  it('refuses a path that is not a text file in the manifest', () => {
     const dir = makeRepo();
     const binary = run(dir, ['--done', 'b.bin']);
     expect(binary.status).toBe(1);

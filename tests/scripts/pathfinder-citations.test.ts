@@ -128,6 +128,24 @@ describe('pathfinder check-citations.mjs', () => {
       file: '02-duplication-report.md',
       kind: 'duplication-needs-two',
     },
+    {
+      name: 'a features report with prose and no citation',
+      overrides: { features: '# Features\n\n- Start: the entry point of the app\n' },
+      file: '00-features.md',
+      kind: 'no-citation',
+    },
+    {
+      name: 'a duplication report with no citation at all',
+      overrides: { duplication: '# Duplication\n\nNothing duplicated here.\n' },
+      file: '02-duplication-report.md',
+      kind: 'no-citation',
+    },
+    {
+      name: 'a flowchart file with no Mermaid block',
+      overrides: { flowchart: '# Start flow\n\nSee `src/a.ts:3`.\n' },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'no-flowchart',
+    },
   ])('reports $kind for $name with exit 1', ({ overrides, file, kind }) => {
     writeArtifacts(overrides);
     const { status, report } = run();
@@ -147,6 +165,15 @@ describe('pathfinder check-citations.mjs', () => {
     const { status, report } = run();
     expect(status).toBe(0);
     expect(report.problems).toEqual([]);
+  });
+
+  it('reports no-artifacts with exit 1 when the directory holds no checked artifact', () => {
+    // A wrong date directory: it exists and holds only the unchecked proposal.
+    writeFileSync(join(art, '03-unified-proposal.md'), VALID.proposal);
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.ok).toBe(false);
+    expect(report.problems).toContainEqual({ file: '.', line: 0, kind: 'no-artifacts' });
   });
 
   it('rejects a missing artifact directory with exit 2', () => {
