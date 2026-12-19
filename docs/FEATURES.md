@@ -422,7 +422,7 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
-Everything is off by default.
+This is an internal library: it converts reply text to speech text. Nothing calls it yet, so no reply is spoken and `OMC_VOICE_REWRITE` has no effect in this release. The speech hook that calls it is added later in the same change set. Everything is off by default.
 
 ### Variables
 
@@ -432,7 +432,7 @@ Everything is off by default.
 
 ### Implementation
 
-- Modules: `src/voice/` (`speech-text.ts`).
+- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
 
 ## Jev Task-Size Configuration
 
