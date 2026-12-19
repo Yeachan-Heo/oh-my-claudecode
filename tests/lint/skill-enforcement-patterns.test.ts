@@ -241,6 +241,11 @@ describe("enforcement patterns in process skills", () => {
     expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 2 Iron Law blocks, at most one"]);
   });
 
+  it("names a listed skill that has no Iron Law block", () => {
+    writeSkill(tmp, "tdd", skillWithIronLaws(0));
+    expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 0 Iron Law blocks, exactly one"]);
+  });
+
   it("passes for the current SKILLS_WITH_PATTERNS list", () => {
     expect(ironLawErrors(REPO_ROOT, SKILLS_WITH_PATTERNS)).toEqual([]);
   });
@@ -300,5 +305,25 @@ describe("enforcement patterns in process skills", () => {
 
   it("keeps the test-engineer iron law as a bare code block without capitals", () => {
     expect(testEngineerRuleErrors(REPO_ROOT)).toEqual([]);
+  });
+
+  it("scopes the tdd Iron Law to practical seams and names the impractical and no-seam exits", () => {
+    const text = readSkill(REPO_ROOT, "tdd");
+    expect(sectionLines(text, "Iron Law")?.join("\n")).toContain("WHERE A CONVENTIONAL TEST IS PRACTICAL");
+    const terminal = sectionLines(text, "Terminal State")?.join("\n") ?? "";
+    expect(terminal).toContain("impractical");
+    expect(terminal).toContain("no seam fits");
+  });
+
+  it("gives the verify Terminal State an outcome for rows without artifacts and for no verification path", () => {
+    const terminal = sectionLines(readSkill(REPO_ROOT, "verify"), "Terminal State")?.join("\n") ?? "";
+    expect(terminal).toContain("every PASS or FAIL row has an artifact");
+    expect(terminal).toContain("no realistic verification path");
+  });
+
+  it("scopes the ultragoal Iron Law to the final story and accepts the review-blocker cap hand-off", () => {
+    const text = readSkill(REPO_ROOT, "ultragoal");
+    expect(sectionLines(text, "Iron Law")?.join("\n")).toContain("THE FINAL STORY ALSO NEEDS A CLEAN FINAL GATE");
+    expect(sectionLines(text, "Terminal State")?.join("\n")).toContain("OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS");
   });
 });
