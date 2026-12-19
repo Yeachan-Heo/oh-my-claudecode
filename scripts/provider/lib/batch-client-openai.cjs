@@ -97,6 +97,9 @@ function lineOf(request) {
 }
 
 // One output line normalized for the engine. A line with an error or a status other than 200 is errored, never delivered.
+// OpenAI finish reasons in the stop reasons of the engine (see DELIVERABLE_STOPS and TRUNCATING_STOPS there).
+const FINISH_TO_STOP = Object.freeze({ stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use', content_filter: 'refusal' });
+
 function normalize(line) {
   let row;
   try {
@@ -108,15 +111,17 @@ function normalize(line) {
   const code = row.response?.status_code;
   if (row.error || code !== 200) {
     const error = row.error?.message ?? row.error?.code ?? (code === undefined ? 'unknown outcome' : `HTTP ${code}`);
-    return { customId, status: 'errored', text: '', truncated: false, toolUse: false, error: mask(String(error)).slice(0, 200) };
+    return { customId, status: 'errored', text: '', stopReason: null, toolUse: false, error: mask(String(error)).slice(0, 200) };
   }
   const choice = row.response.body?.choices?.[0] ?? {};
   const message = choice.message ?? {};
+  const finish = typeof choice.finish_reason === 'string' ? choice.finish_reason : null;
   return {
     customId,
     status: 'succeeded',
     text: typeof message.content === 'string' ? message.content : '',
-    truncated: choice.finish_reason === 'length',
+    // The engine delivers on the Anthropic stop reasons, so the finish reason is named in those terms.
+    stopReason: finish === null ? null : (Object.hasOwn(FINISH_TO_STOP, finish) ? FINISH_TO_STOP[finish] : finish),
     toolUse: Array.isArray(message.tool_calls) && message.tool_calls.length > 0,
     error: null,
   };
