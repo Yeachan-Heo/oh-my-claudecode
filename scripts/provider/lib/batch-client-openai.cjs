@@ -96,10 +96,10 @@ function lineOf(request) {
   });
 }
 
-// One output line normalized for the engine. A line with an error or a status other than 200 is errored, never delivered.
 // OpenAI finish reasons in the stop reasons of the engine (see DELIVERABLE_STOPS and TRUNCATING_STOPS there).
 const FINISH_TO_STOP = Object.freeze({ stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use', content_filter: 'refusal' });
 
+// One output line normalized for the engine. A line with an error or a status other than 200 is errored, never delivered.
 function normalize(line) {
   let row;
   try {
