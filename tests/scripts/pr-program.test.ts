@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -34,7 +34,11 @@ function fakeGh(rowsByRepo: Record<string, unknown[]>) {
   const calls: string[][] = [];
   const run = async (argv: string[]): Promise<string> => {
     calls.push(argv);
-    return JSON.stringify(rowsByRepo[argv[argv.indexOf('--repo') + 1]] ?? []);
+    // Like gh: --state filters on the server side and --limit caps the rows returned.
+    const state = argv[argv.indexOf('--state') + 1];
+    const limit = Number(argv[argv.indexOf('--limit') + 1]);
+    const rows = (rowsByRepo[argv[argv.indexOf('--repo') + 1]] ?? []) as Array<{ state: string }>;
+    return JSON.stringify(rows.filter((row) => state === 'all' || row.state.toLowerCase() === state).slice(0, limit));
   };
   return { run, calls };
 }
@@ -46,7 +50,7 @@ describe('pr-program collect-snapshot', () => {
 
     const snapshot = await collect({ run: gh.run, repos: [REPO], now: NOW });
 
-    expect(gh.calls).toEqual([['pr', 'list', '--repo', REPO, '--state', 'all', '--limit', '200', '--json', GH_FIELDS]]);
+    expect(gh.calls).toEqual([['pr', 'list', '--repo', REPO, '--state', 'open', '--limit', '200', '--json', GH_FIELDS]]);
     expect(snapshot.rows).toEqual([
       {
         ref: `${REPO}#7`,
@@ -144,6 +148,35 @@ describe('pr-program collect-snapshot', () => {
     expect(snapshot.rows.map((row: any) => row.number)).toEqual([7]);
     expect(snapshot.result_completeness.complete).toBe(true);
     expect(snapshot.result_completeness.per_repo).toEqual([{ repo: REPO, fetched: 3, complete: true }]);
+  });
+
+  it('lists only the requested state, so a repository with many closed pull requests stays complete', async () => {
+    const { collect } = await load('collect-snapshot.mjs');
+    const closed = Array.from({ length: 250 }, (_, index) => ghRow(100 + index, { state: 'CLOSED' }));
+    const gh = fakeGh({ [REPO]: [ghRow(7), ...closed] });
+
+    const snapshot = await collect({ run: gh.run, repos: [REPO], states: ['open'], limit: 200, now: NOW });
+
+    expect(gh.calls).toEqual([['pr', 'list', '--repo', REPO, '--state', 'open', '--limit', '200', '--json', GH_FIELDS]]);
+    expect(snapshot.result_completeness).toEqual({
+      complete: true,
+      per_repo: [{ repo: REPO, state: 'open', fetched: 1, complete: true }],
+    });
+    expect(snapshot.rows.map((row: any) => row.number)).toEqual([7]);
+  });
+
+  it('makes one listing per requested state and reports completeness for each', async () => {
+    const { collect } = await load('collect-snapshot.mjs');
+    const gh = fakeGh({ [REPO]: [ghRow(7), ghRow(8, { state: 'MERGED' })] });
+
+    const snapshot = await collect({ run: gh.run, repos: [REPO], states: ['open', 'merged'], now: NOW });
+
+    expect(gh.calls.map((argv) => argv[argv.indexOf('--state') + 1])).toEqual(['merged', 'open']);
+    expect(snapshot.result_completeness.per_repo).toEqual([
+      { repo: REPO, state: 'merged', fetched: 1, complete: true },
+      { repo: REPO, state: 'open', fetched: 1, complete: true },
+    ]);
+    expect(snapshot.rows.map((row: any) => row.number)).toEqual([7, 8]);
   });
 
   it('rejects an invalid repository name before calling gh', async () => {
@@ -297,6 +330,20 @@ describe('pr-program monitor-state', () => {
 
     expect(() => recordRun({ root, id: 'demo', current: snapshot([snapshotRow(7)]), now: NOW })).toThrow('not_ignored');
     expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
+  it('keeps program state under the .omc root of the git repository, not under the --root directory', () => {
+    const root = gitRoot('.omc/\n');
+    const sub = join(root, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const current = join(root, 'current.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)])));
+
+    const result = runMonitor(sub, current);
+
+    expect(result.status).toBe(0);
+    expect(existsSync(join(root, '.omc', 'state', 'pr-program', 'demo', 'monitor.json'))).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
   it('counts quiet runs in monitor.json and prints nothing for them', () => {
