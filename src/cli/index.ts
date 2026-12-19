@@ -91,6 +91,7 @@ import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { undoCommand } from './undo.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { cronCommand } from './commands/cron.js';
@@ -2184,6 +2185,7 @@ program
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(undoCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
