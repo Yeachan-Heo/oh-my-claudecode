@@ -192,6 +192,9 @@ const parseShortstat = (text) => {
 };
 // Branch of a worker in named mode (omc-team/<team>/<worker>), the base (merge-base with HEAD of the lead repo)
 // and the numeric diff statistics. Branch or repo missing: the fields stay null and there is no success_without_changes warning.
+// Limitation: the base is the merge-base with the current HEAD, so an empty diff also appears when the lead has already merged
+// the worker branch into HEAD (the base is then the branch tip). Git cannot tell that apart from a branch with no commits, so
+// files_changed 0 can be wrong for a merged branch. Recording the base sha when the task starts would remove the ambiguity.
 const gitPart = (team, worker, cwd, status, env, opts) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
   if (opts?.git === false || !worker || !cwd) return out;
@@ -205,7 +208,7 @@ const gitPart = (team, worker, cwd, status, env, opts) => {
     diff = git(['diff', '--shortstat', `${base.out}..${branch}`], cwd, env, opts);
     const stat = parseShortstat(diff.out);
     if (stat) { out.files_changed = stat.files; out.added = stat.added; out.removed = stat.removed; }
-    else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: that is zero changes, not no data
+    else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: zero changes, not no data (unless the branch was merged, see above)
   }
   // success_without_changes: status success and an empty base..branch diff (the diff worked and printed nothing)
   if (status === 'success' && diff.code === 0 && !diff.out) out.success_without_changes = true;
