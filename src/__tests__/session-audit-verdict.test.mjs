@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const BUNDLE = fileURLToPath(new URL('../../scripts/session-audit-bundle.mjs', import.meta.url));
 const VERDICT = fileURLToPath(new URL('../../scripts/session-audit-verdict.mjs', import.meta.url));
 const RUN = fileURLToPath(new URL('../../scripts/run.cjs', import.meta.url));
+const TRACKER = fileURLToPath(new URL('../../scripts/subagent-tracker.mjs', import.meta.url));
 const SID = 'sess-verdict';
 const ts = (n) => `2026-12-18T09:00:0${n}.000Z`;
 
@@ -114,9 +115,9 @@ describe('session audit verdict', () => {
     expect(JSON.parse(r.stdout).verdict).toBe('OKAY');
   });
 
-  it('SubagentStop hook through run.cjs: the critic payload with the token writes verdict.md; another agent writes nothing', () => {
+  it('SubagentStop through run.cjs and the tracker: the critic payload with the token writes verdict.md; another agent writes nothing', () => {
     rmSync(join(auditDir(), 'verdict.md'), { force: true });
-    const hook = (payload) => spawnSync(process.execPath, [RUN, VERDICT, '--hook'], {
+    const hook = (payload) => spawnSync(process.execPath, [RUN, TRACKER, 'stop'], {
       encoding: 'utf8', cwd: work, input: JSON.stringify(payload), env: env(), timeout: 60000,
     });
     const other = hook({ hook_event_name: 'SubagentStop', session_id: SID, cwd: work, agent_type: 'oh-my-claudecode:executor', last_assistant_message: answer('OKAY') });

@@ -97,7 +97,12 @@ describe('shipped skill frontmatter', () => {
     // The detector names its skill targets as quoted literals. A skill with
     // disable-model-invocation cannot be called through the Skill tool, so a
     // detector target must stay model-invoked.
-    const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8');
+    // The ralplan follow-up phase set and the phase normaliser name phases, not skills (`handoff` is one of them), so they are left out.
+    const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8')
+      .replace(/const RALPLAN_FOLLOWUP_TERMINAL_PHASES = new Set\(\[[\s\S]*?\]\);/, '')
+      .split('\n')
+      .filter((line) => !/\bphase\b/i.test(line))
+      .join('\n');
     for (const skillName of shippedSkillNames()) {
       if (parseShippedSkillFrontmatter(skillName)['disable-model-invocation'] !== true) continue;
       const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
