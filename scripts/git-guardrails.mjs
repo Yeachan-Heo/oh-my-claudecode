@@ -9,7 +9,8 @@
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
  * OMC_GIT_GUARDRAILS=0 always wins over both. Without either, the hook
- * exits silently.
+ * exits silently. The git commit label is opt-in: an unattended mode does not
+ * block it, only OMC_GIT_GUARDRAILS=1 does.
  *
  * Blocked operations (exit code 2, stderr shown to the model):
  *   git push                      - publishing history is not an agent decision
@@ -18,6 +19,7 @@
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
  *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks
+ *                                   (OMC_GIT_GUARDRAILS=1 only)
  *
  * A guardrail must bite to count: feed it a planted violation and watch it
  * block before trusting it in a session (see refit's landing rule).
@@ -857,6 +859,10 @@ const COMMIT_VALUE_OPTIONS = new Set([
   '--pathspec-from-file',
 ]);
 const COMMIT_VALUE_LETTERS = 'mFCct';
+// A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
+const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
+// The labels of git commit. They are opt-in (main gates them on OMC_GIT_GUARDRAILS=1 only), and a commit is never snapshotted: it discards no work.
+const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
 
 // The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
 // before a value letter (-an, -nm). -mn is -m with the value n, not the flag.
@@ -864,7 +870,7 @@ function commitLabel(args) {
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
     const arg = args[index];
     // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
-    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) return UNDECODED_LABEL;
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) return COMMIT_UNDECODED_LABEL;
     if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
     if (COMMIT_VALUE_OPTIONS.has(arg)) {
       index += 1;
@@ -1218,14 +1224,16 @@ async function main() {
   if (!target) process.exit(0);
   const { label } = target;
 
+  // The commit labels ignore an unattended mode: only the explicit switch blocks them, so the default does not change.
   let activeMode = null;
   if (guard === '1') activeMode = 'explicit';
-  else if (guard !== '0') {
+  else if (guard !== '0' && !COMMIT_LABELS.has(label)) {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
-  // A push is never snapshotted: it publishes history and changes no tree.
-  const snapshot = preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
+  // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
+  const snapshot =
+    preserve === 'off' || label === LABELS.push || COMMIT_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
     process.stderr.write(
