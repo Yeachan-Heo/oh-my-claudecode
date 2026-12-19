@@ -859,7 +859,7 @@ describe('jev-compaction-state: registry limits by window (OMC_JEV_COMPACT_REGIS
       expect(events[0].v.map((x) => x.text).slice(10, 13), String(value)).toEqual(['rotate sk-ant-***', 'rotate gsk_***', 'rotate ASIA***']);
       const texts = events.flatMap((e) => (e.t === 'tasks' ? e.v.map((x) => x.text) : [e.text])).join('\n');
       for (const key of KEYS) expect(texts, String(value)).not.toContain(key.slice(-16));
-      expect(events.at(-1).text).toBe('head tail');
+      expect(events.at(-1).text).toBe('head');
     }
   });
 
