@@ -126,6 +126,8 @@ export interface StopContext {
   toolName?: string;
   /** Tool input from hook payload (snake_case) */
   tool_input?: unknown;
+  /** Set on the re-entry of a Stop that a continuation already blocked in this turn */
+  stop_hook_active?: boolean;
   /** Tool input from hook payload (camelCase) */
   toolInput?: unknown;
   /** Transcript path from hook payload (snake_case) */

@@ -20,6 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { checkResearchGate } from "./lib/research-gate.mjs";
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1853,8 +1854,19 @@ async function main() {
       }
     }
 
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
+    // from ending. Not run on the re-entry of a continuation (stop_hook_active): one block per turn.
+    const researchGate = data.stop_hook_active === true
+      ? null
+      : await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+    if (researchGate?.decision === "block") {
+      console.log(JSON.stringify({ decision: "block", reason: researchGate.reason }));
+      return;
+    }
+
     // No blocking needed
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    const release = { continue: true, suppressOutput: true };
+    console.log(JSON.stringify(researchGate?.decision === "release" ? { ...release, systemMessage: researchGate.systemMessage } : release));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid

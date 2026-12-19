@@ -706,6 +706,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RESEARCH_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RESEARCH_MIN_RUNS",
       "class": "public"
     },
