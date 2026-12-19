@@ -145,7 +145,7 @@ const serviceStopHit = (text, winText = text) => {
   return pair(text) || (winText === text ? null : pair(winText));
 };
 // The exceptions are patterns on the WHOLE command, never on a part of it.
-const NUMBER_ABOVE_ONE = '(?:[2-9]|[1-9][0-9]+)';
+const NUMBER_ABOVE_ONE = '(?:[2-9]|[1-9][0-9]{1,6})'; // at most 7 digits: a longer literal wraps to another pid (zsh kill casts to int), pid_max is 4194304
 const KILL_PID_CALL = new RegExp(`^kill(?: -(?:[A-Z][A-Z0-9]*|[0-9]+|s [A-Za-z0-9]+|n [0-9]+))? ${NUMBER_ABOVE_ONE}(?: ${NUMBER_ABOVE_ONE})*$`);
 const LITERAL_VALUE = '[A-Za-z0-9_./:@%+,=-]*';
 const ASSIGNMENT_LIST = `[A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE}(?: [A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE})*`;
