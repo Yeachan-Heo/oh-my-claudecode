@@ -279,11 +279,19 @@ function ensureParentDir(path: string): void {
 }
 
 /**
- * Writes a file that holds MCP entries, which can carry credentials in their args. The file is 0600 before the new
- * content goes in, so an existing file with a wider mode is never readable by other users while it is written.
+ * Writes a file that holds MCP entries, which can carry credentials in their args. A new file is created 0600.
+ * With `tightenExisting` (the OMC registry, which OMC owns), an existing file is set to 0600 before the content goes in.
+ * Other files, such as the user's Claude and Codex configs, keep the mode they have: their owner decided it. A chmod
+ * that the file system refuses is not fatal; the write goes through with the mode the file already has.
  */
-function writePrivateFileSync(path: string, content: string): void {
-  if (existsSync(path)) chmodSync(path, 0o600);
+function writeMcpFileSync(path: string, content: string, tightenExisting: boolean): void {
+  if (tightenExisting && existsSync(path)) {
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      // Keep going: the file is still written, with the mode it has.
+    }
+  }
   writeFileSync(path, content, { mode: 0o600 });
 }
 
@@ -387,7 +395,7 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   }
 
   ensureParentDir(registryPath);
-  writePrivateFileSync(registryPath, JSON.stringify(registry, null, 2));
+  writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return registry;
 }
 
@@ -1238,7 +1246,7 @@ export function syncUnifiedMcpRegistryTargets(
 
   if (claude.changed) {
     ensureParentDir(claudeConfigPath);
-    writePrivateFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
+    writeMcpFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2), false);
   }
 
   let codexChanged = false;
@@ -1246,7 +1254,7 @@ export function syncUnifiedMcpRegistryTargets(
   const nextCodexConfig = syncCodexConfigToml(currentCodexConfig, registry);
   if (nextCodexConfig.changed) {
     ensureParentDir(codexConfigPath);
-    writePrivateFileSync(codexConfigPath, nextCodexConfig.content);
+    writeMcpFileSync(codexConfigPath, nextCodexConfig.content, false);
     codexChanged = true;
   }
 
@@ -1283,6 +1291,14 @@ export function addUnifiedMcpRegistryEntry(
   name: string,
   entry: UnifiedMcpRegistryEntry,
 ): UnifiedMcpRegistrySyncResult {
+  // Checked before any read or write, so a refused entry leaves every file as it was.
+  if (!CODEX_MCP_SERVER_NAME_PATTERN.test(name)) {
+    throw new Error(`MCP server name "${name}" must use only letters, digits, "-" and "_". Nothing was written.`);
+  }
+  const normalized = normalizeRegistryEntry(entry);
+  if (!normalized) {
+    throw new Error(`MCP entry ${name} needs a command or a url. Nothing was written.`);
+  }
   const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
   const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
@@ -1294,7 +1310,7 @@ export function addUnifiedMcpRegistryEntry(
 
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
-  writePrivateFileSync(registryPath, JSON.stringify({ ...registry, [name]: entry }, null, 2));
+  writeMcpFileSync(registryPath, JSON.stringify({ ...registry, [name]: normalized }, null, 2), true);
 
   return syncUnifiedMcpRegistryTargets({}).result;
 }
