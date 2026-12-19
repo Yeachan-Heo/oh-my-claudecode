@@ -1250,9 +1250,14 @@ export async function runGraph(
       if (options.signal?.aborted === true) {
         throw new Error("graph run aborted");
       }
+      if (markHeld && nextSeq > 0) {
+        // A commit has already written the snapshot without the mark.
+        markHeld = false;
+      }
       if (markHeld && listReadyExecutableActivations(sealed, projection).length > 0) {
-        // The first attempt is about to start. The mark goes first, so from here on an interrupted first
-        // step is refused on a rerun, exactly as for a run that was never suspended.
+        // The first attempt is about to start, and nothing is committed yet (nextSeq is 0). The mark goes
+        // first, so from here on an interrupted first step is refused on a rerun, exactly as for a run that
+        // was never suspended.
         await store.save({
           schema_version: 1,
           descriptor_hash: stored.descriptor_hash,
