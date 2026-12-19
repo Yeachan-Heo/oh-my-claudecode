@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildAllTools } from '../../mcp/tool-registry.js';
 import { codegraphTool, runCodegraphCli } from '../codegraph-tools.js';
 
 let projectRoot = '';
@@ -74,6 +75,13 @@ function calledWith(argvFile: string): string[] | undefined {
 describe('codegraph tool registration', () => {
   it('is read-only', () => {
     expect(codegraphTool.annotations).toEqual({ readOnlyHint: true });
+  });
+
+  it('is off unless OMC_ENABLE_TOOLS names codegraph, and hidden when OMC_DISABLE_TOOLS names it too', () => {
+    const names = (env: Record<string, string>) => buildAllTools(env).map((tool) => tool.name);
+    expect(names({})).not.toContain('codegraph');
+    expect(names({ OMC_ENABLE_TOOLS: 'codegraph' })).toContain('codegraph');
+    expect(names({ OMC_ENABLE_TOOLS: 'codegraph', OMC_DISABLE_TOOLS: 'codegraph' })).not.toContain('codegraph');
   });
 
   it('has the operations of the CLI in its schema', () => {
@@ -174,10 +182,68 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('codegraph init');
   });
 
-  it('reports an error when a JSON operation gets output that is not JSON', async () => {
-    fakeCli({ stdout: 'plain text, not JSON' });
-    const result = await run({ op: 'callers', target: 'foo' });
-    expect(result.isError).toBe(true);
+  it('returns plain CLI text, such as a symbol that does not exist, as the answer inside the untrusted frame', async () => {
+    fakeCli({ stdout: 'Symbol "typoName" not found. Did you mean: typoname?\n' });
+    const result = await run({ op: 'callers', target: 'typoName' });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('Did you mean: typoname?');
+    expect(result.content[0].text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:callers) ---');
+  });
+
+  it('says when callers are cut by the CLI limit, using total and truncated', async () => {
+    const callers = Array.from({ length: 20 }, (_, i) => ({ name: `c${i}`, kind: 'function', filePath: 'a.ts', startLine: i + 1 }));
+    fakeCli({ stdout: JSON.stringify({ symbol: 'helper', total: 150, truncated: true, callers }) });
+    const result = await run({ op: 'callers', target: 'helper' });
+    expect(result.content[0].text).toContain('20 of 150 caller(s) of "helper"');
+    expect(result.content[0].text).toContain('cut');
+  });
+
+  it('passes the requested limit to callers and callees', async () => {
+    const argvFile = fakeCli({ stdout: JSON.stringify({ symbol: 'foo', callers: [] }) });
+    await run({ op: 'callers', target: 'foo', limit: 5 });
+    expect(calledWith(argvFile)).toEqual(['callers', 'foo', '--json', '--limit', '5', '--path', projectRoot]);
+  });
+
+  it('renders callees with the real field names', async () => {
+    fakeCli({
+      stdout: JSON.stringify({ symbol: 'foo', callees: [{ name: 'baz', kind: 'function', filePath: 'b.ts', startLine: 2 }] }),
+    });
+    const result = await run({ op: 'callees', target: 'foo' });
+    expect(result.content[0].text).toContain('1 callee(s) of "foo":');
+    expect(result.content[0].text).toContain('baz (function), b.ts:2');
+  });
+
+  it('renders search hits with the real node shape', async () => {
+    fakeCli({
+      stdout: JSON.stringify([
+        { node: { name: 'foo', kind: 'function', signature: '() => void', isExported: true, filePath: 'a.ts', startLine: 1 } },
+      ]),
+    });
+    const result = await run({ op: 'search', target: 'foo' });
+    expect(result.content[0].text).toContain('foo (function) () => void [exported], a.ts:1');
+  });
+
+  it('renders impact with the real field names and says when the CLI stopped at its budget', async () => {
+    fakeCli({
+      stdout: JSON.stringify({
+        symbol: 'foo',
+        depth: 2,
+        nodeCount: 3,
+        edgeCount: 2,
+        truncated: true,
+        affected: [{ name: 'bar', kind: 'function', filePath: 'a.ts', startLine: 7 }],
+      }),
+    });
+    const result = await run({ op: 'impact', target: 'foo' });
+    expect(result.content[0].text).toContain('Impact of changing "foo" (depth 2): 3 node(s), 2 edge(s) affected.');
+    expect(result.content[0].text).toContain('bar (function), a.ts:7');
+    expect(result.content[0].text).toContain('truncated');
+  });
+
+  it('renders the not-initialized status', async () => {
+    fakeCli({ stdout: JSON.stringify({ initialized: false, projectPath: '/p' }) });
+    const result = await run({ op: 'status' });
+    expect(result.content[0].text).toContain('CodeGraph is not initialized for /p');
   });
 
   it('returns the explore text as it is, inside the untrusted frame', async () => {
