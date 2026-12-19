@@ -4,7 +4,7 @@
 // temporary directory without a git repository, so the script walks the tree itself; the git cases build a repository.
 // Nothing is mocked: the script runs in a child process.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -204,15 +204,20 @@ describe('learn-codebase list-sources.mjs --done', () => {
     expect(existsSync(progressOf(dir))).toBe(true);
   });
 
-  it('from a subdirectory of a workspace, writes the progress file to the workspace .omc, not to the subdirectory', () => {
+  it('from a subdirectory of a workspace, writes the progress file under the state root, not in the subdirectory', () => {
     const workspace = mkdtempSync(join(tmpdir(), 'learn-codebase-ws-'));
     dirs.push(workspace);
     writeFileSync(join(workspace, '.omc-workspace'), '');
     const repo = join(workspace, 'repo-a');
     mkdirSync(join(repo, 'src'), { recursive: true });
     writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
-    expect(run(join(repo, 'src'), ['--done', 'a.ts'], null).status).toBe(0);
-    expect(existsSync(join(workspace, '.omc', 'learn-codebase', 'progress.json'))).toBe(true);
+    // With OMC_STATE_DIR set, a workspace state root is OMC_STATE_DIR/<workspace id>; the progress file is found under it.
+    const state = join(workspace, 'state');
+    expect(run(join(repo, 'src'), ['--done', 'a.ts'], state).status).toBe(0);
+    const written = (readdirSync(state, { recursive: true }) as string[]).filter((p) =>
+      p.endsWith(join('learn-codebase', 'progress.json')),
+    );
+    expect(written).toHaveLength(1);
     expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
   });
 });
