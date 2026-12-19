@@ -107,11 +107,13 @@ describe('alias-retirement registry', () => {
     // directory; this is an addition, not an alias retirement.
     // Raised 90 -> 91 canonical when integration-branch shipped as a real skill
     // directory; this is an addition, not an alias retirement.
+    // Raised 91 -> 92 canonical when browser shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(93);
+    expect(all).toHaveLength(94);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(91);
+    expect(canonical).toHaveLength(92);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
