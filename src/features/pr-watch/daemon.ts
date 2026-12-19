@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeF
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
+import { commentsEvents, fetchPrComments, isGapExceeded, newestUpdate } from './comments.js';
 import { fetchPrFacts, runGh, type GhRunner } from './gh.js';
 import { listRecords, mutateRecord, prWatchRoot, type PrWatchRecord } from './store.js';
 import { transitionPr } from './transitions.js';
@@ -105,10 +106,20 @@ function selectWindow(records: PrWatchRecord[], limit: number, state: DaemonStat
 async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Promise<void> {
   const facts = await fetchPrFacts(record.url, ctx.runGh, record.binding.cwd);
   const localHead = await ctx.headOf(record.binding.cwd);
+  const comments = facts.state === 'OPEN'
+    ? await fetchPrComments(record.owner, record.repo, record.number, record.commentCursor, ctx.runGh, record.binding.cwd)
+    : [];
   mutateRecord(record.owner, record.repo, record.number, (locked) => {
-    const { events, memory } = transitionPr(locked.number, locked, facts, { nowMs: ctx.nowMs(), localHead });
+    const nowMs = ctx.nowMs();
+    const { events, memory } = transitionPr(locked.number, locked, facts, { nowMs, localHead });
+    if (facts.state === 'OPEN') {
+      const gapExceeded = isGapExceeded(locked.lastPollMs, nowMs, ctx.config.cycleMs);
+      events.push(...commentsEvents({ number: locked.number, comments, postedKeys: new Set(locked.postedCommentIds), gapExceeded }));
+      locked.commentCursor = newestUpdate(comments) ?? locked.commentCursor;
+    }
     locked.pending.push(...events);
     Object.assign(locked, memory);
+    locked.lastPollMs = nowMs;
   }, ctx.root);
 }
 
