@@ -237,7 +237,7 @@ With `OMC_TASK_LIST=1`, the status prefix of PreToolUse messages (`[N active, M 
 |----------|---------|-------------|
 | `OMC_TASK_LIST` | (unset) | `1` enables the task-list tool, the list saving of the `PostToolUse` verifier and the open-tasks line at `compact` and `resume` SessionStart. Any other value leaves them off. |
 | `OMC_TASK_LIST_STOP` | (unset) | `1`, with `OMC_TASK_LIST=1`, blocks a Stop while the main list has open tasks, with the open tasks numbered for `task_list done:[n]` and `drop:[n]`. A subagent's Stop with open tasks on its own list is blocked once (`SubagentStop`); its reason asks for the final report again, and the next Stop of that agent is released. At most three blocks per version of the main list (`Reminder n/3`); a Stop that re-enters the hook and one that ends with a question to the user are not blocked by it, and an active mode (ralph, autopilot, team) decides the Stop before it is checked. Any other value leaves it off. |
-| `OMC_TASK_LIST_EAGER` | (unset) | `1`, with `OMC_TASK_LIST=1`, adds a short notice to the first prompt of a session that names no mode, asking the agent to send its plan to `task_list` before the first edit. The notice is printed once per session: a question, a prompt with a mode keyword, plan mode, a session that already has a list and a disabled task-list group (`OMC_DISABLE_TOOLS=task-list`) do not use it up. Any other value leaves it off. |
+| `OMC_TASK_LIST_EAGER` | (unset) | `1`, with `OMC_TASK_LIST=1`, adds a short notice to the first prompt of a session that names no mode, asking the agent to send its plan to `task_list` before the first edit. `native` needs no `OMC_TASK_LIST`: the notice names the host's task tool (`TaskCreate`, or `TodoWrite` with `CLAUDE_CODE_ENABLE_TASKS=0`) and is given only when `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` or the session model, recorded by SessionStart in `state/sessions/<session>/session-model.json`, has the task tools by default (Opus 4.7, Sonnet 4.6, Haiku 4.5 and older). The notice is printed once per session: a question, a prompt with a mode keyword, plan mode, a session that already has a list and a disabled task-list group (`OMC_DISABLE_TOOLS=task-list`) do not use it up. Any other value leaves it off. |
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
@@ -245,6 +245,7 @@ Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving of
 With `OMC_TASK_LIST=1` the answer of the task list tool is the list as it stands after the call (`hookSpecificOutput.updatedToolOutput`): the open tasks by their number, in progress ones first, and the count of done tasks, at most 1200 characters; tasks beyond ten are counted as `+N more`. A call the list does not take (a number of `done` or `start` beyond the list, or a change before any list is sent) is not applied as a whole: the answer starts with `Not applied: <reason>`. The host's own list tools (`TaskCreate`, `TaskUpdate`, `TodoWrite`, `update_plan`) keep their output.
 
 With `OMC_TASK_LIST=1` the user can edit the main list of a session from the shell: `omc tasks done|drop|start|rm <n|text>` and `omc tasks append <text>`, and move the list to and from a file: `omc tasks export [file]` writes `TODO.md` in the project directory (a `## phase` heading before each run of tasks of one phase, then `- [ ]` pending, `- [x]` completed, `- [~]` in progress and `- [-]` dropped lines), and `omc tasks import [file]` replaces the list with the tasks of the file (at most 50 tasks of 2000 characters). The session is `--session <id>`, else `CLAUDE_CODE_SESSION_ID`, which the host sets in Bash commands; without either the command exits 1 and says so. `--agent` is refused. A refused edit prints `Not applied: <reason>` and exits 1, and an accepted one prints the list. The next prompt of the main thread then carries the edited list once, as `The user edited the task list (omc tasks). Current list:` followed by the list, at most 1300 bytes, with or without a mode keyword; a later edit prints it again. Agents cannot send `append`: the list tool refuses it, and the saved list ignores it.
+
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
 
@@ -554,6 +555,16 @@ A text the tokenizer cannot read to its end (a nest past the limit, or an ambigu
 | `OMC_SHELL_SYNTAX_TIMEOUT_MS` | `1000` | Time limit of the `bash -n` check in milliseconds (100-3000, so that a hung `bash` cannot use up the hook timeout; other values use the default). |
 | `OMC_SHELL_CHECKS_LOG_DIR` | `<state root>/state/shell-checks` | Log directory override. |
 
+#### Question Contract (`scripts/lib/ask-contract.mjs`)
+
+Opt-in check of `AskUserQuestion` calls in `pre-tool-enforcer.mjs`. Set `OMC_ASK_CONTRACT=1` to enable. Without it the hook behaves as before.
+
+A question that breaks the contract is denied with `[ASK CONTRACT] <code>: <hint>` and is not notified to the user. The content checks are `ASK_NO_QUESTIONS`, `ASK_EMPTY_QUESTION`, `ASK_EMPTY_OPTION`, `ASK_DUPLICATE_OPTION` (labels compared case-insensitively) and `ASK_PSEUDO_OTHER` (an option labelled Other, None of the above or similar, since the host adds its own Other row). While a deep-interview state of the same session is active and fresh (2 hours by `_meta.updatedAt`), the round checks also run: `DI_NO_THRESHOLD`, `DI_TOPOLOGY_INCOMPLETE` and `DI_BATCHED` (more than one question unless `frontier_mode` is `true`). A state that is missing, unreadable, stale or owned by another session skips the round checks only.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ASK_CONTRACT` | (unset) | `1` enables the `AskUserQuestion` contract. Any other value leaves it off. |
+
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 
 Opt-in steering for repeated tool failures in `post-tool-use-failure.mjs`. Set `OMC_JEV_FAILURE_SERIES=1` to enable. Without the variable the hook keeps its bare tool-name retry counter, its texts and its state format unchanged.
@@ -584,6 +595,22 @@ Opt-in guard for the planner agent. With `OMC_PLANNER_WRITE_GUARD=1`, a `Write`,
 The denial text names the plans directory and asks for a Markdown file there. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-write-guard`.
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
+
+#### Role Bash Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the agents that must not change files. With `OMC_ROLE_BASH_GUARD=shadow` the guard only writes rows to `role-bash-guard.jsonl`; with `deny` it refuses the call. A role is guarded when its `agent_type` is in the role map. The default map gives the `readonly` profile to `analyst`, `architect`, `code-reviewer`, `critic`, `document-specialist`, `explore` and `security-reviewer`, and the `verify` profile to `verifier` and `scientist` (all with the `oh-my-claudecode:` prefix).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ROLE_BASH_GUARD` | `off` | `off` (default, and any value other than the two below), `shadow` (one row per judged call, decision `would-deny` for a refusal) or `deny` (refuses the call). |
+| `OMC_ROLE_BASH_GUARD_ROLES` | the default map | Comma-separated `agent_type=profile` entries (`readonly` or `verify`). When set, it replaces the default map; an entry with another profile name is skipped. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `role-bash-guard.jsonl`. |
+
+The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit` and `ast_grep_replace` with `dryRun: false`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
+
+The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
+
+A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
 
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
