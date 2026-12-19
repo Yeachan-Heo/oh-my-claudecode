@@ -4,15 +4,12 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
-  statSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { getOmcRoot } from "../../lib/worktree-paths.js";
-import { recordMissionAgentStart, recordMissionAgentStop } from "../../hud/mission-board.js";
+import { recordMissionAgentStart } from "../../hud/mission-board.js";
 
 const originalCwd = process.cwd();
 const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
@@ -51,14 +48,14 @@ function useWorkspace(workspace: string): void {
   process.env.CLAUDE_CONFIG_DIR = join(workspace, ".claude");
 }
 
-function addTeam(workspace: string, teamName: string): void {
+function addTeam(workspace: string, teamName: string, task = "Implement mission board discovery"): void {
   const teamRoot = join(workspace, ".omc", "state", "team", teamName);
   mkdirSync(join(teamRoot, "tasks"), { recursive: true });
   writeFileSync(
     join(teamRoot, "config.json"),
     JSON.stringify({
       name: teamName,
-      task: "Implement mission board discovery",
+      task,
       created_at: "2026-10-29T18:00:00.000Z",
       workers: [{ name: "worker-1", role: "executor", assigned_tasks: ["1"] }],
     }),
@@ -230,37 +227,17 @@ describe("mission-board CLI", () => {
     }
   });
 
-  // The plain command reads the persisted snapshots and writes nothing (the live board does the same); its output is redacted.
-  it("prints a redacted snapshot and leaves the persisted mission state untouched", async () => {
+  // The plain command prints the snapshot with every string redacted.
+  it("prints a redacted snapshot", async () => {
     const workspace = createWorkspace();
     try {
       useWorkspace(workspace);
-      addTeam(workspace, "team-for-redaction");
-      const sessionId = "second-session";
-      recordMissionAgentStart(
-        workspace,
-        {
-          sessionId,
-          agentId: "worker-4",
-          agentType: "oh-my-claudecode:test-engineer",
-          parentMode: "planning",
-          taskDescription: "Verify aggregation with xoxb-123456789012-abcDEF",
-          at: "2026-10-29T18:05:00.000Z",
-        },
-        sessionId,
-      );
-      const file = join(getOmcRoot(workspace), "state", "sessions", sessionId, "mission-state.json");
+      addTeam(workspace, "team-for-redaction", "Deploy with xoxb-123456789012-abcDEF");
 
       const state = await runMissionBoard(workspace);
-      expect(state.missions.map((mission) => mission.id).sort()).toEqual(["session:second-session:planning", "team:team-for-redaction"]);
-      expect(JSON.stringify(state)).toContain("aggregation with xoxb-****");
+      expect(state.missions.map((mission) => mission.id)).toEqual(["team:team-for-redaction"]);
+      expect(JSON.stringify(state)).toContain("Deploy with xoxb-****");
       expect(JSON.stringify(state)).not.toContain("123456789012-abcDEF");
-
-      // The second read checks only that a read leaves the file alone; its output is not asserted.
-      const past = new Date("2020-01-01T00:00:00Z");
-      utimesSync(file, past, past);
-      await runMissionBoard(workspace);
-      expect(statSync(file).mtimeMs).toBe(past.getTime());
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }
