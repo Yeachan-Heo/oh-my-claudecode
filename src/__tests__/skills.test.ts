@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (92 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (96 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 94 entries: 92 canonical skills (88 + session-audit + co-change + blue-green-deploy + pr-program) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(94);
+      // 98 entries: 96 canonical skills (88 + session-audit, co-change, blue-green-deploy, pr-program, aside, ui-design-qa, import-session and migrate-config) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(98);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -131,6 +131,7 @@ describe('Builtin Skills', () => {
         'architecture-survey',
         'arena',
         'ask',
+        'aside',
         'ask-navigator',
         'autopilot',
         'autoresearch',
@@ -164,6 +165,7 @@ describe('Builtin Skills', () => {
         'how',
         'hud',
         'in-your-own-words',
+        'import-session',
         'intent',
         'interrogate',
         'ketchup',
@@ -175,6 +177,7 @@ describe('Builtin Skills', () => {
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
+        'migrate-config',
         'models',
         'omc-doctor',
         'omc-plan',
@@ -212,6 +215,7 @@ describe('Builtin Skills', () => {
         'technical-writing',
         'trace',
         'typescript-best-practices',
+        'ui-design-qa',
         'ultragoal',
         'verify',
         'visual-verdict',
@@ -963,7 +967,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(92); // 88 + session-audit + co-change + blue-green-deploy + pr-program
+      expect(names).toHaveLength(96); // 88 + session-audit + co-change + blue-green-deploy + pr-program + aside + ui-design-qa + import-session + migrate-config
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -972,6 +976,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('drydock');
       expect(names).toContain('ask');
       expect(names).toContain('ask-navigator');
+      expect(names).toContain('aside');
       expect(names).toContain('autopilot');
       expect(names).toContain('autoresearch');
       expect(names).toContain('cancel');
@@ -1006,7 +1011,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(94); // 92 canonical + 2 aliases
+      expect(names).toHaveLength(98); // 96 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
