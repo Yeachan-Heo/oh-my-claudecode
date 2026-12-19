@@ -365,7 +365,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
         const run = inProcess(['disable', '--settings', file], c.session('sess-7'));
         expect(run.status).toBe(0);
         expect(run.text).not.toMatch(/^disabled$/m);
-        expect(run.text).toMatch(/keeps/);
+        expect(run.text).toMatch(/may keep the gateway until it ends/);
         expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' } });
       } finally {
         await gw.stop();
