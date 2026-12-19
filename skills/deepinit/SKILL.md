@@ -169,7 +169,7 @@ grep -r "\*\*Parent context:\*\*" --include="AGENTS.md" .
 
 ### Step 6: Secret Scanner Hint
 
-Run this step only when `OMC_SECRET_HINT` is `1`; unset or any other value skips it and no command runs. The step runs the hint command of the omc-doctor script, which ships with the plugin: it prints a recommendation only when the repository shows no trace of a secret scanner (pre-commit config, git hooks or baseline file). Show the printed text to the user as it is. Install nothing.
+Run this step only when `OMC_SECRET_HINT` is `1`. With the switch unset or any other value, the block below ends at its first line, without a hint and without a node call, so the output of deepinit does not change. The step runs the hint command of the omc-doctor script, which ships with the plugin: it prints a recommendation only when the repository shows no trace of a secret scanner (pre-commit config, git hooks or baseline file). Show the printed text to the user as it is. Install nothing.
 
 ```bash
 [ "${OMC_SECRET_HINT:-}" = 1 ] || exit 0
