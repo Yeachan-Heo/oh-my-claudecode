@@ -31,12 +31,13 @@ Bring the review surface into one list a human (or a fix lane) can act on.
    `pageInfo { hasNextPage endCursor }` until `hasNextPage` is false
    (`reviewThreads(first: 100, after: $cursor)`; `{n}` above is the PR
    number) so resolved threads beyond the first page can actually be folded.
-   When the `github_view` tool is available (`github` in `OMC_ENABLE_TOOLS`), take the PR view and its
-   comments from it instead of the `gh pr view` and `gh api` calls above: call `github_view` with `kind: "pr"`,
-   `number: <n>`, `repo: <OWNER/REPO>`, `comments: true` and `refresh: true`. Without `refresh` the tool can return a
-   stored view up to 7 days old, and it cuts the text at 40 KB. If the result is cut, or the call fails, fall back to
-   the `gh pr view` and `gh api` calls above, reading every page of the inline list. The review bodies
-   (`--json reviews`) and the thread state (`isResolved`, GraphQL) are still fetched as described.
+   When the `github_view` tool is available (`github` in `OMC_ENABLE_TOOLS`), it can replace only the top-level
+   `gh pr view --comments` call: call `github_view` with `kind: "pr"`, `number: <n>`, `repo: <OWNER/REPO>`,
+   `comments: true` and `refresh: true`. Without `refresh` the tool can return a stored view up to 7 days old, and it
+   cuts the text at 40 KB. Its text has no comment ids, no `in_reply_to_id` and no side or outdated marker, so do not
+   use it for the inline review comments. Those still come from `gh api` with every page read (`--paginate`), and the
+   reply structure and the thread state (`isResolved`, GraphQL) are fetched as described. The review bodies
+   (`--json reviews`) are fetched as described too.
 2. **Dedupe into threads**: one thread per root comment, replies nested;
    an overall review body that requests changes is its own thread (state,
    author, body) even when it carries no inline comments; resolved threads
