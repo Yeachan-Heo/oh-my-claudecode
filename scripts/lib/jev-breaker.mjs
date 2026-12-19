@@ -472,7 +472,7 @@ function holdsLock(lockPath, token) {
 }
 
 /**
- * Take the lock: its token, or undefined when it stays taken until `deadline`, cannot be created
+ * Take the lock: its token, or undefined when it stays taken until `deadline`, when its text is written after `deadline` (then the lock is released), cannot be created
  * (EACCES, EROFS and the like) or cannot be removed when free (LOCK_REFUSALS_TO_GIVE_UP refusals in a
  * row: at once rather than at the deadline).
  */
@@ -503,6 +503,11 @@ function takeLock(lockPath, deadline) {
           // It goes stale.
         }
         throw error;
+      }
+      // A write that ended past the deadline is not used: the caller may be killed any moment now, so the lock is released here.
+      if (Date.now() >= deadline) {
+        releaseLock(lockPath, token);
+        return undefined;
       }
       return token;
     } catch (error) {
