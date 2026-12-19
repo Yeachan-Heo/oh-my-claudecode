@@ -1,6 +1,6 @@
 /* global process, console */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,25 +30,42 @@ export async function speakStopReply(data, env = process.env) {
   if (typeof message !== 'string' || !message.trim()) return false;
   const modulePath = join(__dirname, '..', '..', 'dist', 'voice', 'reply.js');
   if (!existsSync(modulePath)) return false;
+  let replyPath;
   try {
     const pathsModule = join(__dirname, '..', '..', 'dist', 'utils', 'paths.js');
     const { getGlobalOmcStateRoot } = await import(pathToFileURL(pathsModule).href);
     const stateRoot = getGlobalOmcStateRoot();
     mkdirSync(stateRoot, { recursive: true });
-    const replyPath = join(stateRoot, `voice-reply-${randomUUID()}.txt`);
+    replyPath = join(stateRoot, `voice-reply-${randomUUID()}.txt`);
     writeFileSync(replyPath, message, { mode: 0o600 });
     const child = spawn(
       process.execPath,
       ['--input-type=module', '-e', REPLY_RUNNER, pathToFileURL(modulePath).href, replyPath],
       { detached: true, stdio: 'ignore', windowsHide: true, env },
     );
-    // A spawn failure is reported as an error event; without a listener it would end the hook.
-    child.on('error', () => {});
+    // A spawn failure is reported as an error event, and the runner never starts to remove the file: remove it here.
+    // Without a listener the error event would end the hook.
+    child.on('error', () => removeReply(replyPath));
     child.unref();
-    return child.pid !== undefined;
+    if (child.pid === undefined) {
+      removeReply(replyPath);
+      return false;
+    }
+    return true;
   } catch (error) {
+    // A reply file written before a failed spawn would otherwise stay, unredacted, in the state directory.
+    if (replyPath !== undefined) removeReply(replyPath);
     // A failing speech engine must not turn the Stop hook into an error.
     console.error(`[voice] speech failed: ${error instanceof Error ? error.message : String(error)}`);
     return false;
+  }
+}
+
+/** Removes a reply file that no runner will read. A file that is already gone is not an error. */
+function removeReply(replyPath) {
+  try {
+    unlinkSync(replyPath);
+  } catch {
+    // Already removed by the runner, or never written.
   }
 }
