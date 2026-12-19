@@ -20,6 +20,11 @@ import { recordAgentStart, recordAgentStop } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
 import { collectWorktreeDirtyEvidence, EVIDENCE_DEADLINE_MS, isAbnormalTermination, } from './worktree-evidence.js';
+import { resolveSubagentReport } from './report-source.js';
+import { evaluateStopGate } from './stop-gate.js';
+// scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
+// and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
+export { resolveSubagentReport };
 export const COST_LIMIT_USD = 1.0;
 export const DEADLOCK_CHECK_THRESHOLD = 3;
 // ============================================================================
@@ -818,6 +823,24 @@ export function processSubagentStop(input, options = {}) {
             // so the running entry cannot leak as "running" forever.
             if (agentIndex === -1 && input.agent_id) {
                 agentIndex = findReconcilableRunningAgent(state, input.agent_type);
+            }
+            // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
+            // stop without a tracked entry is not gated: it could never reach the reminder limit.
+            if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
+                const gated = state.agents[agentIndex];
+                const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+                const verdict = evaluateStopGate({
+                    report: report.text,
+                    agentType: gated.agent_type || input.agent_type,
+                    attempts: gated.stop_gate_attempts ?? 0,
+                    abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
+                    openTasks: [],
+                });
+                if (verdict.decision === "remind") {
+                    gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
+                    writeTrackingStateLocked(input.cwd, state, sessionId);
+                    return { continue: true, decision: "block", reason: verdict.reason };
+                }
             }
             if (agentIndex !== -1) {
                 const agent = state.agents[agentIndex];

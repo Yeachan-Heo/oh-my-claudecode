@@ -1,26 +1,30 @@
-# oh-my-claudecode v5.17.0: accounts list in, checkpoint before a, mask credential patterns
+# oh-my-claudecode v5.18.0: omc tasks starts,, list the workspace, gateway account pool
 
 ## Release Notes
 
-Release with **4 new features** across **4 merged PRs**.
+Release with **7 new features** across **7 merged PRs**.
 
 ### Highlights
 
-- **feat(provider): accounts list in the profile with strict entry validation** (#5634)
-- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT** (#5647)
-- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT** (#5616)
-- **feat(hooks): block main-session writes outside plan roots while planning** (#5606)
+- **feat(task-list): omc tasks starts, removes, exports and imports the main list** (#5629)
+- **feat(session-start): list the workspace layout in the start context behind a switch** (#5626)
+- **feat(provider): gateway account pool behind accountPool.enabled** (#5637)
+- **feat(handoff): inject a requested handoff file once after clear** (#5631)
+- **feat(subagent-tracker): save the full subagent report and add the agent_result tool** (#5630)
 
 ### New Features
 
-- **feat(provider): accounts list in the profile with strict entry validation** (#5634)
-- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT** (#5647)
-- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT** (#5616)
-- **feat(hooks): block main-session writes outside plan roots while planning** (#5606)
+- **feat(task-list): omc tasks starts, removes, exports and imports the main list** (#5629)
+- **feat(session-start): list the workspace layout in the start context behind a switch** (#5626)
+- **feat(provider): gateway account pool behind accountPool.enabled** (#5637)
+- **feat(handoff): inject a requested handoff file once after clear** (#5631)
+- **feat(subagent-tracker): save the full subagent report and add the agent_result tool** (#5630)
+- **feat(session-start): remind of the project plan on startup and clear (opt-in)** (#5625)
+- **feat: opt-in guard against writes to generated files** (#5607)
 
 ### Stats
 
-- **4 PRs merged** | **4 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **7 PRs merged** | **7 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -29,7 +33,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.17.0
+npm install -g oh-my-claude-sisyphus@5.18.0
 ```
 
 **Claude Code plugin:**
@@ -38,10 +42,10 @@ npm install -g oh-my-claude-sisyphus@5.17.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.16.0...v5.17.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.17.0...v5.18.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski
+@maciejdrazkowski @Yeachan-Heo

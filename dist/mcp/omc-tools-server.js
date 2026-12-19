@@ -50,7 +50,7 @@ export const omcToolNames = enabledTools.map(t => `mcp__t__${t.name}`);
 // Built from allTools so getOmcToolNames() category filtering works correctly
 const toolCategoryMap = new Map(allTools.map(t => [`mcp__t__${t.name}`, t.category]));
 function getExcludedCategories(options) {
-    const { includeLsp = true, includeAst = true, includePython = true, includeSkills = true, includeState = true, includeNotepad = true, includeMemory = true, includeTrace = true, includeInterop = true, includeSharedMemory = true, includeDeepinit = true, includeWiki = true, includeTaskList = true, } = options || {};
+    const { includeLsp = true, includeAst = true, includePython = true, includeSkills = true, includeState = true, includeNotepad = true, includeMemory = true, includeTrace = true, includeInterop = true, includeSharedMemory = true, includeDeepinit = true, includeWiki = true, includeTaskList = true, includeAgentResult = true, } = options || {};
     const excludedCategories = new Set();
     if (!includeLsp)
         excludedCategories.add(TOOL_CATEGORIES.LSP);
@@ -78,6 +78,8 @@ function getExcludedCategories(options) {
         excludedCategories.add(TOOL_CATEGORIES.WIKI);
     if (!includeTaskList)
         excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
+    if (!includeAgentResult)
+        excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
     return excludedCategories;
 }
 function filterToolNames(names, categoriesByName, options) {
