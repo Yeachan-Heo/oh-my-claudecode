@@ -195,7 +195,7 @@ function addAccountsSession(settings, opts) {
     OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
     OMC_ACCOUNTS_STATE_DIR: accountsDir,
     OMC_ACCOUNTS_PROFILE: profile.name,
-    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir), [proxyDir]),
+    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir), [proxyDir], { accountSession: true }),
   };
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   const command = guardCommand(guardPath);
@@ -203,6 +203,19 @@ function addAccountsSession(settings, opts) {
   hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command, timeout: 10 }] }];
   next.hooks = hooks;
   return next;
+}
+
+// Writes a settings copy (0600) through a temporary file in the same directory and a rename: a session that reads the copy while it is written never sees half of
+// it. The launcher and the account command (enable, disable) both write copies this way, under the accounts lock.
+function writeSettingsCopy(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  try {
+    renameSync(tmp, file);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw error;
+  }
 }
 
 // The inverse of addAccountsSession: the seven account keys and the guard hook are removed; the rest of the object stays. A hook list left empty is dropped.
@@ -621,20 +634,34 @@ function accountGuardPatterns(proxyDir) {
   return [...dirPatterns(proxyDir), '(^|[^A-Za-z0-9_])client-token', '(^|[^A-Za-z0-9_])accounts/settings/'];
 }
 
+// The relative name of the directory of a key file (keys/<profile>/<id>, where accounts-edit.cjs writes the key): a command that cd's there or names it
+// is refused. The name is not matched by a basename: a key file called `token` must not refuse `grep token src` in an account session.
+// The patterns of a key file in an account session: its key directory (absolute and home forms, and the relative name keys/<profile>/<id>, so a command that
+// cd's there or names it is refused). A file outside such a directory gets its absolute forms only.
+const keyFilePatterns = (file) => {
+  const at = file.indexOf('/keys/');
+  if (at < 0) return dirPatterns(file);
+  const dir = file.slice(0, file.lastIndexOf('/'));
+  return [...dirPatterns(dir), `(^|[^A-Za-z0-9_./-])${escapeRegExp(file.slice(at + 1, file.lastIndexOf('/')))}(?![A-Za-z0-9_-])`];
+};
+
 // JSON for OMC_PROVIDER_GUARD or OMC_ACCOUNTS_GUARD: the guard reads its lists from here. The patterns that protect the files of the profile are built here:
-// the key file, the profiles file and the settings copies directory (matched by name, so `~/...`, `$HOME/...` and a relative name after `cd` are
-// covered too; a key file with a very generic name also blocks commands that merely contain that name), then `extra` (the account session's proxy
-// patterns), then the configured patterns.
-function guardEnv(profile, extra = [], dirs = []) {
+// the key file and the profiles file. A worker's guard (the executor) matches them by basename, so `~/...`, `$HOME/...` and a relative name after `cd` are
+// covered too (a key file with a very generic name also blocks commands that merely contain that name). An account session is the user's own session: it
+// matches the absolute and home forms of the files and the relative name of the key directory, and the file tools reach the files through protectedFiles.
+// The settings copies directory is matched by name in both. Then `extra` (the account session's proxy patterns), then the configured patterns.
+function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {}) {
   const derived = [];
   const files = [];
-  for (const file of [...accountsOf(profile).map((entry) => entry.key.file), profile.file]) {
+  const keyFiles = accountsOf(profile).map((entry) => entry.key.file);
+  for (const file of [...keyFiles, profile.file]) {
     if (typeof file === 'string' && file) {
-      derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+      if (accountSession) derived.push(...(keyFiles.includes(file) ? keyFilePatterns(file) : dirPatterns(file)));
+      else derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
       files.push(file);
     }
   }
-  derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
+  if (!accountSession) derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
   return JSON.stringify({
     blockedCommands: profile.guard.blockedCommands,
     allowedCommands: profile.guard.allowedCommands,
@@ -658,6 +685,7 @@ module.exports = {
   guardCommand,
   addProvider,
   addAccountsSession,
+  writeSettingsCopy,
   SESSION_COPY_NAME,
   removeAccountsSession,
   ACCOUNT_ENV_KEYS,

@@ -189,19 +189,37 @@ const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-
 const PS_WORD = /(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\s)-[A-Za-z]{1,8}))ps(?:\.exe)?(?![A-Za-z0-9_-])/i;
 // In the account scope (commandOnly) the ps word must be the command of its statement: the first word, or the word after a wrapper; `docker ps --filter x` names ps as an argument and is no process listing of this shell.
 const PS_WRAPPERS = new Set(['command', 'exec', 'sudo', 'nohup', 'time', 'nice', 'env']);
+// The options of ps that take a value (ps -o FORMAT, ps -C NAME, ps -p PID): the next word is that value, not an option.
+const PS_VALUE_OPTIONS = new Set(['-C', '-G', '-g', '-O', '-o', '-p', '-q', '-s', '-t', '-U', '-u']);
+const PS_UNIX_LETTERS = new Set(['e', 'f', 'l', 'o', 'p']);
+// The arguments of ps (the words after the ps word) show the environment of the processes when one of them holds the environment option. In the BSD form the
+// letter e is that option (ps e, ps auxe, ps eww). A dash word of the UNIX form is read by its letters: -e (all processes) with -f, -l, -o and -p prints no environment
+// (ps -ef, ps -eo pid,args), any other letter with e (ps -eww, ps -axe) is refused. A value option takes the next word, so `-o etime` is no hit. Long options are no hit.
+const psArgumentsPrint = (args) => {
+  let value = false;
+  for (const w of args) {
+    if (value) { value = false; continue; }
+    if (PS_VALUE_OPTIONS.has(w)) { value = true; continue; }
+    if (w.startsWith('--')) continue;
+    if (w.startsWith('-')) {
+      const letters = [...w.slice(1).toLowerCase()];
+      const unix = letters.every((ch) => PS_UNIX_LETTERS.has(ch));
+      if (!unix && letters.includes('e')) return true;
+      if (unix && (letters.includes('o') || letters.includes('p'))) value = true;
+      continue;
+    }
+    if (/^[A-Za-z][A-Za-z0-9]*$/.test(w) && /e/i.test(w)) return true;
+  }
+  return false;
+};
+// The worker scope refuses every ps option word with an e (ps -e, ps -ef, PS -ef are pinned as refused there); the account scope reads the options as above.
+const psWorkerPrint = (args) => args.some((w) => (w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w));
+// `commandOnly` is the account scope: there the ps word is read as the command of its statement, and its options by psArgumentsPrint.
 const psEnvironmentHit = (text, commandOnly = false) => {
   for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
     const words = statement.trim().split(/\s+/).filter(Boolean);
-    let psSeen = false;
-    for (const [index, w] of words.entries()) {
-      if (!psSeen) {
-        if (!PS_WORD.test(w)) continue;
-        if (commandOnly && !(index === 0 || PS_WRAPPERS.has(base(words[index - 1]).toLowerCase()))) continue;
-        psSeen = true;
-        continue;
-      }
-      if ((w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w)) return true;
-    }
+    const at = words.findIndex((w, index) => PS_WORD.test(w) && (!commandOnly || index === 0 || PS_WRAPPERS.has(base(words[index - 1]).toLowerCase())));
+    if (at >= 0 && (commandOnly ? psArgumentsPrint(words.slice(at + 1)) : psWorkerPrint(words.slice(at + 1)))) return true;
   }
   return false;
 };
@@ -514,7 +532,7 @@ const printsEnvironment = (name, args) => {
       if (ENV_OPTIONS_WITH_ARGUMENT.has(w)) { i++; continue; }
       if (w.startsWith('-') || isAssignment(w)) continue;
       const command = base(w).toLowerCase();
-      return CREDENTIAL_ENV_PRINTERS.has(command) && printsEnvironment(command, args.slice(i + 1));
+      return printsCommand(command, args.slice(i + 1));
     }
     return true;
   }
@@ -522,17 +540,36 @@ const printsEnvironment = (name, args) => {
   if (name === 'set') return args.length === 0;
   return true;
 };
-// The options that take the next word as their value (sudo -u USER, sudo -g GROUP, xargs -I STR, nice -n N): that word is no command word.
-const OPTIONS_TAKING_VALUE = new Set(['-u', '--user', '-g', '--group', '-C', '--chdir', '-D', '-I', '-n', '-S', '--split-string', '-p']);
-// The command word of a statement: the first word that is no assignment, shell word, number, option (with its value) or wrapper. flock takes a lock file
-// before its command, so the word after flock is skipped too.
+// The value options of each wrapper: the word after one of them is its value, not the command word (sudo -u USER, nice -n N, time -f FORMAT). A flag that takes
+// no value (sudo -n, sudo -S, command -p, time -p, flock -n) leaves the next word as the command word. A wrapper not listed has no value option.
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['sudo', ['-u', '--user', '-g', '--group', '-C', '-D', '-p', '-r', '-t', '-T', '-U']],
+  ['nice', ['-n', '--adjustment']],
+  ['xargs', ['-I', '-n', '-L', '-P', '-s', '-d', '-a', '-E']],
+  ['timeout', ['-s', '--signal', '-k', '--kill-after']],
+  ['time', ['-f', '--format', '-o', '--output']],
+  ['exec', ['-a']],
+  ['ionice', ['-c', '-n', '-p', '-P', '-u']],
+  ['su', ['-c', '-s', '-g', '-G']],
+  ['script', ['-c', '--command']],
+  ['flock', ['-w', '--timeout', '-E', '--conflict-exit-code']],
+  ['stdbuf', ['-i', '-o', '-e']],
+  ['watch', ['-n', '--interval']],
+  ['strace', ['-o', '-e', '-p', '-s', '-u', '-E']],
+  ['ltrace', ['-o', '-e', '-p', '-s', '-u', '-E']],
+  ['doas', ['-u', '-C']],
+]);
+// The command word of a statement: the first word that is no assignment, shell word, number, option (with its value of the wrapper before it) or wrapper.
+// flock takes a lock file before its command, so the word after flock is skipped too.
 const commandWordAt = (words) => {
   let lockFile = false;
+  let wrapper = null;
   for (let i = 0; i < words.length; i += 1) {
     const w = words[i];
-    if (isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || /^\d+[smhd]?$/.test(w)) continue;
-    if (w.startsWith('-')) { if (OPTIONS_TAKING_VALUE.has(w)) i += 1; continue; }
-    if (WRAPPERS.has(base(w)) && base(w) !== 'env') { if (base(w) === 'flock') lockFile = true; continue; }
+    if (w.startsWith('-')) { if (WRAPPER_VALUE_OPTIONS.get(wrapper)?.includes(w)) i += 1; continue; }
+    if (isAssignment(w) || SHELLS.has(base(w)) || /^\d+[smhd]?$/.test(w)) continue;
+    if (base(w) === 'time' || (WRAPPERS.has(base(w)) && base(w) !== 'env')) { wrapper = base(w); if (wrapper === 'flock') lockFile = true; continue; }
+    if (SHELL_WORDS.has(w)) continue;
     if (lockFile) { lockFile = false; continue; }
     return i;
   }
@@ -552,17 +589,31 @@ const withoutRedirections = (words) => {
   }
   return out;
 };
+// A command with its arguments prints the environment: the printers of the shell and the PowerShell forms, and ps with the environment option.
+const printsCommand = (name, args) => (CREDENTIAL_ENV_PRINTERS.has(name) ? printsEnvironment(name, args) : name === 'ps' && psArgumentsPrint(args));
 const statementPrints = (text) => {
   const words = withoutRedirections(text.trim().split(/\s+/).filter(Boolean));
   const at = commandWordAt(words);
   if (at < 0) return false;
   const name = base(words[at]).toLowerCase();
   if (name === 'find') return words.some((w, k) => FIND_EXEC.has(w) && statementPrints(words.slice(k + 1).join(' ')));
-  return CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1));
+  return printsCommand(name, words.slice(at + 1));
 };
-// A here-document with a quoted delimiter holds no expansion: its body is data, and it is removed before the text is read as commands or as expansions.
+// A here-document with a quoted delimiter holds no expansion: its body is removed before the text is read as commands or as expansions. A body that a shell
+// reads (bash <<'EOF', cat <<'EOF' | sh) is read again as a shell body (shellHeredocBodies), so its commands are judged.
 const QUOTED_HEREDOC = /<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g;
 const withoutQuotedHeredocs = (quoted) => quoted.replace(QUOTED_HEREDOC, '');
+const SHELL_LINE = /(?:^|[\s;&|(/])(?:bash|sh|zsh|dash|ksh|eval|source)(?=[\s;&|)]|$)/;
+const shellHeredocBodies = (quoted) => {
+  const bodies = [];
+  for (const m of quoted.matchAll(QUOTED_HEREDOC)) {
+    const lineStart = quoted.lastIndexOf('\n', m.index) + 1;
+    const lineEnd = quoted.indexOf('\n', m.index);
+    if (!SHELL_LINE.test(quoted.slice(lineStart, lineEnd < 0 ? quoted.length : lineEnd))) continue;
+    bodies.push(m[0].slice(m[0].indexOf('\n') + 1, m[0].length - m[2].length - 1));
+  }
+  return bodies;
+};
 // The text the shell takes literally: a single-quoted string holds no expansion either.
 const literalText = (quoted) => withoutQuotedHeredocs(quoted).replace(/'[^']*'/g, "''");
 // The text outside every quoted string: a message, an argument in quotes, a here-document body.
@@ -619,12 +670,15 @@ const credentialEnvHit = (plain, quoted, depth = 0) => {
   // An unterminated quote: the rest of the text is judged unquoted as well, so a quote cannot hide a command (fail-closed).
   const statements = first.open ? [...first.statements, ...commandStatements(withoutQuotedHeredocs(quoted).replace(/["']/g, '')).statements] : first.statements;
   if (statements.some(statementPrints)) return CREDENTIAL_ENV_MESSAGE;
-  for (const body of shellBodies(quoted)) {
+  for (const body of [...shellBodies(quoted), ...shellHeredocBodies(quoted)]) {
     const inner = credentialEnvHit(body.replace(/["'\\]/g, ''), body, depth + 1);
     if (inner !== null) return inner;
   }
   return null;
 };
+// The text that reads the environment of the process of an interpreter (process.env, os.environ, ENVIRON, getenv), and the programs that run such text.
+const ENV_READER = /process\.env|Deno\.env|Bun\.env|os\.environ|\bENVIRON\b|\bgetenv\s*\(|\bENV\[|System\.getenv|\$ENV\{/i;
+const INTERPRETER_PROGRAM = /^(?:node|nodejs|bun|deno|perl|ruby|php|lua|awk|gawk|mawk|pwsh|powershell|python[\d.]*)$/i;
 function credentialReason(raw, config) {
   const joined = raw.replace(/\\\n/g, '');
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, '');
@@ -632,7 +686,9 @@ function credentialReason(raw, config) {
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
   if (psEnvironmentHit(plain, true)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
-  return builtWordDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
+  if (ENV_READER.test(plain) && programWords(plain).some((w) => INTERPRETER_PROGRAM.test(base(w)))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
+  // A glob or a brace in an argument is no command (ls src/s*, git add src/e*.ts): only the program position is read for the built names (programDenial).
+  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
 }
 
 // Returns the reason of a denial (text) or null.

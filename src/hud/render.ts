@@ -326,8 +326,8 @@ export async function render(
     if (keySource) rendered.set("apiKeySource", keySource);
   }
 
-  // The login account of this config directory is not the pool account of an account session: its label is left out there.
-  if (enabledElements.account && !context.accountPool) {
+  // The login account of this config directory is not the pool account of an account session: its label is left out there, whether or not the pool line is shown.
+  if (enabledElements.account && !context.accountSession) {
     const accountElement = renderAccount();
     if (accountElement) rendered.set("account", accountElement);
   }

@@ -60,23 +60,31 @@ const isChange = (row) => row.from != null && row.to != null && row.from !== row
 // A row that benches an account (or one of its models): it names the account in `from` and has no `to`.
 const isBench = (row) => row.from != null && row.to == null && !BOOKKEEPING.has(row.reason);
 
-// The bench that moved a session away from `row.from`: the newest bench of that account still in force at the change.
-function causeOf(rows, index, row) {
+// The bench that moved a session away from its account: the newest bench of that account, among the benches before the change, that still lasts at the
+// change. `benches` holds the benches of one account in journal order.
+function causeOf(benches, row) {
   const at = Date.parse(row.t);
-  for (let i = index - 1; i >= 0; i -= 1) {
-    const bench = rows[i];
-    if (isBench(bench) && bench.from === row.from && Number(bench.reset) > at) return bench;
+  for (let i = benches.length - 1; i >= 0; i -= 1) {
+    if (Number(benches[i].reset) > at) return benches[i];
   }
   return null;
 }
 
 // The account changes of one session, oldest first: { t, from, to, reason, cause, reset }. `cause` is the reason of the bench that moved
 // the session (see causeWord), `reset` the time that bench ends (epoch ms); both null when no bench was in force (a pin coming back).
+// One pass over the rows: the benches are collected by account as they come, so each change looks only at the benches of its own account.
 export function changesOf(rows, session) {
   const changes = [];
-  rows.forEach((row, index) => {
-    if (row.session !== session || !isChange(row)) return;
-    const cause = causeOf(rows, index, row);
+  const benches = new Map();
+  for (const row of rows) {
+    if (isBench(row)) {
+      const list = benches.get(row.from) ?? [];
+      list.push(row);
+      benches.set(row.from, list);
+      continue;
+    }
+    if (row.session !== session || !isChange(row)) continue;
+    const cause = causeOf(benches.get(row.from) ?? [], row);
     changes.push({
       t: String(row.t),
       from: row.from,
@@ -85,7 +93,7 @@ export function changesOf(rows, session) {
       cause: cause ? cause.reason : null,
       reset: cause ? Number(cause.reset) : null,
     });
-  });
+  }
   return changes;
 }
 
