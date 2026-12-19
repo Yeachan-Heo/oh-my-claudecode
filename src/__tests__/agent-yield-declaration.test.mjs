@@ -5,10 +5,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import {
   adoptPendingDeclaration,
   DECLARATION_MAX_BYTES,
@@ -58,13 +57,16 @@ describe('agent_yield declaration blocks', () => {
     expect(parseAgentDeclaration('x\n```omc-yield\n{"$ref": "#/definitions/a"}\n```').refusal).toContain('$ref');
   });
 
-  it('loads and parses from a copy of scripts/lib with no node_modules, as a plugin cache install runs it', async () => {
+  it('loads and parses in a plain node process from a copy of scripts/lib with no node_modules, as a plugin cache install runs it', () => {
+    // A child process, not an import in the test runner: the runner resolves bare packages from the project, which hides a missing dependency.
     const copy = mkdtempSync(join(tmpdir(), 'agent-yield-cache-'));
     try {
       cpSync(join(resolve(process.cwd()), 'scripts', 'lib'), join(copy, 'lib'), { recursive: true });
-      const lib = await import(pathToFileURL(join(copy, 'lib', 'agent-yield.mjs')).href);
-      const parsed = lib.parseAgentDeclaration('Check.\n```omc-yield\n{"type": "object", "required": ["files"]}\n```');
-      expect(parsed.declaration.schema).toEqual({ type: 'object', required: ['files'] });
+      const probe = join(copy, 'probe.mjs');
+      writeFileSync(probe, "import { parseAgentDeclaration } from './lib/agent-yield.mjs';\nconsole.log(JSON.stringify(parseAgentDeclaration(process.argv[2]).declaration));\n");
+      const prompt = 'Check.\n```omc-yield\n{"type": "object", "required": ["files"]}\n```';
+      const out = execFileSync(process.execPath, [probe, prompt], { encoding: 'utf8' });
+      expect(JSON.parse(out)).toEqual({ schema: { type: 'object', required: ['files'] } });
     } finally {
       rmSync(copy, { recursive: true, force: true });
     }
