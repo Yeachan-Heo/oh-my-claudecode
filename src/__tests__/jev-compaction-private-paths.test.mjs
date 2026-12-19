@@ -646,6 +646,39 @@ describe('a chain of calls, each copying what the call before it derived from a 
   });
 });
 
+describe('a copy of a withheld result past the quotation limit', () => {
+  const cfg = { privatePaths: ['/home/u/vault'], notifications: false, blockTraces: false };
+  // A distinctive line of 40 characters, which the Write copies whole: the withheld results hold it, and the copy is held for it.
+  const LINE = 'line-QX7-0c9e3b1a7f2d4e6b8a0c1d3e5f7a9b2c4d6e8f';
+  const writeId = (messages) => messages.flatMap((m) => m.toolUses || []).find((u) => u.tool === 'Write').tool_use_id;
+
+  it.each([
+    // QUOTE_MAX_CHARS of hooks/jev-compaction.mjs, which the module does not export: the withheld text is exactly the length given.
+    ['past the limit', 501000],
+    ['at the limit', 500000],
+    ['just below the limit', 499999],
+  ])('holds a Write that copies a private Read, %s', (_label, length) => {
+    const messages = conversation([
+      { ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => `${'x'.repeat(length - LINE.length - 1)}\n${LINE}` },
+      call('Write', { file_path: '/work/app/copy.txt', content: LINE }),
+    ]);
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.has(writeId(messages))).toBe(true);
+  });
+
+  it('holds a Write that copies a line of Bash output past the limit', () => {
+    // Shell output is withheld whole while a private path is set: three results of 200000 characters pass the limit.
+    const messages = conversation([
+      { ...bash('make report'), text: () => `${'b'.repeat(200000)}\n${LINE}` },
+      { ...bash('make logs'), text: () => 'l'.repeat(200000) },
+      { ...bash('make tests'), text: () => 't'.repeat(200000) },
+      call('Write', { file_path: '/work/app/copy.txt', content: LINE }),
+    ]);
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.has(writeId(messages))).toBe(true);
+  });
+});
+
 describe('a pasted tag that quotes a withheld result', () => {
   const IDENT = 'ZIRKA-4471-qm';
   const PASTES = { OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_PASTE_MIN_CHARS: '400', OMC_JEV_COMPACT_PASTE_YES: '0.7' };
