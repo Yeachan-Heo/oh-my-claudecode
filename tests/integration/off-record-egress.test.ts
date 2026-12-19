@@ -10,7 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isOffRecord, offRecordMarkerPath, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
+import { offRecordMarkedSync, offRecordMarkerPath, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
 import { register } from "../../hooks/jev-compaction.mjs";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -148,11 +148,11 @@ describe("off-record egress", () => {
   }
 
   it("notify sends nothing for an off-record session and sends once after on-record", async () => {
-    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
     expect(await notifySession(SESSION)).toBeNull();
     expect(notified).toHaveLength(0);
 
-    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: false }, env);
+    setOffRecord({ sessionId: SESSION, offRecord: false }, env);
     expect(await notifySession(SESSION)).not.toBeNull();
     expect(notified).toEqual([NOTIFY_URL]);
   });
@@ -162,17 +162,17 @@ describe("off-record egress", () => {
     expect(notified).toEqual([NOTIFY_URL]);
   });
 
-  it("the state is kept when the switch is unset: notify sends as before, the memory guards still read off-record", async () => {
-    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
+  it("the marker is kept when the switch is unset: notify sends as before", async () => {
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
     delete process.env.OMC_OFF_RECORD;
     delete env.OMC_OFF_RECORD;
     expect(await notifySession(SESSION)).not.toBeNull();
     expect(notified).toEqual([NOTIFY_URL]);
-    expect(await isOffRecord(SESSION, cwd)).toBe(true);
+    expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(true);
   });
 
   it("recordJevShadow in a process with the session set sends no Jev request and runs no resolver", async () => {
-    await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
     const script = `
       const shadow = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "jev-shadow.mjs")).href)});
       const { JEV_POINTS } = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "jev-points.mjs")).href)});
@@ -198,7 +198,7 @@ describe("off-record egress", () => {
     expect(off.exitCode, off.stderr).toBe(0);
     expect(stub.requests).toHaveLength(0);
     expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(true);
-    expect(await isOffRecord(SESSION, cwd)).toBe(true);
+    expect(offRecordMarkedSync(SESSION, env)).toBe(true);
   });
 
   it("keyword-detector control: the same prompt without the switch line sends the Jev request", async () => {
@@ -207,13 +207,13 @@ describe("off-record egress", () => {
     expect(stub.requests.length).toBeGreaterThan(0);
   });
 
-  it("omc: on-record removes the marker and the state, and the next notify sends one request", async () => {
+  it("omc: on-record removes the marker, and the next notify sends one request", async () => {
     await runScript("keyword-detector.mjs", { prompt: TASK_SIZE_PROMPT, cwd, session_id: SESSION }, env, cwd);
     expect(stub.requests).toHaveLength(0);
     const on = await runScript("keyword-detector.mjs", { prompt: "omc: on-record\nuse ralph to fix this in src/app.ts", cwd, session_id: SESSION }, env, cwd);
     expect(on.exitCode, on.stderr).toBe(0);
     expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(false);
-    expect(await isOffRecord(SESSION, cwd)).toBe(false);
+    expect(offRecordMarkedSync(SESSION, env)).toBe(false);
     expect(await notifySession(SESSION)).not.toBeNull();
     expect(notified).toEqual([NOTIFY_URL]);
   });
@@ -233,6 +233,7 @@ describe("off-record egress: the compaction module", () => {
   // The host of the module through register(on): real files under dir, every request of Jev counted.
   function hostOf(env: Record<string, string>) {
     const fetches: string[] = [];
+    const compacts: string[] = [];
     // Twelve tool calls, each with a long result: the results are the candidates of the compaction.
     const rows = Array.from({ length: 12 }, (_, i) => [
       { role: "assistant", text: `reading file ${i}`, toolUses: [{ tool_use_id: `t${i}`, tool: "Bash", input: { command: `cat file${i}.txt` } }], toolResults: [] },
@@ -271,11 +272,20 @@ describe("off-record egress: the compaction module", () => {
         id: async () => SESSION,
         usage: async () => ({ context: { tokens: 190000, window: 200000 } }),
         messages: async (options?: { as?: string }) => (options?.as === "api" ? api : rows),
-        compact: async () => ({}),
+        compact: async () => { compacts.push("compact"); return {}; },
       },
       ui: { log: () => {}, toast: () => {} },
     };
-    return { $, fetches, rows };
+    return { $, fetches, compacts, rows };
+  }
+
+  // The threshold handler of the main loop, on one turn that is over the threshold.
+  async function thresholdOf(env: Record<string, string>) {
+    const host = hostOf(env);
+    const handlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    register((event: string, hook: (...args: unknown[]) => Promise<unknown>) => { handlers[event] = hook; });
+    await handlers["turn.complete"](host.$, Object.freeze({}), async () => ({}));
+    return { fetches: host.fetches, compacts: host.compacts };
   }
 
   async function compactWith(env: Record<string, string>) {
@@ -295,6 +305,23 @@ describe("off-record egress: the compaction module", () => {
     const { out, fetches, next } = await compactWith(env);
     expect(fetches).toHaveLength(0);
     expect(out).toEqual(await next());
+  });
+
+  it("the threshold of the main loop (turn.complete) sends no request and asks for no compaction with the marker", async () => {
+    const jevLogs = join(dir, "jev-logs");
+    mkdirSync(join(jevLogs, "off-record"), { recursive: true });
+    writeFileSync(join(jevLogs, "off-record", SESSION), "");
+    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
+    const { fetches, compacts } = await thresholdOf(env);
+    expect(fetches).toHaveLength(0);
+    expect(compacts).toHaveLength(0);
+  });
+
+  it("control: the same threshold without the marker sends its requests", async () => {
+    const jevLogs = join(dir, "jev-logs");
+    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
+    const { fetches } = await thresholdOf(env);
+    expect(fetches.length).toBeGreaterThan(0);
   });
 
   it("control: the same session without the marker is compacted through Jev", async () => {

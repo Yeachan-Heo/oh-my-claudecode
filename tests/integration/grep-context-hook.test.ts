@@ -95,7 +95,7 @@ function grepTool(content: string, input: Record<string, unknown> = { pattern: '
 }
 
 function lastStatus(tmp: string): string | undefined {
-  const file = join(tmp, 'omc-grep-context', 'last.json');
+  const file = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`, 'last.json');
   if (!existsSync(file)) return undefined;
   return (JSON.parse(readFileSync(file, 'utf8')) as { status: string }).status;
 }
@@ -203,6 +203,33 @@ exit ${exitCode}
       const cwd = project();
       indexed(cwd);
       const bin = fakeCodegraph(cwd, 1);
+      const run = runHook(bash('grep -rn needle .', './a.ts:3:  return needle(x);'), {
+        cwd,
+        env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
+      });
+      expect(run.status).toBe(0);
+      expect(run.context).toContain('a.ts:3 w funkcji alpha');
+      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+    });
+
+    it.skipIf(!posix)('adds no graph for a file newer than the index, and keeps the block', () => {
+      const cwd = project();
+      indexed(cwd);
+      // Edited after the index was written: its callers are stale, so the graph is dropped.
+      const future = new Date(Date.now() + 60_000);
+      utimesSync(join(cwd, 'a.ts'), future, future);
+      const bin = fakeCodegraph(cwd, 0);
+      const run = runHook(bash('grep -rn needle .', './a.ts:3:  return needle(x);'), {
+        cwd,
+        env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
+      });
+      expect(run.context).toContain('a.ts:3 w funkcji alpha');
+      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+    });
+
+    it('adds the plain block, and no graph, when there is no index', () => {
+      const cwd = project();
+      const bin = fakeCodegraph(cwd, 0);
       const run = runHook(bash('grep -rn needle .', './a.ts:3:  return needle(x);'), {
         cwd,
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },

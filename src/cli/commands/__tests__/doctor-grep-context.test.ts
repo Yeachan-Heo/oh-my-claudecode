@@ -33,7 +33,7 @@ function printed(): string {
 
 describe('omc doctor grep-context', () => {
   it('shows the last hook status from last.json', async () => {
-    const dir = join(tmp, 'omc-grep-context');
+    const dir = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'last.json'), JSON.stringify({ status: 'skipped-unsupported', at: 1 }));
     const code = await doctorGrepContextCommand({ json: false });
@@ -58,7 +58,7 @@ describe('omc doctor grep-context', () => {
   });
 
   it('prints one JSON object with the last status when json is set', async () => {
-    const dir = join(tmp, 'omc-grep-context');
+    const dir = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'last.json'), JSON.stringify({ status: 'annotated', at: 2 }));
     await doctorGrepContextCommand({ json: true });
