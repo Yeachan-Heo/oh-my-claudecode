@@ -848,6 +848,15 @@ describe.each([
     for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
   });
 
+  it('masks a Google API key and the ABIA and ACCA AWS key ids, also when they hold only letters', () => {
+    const cases = [
+      ['key AIza' + 'abcdefghijklmnopqrstuvwxyzABCDEFGHI', 'key AIza***'],
+      ['ABIAIOSFODNN7EXAMPLE', 'ABIA***'],
+      ['ACCAIOSFODNN7EXAMPLE', 'ACCA***'],
+    ];
+    for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
+  });
+
   it('masks a value that only shows once the first value of its field is masked (the second pass reads what the first one made)', () => {
     const cases = [
       ["x-api-key: [}]'= hunter2zz \\u0061", 'x-api-key: *** \\u0061'],

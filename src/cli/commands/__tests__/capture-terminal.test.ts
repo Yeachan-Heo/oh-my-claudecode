@@ -1,0 +1,210 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { captureTeamPane } from '../../../team/tmux-session.js';
+import { captureTerminalCommand, sgrToHtml } from '../capture-terminal.js';
+
+vi.mock('../../../team/tmux-session.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/tmux-session.js')>();
+  return { ...actual, captureTeamPane: vi.fn(async () => 'herdr pane text\n') };
+});
+
+const EVIDENCE_FILES = ['metadata.json', 'terminal-ansi.txt', 'terminal.html', 'terminal.txt'];
+
+let tempDirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-capture-terminal-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe('sgrToHtml', () => {
+  it('closes the colour span on the reset sequence', () => {
+    expect(sgrToHtml('\x1b[31mred\x1b[0m plain')).toBe('<span style="color:#cd0000">red</span> plain');
+  });
+
+  it('escapes < and & in the text', () => {
+    expect(sgrToHtml('a < b & c')).toBe('a &lt; b &amp; c');
+  });
+
+  it('restores the default foreground with 39 and the default background with 49', () => {
+    expect(sgrToHtml('\x1b[31;42mx\x1b[39my\x1b[49mz')).toBe(
+      '<span style="color:#cd0000;background-color:#00cd00">x</span><span style="background-color:#00cd00">y</span>z',
+    );
+  });
+
+  it('reads a 256-colour foreground group and keeps the parameters after it', () => {
+    expect(sgrToHtml('\x1b[38;5;196mred\x1b[0m')).toBe('<span style="color:rgb(255,0,0)">red</span>');
+    expect(sgrToHtml('\x1b[38;5;1;1mx\x1b[0m')).toBe('<span style="color:#cd0000;font-weight:bold">x</span>');
+  });
+
+  it('reads a truecolour foreground whose channel values are not SGR codes', () => {
+    expect(sgrToHtml('\x1b[38;2;0;1;30mx\x1b[0m')).toBe('<span style="color:rgb(0,1,30)">x</span>');
+  });
+
+  it('renders the background of 16-colour, 256-colour and truecolour sequences', () => {
+    expect(sgrToHtml('\x1b[42mx\x1b[0m')).toBe('<span style="background-color:#00cd00">x</span>');
+    expect(sgrToHtml('\x1b[48;5;21mx\x1b[0m')).toBe('<span style="background-color:rgb(0,0,255)">x</span>');
+    expect(sgrToHtml('\x1b[48;2;10;20;30mx\x1b[0m')).toBe('<span style="background-color:rgb(10,20,30)">x</span>');
+  });
+
+  it('swaps foreground and background for reverse video and ends it with 27', () => {
+    expect(sgrToHtml('\x1b[31;7mx\x1b[27my')).toBe(
+      '<span style="color:#ffffff;background-color:#cd0000">x</span><span style="color:#cd0000">y</span>',
+    );
+  });
+});
+
+describe('captureTerminalCommand --from-file', () => {
+  afterEach(() => {
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    tempDirs = [];
+  });
+
+  it('writes the four evidence files for an ANSI fixture', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, '\x1b[31mred text\x1b[0m\nplain < & line\n');
+    const out = join(dir, 'out');
+
+    const code = await captureTerminalCommand({ fromFile: fixture, out, cols: 80, rows: 24 });
+
+    expect(code).toBe(0);
+    expect(readdirSync(out).sort()).toEqual(EVIDENCE_FILES);
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).not.toContain('\x1b');
+    expect(readFileSync(join(out, 'terminal-ansi.txt'), 'utf8')).toContain('\x1b[31m');
+    expect(readFileSync(join(out, 'terminal.html'), 'utf8')).toContain(
+      '<span style="color:#cd0000">red text</span>',
+    );
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({
+      cols: 80,
+      rows: 24,
+      source: 'fixture',
+      ansi: true,
+    });
+  });
+
+  it('masks secrets in every evidence file by default', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, '\x1b[31mtoken sk-abcdefghijklmnop1234\x1b[0m\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abcdefghijklmnop1234');
+    }
+  });
+
+  it('writes the captured text unmasked with mask: false', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'token sk-abcdefghijklmnop1234\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out, mask: false })).toBe(0);
+
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('abcdefghijklmnop1234');
+  });
+
+  it('fails with a usage error when neither --pane nor --from-file is given', async () => {
+    expect(await captureTerminalCommand({ out: tempDir() })).toBe(2);
+  });
+
+  it('fails with a usage error when --pane and --from-file are both given', async () => {
+    const dir = tempDir();
+    expect(await captureTerminalCommand({ pane: '%1', fromFile: join(dir, 'in.ans'), out: dir })).toBe(2);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for tmux', () => {
+  let savedPath: string | undefined;
+  let savedCmux: string | undefined;
+
+  beforeEach(() => {
+    savedPath = process.env.PATH;
+    savedCmux = process.env.CMUX_SURFACE_ID;
+    delete process.env.CMUX_SURFACE_ID;
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    if (savedCmux === undefined) delete process.env.CMUX_SURFACE_ID;
+    else process.env.CMUX_SURFACE_ID = savedCmux;
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    tempDirs = [];
+  });
+
+  it('captures plain and ANSI text with two capture-pane calls', async () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    const log = join(dir, 'calls.log');
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        `echo "$@" >> "${log}"`,
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        '  *"-e -p"*) printf "\\033[31mred\\033[0m\\n" ;;',
+        '  *"-p -t"*) echo "red" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    const code = await captureTerminalCommand({ pane: '%1', out });
+
+    expect(code).toBe(0);
+    const captureCalls = readFileSync(log, 'utf8')
+      .split('\n')
+      .filter((line) => line.includes('capture-pane'));
+    expect(captureCalls).toHaveLength(2);
+    expect(readFileSync(join(out, 'terminal-ansi.txt'), 'utf8')).toContain('\x1b[31m');
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({
+      cols: 80,
+      rows: 24,
+      source: 'live',
+      ansi: true,
+    });
+  });
+});
+
+describe('captureTerminalCommand --pane for herdr', () => {
+  afterEach(() => {
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    tempDirs = [];
+  });
+
+  it('writes plain text as the ANSI file and records ansi: false', async () => {
+    const out = join(tempDir(), 'out');
+
+    const code = await captureTerminalCommand({ pane: 'w2FQ:p16', out });
+
+    expect(code).toBe(0);
+    expect(vi.mocked(captureTeamPane)).toHaveBeenCalledWith('w2FQ:p16');
+    expect(readFileSync(join(out, 'terminal-ansi.txt'), 'utf8')).toBe(
+      readFileSync(join(out, 'terminal.txt'), 'utf8'),
+    );
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({
+      cols: null,
+      rows: null,
+      source: 'live',
+      ansi: false,
+    });
+  });
+
+  it('fails when the pane returns no text', async () => {
+    vi.mocked(captureTeamPane).mockResolvedValueOnce('');
+    const out = join(tempDir(), 'out');
+
+    expect(await captureTerminalCommand({ pane: 'w2FQ:p16', out })).toBe(1);
+  });
+});
