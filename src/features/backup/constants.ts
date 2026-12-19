@@ -20,8 +20,9 @@ export const CONFIG_PREFIX = 'omc-config/';
 export const REDACTED_VALUE = '[redacted]';
 
 /**
- * Keys whose values are masked in `.omc-config.json`: bot tokens, app and signing secrets, and the
- * webhook URLs and headers that carry credentials.
+ * Keys whose values are masked in the exported configuration files (`.omc-config.json`, the user
+ * and the project `omc.jsonc`): bot tokens, app and signing secrets, the webhook URLs and headers
+ * that carry credentials, and API keys.
  */
 export const SECRET_KEYS: ReadonlySet<string> = new Set([
   'botToken',
@@ -30,4 +31,5 @@ export const SECRET_KEYS: ReadonlySet<string> = new Set([
   'webhookUrl',
   'url',
   'headers',
+  'apiKey',
 ]);

@@ -1388,10 +1388,10 @@ const backupCmd = program
 
 backupCmd
   .command('export')
-  .description('Write an archive of the OMC state and configuration (notification tokens masked by default)')
+  .description('Write an archive of the OMC state and configuration (secrets masked by default)')
   .requiredOption('--out <file>', 'Archive file to create (an existing file is not overwritten)')
   .option('--include-logs', 'Include the logs directory')
-  .option('--include-secrets', 'Keep notification tokens and webhook URLs unmasked')
+  .option('--include-secrets', 'Keep notification tokens, webhook URLs and API keys unmasked')
   .addHelpText('after', `
 Examples:
   $ omc backup export --out ~/omc-backup.ndjson

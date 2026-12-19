@@ -716,7 +716,7 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 ```
 
 - `export` writes a new NDJSON file with mode 0600 and refuses to overwrite one. Lock files, rollback leftovers, and atomic-write temporaries are left out; `logs/` only with `--include-logs`. Symbolic links are not followed.
-- Notification tokens, app and signing secrets, and webhook URLs in `.omc-config.json` are replaced by `[redacted]` unless `--include-secrets` is given.
+- Notification tokens, app and signing secrets, webhook URLs and headers, and API keys (for example `mcpServers.exa.apiKey`) are replaced by `[redacted]` unless `--include-secrets` is given. The masked files are `.omc-config.json`, the user `config.jsonc` and the project `.claude/omc.jsonc`; each is written back as plain JSON, so its comments are not kept.
 - Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
 - `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
 - `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.

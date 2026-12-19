@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { RESTORE_FORMAT, RESTORE_INTENT_FILE, RESTORE_RECEIPT_FILE } from './constants.js';
 import { sha256Hex } from './format.js';
 import type { BackupFile, ParsedBackup } from './types.js';
@@ -14,12 +14,35 @@ export function isSameOrInside(path: string, root: string): boolean {
   return target === base || target.startsWith(`${base}${sep}`);
 }
 
+function existsNoFollow(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The absolute path with its symbolic links resolved, for a path that may not exist yet: the nearest
+ * existing ancestor is resolved and the rest of the path is appended. A dangling link is not
+ * skipped, so its resolution fails rather than letting a write follow it.
+ */
+function resolveThroughLinks(path: string): string {
+  const absolute = resolve(path);
+  let existing = absolute;
+  while (!existsNoFollow(existing) && dirname(existing) !== existing) existing = dirname(existing);
+  return join(realpathSync(existing), relative(existing, absolute));
+}
+
 /**
  * Refuses a restore destination that is the active state root or inside it, or that exists
  * and is not an empty directory. A destination that does not exist yet is allowed.
  */
 export function checkRestoreDestination(destination: string, activeRoot: string): void {
-  if (isSameOrInside(destination, activeRoot)) throw new Error('destination is the active state root or inside it');
+  if (isSameOrInside(resolveThroughLinks(destination), resolveThroughLinks(activeRoot))) {
+    throw new Error('destination is the active state root or inside it');
+  }
   if (!existsSync(destination)) return;
   if (!statSync(destination).isDirectory()) throw new Error('destination exists and is not a directory');
   if (readdirSync(destination).length > 0) throw new Error('destination is not empty');
@@ -45,7 +68,7 @@ export function restoreBackupFiles(destination: string, parsed: ParsedBackup): v
     if (reserved.has(file.path)) throw new Error(`${file.path} uses a name reserved for restore bookkeeping`);
   }
 
-  mkdirSync(destination, { recursive: true });
+  mkdirSync(destination, { recursive: true, mode: 0o700 });
   writeFileSync(
     join(destination, RESTORE_INTENT_FILE),
     jsonLine({
@@ -58,8 +81,8 @@ export function restoreBackupFiles(destination: string, parsed: ParsedBackup): v
   );
   for (const file of parsed.files) {
     const target = targetPath(destination, file);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, file.data, { flag: 'wx' });
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    writeFileSync(target, file.data, { flag: 'wx', mode: file.mode });
   }
   for (const file of parsed.files) {
     const actual = readFileSync(targetPath(destination, file));

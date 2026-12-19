@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { parseJsonc } from '../../utils/jsonc.js';
 import { CONFIG_PREFIX, REDACTED_VALUE, SECRET_KEYS } from './constants.js';
 import type { BackupFile, BackupLocations, CollectOptions } from './types.js';
 
@@ -72,7 +73,7 @@ export function maskSecrets(value: unknown): unknown {
 function maskedConfig(raw: Buffer, file: string): Buffer {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw.toString('utf8'));
+    parsed = parseJsonc(raw.toString('utf8'));
   } catch {
     throw new Error(`${file} is not valid JSON, so its secrets cannot be masked; export it with --include-secrets`);
   }
@@ -87,20 +88,18 @@ export function collectBackupFiles(locations: BackupLocations, options: CollectO
   const files: BackupFile[] = [];
   if (existsSync(locations.omcRoot)) walkStateRoot(locations.omcRoot, '', options, files);
 
-  const plainConfigs: Array<[string, string]> = [
+  const configs: Array<[string, string]> = [
     [`${CONFIG_PREFIX}user-config.jsonc`, locations.userConfigFile],
     [`${CONFIG_PREFIX}project-config.jsonc`, locations.projectConfigFile],
+    [`${CONFIG_PREFIX}omc-config.json`, locations.claudeConfigFile],
   ];
-  for (const [path, file] of plainConfigs) {
-    if (regularFile(file)) files.push({ path, ...readStableFile(file) });
-  }
-
-  if (regularFile(locations.claudeConfigFile)) {
-    const stable = readStableFile(locations.claudeConfigFile);
+  for (const [path, file] of configs) {
+    if (!regularFile(file)) continue;
+    const stable = readStableFile(file);
     files.push({
-      path: `${CONFIG_PREFIX}omc-config.json`,
+      path,
       mode: stable.mode,
-      data: options.includeSecrets ? stable.data : maskedConfig(stable.data, locations.claudeConfigFile),
+      data: options.includeSecrets ? stable.data : maskedConfig(stable.data, file),
     });
   }
   return files;
