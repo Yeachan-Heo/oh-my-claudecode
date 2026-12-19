@@ -1,7 +1,7 @@
 import { join } from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { runInChildProcess, runInWorker } from '../run-in-worker.js';
+import { runInChildProcess, runInWorker, toolWorkerScriptPath } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
 beforeAll(() => {
@@ -27,6 +27,18 @@ describe('runInChildProcess', () => {
   it('rejects an unknown task', async () => {
     await expect(runInChildProcess('nosuchtask', {}, 10_000)).rejects.toThrow(/Unknown tool task/);
   }, 20_000);
+
+  it('ends a child at its own deadline, with no parent timer running, while its task is stuck', async () => {
+    // Spawned directly, so no parent timer exists. The busy task blocks the child's main thread; only the child's own
+    // watchdog can end it, by SIGKILL, at the deadline.
+    const child = spawn(process.execPath, [toolWorkerScriptPath()], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    const started = Date.now();
+    child.stdin.end(JSON.stringify({ task: 'busy', payload: { ms: 60_000 }, deadlineMs: 300 }));
+    await exited;
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(child.signalCode).toBe('SIGKILL');
+  }, 30_000);
 });
 
 describe('runInWorker', () => {
