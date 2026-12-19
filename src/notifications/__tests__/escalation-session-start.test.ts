@@ -2,22 +2,25 @@
  * SessionStart view of open escalations.
  *
  * Runs scripts/session-start.mjs as Claude Code does. The plugin dist is not
- * needed: the view reads the state file, and the same-start stale step is skipped
- * when dist is absent.
+ * needed for the view: it reads the state file. The re-escalation child needs
+ * dist/notifications/escalation.js, so the re-escalation tests point
+ * CLAUDE_PLUGIN_ROOT at a stub dist.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
 const REPO_ROOT = join(import.meta.dirname, "../../..");
 const SESSION_START = join(REPO_ROOT, "scripts", "session-start.mjs");
 const BLOCK_LIMIT_BYTES = 600;
+const CLOSE_TAG = "</session-restore>";
 
 let project: string;
 let configDir: string;
+let pluginRoot: string;
 
 function entry(id: string, severity: string, minutesAgo = 1): Record<string, unknown> {
   return {
@@ -39,9 +42,28 @@ function writeEscalations(escalations: Array<Record<string, unknown>>): void {
   writeFileSync(join(stateDir, "escalations.json"), JSON.stringify({ escalations }));
 }
 
-function sessionStart(env: Record<string, string>): string {
+// A stub dist: the child imports dist/notifications/escalation.js and calls reescalateStale(file).
+// It writes the file argument to the marker named by OMC_TEST_REESCALATE_MARKER.
+function writeStubDist(): void {
+  mkdirSync(join(pluginRoot, "dist", "notifications"), { recursive: true });
+  writeFileSync(join(pluginRoot, "package.json"), JSON.stringify({ type: "module" }));
+  writeFileSync(
+    join(pluginRoot, "dist", "notifications", "escalation.js"),
+    [
+      'import { writeFileSync } from "node:fs";',
+      "export async function reescalateStale(file) {",
+      "  writeFileSync(process.env.OMC_TEST_REESCALATE_MARKER, file);",
+      "  return [];",
+      "}",
+      "",
+    ].join("\n"),
+  );
+}
+
+function sessionStart(env: Record<string, string>, root?: string): string {
   const childEnv: Record<string, string> = { ...(process.env as Record<string, string>), CLAUDE_CONFIG_DIR: configDir, ...env };
   delete childEnv.CLAUDE_PLUGIN_ROOT;
+  if (root !== undefined) childEnv.CLAUDE_PLUGIN_ROOT = root;
   delete childEnv.OMC_STATE_DIR;
   if (!("OMC_ESCALATION" in env)) delete childEnv.OMC_ESCALATION;
   const result = spawnSync(process.execPath, [SESSION_START], {
@@ -55,17 +77,30 @@ function sessionStart(env: Record<string, string>): string {
   return output.hookSpecificOutput?.additionalContext ?? "";
 }
 
+// The whole wrapped block, <session-restore> tag included, or "" when there is none.
 function escalationBlock(context: string): string {
-  const start = context.indexOf("[ESCALATIONS]");
-  if (start < 0) return "";
-  const end = context.indexOf("</session-restore>", start);
-  return context.slice(start, end < 0 ? undefined : end);
+  const marker = context.indexOf("[ESCALATIONS]");
+  if (marker < 0) return "";
+  const start = context.lastIndexOf("<session-restore>", marker);
+  const end = context.indexOf(CLOSE_TAG, marker);
+  return context.slice(start, end < 0 ? undefined : end + CLOSE_TAG.length);
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return check();
 }
 
 beforeEach(() => {
   project = mkdtempSync(join(tmpdir(), "omc-escalation-start-"));
   configDir = join(project, "claude-config");
+  pluginRoot = join(project, "plugin");
   mkdirSync(configDir, { recursive: true });
+  mkdirSync(pluginRoot, { recursive: true });
   // A .git entry makes the directory a workspace for the state root (<project>/.omc).
   mkdirSync(join(project, ".git"));
 });
@@ -87,6 +122,22 @@ describe("SessionStart escalation block", () => {
     expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(BLOCK_LIMIT_BYTES);
   });
 
+  it("cuts a long list to the 600-byte limit, names the rows left out, and keeps HIGH rows first", () => {
+    // 15 HIGH and 15 MEDIUM rows do not fit in 600 bytes: about 11 rows fit, all of them HIGH.
+    writeEscalations(
+      Array.from({ length: 30 }, (_, i) => entry(`esc-${String(i).padStart(2, "0")}`, i < 15 ? "HIGH" : "MEDIUM", i + 1)),
+    );
+
+    const block = escalationBlock(sessionStart({ OMC_ESCALATION: "1" }));
+
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(BLOCK_LIMIT_BYTES);
+    const shown = block.match(/^- esc-\d+ HIGH /gm) ?? [];
+    expect(shown.length).toBeGreaterThan(0);
+    expect(block).not.toContain("MEDIUM");
+    expect(block).toContain(`... ${30 - shown.length} more: omc escalate list`);
+    expect(block).toContain("Unacknowledged escalations: 30.");
+  });
+
   it("leaves out the severities whose routes do not name the inbox", () => {
     writeFileSync(join(configDir, ".omc-config.json"), JSON.stringify({ escalation: { routes: { medium: ["webhook"] } } }));
     writeEscalations([entry("esc-medium", "MEDIUM"), entry("esc-high", "HIGH")]);
@@ -103,5 +154,29 @@ describe("SessionStart escalation block", () => {
 
     writeEscalations([entry("esc-open", "HIGH")]);
     expect(escalationBlock(sessionStart({}))).toBe("");
+  });
+});
+
+describe("SessionStart re-escalation of stale entries", () => {
+  it("starts a background child with OMC_ESCALATION=1 that re-escalates the store of this project", async () => {
+    writeStubDist();
+    writeEscalations([entry("esc-stale", "HIGH", 300)]);
+    const marker = join(project, "reescalated.txt");
+
+    sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+    expect(await waitFor(() => existsSync(marker))).toBe(true);
+    expect(readFileSync(marker, "utf8")).toMatch(/[\\/]\.omc[\\/]state[\\/]escalations\.json$/);
+  });
+
+  it("starts no child without OMC_ESCALATION", async () => {
+    writeStubDist();
+    writeEscalations([entry("esc-stale", "HIGH", 300)]);
+    const marker = join(project, "reescalated.txt");
+
+    sessionStart({ OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(existsSync(marker)).toBe(false);
   });
 });
