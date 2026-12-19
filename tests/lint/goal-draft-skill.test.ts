@@ -26,4 +26,15 @@ describe('goal-draft skill', () => {
   it('names no paths of the maintainer machine', () => {
     expect(SKILL).not.toMatch(/\/var\/tmp|\/root\//);
   });
+
+  it('names no model.goal* settings, which Claude Code does not read', () => {
+    expect(SKILL).not.toMatch(/goalMax|model\.goal/);
+  });
+
+  it('states the real Goal bounds: /goal clear and no turn or time ceiling', () => {
+    expect(SKILL).toContain('/goal clear');
+    expect(SKILL).toContain('no turn or time ceiling');
+    expect(SKILL).not.toContain('Goal token budget');
+    expect(SKILL).not.toContain('until a limit is hit');
+  });
 });
