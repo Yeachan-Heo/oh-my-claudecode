@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,8 @@ import { compactPluginSkillPayload } from '../../src/installer/index.js';
 // Tests for skills/compress-file/scripts/compress-check.mjs on temp files only (no network, no home directory).
 const SKILL_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'compress-file');
 const SCRIPT = join(SKILL_DIR, 'scripts', 'compress-check.mjs');
-const GATE = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts', 'ci', 'check-multirepo-paths.mjs');
+const REPO_SCRIPTS = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts');
+const GATE = join(REPO_SCRIPTS, 'ci', 'check-multirepo-paths.mjs');
 const SKILL_TEXT = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 
 const ORIGINAL = [
@@ -237,6 +238,9 @@ describe.skipIf(process.platform === 'win32')('compress-file in a compacted plug
   function compactedInstall(): string {
     const root = tempDir();
     cpSync(SKILL_DIR, join(root, 'skills', 'compress-file'), { recursive: true });
+    // The plugin payload ships scripts/lib next to skills/, and the checker imports state-root.mjs from there.
+    mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
+    cpSync(join(REPO_SCRIPTS, 'lib', 'state-root.mjs'), join(root, 'scripts', 'lib', 'state-root.mjs'));
     expect(compactPluginSkillPayload(root).errors).toEqual([]);
     return root;
   }

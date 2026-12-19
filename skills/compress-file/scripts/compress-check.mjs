@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getProjectOmcDir } from '../../../scripts/lib/state-root.mjs';
 
 const MIN_SAVED_PERCENT = 10;
 const NONCE_ATTEMPTS = 100;
@@ -180,7 +181,7 @@ function main(argv) {
       return result.violations.length > 0 ? 1 : 0;
     }
 
-    const backupDir = join(process.cwd(), '.omc', 'compress-backup');
+    const backupDir = join(getProjectOmcDir(process.cwd()), 'compress-backup');
     const result = applyCompression(originalPath, compressedPath, backupDir);
     if (!result.ok) {
       for (const violation of result.violations) console.log(`violation: ${violation}`);
