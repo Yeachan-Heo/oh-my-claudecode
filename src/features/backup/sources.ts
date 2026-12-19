@@ -1,7 +1,18 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseJsonc } from '../../utils/jsonc.js';
-import { CONFIG_PREFIX, MAX_STATE_BYTES, REDACTED_VALUE, SECRET_KEY_CONTAINS, SECRET_KEY_SUFFIX, SECRET_KEYS } from './constants.js';
+import {
+  CONFIG_PREFIX,
+  MAX_STATE_BYTES,
+  REDACTED_VALUE,
+  SECRET_KEY_CONTAINS,
+  SECRET_KEY_SUFFIX,
+  SECRET_KEYS,
+  SECRET_TOKEN_KEY,
+  SECRET_URI_KEY,
+  TOKEN_BUDGET_PREFIX,
+  URI_PASSWORD,
+} from './constants.js';
 import type { BackupFile, BackupLocations, CollectOptions } from './types.js';
 
 /** Temporary files written by atomic-write: `.<name>.tmp.<id>`. */
@@ -95,16 +106,22 @@ function walkStateRoot(root: string, relDir: string, options: CollectOptions, ou
 }
 
 function isSecretKey(key: string): boolean {
-  return SECRET_KEYS.has(key) || SECRET_KEY_SUFFIX.test(key) || SECRET_KEY_CONTAINS.test(key);
+  const token = SECRET_TOKEN_KEY.test(key) && !TOKEN_BUDGET_PREFIX.test(key);
+  return token || SECRET_KEYS.has(key) || SECRET_KEY_SUFFIX.test(key) || SECRET_KEY_CONTAINS.test(key);
+}
+
+/** One entry of a configuration object: a secret key is replaced whole, a Uri key keeps its URL but not its password. */
+function maskEntry(key: string, child: unknown): unknown {
+  if (isSecretKey(key)) return REDACTED_VALUE;
+  if (typeof child === 'string' && SECRET_URI_KEY.test(key)) return child.replace(URI_PASSWORD, `$1${REDACTED_VALUE}@`);
+  return maskSecrets(child);
 }
 
 /** Replaces every secret value in a parsed configuration document, at any depth. */
 export function maskSecrets(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(maskSecrets);
   if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, isSecretKey(key) ? REDACTED_VALUE : maskSecrets(child)]),
-    );
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, maskEntry(key, child)]));
   }
   return value;
 }

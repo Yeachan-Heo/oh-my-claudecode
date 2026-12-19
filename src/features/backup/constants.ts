@@ -35,20 +35,37 @@ export const REDACTED_VALUE = '[redacted]';
 /**
  * Keys whose whole value is masked in the exported configuration files (`.omc-config.json`, the user
  * and the project `omc.jsonc`) at any depth: `env` (the environment of an MCP server, all of it, since its
- * plain names are not told apart from secret ones), `headers` and `url`.
+ * plain names are not told apart from secret ones) and `headers`.
  */
-export const SECRET_KEYS: ReadonlySet<string> = new Set(['env', 'headers', 'url']);
+export const SECRET_KEYS: ReadonlySet<string> = new Set(['env', 'headers']);
 
 /**
  * Key names that contain a webhook, so `webhookUrl`, `webhookURL` and `DISCORD_WEBHOOK_URL` are masked.
  */
 export const SECRET_KEY_CONTAINS = /webhook/i;
 
+/** Key names that end in `token` or `tokens`. */
+export const SECRET_TOKEN_KEY = /tokens?$/i;
+
+/**
+ * A token key that starts with one of these numeric-budget words is a count, not a credential: `maxTokens` stays visible.
+ */
+export const TOKEN_BUDGET_PREFIX = /^(max|min|num|total|count|limit)/i;
+
 /**
  * Key names that end in a credential word, so `botToken`, `appSecret`, `signingSecret`, `apiKey`, `AWS_SECRET_ACCESS_KEY`,
- * privateKey`, `secretKey`, `apiKeys`, `secrets`, `passphrase`, `dsn`, `cookie`, `connectionString`, `DATABASE_URL` and `GITHUB_TOKEN` are masked. `maxTokens` is not.
- * Masking is by key name only: a secret inside a value under a name that is not listed (an `args` entry such as `--api-key`,
- * or a password inside a URL under any other name) is not masked; docs/REFERENCE.md states this limit.
+ * `privateKey`, `secretKey`, `apiKeys`, `secrets`, `passphrase`, `cookie` and `connectionString` are masked.
+ * Masking is by key name only: a secret inside a value under a name that is not listed (an `args` entry such as `--api-key`)
+ * is not masked; docs/REFERENCE.md states this limit.
  */
 export const SECRET_KEY_SUFFIX =
-  /(token|secrets?|password|passwd|passphrase|key|api[-_]?keys|credentials?|authorization|cookie|dsn|connection[-_]?string|(database|db)[-_]?url)$/i;
+  /(secrets?|password|passwd|passphrase|key|api[-_]?keys|credentials?|authorization|cookie|connection[-_]?string)$/i;
+
+/**
+ * Key names that end in `uri`, `url` or `dsn`. Their values are not masked whole: the password of a `scheme://user:password@host`
+ * value is replaced (URI_PASSWORD), and a value without userinfo is kept.
+ */
+export const SECRET_URI_KEY = /(uri|url|dsn)$/i;
+
+/** The password of a URL's userinfo, `user:password@`; group 1 is everything before the password. */
+export const URI_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/[^/?#@\s:]*:)[^/?#@\s]+@/gi;
