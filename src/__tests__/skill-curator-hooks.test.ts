@@ -45,7 +45,8 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  rmSync(tmp, { recursive: true, force: true });
+  // Detached children of the switch-on runs may still hold files under tmp; retry instead of failing the suite.
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {

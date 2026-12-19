@@ -21,6 +21,7 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1477,9 +1478,9 @@ async function refreshUpdateCacheAndExit() {
 }
 
 // Skill curator (OMC_SKILL_CURATOR=1): a detached child checks the run schedule and, when a pass is due, runs it. The
-// session start neither waits for the child nor adds any context.
-function runSkillCuratorInBackground() {
-  if (process.env.OMC_SKILL_CURATOR !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+// session start neither waits for the child nor adds any context. Only startup and resume spawn it.
+function runSkillCuratorInBackground(source) {
+  if (!shouldSpawnSkillCuratorChild(process.env, source)) return;
   try {
     const child = spawn(process.execPath, [__filename, SKILL_CURATOR_FLAG], {
       detached: true,
@@ -1795,7 +1796,7 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
-      runSkillCuratorInBackground();
+      runSkillCuratorInBackground(data.source);
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -1822,7 +1823,7 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
-    runSkillCuratorInBackground();
+    runSkillCuratorInBackground(data.source);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

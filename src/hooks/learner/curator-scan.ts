@@ -5,15 +5,18 @@
 
 import { readFileSync, statSync } from 'fs';
 
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { findSkillFiles, parseSkillFile } from './bridge.js';
 import {
   applyCuration,
+  isObservationGap,
   isSkillCuratorEnabled,
   markCurationRun,
   planCuration,
   readSchedule,
   readSkillUsage,
   shouldRun,
+  skillCuratorPaths,
   writeSchedule,
   type CuratorSkill,
   type CurationResult,
@@ -30,19 +33,25 @@ const SOURCES: ReadonlySet<string> = new Set<SkillSource>(['extracted', 'promote
  */
 export function runSkillCuratorAtSessionStart(now: number): CurationResult | null {
   if (!isSkillCuratorEnabled()) return null;
-  const schedule = readSchedule();
-  const trackingStartedAt = schedule.trackingStartedAt;
-  // MUTATION for the red run (restored in the fix commit): the gap rule is removed.
-  if (trackingStartedAt === null) {
-    writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now });
-    return null;
+  // Two detached children can start in the same second. The one that finds the lock busy leaves the schedule alone.
+  const handle = acquireFileLockSync(lockPathFor(skillCuratorPaths().stateFile));
+  if (!handle) return null;
+  try {
+    const schedule = readSchedule();
+    const trackingStartedAt = schedule.trackingStartedAt;
+    if (trackingStartedAt === null || isObservationGap(schedule, now)) {
+      writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now });
+      return null;
+    }
+    writeSchedule({ ...schedule, sessionStartAt: now });
+    if (!shouldRun({ lastRunAt: schedule.lastRunAt, previousSessionStartAt: schedule.sessionStartAt }, now)) return null;
+    const plan = planCuration(now, scanCuratorSkills(process.cwd(), 'user'), readSkillUsage(), trackingStartedAt);
+    const result = applyCuration(plan, now);
+    markCurationRun(now);
+    return result;
+  } finally {
+    releaseFileLockSync(handle);
   }
-  writeSchedule({ ...schedule, sessionStartAt: now });
-  if (!shouldRun({ lastRunAt: schedule.lastRunAt, previousSessionStartAt: schedule.sessionStartAt }, now)) return null;
-  const plan = planCuration(now, scanCuratorSkills(process.cwd(), 'user'), readSkillUsage(), trackingStartedAt);
-  const result = applyCuration(plan, now);
-  markCurationRun(now);
-  return result;
 }
 
 /** Lists the learned skill files of a scope with their source and modification time. A file that cannot be read or
