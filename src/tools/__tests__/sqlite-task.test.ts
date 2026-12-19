@@ -10,6 +10,7 @@ const engineTest = (engine: SqliteEngine) => (engine === 'node:sqlite' && !isEng
 
 let dir: string;
 let usersDb: string;
+let wideDb: string;
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'omc-sqlite-task-'));
@@ -20,6 +21,14 @@ beforeAll(() => {
       "INSERT INTO users (name) VALUES ('ann'), ('bob'), ('cy');",
   );
   db.close();
+
+  wideDb = join(dir, 'wide.db');
+  const wide = new Database(wideDb);
+  wide.exec(
+    'CREATE TABLE wide (id INTEGER PRIMARY KEY, v INTEGER, label TEXT); ' +
+      "INSERT INTO wide VALUES (1, 9007199254740993, 'near'), (9007199254740993, 9007199254740995, 'far');",
+  );
+  wide.close();
 });
 
 afterAll(() => {
@@ -56,6 +65,21 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
   run('runs a raw SELECT and reports that the rows were cut at the cap', () => {
     const result = runSqliteOperation({ op: 'query', path: usersDb, sql: 'SELECT id FROM users', maxRows: 2 }, engines);
     expect(result).toEqual({ kind: 'query', columns: ['id'], rows: [['1'], ['2']], truncated: true });
+  });
+
+  run('reads integers above 2^53 exactly in table, row and query mode', () => {
+    const table = runSqliteOperation({ op: 'table', path: wideDb, table: 'wide', limit: 20, offset: 0 }, engines);
+    expect(table).toMatchObject({
+      kind: 'table',
+      rows: [
+        ['1', '9007199254740993', 'near'],
+        ['9007199254740993', '9007199254740995', 'far'],
+      ],
+    });
+    const row = runSqliteOperation({ op: 'row', path: wideDb, table: 'wide', key: '9007199254740993' }, engines);
+    expect(row).toEqual({ kind: 'row', columns: ['id', 'v', 'label'], row: ['9007199254740993', '9007199254740995', 'far'] });
+    const query = runSqliteOperation({ op: 'query', path: wideDb, sql: 'SELECT v FROM wide WHERE id = 1', maxRows: 10 }, engines);
+    expect(query).toEqual({ kind: 'query', columns: ['v'], rows: [['9007199254740993']], truncated: false });
   });
 
   run('the SQL validator refuses a DELETE through runSqliteOperation, and the table keeps its rows', () => {

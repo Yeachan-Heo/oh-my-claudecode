@@ -221,11 +221,23 @@ describe('errors', () => {
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
-  it('refuses a reply larger than 8 MiB that declares its length', async () => {
-    respond = (_req, res) => json(res, 200, { text: 'x'.repeat(8 * MIB) });
-    const result = await tool('hindsight_reflect').handler({ query: 'q' });
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/8 MiB/);
+  it('refuses a reply that declares a length over 8 MiB before it reads the body', async () => {
+    // The server announces 9 MiB, sends the headers and holds the body back. Only the declared-length check answers at
+    // once; without it the read waits for a body that never comes, and the call fails on the timeout instead.
+    process.env.OMC_HINDSIGHT_TIMEOUT_MS = '3000';
+    let held: ServerResponse | undefined;
+    respond = (_req, res) => {
+      held = res;
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(9 * MIB) });
+      res.flushHeaders();
+    };
+    try {
+      const result = await tool('hindsight_reflect').handler({ query: 'q' });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(/8 MiB/);
+    } finally {
+      held?.destroy();
+    }
   });
 
   it('refuses a chunked reply larger than 8 MiB while it is read', async () => {

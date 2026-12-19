@@ -466,6 +466,19 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
 
 const pad = (n: number): string => String(n).padStart(4, '0');
 
+describe('archive_read arguments', () => {
+  const zip = writeArchive('arguments.zip', buildZip([{ name: 'a.txt', data: 'a\n' }]));
+
+  it('refuses an offset below zero and a path that is not text, with the schema message, before it reads the archive', async () => {
+    const offset = await readTool({ path: zip, offset: -1 });
+    expect(offset.isError).toBe(true);
+    expect(offset.text).toMatch(/Invalid arguments/);
+    const path = await archiveRead.handler({ path: 42 } as never);
+    expect(path.isError).toBe(true);
+    expect(path.content[0].text).toMatch(/Invalid arguments/);
+  });
+});
+
 describe('archive_read paging', () => {
   const longLines = Array.from({ length: 1200 }, (_, index) => `line ${pad(index + 1)} ${'x'.repeat(90)}`).join('\n');
   const longText = writeArchive('paged-text.zip', buildZip([{ name: 'long.txt', data: `${longLines}\n`, method: 8 }]));

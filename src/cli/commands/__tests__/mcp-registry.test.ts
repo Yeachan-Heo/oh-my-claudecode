@@ -266,12 +266,21 @@ describe('omc mcp add', () => {
     expect(printed()).not.toContain('sekret-value-123');
   });
 
-  it('rejects a number input that is not a number and an input key the server does not declare', async () => {
-    const badNumber = await runMcpAdd('@acme/mailer', { yes: true, scope: 'project', input: ['apiKey=k', 'timeoutSec=abc'] });
-    const unknownKey = await runMcpAdd('@acme/mailer', { yes: true, scope: 'project', input: ['apiKey=k', 'bogus=1'] });
-    const noEquals = await runMcpAdd('@acme/mailer', { yes: true, scope: 'project', input: ['apiKey'] });
+  it('rejects a number input that is not a number, an input key the server does not declare, and an input without =', async () => {
+    // The user scope: a project-scope refusal would fail these calls before the input checks run.
+    const badNumber = await runMcpAdd('@acme/mailer', { yes: true, input: ['apiKey=k', 'timeoutSec=abc'] });
+    expect(badNumber).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Input timeoutSec must be a number'));
 
-    expect([badNumber, unknownKey, noEquals]).toEqual([1, 1, 1]);
+    const unknownKey = await runMcpAdd('@acme/mailer', { yes: true, input: ['apiKey=k', 'bogus=1'] });
+    expect(unknownKey).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Unknown input "bogus"'));
+
+    const noEquals = await runMcpAdd('@acme/mailer', { yes: true, input: ['apiKey'] });
+    expect(noEquals).toBe(1);
+    expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('expects key=value'));
+
+    expect(existsSync(registryPath())).toBe(false);
     expect(claudeCalls()).toEqual([]);
   });
 

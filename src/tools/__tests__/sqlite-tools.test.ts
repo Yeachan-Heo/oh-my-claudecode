@@ -143,7 +143,7 @@ describe.each(SQLITE_ENGINES)('sqlite_read refusals on the %s engine', (engine) 
   const run = engineTest(engine);
   const engines = [engine];
 
-  run('refuses a query that changes the database, and keeps the rows', async () => {
+  run('refuses a query that writes before the engine sees it, and keeps the rows', async () => {
     const before = sha256(usersDb);
     const result = await sqliteRead({ path: usersDb, query: 'SELECT name FROM users; DROP TABLE users' }, { engines });
     expect(result.isError).toBe(true);
@@ -182,18 +182,19 @@ describe.each(SQLITE_ENGINES)('sqlite_read refusals on the %s engine', (engine) 
 });
 
 describe('sqlite_read limits and bad input', () => {
-  it('returns a timed-out error for a query past the time limit, and the next call still answers', async () => {
-    // This checks only that the call returns on time. The worker is not interrupted: worker.terminate() cannot stop a
-    // thread inside a synchronous sqlite step, so the statement can keep running in the background. Stopping it needs
-    // an engine interrupt or a child process (see the PR text). The query starts with SELECT, as the check requires.
-    const slow =
-      'SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 50000000) SELECT x FROM c)';
-    const result = await sqliteRead({ path: usersDb, query: slow }, { timeoutMs: 300 });
+  it('stops a query that never ends at the time limit, and the next call still answers', async () => {
+    // The recursion has no end. The database work runs in a child process that is killed at the limit, and the call
+    // settles only after that process has exited, so the elapsed time bounds the whole run.
+    const endless =
+      'SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT x FROM c)';
+    const started = Date.now();
+    const result = await sqliteRead({ path: usersDb, query: endless }, { timeoutMs: 2000 });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/timed out/);
+    expect(Date.now() - started).toBeLessThan(20_000);
     const next = await sqliteRead({ path: usersDb });
     expect(next.isError).toBeFalsy();
-  }, 30_000);
+  }, 40_000);
 
   it('refuses a limit that is not a positive integer, and accepts a limit above 500', async () => {
     expect((await sqliteRead({ path: usersDb, table: 'users', limit: 0 })).isError).toBe(true);

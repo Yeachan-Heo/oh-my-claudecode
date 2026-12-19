@@ -378,6 +378,23 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     check(check1('C:\\proj\\.env').refusal, js(check1('C:\\proj\\.env')));
   });
 
+  it('(verify-path case) the forbidden components, the key files and the credential pattern ignore case, on every platform', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const refusal = (raw, base, pathApi) => verifyPath(raw, base, { realpathFn: (p) => p, env: {}, pathApi }).refusal ?? '';
+    // Windows and macOS open `.GIT` as `.git`: the spelling the caller typed is refused in any case.
+    const win = require('node:path').win32;
+    check(refusal('C:\\proj\\.GIT\\config', 'C:\\proj', win).includes('component'), 'uppercase .GIT under a win32 base');
+    check(refusal('C:\\proj\\.Omc\\x', 'C:\\proj', win).includes('component'), 'mixed-case .Omc under a win32 base');
+    check(refusal('C:\\proj\\.Claude\\settings.json', 'C:\\proj', win).includes('component'), 'mixed-case .Claude under a win32 base');
+    check(refusal('C:\\proj\\.ENV', 'C:\\proj', win).includes('key file'), 'upper-case .ENV under a win32 base');
+    check(refusal('C:\\proj\\A.PEM', 'C:\\proj', win).includes('key file'), 'upper-case A.PEM under a win32 base');
+    // The same names on a POSIX base: the checks do not depend on the host file system.
+    const posix = require('node:path').posix;
+    check(refusal('/proj/.GIT/config', '/proj', posix).includes('component'), 'uppercase .GIT on a posix base');
+    check(refusal('/proj/ID_RSA', '/proj', posix).includes('key file'), 'upper-case ID_RSA on a posix base');
+    check(refusal('.CREDENTIALS.JSON', '/proj', posix).includes('credential pattern'), 'upper-case credential file name');
+  });
+
   // ===== Journal of explicit advice and cost (OMC_PROVIDER_ADVISOR_JOURNAL=1; off by default) =====
   const journalOn = (extra = {}) => ({ OMC_TEAM_WORKER: 'job-0002', OMC_PROVIDER_ADVISOR_JOURNAL: '1', ...extra });
   it('(J1) off (no OMC_PROVIDER_ADVISOR_JOURNAL): the old behaviour: argv stays the question in full (the --event flag does not exist with the journal off, so nothing is taken off), the old row shape, no protocol fields', () => {

@@ -95,6 +95,35 @@ describe('render_mermaid output', () => {
   }, 20_000);
 });
 
+describe('render_mermaid handler checks its arguments', () => {
+  it('refuses a diagram over 20000 characters or a spacing over 20 before any render runs', async () => {
+    // The standalone server calls the handler without a schema parse, so the handler checks the arguments itself.
+    vi.resetModules();
+    const runInWorker = vi.fn(async () => {
+      throw new Error('the renderer must not run');
+    });
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      runInWorker,
+    }));
+    try {
+      const { buildOptInTools: buildWithMock } = await import('../opt-in-tools.js');
+      const tool = buildWithMock({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      if (!tool) throw new Error('render_mermaid is not registered with OMC_ENABLE_TOOLS=mermaid');
+      const long = await tool.handler({ mermaid: 'x'.repeat(20_001) });
+      const spaced = await tool.handler({ mermaid: FLOW, config: { paddingX: 21 } });
+      for (const result of [long, spaced]) {
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toMatch(/Invalid arguments/);
+      }
+      expect(runInWorker).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+});
+
 describe('render_mermaid without a built worker bundle', () => {
   it('loads the package in this process', async () => {
     vi.resetModules();
