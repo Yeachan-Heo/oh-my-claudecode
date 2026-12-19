@@ -1152,6 +1152,42 @@ describe("human-ask node (E12-05 sub-step 2)", () => {
     });
   });
 
+  it("refuses a human-ask whose answer edge enters the join of its own fork", () => {
+    withWaits(() => {
+      const input: GraphDescriptorInput = {
+        descriptor_version: 1,
+        run_id: "run-fork-ask",
+        revision_id: "rev-fork-ask",
+        goal: "A human-ask in a fork branch must not feed the join directly",
+        nodes: [
+          { ...executableNode("fan", "agent"), title: "Fan out" },
+          {
+            id: "ask",
+            kind: "human-ask",
+            title: "Ask",
+            prompt: "Which environment?",
+            fields: [{ name: "env", type: "enum", required: true, values: ["staging", "prod"] }],
+            timeout_ms: 60_000,
+          },
+          executableNode("b2", "command"),
+          { id: "join", kind: "join", title: "Join", fan_out_node_id: "fan", input_branch_ids: ["br1", "br2"] },
+          executableNode("term", "command"),
+        ],
+        edges: [
+          { id: "e-fan-ask", kind: "fan_out", from: "fan", to: "ask", branch_id: "br1", owner_join_id: "join" },
+          { id: "e-fan-b2", kind: "fan_out", from: "fan", to: "b2", branch_id: "br2", owner_join_id: "join" },
+          { id: "e-ask-join", kind: "fixed", from: "ask", to: "join" },
+          { id: "e-b2-join", kind: "fixed", from: "b2", to: "join" },
+          { id: "e-join-term", kind: "fixed", from: "join", to: "term" },
+        ],
+        entry_node_ids: ["fan"],
+        concurrency_limit: 2,
+        terminal_verification_node_id: "term",
+      };
+      expect(() => sealGraphDescriptor(input)).toThrow(/human-ask node ask must not point at join join/);
+    });
+  });
+
   it("requires enum fields to list values and publish only filepath fields", () => {
     withWaits(() => {
       const enumWithoutValues = humanAskDescriptor();

@@ -463,6 +463,43 @@ describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
     expect(prompter.poll(ASK())).toEqual({ env: "staging" });
   });
 
+  it("refuses a plain decision for a human-ask question and writes nothing", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    expect(() => writeApprovalDecision(runsRoot, "run-1", "ask-act0", "approved", "cli")).toThrow(/use approvals answer/);
+    expect(existsSync(join(runDir, "approvals", "decisions", "ask-act0.json"))).toBe(false);
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
+  it("keeps the first answer's published file when a second answer is refused", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(FILE_FIELDS, ["report"]), Date.now());
+    const input = { report: "report.txt" };
+    writeFileSync(join(projectRoot, "report.txt"), "content A");
+    const first = writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input, projectRoot });
+    writeFileSync(join(projectRoot, "report.txt"), "content B");
+    expect(() => writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input, projectRoot })).toThrow(/already answered/);
+    const artifacts = listRunArtifacts(resolveRunDirHandle(runsRoot, "run-1"));
+    expect(artifacts.map((artifact) => artifact.sha256)).toEqual([sha256Hex(Buffer.from("content A"))]);
+    expect(first.answer).toMatchObject({ report: { sha256: sha256Hex(Buffer.from("content A")) } });
+  });
+
+  it("replaces a stray plain decision left where a human-ask answer belongs", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    mkdirSync(join(runDir, "approvals", "decisions"), { recursive: true });
+    writeFileSync(
+      join(runDir, "approvals", "decisions", "ask-act0.json"),
+      JSON.stringify({ decision: "approved", decided_at: "2026-01-01T00:00:00Z" }),
+    );
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
   it("accepts a source file whose name starts with two dots", () => {
     const { projectRoot, runsRoot } = setupProject();
     createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS), Date.now());
