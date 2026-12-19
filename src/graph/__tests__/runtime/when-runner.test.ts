@@ -228,6 +228,7 @@ describe("when conditions at run time", () => {
       node_id: "b",
       attempt_no: 1,
       when: "unavailable",
+      skipped: true,
     });
   });
 
@@ -277,17 +278,24 @@ describe("when conditions at run time", () => {
     ).rejects.toThrow(/aborted/);
     rmSync(join(runsRoot, sealed.run_id, "owner.lock"), { force: true });
 
-    // Run 2 resumes: `b` is already committed and must not run again.
+    // Run 2 resumes: `b` is already committed and must not run again, nor be decided again.
     const second = new ScriptedExecutor(okOutput);
+    const resumedEvents: unknown[] = [];
     const resumed = await runGraph(sealed, {
       runsRoot,
       executors: [second],
       prompter: noApprovals,
+      reporter: { onEvent: (event) => resumedEvents.push(event) },
     });
 
     expect(resumed.terminal).toBe("succeeded");
     expect(first.calls).toEqual(["a"]);
     expect(second.calls).toEqual(["c", "term"]);
+    expect(resumedEvents).not.toContainEqual(expect.objectContaining({ type: "activation_started", node_id: "b" }));
+    const bRecords = (await new FileJournal(runsRoot, sealed.run_id).readAll()).filter(
+      (record) => record.transition.node_id === "b",
+    );
+    expect(bRecords).toHaveLength(1);
   });
 });
 

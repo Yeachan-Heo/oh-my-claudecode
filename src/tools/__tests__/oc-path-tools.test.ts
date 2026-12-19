@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { ocPathTool } from '../oc-path-tools.js';
@@ -180,6 +180,20 @@ describe('oc_path tool', () => {
     const result = await call({ action: 'set', address: 'oc://script.yaml/script', value: 'run' });
     expect(result.isError).toBeUndefined();
     expect(parseYaml(readFileSync(join(root, 'script.yaml'), 'utf8'))).toEqual({ script: 'run', name: 'keep' });
+  });
+
+  it('refuses a JSONL file over the 16 MB input cap before reading it into memory', async () => {
+    writeFileSync(join(root, 'big.jsonl'), Buffer.alloc(16 * 1024 * 1024 + 1, 0x61));
+    const result = await call({ action: 'resolve', address: 'oc://big.jsonl/L1' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('too large');
+  });
+
+  it('refuses a path that is not a regular file', async () => {
+    mkdirSync(join(root, 'folder.json'));
+    const result = await call({ action: 'resolve', address: 'oc://folder.json' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not a regular file');
   });
 
   it('refuses a file that is not valid UTF-8 and leaves its bytes unchanged', async () => {

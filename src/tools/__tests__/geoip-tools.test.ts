@@ -243,7 +243,7 @@ describe('ip_lookup download, cache and refresh', () => {
     env = {};
   });
 
-  it('downloads the gzip database once and answers the next lookup from the copy on disk', async () => {
+  it('downloads the gzip database once and answers the next lookup of the same tool without a second download', async () => {
     const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
     const lookup = tool({ fetchImpl });
     const first = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
@@ -291,6 +291,34 @@ describe('ip_lookup download, cache and refresh', () => {
     expect(payload.results[0]).toMatchObject({ status: 'found' });
     expect(readFileSync(cached).equals(before)).toBe(true);
     onlyCachedFile();
+  });
+
+  it('answers a new tool instance from the copy on disk without a download', async () => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const payload = payloadOf(await tool({ now: () => NOW + 3 * DAY_MS }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    onlyCachedFile();
+  });
+
+  it('never refreshes a database given by OMC_GEOIP_DB, even when its file is old', async () => {
+    env = { OMC_GEOIP_DB: fixturePath };
+    const old = (NOW - 400 * DAY_MS) / 1000;
+    utimesSync(fixturePath, old, old);
+    const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
+    const payload = payloadOf(await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('answers from a stale copy at once while the refresh is still running', async () => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const cached = onlyCachedFile();
+    const old = (NOW - 31 * DAY_MS) / 1000;
+    utimesSync(cached, old, old);
+    const hanging = vi.fn<FetchLike>(() => new Promise<Response>(() => {}));
+    const payload = payloadOf(await tool({ fetchImpl: hanging }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(hanging).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a download URL on a loopback address before any request is made', async () => {

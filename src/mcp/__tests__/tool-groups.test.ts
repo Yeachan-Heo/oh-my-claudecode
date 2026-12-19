@@ -46,7 +46,7 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has fourteen opt-in groups (path, geoip and artifact added), each a category of the registry', () => {
+  it('has fourteen opt-in groups (path and geoip added), each a category of the registry', () => {
     expect(OPT_IN_GROUPS).toHaveLength(14);
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);

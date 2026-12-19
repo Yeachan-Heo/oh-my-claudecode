@@ -482,6 +482,41 @@ describe("findOcPaths — Markdown", () => {
     );
   });
 
+  it("finds a unique section by name next to ordinal sections for duplicate and empty slugs", () => {
+    const ast = parseMd(
+      "## Unique\n- enabled: true\n## Dup\n- enabled: true\n## Dup\n- enabled: true\n## 工具\n- enabled: true\n## 规则\n- enabled: true\n",
+    );
+    const out = find(ast, "oc://rules.md/*/*/enabled");
+    expect(formattedPaths(out)).toEqual([
+      "oc://rules.md/unique/enabled/enabled",
+      "oc://rules.md/#1/enabled/enabled",
+      "oc://rules.md/#2/enabled/enabled",
+      "oc://rules.md/#3/enabled/enabled",
+      "oc://rules.md/#4/enabled/enabled",
+    ]);
+  });
+
+  it("inserts an item only into the section its ordinal names", () => {
+    const raw = "## Unique\n- a: 1\n## Notes\n- b: 2\n## Notes\n- c: 3\n";
+    const second = setOcPath(parseMd(raw), parseOcPath("oc://rules.md/#2/+"), "extra: added").raw;
+    expect(second.indexOf("- extra: added")).toBeGreaterThan(second.indexOf("## Notes\n- c: 3") - 1);
+    expect(second.startsWith("## Unique\n- a: 1\n## Notes\n- b: 2\n## Notes\n- c: 3\n")).toBe(true);
+    const first = setOcPath(parseMd(raw), parseOcPath("oc://rules.md/#1/+"), "extra: added").raw;
+    expect(first.indexOf("- extra: added")).toBeGreaterThan(first.indexOf("- b: 2"));
+    expect(first.indexOf("- extra: added")).toBeLessThan(first.indexOf("## Notes\n- c: 3"));
+  });
+
+  it("stops a YAML alias fan-out before it exhausts memory", () => {
+    const levels = ["l0: &l0 [x, x, x, x, x, x, x, x, x]"];
+    for (let k = 1; k <= 6; k++) {
+      levels.push(`l${k}: &l${k} [${Array.from({ length: 9 }, () => `*l${k - 1}`).join(", ")}]`);
+    }
+    const ast = parseYaml(`${levels.join("\n")}\n`);
+    expect(() => findOcPaths(ast, parseOcPath("oc://bomb.yaml/l6/*/*/*/*/*/*/nope"))).toThrow(
+      "alias expansions",
+    );
+  }, 60_000);
+
   it("rejects out-of-range ordinals", () => {
     expect(resolveOcPath(md, parseOcPath("oc://AGENTS.md/tools/#99/foo"))).toBeNull();
   });

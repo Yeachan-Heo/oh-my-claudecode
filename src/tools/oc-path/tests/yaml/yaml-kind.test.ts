@@ -93,6 +93,43 @@ describe("YAML", () => {
     expect(result.raw).toContain("name: keep");
   });
 
+  it("refuses an integer the YAML number cannot hold exactly", () => {
+    expect(() => set("snowflake: 9007199254740993\n", "snowflake", "9007199254740995")).toThrow(
+      error("parse-error"),
+    );
+  });
+
+  it("refuses a non-finite or unsafe-integer value on YAML insertion", () => {
+    expect(() => set("items:\n  - 1\n", "items/+", "1e999")).toThrow(error("parse-error"));
+    expect(() => set("items:\n  - 1\n", "items/+", "9007199254740995")).toThrow(error("parse-error"));
+  });
+
+  it("fills an empty or null YAML value through the tool", () => {
+    expect(parseYaml(set("api_key:\nname: keep\n", "api_key", "abc").raw).doc.toJS()).toEqual({
+      api_key: "abc",
+      name: "keep",
+    });
+    expect(parseYaml(set("proxy: ~\nname: keep\n", "proxy", "http://p").raw).doc.toJS()).toEqual({
+      proxy: "http://p",
+      name: "keep",
+    });
+  });
+
+  it("edits a scalar in place when the document holds more than 100 aliases", () => {
+    const aliases = Array.from({ length: 101 }, (_, i) => `r${i}: *d`).join("\n");
+    const result = set(`defaults: &d 1\n${aliases}\ntimeout: 5\n`, "timeout", "30");
+    expect(result.raw).toContain("timeout: 30\n");
+    expect(parseYaml(result.raw).doc.get("timeout")).toBe(30);
+  });
+
+  it("keeps the BOM, CRLF and comments of the file when a key is inserted", () => {
+    const before = "\uFEFFname: keep # note\r\nitems:\r\n  - one\r\n";
+    const result = set(before, "+extra", "1");
+    expect(result.raw.startsWith("\uFEFFname: keep # note\r\n")).toBe(true);
+    expect(result.raw).toContain("extra: 1");
+    expect(result.raw.replace(/\r\n/g, "")).not.toContain("\n");
+  });
+
   it.each(["x.yaml", "x.yml"])("infers YAML for %s", (file) => {
     expect(inferKind(file)).toBe("yaml");
   });
