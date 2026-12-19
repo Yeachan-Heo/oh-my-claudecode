@@ -205,6 +205,11 @@ Store the answer as `STAR_CHOICE` (`off` or `on`) with the same `setup-json.mjs`
 
 ```bash
 CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+case "$CONFIG_DIR" in
+  "~") CONFIG_DIR="$HOME" ;;
+  "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
+  "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
+esac
 CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
