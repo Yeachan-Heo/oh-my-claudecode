@@ -35,6 +35,19 @@ export const imageShape = {
   output_compression: z.number().int().optional().describe('jpeg or webp compression, integer 0 to 100'),
   frame_count: z.number().int().optional().describe('gif frames, integer 2 to 16'),
   frame_duration_ms: z.number().int().optional().describe('gif frame delay, integer 20 to 655350 ms'),
+  gif: z
+    .object({
+      frame_count: z.number().int().min(2).max(16).default(9).describe('GIF frames, integer 2 to 16, default 9'),
+      frame_duration_ms: z
+        .number()
+        .int()
+        .min(20)
+        .max(655350)
+        .default(200)
+        .describe('frame delay, integer 20 to 655350 ms, default 200'),
+    })
+    .optional()
+    .describe('Animated GIF made from a sprite sheet of the frames; {} takes the defaults. Needs output_format unset.'),
 };
 
 export const imageInput = z.object(imageShape);
