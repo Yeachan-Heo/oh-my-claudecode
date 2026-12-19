@@ -199,6 +199,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
+const { speakStopReply } = await import(pathToFileURL(join(__dirname, "lib", "voice-speak.mjs")).href);
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 
 function readJsonFile(path) {
@@ -1979,6 +1980,9 @@ async function main() {
       emit({ continue: true, suppressOutput: true });
       return;
     }
+
+    // Spoken reply (OMC_VOICE=1 only). Starts a detached speech process and returns at once.
+    await speakStopReply(data);
 
     // Read all mode states (session-scoped when sessionId provided)
     const ralph = readStateFileWithSession(
