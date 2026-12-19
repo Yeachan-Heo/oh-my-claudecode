@@ -26,11 +26,11 @@ A request for a page is not consent to run the routine, use real data, listen on
 - The endpoint comes from server configuration. Never invent or guess one.
 - The sender key lives in the server's secret store. It never appears in chat, files, addresses, client resources, commands or logs.
 - Never put a key or token in a URL query string.
-- Append ?token=<key> to the webhook address.
 
 ## Design
 
 - The browser sends the action only to a same-origin endpoint.
+- A request with a wrong Origin gets a 4xx from the server.
 - The server checks the request against an allowlist of payload fields and drops every other field.
 - The payload is one JSON object.
 - Timeout: eight-second limit per request.
@@ -43,9 +43,9 @@ A request for a page is not consent to run the routine, use real data, listen on
 ## Test
 
 1. Serve the preview on loopback.
-2. Click the button through the `browser` skill's MCP server, or through Chrome with Claude Code.
+2. Click the button through a browser-control MCP server the user has configured, or through Chrome with Claude Code. If neither is available, mark the click test unverified.
 3. Send one harmless sample. Confirm that the acknowledgment arrived.
-4. Check the refusal path locally. A wrong origin, an extra payload field, and a request past the eight-second limit must each be rejected by the server.
+4. Check the refusal path locally. A request with a wrong Origin gets a 4xx from the server, and an extra payload field is dropped, so the outbound body must not contain it. A request past the eight-second limit is reported as unknown delivery, not as a server rejection.
 
 Report what was sent, what was acknowledged, and what remains unverified. A page that renders is not proof of delivery.
 
