@@ -22,7 +22,7 @@ await esbuild.build({
   outfile,
   metafile: true,
   legalComments: 'eof',
-  // Built into Node 22.13 and later; loaded at run time by the SQLite task, never bundled.
+  // Built into Node 22.16 and later; loaded at run time by the SQLite task, never bundled.
   external: ['node:sqlite'],
   // The SQLite task resolves better-sqlite3 next to this bundle, so import.meta.url must name the bundle file.
   banner: { js: 'const importMetaUrl = require("url").pathToFileURL(__filename).href;' },

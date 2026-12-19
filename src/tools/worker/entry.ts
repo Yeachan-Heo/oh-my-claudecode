@@ -5,18 +5,15 @@
  */
 import { parentPort, workerData } from 'worker_threads';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
-import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
 
 hardenWindowsExeSearch();
 
 type Task = (payload: unknown) => unknown;
 
+// The sqlite task is not registered here: a worker thread cannot be stopped while native SQLite code runs, so a query
+// that never ends would keep the thread. The child-process entry of the next PR of the stack registers it.
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
-  sqlite: (payload) => {
-    const { operation, engines } = payload as { operation: SqliteOperation; engines?: SqliteEngine[] };
-    return runSqliteOperation(operation, engines);
-  },
   // Spins for payload.ms milliseconds: lets the time limit of runInWorker be checked.
   busy: (payload) => {
     const end = Date.now() + Number((payload as { ms?: unknown }).ms);
