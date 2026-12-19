@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Lists the source files of the current directory for the learn-codebase skill, split into pages of 500 lines.
-//   --manifest         every file with its kind (text, binary, empty), line count and pages, plus a header
+//   --manifest         a header (file counts and a token estimate) and the paths of the binary and empty files
+//   --next [N]         the next N text files not yet recorded as read, with their pages, and the count still
+//                      remaining (N defaults to 20 and is at most 100); this is what to resume from after a compaction
 //   --done <path>      records that a text file has been read (kept in .omc/learn-codebase/progress.json)
-//   --remaining        text files not yet recorded as read; this is what to resume from after a compaction
 // Files are the git-tracked files when the directory is in a git repository; otherwise the tree is walked, skipping
 // .git. Symbolic links and other non-regular files are not listed.
 
@@ -17,9 +18,11 @@ hardenWindowsExeSearch();
 
 const PAGE_LINES = 500;
 const BINARY_PROBE_BYTES = 8000;
+const DEFAULT_NEXT = 20;
+const MAX_NEXT = 100;
 const PROGRESS_DIR = '.omc/learn-codebase';
 const PROGRESS_FILE = `${PROGRESS_DIR}/progress.json`;
-const USAGE = 'usage: list-sources.mjs --manifest | --done <path> | --remaining';
+const USAGE = 'usage: list-sources.mjs --manifest | --next [N] | --done <path>';
 
 function fail(message, status = 1) {
   process.stderr.write(`list-sources: ${message}\n`);
@@ -28,7 +31,11 @@ function fail(message, status = 1) {
 
 function parseArgs(argv) {
   if (argv.length === 1 && argv[0] === '--manifest') return { action: 'manifest' };
-  if (argv.length === 1 && argv[0] === '--remaining') return { action: 'remaining' };
+  if (argv[0] === '--next' && argv.length <= 2) {
+    const count = argv.length === 1 ? DEFAULT_NEXT : Number(argv[1]);
+    if (!Number.isInteger(count) || count < 1 || count > MAX_NEXT) return null;
+    return { action: 'next', count };
+  }
   if (argv.length === 2 && argv[0] === '--done') return { action: 'done', path: argv[1] };
   return null;
 }
@@ -114,7 +121,8 @@ function manifest() {
       tokens_estimate: Math.ceil(bytesText / 4),
       page_lines: PAGE_LINES,
     },
-    files,
+    binary: files.filter((f) => f.kind === 'binary').map((f) => f.path),
+    empty: files.filter((f) => f.kind === 'empty').map((f) => f.path),
   };
 }
 
@@ -140,14 +148,15 @@ function markDone(path) {
   return { done: rel, read: progress.done.length };
 }
 
-function remaining() {
-  const m = manifest();
+function next(count) {
+  const text = listFiles().map(describeFile).filter((f) => f?.kind === 'text');
   const done = new Set(readProgress().done);
-  const text = m.files.filter((f) => f.kind === 'text');
+  const unread = text.filter((f) => !done.has(f.path));
   return {
     files_text: text.length,
-    read: text.filter((f) => done.has(f.path)).length,
-    remaining: text.filter((f) => !done.has(f.path)).map(({ path, lines, pages }) => ({ path, lines, pages })),
+    read: text.length - unread.length,
+    remaining: unread.length,
+    next: unread.slice(0, count).map(({ path, lines, pages }) => ({ path, lines, pages })),
   };
 }
 
@@ -158,8 +167,8 @@ let output;
 try {
   if (args.action === 'manifest') output = manifest();
   else if (args.action === 'done') output = markDone(args.path);
-  else output = remaining();
+  else output = next(args.count);
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
 }
-process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+process.stdout.write(`${JSON.stringify(output)}\n`);

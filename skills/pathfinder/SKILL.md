@@ -43,7 +43,7 @@ After phases 0, 1 and 2, run the checker on the artifact directory. It reads the
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/pathfinder" "${OMC_PLUGIN_ROOT:-}/skills/pathfinder"; do [ -f "$H/scripts/check-citations.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/check-citations.mjs" .omc/pathfinder/<YYYY-MM-DD>
 ```
 
-It enforces: every `path:line` or `path:from-to` names an existing file and lines in range; every flowchart node has a `file:line` label; every `###` section of the duplication report cites at least two different locations. Fix each problem by re-reading the source and correcting the artifact, then run the checker again. Do not remove a claim to make the check pass. A report that still fails is rejected, not published. `03-unified-proposal.md` is not checked for file existence, because the proposal may name new files.
+It enforces: the artifact directory holds at least one checked artifact; every checked file cites at least one `path:line` or `path:from-to`; every `path:line` or `path:from-to` names an existing file and lines in range; every flowchart file has a Mermaid block and every flowchart node has a `file:line` label; every `###` section of the duplication report cites at least two different locations. Fix each problem by re-reading the source and correcting the artifact, then run the checker again. Do not remove a claim to make the check pass. A report that still fails is rejected, not published. `03-unified-proposal.md` is not checked for file existence, because the proposal may name new files.
 
 ## Phases
 

@@ -11,7 +11,7 @@ A release is not finished when its publish command returns. This skill keeps a p
 
 ## Identity of the release
 
-Pin the release before the first sweep: the tag, the commit it resolves to, and the npm package and version when one is published. `start` records these and refuses a tag that does not resolve to a commit. Every sweep re-resolves the tag and fails `source-ci` when it no longer points to the pinned commit.
+Pin the release before the first sweep: the tag, the commit it resolves to, and the npm package and version when one is published. `start` records these and refuses a tag that does not resolve to a commit on GitHub. Every sweep reads the tag from GitHub again, not from the local clone, and fails `source-ci` when it no longer points to the pinned commit.
 
 ## Surfaces
 
@@ -19,7 +19,7 @@ Pin the release before the first sweep: the tag, the commit it resolves to, and 
 
 | Surface | What is checked | Status meaning |
 |---|---|---|
-| `source-ci` | `git rev-parse <tag>^{commit}`, then `gh run list --commit <sha>` | `fail` when the tag points to another commit than the one `start` pinned, and on any completed run that did not succeed, including a late failure. `pending` while runs are queued or none exist yet. |
+| `source-ci` | the tag on GitHub (`gh api repos/<repo>/git/ref/tags/<tag>`, an annotated tag peeled to its commit), then `gh run list --commit <sha>` | `fail` when the tag points to another commit than the one `start` pinned, and on any completed run that did not succeed, including a late failure. `pending` while runs are queued or none exist yet. |
 | `npm` (only with `--package`) | `npm view <name>@<version>`, and the `latest` dist-tag | `pending` on E404 (not in the registry yet) or when `latest` points elsewhere. |
 | `new-issues` | issues opened since the start (`gh issue list --search "created:>=..."`) | `pending` while an issue opened since the start has not been recorded with `triage`. |
 | `probe-N` (from `--probe-json`) | the argv run without a shell in a fresh temporary directory | `fail` with `exit:N` on a non-zero exit. |
@@ -49,12 +49,13 @@ node "$H/scripts/release-watch.mjs" start --repo OWNER/REPO --tag v1.2.3 --packa
 - `--repo` (required): `OWNER/REPO`.
 - `--tag` (required): the release tag. It must be a semver version (`v1.2.3`) when `--package` is given.
 - `--package`: the npm package name. Adds the `npm` surface.
-- `--probe-json` (repeatable): a JSON array of argv, for example `["node","scripts/smoke.mjs"]`. The probe runs in a fresh temporary directory; a non-zero exit is a failure.
+- `--probe-json` (repeatable): a JSON array of argv, for example `["node","/abs/path/to/checkout/scripts/smoke.mjs"]`. The probe runs in a fresh temporary directory, not in the checkout, so a relative path such as `scripts/smoke.mjs` does not resolve: give an absolute path, or a command that needs no checkout. A non-zero exit is a failure.
 - `--window-hours`: 1 to 24. Default 24.
 
 `start` refuses a second watch for the same tag. To observe again, sweep the existing one.
 
 ```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/release-watch" "${OMC_PLUGIN_ROOT:-}/skills/release-watch"; do [ -f "$H/scripts/release-watch.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
 node "$H/scripts/release-watch.mjs" sweep v1.2.3
 ```
 
@@ -63,13 +64,14 @@ A sweep prints JSON and exits 1 when a surface failed. The state lives in `relea
 An issue opened since the start stays pending until it is recorded as triaged. Record its number, and the `new-issues` surface settles on the next sweep:
 
 ```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/release-watch" "${OMC_PLUGIN_ROOT:-}/skills/release-watch"; do [ -f "$H/scripts/release-watch.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
 node "$H/scripts/release-watch.mjs" triage v1.2.3 7
 ```
 
 ## Waiting between checks
 
 - In one session, wait at most 60 seconds per call so steering and progress stay responsive.
-- For longer gaps, set a repeating check with a text prompt, for example `/loop` with: "run the sweep command for v1.2.3 above and report the result". A scheduled run executes only model-invocable skills; this skill is manual, so the prompt names the script command, not the skill.
+- For longer gaps, set a repeating check with a text prompt: `/loop` with the whole sweep block above, locator line included, and the instruction "run this bash block and report the result". A scheduled run executes only model-invocable skills; this skill is manual, so the prompt carries the script command, not the skill. Each run starts a fresh shell, so the locator is needed in every run.
 - A repeating check stops when the session closes. A scheduled task expires after 30 days.
 - If the session closes before the window ends, the report says `window open, next check <time>`, using `next_check_at`. It never says clean.
 

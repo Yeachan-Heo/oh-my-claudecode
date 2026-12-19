@@ -6,7 +6,8 @@
 // Checks 00-features.md, 01-flowcharts/*.md and 02-duplication-report.md when they exist. 03-unified-proposal.md is not
 // checked: a proposal may cite files the change creates. Prints {ok, problems:[{file,line,kind}]} as JSON; exits 1 when
 // a problem is found and 2 on a usage error. Kinds: missing-file, line-out-of-range, node-no-citation,
-// duplication-needs-two. `line` is 1-based and points into the checked artifact file.
+// duplication-needs-two, no-citation, no-flowchart, no-artifacts. `line` is 1-based and points into the checked artifact
+// file; 0 names the whole file, or for no-artifacts the artifact directory.
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -79,13 +80,17 @@ function citationKind(ctx, path, fromText, toText) {
   return null;
 }
 
+// Returns the number of valid citations in the file.
 function checkCitations(ctx, file, lines, problems) {
+  let valid = 0;
   lines.forEach((text, index) => {
     for (const match of citations(text)) {
       const kind = citationKind(ctx, match[1], match[2], match[3]);
-      if (kind !== null) problems.push({ file, line: index + 1, kind });
+      if (kind === null) valid += 1;
+      else problems.push({ file, line: index + 1, kind });
     }
   });
+  return valid;
 }
 
 function parseMermaidLine(text, lineNo, block) {
@@ -183,10 +188,17 @@ function main(argv) {
 
   const ctx = { root, lineCounts: new Map() };
   const problems = [];
+  if (targets.length === 0) problems.push({ file: '.', line: 0, kind: 'no-artifacts' });
+  if (isDirectory(flowDir) && !targets.some((target) => target.startsWith('01-flowcharts/'))) {
+    problems.push({ file: '01-flowcharts', line: 0, kind: 'no-flowchart' });
+  }
   for (const file of targets) {
     const lines = readFileSync(join(artifactDir, file), 'utf8').split('\n');
-    checkCitations(ctx, file, lines, problems);
-    if (file.startsWith('01-flowcharts/')) checkFlowchartLabels(file, lines, problems);
+    if (checkCitations(ctx, file, lines, problems) === 0) problems.push({ file, line: 0, kind: 'no-citation' });
+    if (file.startsWith('01-flowcharts/')) {
+      if (!lines.some((text) => MERMAID_OPEN.test(text))) problems.push({ file, line: 0, kind: 'no-flowchart' });
+      checkFlowchartLabels(file, lines, problems);
+    }
     if (file === '02-duplication-report.md') checkDuplicationSections(file, lines, problems);
   }
 

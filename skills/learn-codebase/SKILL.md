@@ -1,7 +1,7 @@
 ---
 name: learn-codebase
 description: "Prime a repository by reading every text source file in full, in pages of 500 lines. Use when starting work on an unfamiliar project or when asked to learn the codebase, read the codebase, prime, or get up to speed."
-argument-hint: "[--manifest | --done <path> | --remaining]"
+argument-hint: "[--manifest | --next [N] | --done <path>]"
 disable-model-invocation: true
 ---
 
@@ -13,7 +13,7 @@ Learn the codebase by reading EVERY text source file in full, however many there
 
 ## Procedure
 
-Run the script from the repository root. Use the first path that exists:
+Run the script from the repository root. Shell variables do not persist between bash calls, so every call below starts with the locator line that finds the script. Use the first path that exists:
 
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${OMC_PLUGIN_ROOT:-}/skills/learn-codebase"; do [ -f "$H/scripts/list-sources.mjs" ] && break; H=; done
@@ -21,10 +21,21 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${
 node "$H/scripts/list-sources.mjs" --manifest
 ```
 
-1. Run `--manifest`. Tell the user the estimate from the header: the number of text files and the token estimate. Then continue; the estimate is information, not a gate.
-2. For each text file in manifest order, read each page with the Read tool: `offset` is the page's first line and `limit` is its last line minus its first line plus one. A file with one page is read in one call.
-3. When a file is read in full, run `node "$H/scripts/list-sources.mjs" --done "<path>"`.
-4. After a context compaction, or when unsure what is left, run `--remaining` and resume from its list. Each entry carries its pages.
+1. Run `--manifest`. It prints the header (the number of text, binary and empty files and a token estimate) and the paths of the binary and empty files. Tell the user the estimate from the header. Then continue; the estimate is information, not a gate.
+2. Run `--next`, with the locator in front, to get the next 20 unread text files in manifest order, each with its pages (`--next N` takes up to 100):
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${OMC_PLUGIN_ROOT:-}/skills/learn-codebase"; do [ -f "$H/scripts/list-sources.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/list-sources.mjs" --next
+```
+
+   For each file in that list, read each page with the Read tool: `offset` is the page's first line and `limit` is its last line minus its first line plus one. A file with one page is read in one call. Mark each file done (step 3). Run `--next` again, and repeat until `remaining` is 0.
+3. When a file is read in full, run its mark in one bash call, with the locator in front:
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${OMC_PLUGIN_ROOT:-}/skills/learn-codebase"; do [ -f "$H/scripts/list-sources.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/list-sources.mjs" --done "<path>"
+```
+
+4. After a context compaction, or when unsure what is left, run `--next` as in step 2. Its `remaining` field is the count still to read, and its list resumes from the first unread file.
 5. Skip only binary and empty files, as the manifest reports them. Apply no other filter of your own.
 6. The progress file is `.omc/learn-codebase/progress.json`. It persists across sessions; to read everything again, delete it.
 7. Report: "read N of M text files; skipped K binary files" followed by the list of binary paths.

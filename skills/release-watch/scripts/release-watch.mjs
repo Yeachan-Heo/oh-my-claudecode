@@ -13,7 +13,7 @@
  *   release-watch.mjs triage TAG ISSUE...
  *
  * Exit codes: 0 when the sweep printed and no surface failed, 1 when a surface failed or the state cannot be used,
- * 2 for a usage error. Git, gh and custom probes run without a shell. npm runs through a shell only on Windows, and
+ * 2 for a usage error. gh and custom probes run without a shell. npm runs through a shell only on Windows, and
  * its arguments are validated before they reach it.
  */
 
@@ -148,7 +148,7 @@ async function start(options) {
   if (existsSync(await statePath(options.tag))) {
     throw new Error(`release watch for ${options.tag} already exists; sweep it instead of starting again`);
   }
-  const commit = await resolveTagCommit(options.tag);
+  const commit = await resolveTagCommit(options.repo, options.tag);
   const now = Date.now();
   const nextCheckAt = iso(now + UNSETTLED_DELAY_S * 1000);
   const state = {
@@ -235,26 +235,34 @@ async function run(file, args, options = {}) {
   return stdout;
 }
 
-/** The commit a tag resolves to. start pins it, so a tag that does not resolve is refused rather than pinned to nothing. */
-async function resolveTagCommit(tag) {
+/**
+ * The commit a tag points to on the GitHub remote, read through the API: the local clone is not consulted, so a tag
+ * moved on the remote is seen from any checkout. An annotated tag is peeled to its commit. start pins the result, so a
+ * tag that does not resolve is refused rather than pinned to nothing.
+ */
+async function resolveTagCommit(repo, tag) {
   try {
-    return (await run('git', ['rev-parse', '--verify', '--quiet', `${tag}^{commit}`])).trim();
+    const ref = JSON.parse(await run('gh', ['api', `repos/${repo}/git/ref/tags/${tag}`]));
+    let { type, sha } = ref.object;
+    if (type === 'tag') ({ type, sha } = JSON.parse(await run('gh', ['api', `repos/${repo}/git/tags/${sha}`])).object);
+    if (type === 'commit' && /^[0-9a-f]{40}$/.test(sha)) return sha;
+    throw new Error(`it points to a ${type}, not a commit`);
   } catch (error) {
-    throw new Error(`tag ${tag} does not resolve to a commit: ${reason(error)}`);
+    throw new Error(`tag ${tag} does not resolve to a commit on ${repo}: ${reason(error)}`);
   }
 }
 
 /**
- * Source and CI: the tag must still resolve to the commit that start pinned, and every CI run of that commit must have
- * succeeded. A moved tag fails; a late CI failure counts.
+ * Source and CI: the tag on the remote must still point to the commit that start pinned, and every CI run of that commit
+ * must have succeeded. A moved tag fails; a late CI failure counts.
  */
 async function probeSourceAndCi(state) {
   const name = 'source-ci';
   let sha;
   try {
-    sha = (await run('git', ['rev-parse', '--verify', '--quiet', `${state.tag}^{commit}`])).trim();
+    sha = await resolveTagCommit(state.repo, state.tag);
   } catch (error) {
-    return surface(name, 'unavailable', `tag ${state.tag} does not resolve to a commit: ${reason(error)}`);
+    return surface(name, 'unavailable', reason(error));
   }
   if (sha !== state.commit) return surface(name, 'fail', `tag ${state.tag} moved from ${state.commit} to ${sha}`);
   const short = sha.slice(0, 12);
