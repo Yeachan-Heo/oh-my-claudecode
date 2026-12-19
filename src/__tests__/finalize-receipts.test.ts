@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { isReceiptValid, readReceipt, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, readReceipt, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
@@ -39,6 +39,11 @@ function makeRepo(name: string): string {
   return dir;
 }
 
+// The receipt of one command in the state of its repository.
+function receiptOf(repo: string, omcRoot: string, name: string) {
+  return readReceipt(repoState(repo, omcRoot).dir, name);
+}
+
 function commit(dir: string, file: string): void {
   writeFileSync(join(dir, file), `${file}\n`);
   git(dir, ['add', file]);
@@ -52,8 +57,8 @@ describe('finalize receipts', () => {
     const receipt = await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd: repo, omcRoot });
     expect(receipt.exitCode).toBe(0);
     expect(receipt.timedOut).toBe(false);
-    expect(readReceipt(omcRoot, 'unit')).toMatchObject({ name: 'unit', exitCode: 0 });
-    expect(isReceiptValid(readReceipt(omcRoot, 'unit'), { cwd: repo, omcRoot })).toBe(true);
+    expect(receiptOf(repo, omcRoot, 'unit')).toMatchObject({ name: 'unit', exitCode: 0 });
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(true);
   });
 
   it('a receipt stops being valid after a new commit', async () => {
@@ -61,7 +66,7 @@ describe('finalize receipts', () => {
     const omcRoot = join(repo, '.omc');
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     commit(repo, 'next.txt');
-    expect(isReceiptValid(readReceipt(omcRoot, 'unit'), { cwd: repo, omcRoot })).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
   });
 
   it('a command over its time limit is killed with its child and recorded as timed out', async () => {
@@ -72,7 +77,7 @@ describe('finalize receipts', () => {
     expect(Date.now() - started).toBeLessThan(20000);
     expect(receipt.timedOut).toBe(true);
     expect(receipt.exitCode).toBeNull();
-    expect(isReceiptValid(readReceipt(omcRoot, 'slow'), { cwd: repo, omcRoot })).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'slow'), repoState(repo, omcRoot))).toBe(false);
   });
 
   it('an untracked state directory that is not ignored does not invalidate the receipt', async () => {
@@ -81,7 +86,7 @@ describe('finalize receipts', () => {
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     mkdirSync(join(omcRoot, 'state'), { recursive: true });
     writeFileSync(join(omcRoot, 'state', 'marker.json'), '{}\n');
-    expect(isReceiptValid(readReceipt(omcRoot, 'unit'), { cwd: repo, omcRoot })).toBe(true);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(true);
   });
 
   it('an uncommitted file outside the state directory invalidates the receipt', async () => {
@@ -89,14 +94,14 @@ describe('finalize receipts', () => {
     const omcRoot = join(repo, '.omc');
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     writeFileSync(join(repo, 'README.md'), 'changed\n');
-    expect(isReceiptValid(readReceipt(omcRoot, 'unit'), { cwd: repo, omcRoot })).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
   });
 
   it('receipts are written under the state root they are given, not under the repository', async () => {
     const repo = makeRepo('central');
     const omcRoot = join(TMP, 'central-state', 'project-id');
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
-    expect(existsSync(join(omcRoot, 'finalize', 'receipts', 'unit.json'))).toBe(true);
+    expect(existsSync(join(repoState(repo, omcRoot).dir, 'receipts', 'unit.json'))).toBe(true);
     expect(existsSync(join(repo, '.omc'))).toBe(false);
   });
 });

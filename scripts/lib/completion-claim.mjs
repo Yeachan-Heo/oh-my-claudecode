@@ -1,14 +1,15 @@
 // Completion claims: whether an assistant message says the work is finished. Shared by the workflow drift guard
 // and the finalize end gate; the phrases are English, Russian and Korean.
 
-// Russian completion claims join the English ones: готово, сделано, исправил,
+// English completion claims are the words below, unless negated ("not done", "isn't fixed", "not yet implemented") or
+// deferred ("fixed in the follow-up"). Russian completion claims join the English ones: готово, сделано, исправил,
 // исправлено, починил, выполнено, "всё работает", "всё ок". A claim negated right
 // before it ("не готово", "ещё не исправил", "почти готово") or asked ("Готово?",
 // "Исправил ли …") does not count, and neither does bare past tense such as
 // "сделал первую часть", which reports progress. \b is ASCII-only in JS, so the
 // Russian branch uses \p{L} lookarounds. Future auxiliaries can precede or
 // follow the predicate ("будет готово", "готово будет").
-const ENGLISH_COMPLETION_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/iu;
+const ENGLISH_COMPLETION_RE = /(?<!\b(?:not|never|almost|nearly|partly|partially|isn't|aren't|wasn't|weren't|hasn't|haven't)\s+(?:[\p{L}\p{N}'-]+\s+){0,2})\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b(?!\s+(?:in|as|at)\s+(?:the\s+|a\s+)?(?:follow[- ]?ups?|later|next|future)\b)/iu;
 const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
 
 // Korean completion claims mirror the English list, e.g. 완료했다/완성했다 (done,

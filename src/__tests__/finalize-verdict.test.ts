@@ -7,7 +7,7 @@ import { finalizeCheck } from '../cli/commands/finalize.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize, evaluateFinalizeFromReceipts } from '../../scripts/lib/finalize-verdict.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { recordReview, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -210,11 +210,11 @@ describe('finalize verdict', () => {
     const config = { ...CONFIG, requireReview: true };
     const head = git(repo, ['rev-parse', 'HEAD']);
     expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config }).verdict).toBe('BLOCKED');
-    recordReview(omcRoot, { head, verdict: 'COMMENT', evidence: 'nits', source: 'test' });
+    recordReview(repoState(repo, omcRoot).dir, { head, verdict: 'COMMENT', evidence: 'nits', source: 'test' });
     expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config }).verdict).toBe('BLOCKED');
-    recordReview(omcRoot, { head, verdict: 'APPROVE', evidence: 'clean', source: 'test' });
+    recordReview(repoState(repo, omcRoot).dir, { head, verdict: 'APPROVE', evidence: 'clean', source: 'test' });
     expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config }).verdict).toBe('COMPLETE');
-    recordReview(omcRoot, { head, verdict: 'OWNER_CONFIRMATION_REQUIRED', evidence: 'policy call', source: 'test' });
+    recordReview(repoState(repo, omcRoot).dir, { head, verdict: 'OWNER_CONFIRMATION_REQUIRED', evidence: 'policy call', source: 'test' });
     expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config }).verdict).toBe('OWNER_CONFIRMATION_REQUIRED');
   });
 });

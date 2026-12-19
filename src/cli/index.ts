@@ -1297,7 +1297,7 @@ finalizeCmd
 
 finalizeCmd
   .command('record-review')
-  .description('Record the owner review verdict for HEAD')
+  .description('Record a review verdict for HEAD (set by hand)')
   .requiredOption('--verdict <verdict>', 'APPROVE, REQUEST_CHANGES, COMMENT or OWNER_CONFIRMATION_REQUIRED')
   .requiredOption('--evidence <text>', 'what was reviewed')
   .action((options) => {

@@ -1,15 +1,14 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { loadConfig } from "../../config/loader.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { gitHead, recordReview, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
+import { recordReview, repoState, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { proposeFinalizeCommands, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
+import { proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 
 export interface FinalizeCommand {
   name: string;
@@ -75,7 +74,7 @@ export interface FinalizeCheckOptions {
 export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: FinalizeCheckOptions): number {
   const result = evaluateFinalize(cwd, {
     omcRoot: getOmcRoot(cwd),
-    config: loadConfig(cwd).finalize,
+    config: readProjectFinalizeSection(cwd),
     lanes,
     network: true,
   }) as FinalizeVerdict;
@@ -121,7 +120,7 @@ export interface FinalizeRecordReviewOptions {
   out?: (line: string) => void;
 }
 
-/** Records the owner's review verdict for HEAD. Only APPROVE passes the review condition of the gate. */
+/** Records a review verdict for HEAD, set by hand. Only APPROVE passes the review condition of the gate. */
 export function finalizeRecordReview({ cwd, verdict, evidence, out = console.log }: FinalizeRecordReviewOptions): number {
   if (!REVIEW_VERDICTS.includes(verdict)) {
     out(`omc finalize record-review: verdict must be APPROVE, REQUEST_CHANGES, COMMENT or OWNER_CONFIRMATION_REQUIRED.`);
@@ -131,13 +130,13 @@ export function finalizeRecordReview({ cwd, verdict, evidence, out = console.log
     out("omc finalize record-review: --evidence must say what was reviewed.");
     return 1;
   }
-  const head = gitHead(cwd) as string | null;
-  if (!head) {
+  const state = repoState(cwd, getOmcRoot(cwd));
+  if (!state.head) {
     out("omc finalize record-review: the repository has no commit to review.");
     return 1;
   }
-  recordReview(getOmcRoot(cwd), { head, verdict, evidence, source: "manual" });
-  out(`Recorded ${verdict} for HEAD ${head.slice(0, 12)}.`);
+  recordReview(state.dir, { head: state.head, verdict, evidence, source: "manual" });
+  out(`Recorded ${verdict} for HEAD ${state.head.slice(0, 12)}.`);
   return 0;
 }
 
@@ -146,14 +145,26 @@ export interface FinalizeRunOptions {
   out?: (line: string) => void;
 }
 
-/** Runs every configured finalize command and writes its receipt. Exit code 0 only when every command passed. */
+/**
+ * Runs every configured finalize command and writes its receipt. Exit code 0 only when every command passed. The run needs
+ * a commit and a clean working tree: a receipt names the commit, so the commands must have seen exactly that commit.
+ */
 export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions): Promise<number> {
-  const commands = loadConfig(cwd).finalize?.commands ?? [];
-  if (commands.length === 0) {
+  const commands = readProjectFinalizeSection(cwd)?.commands;
+  if (!Array.isArray(commands) || commands.length === 0) {
     out("omc finalize run: no finalize commands configured; run `omc finalize init` first.");
     return 1;
   }
   const omcRoot = getOmcRoot(cwd);
+  const state = repoState(cwd, omcRoot);
+  if (!state.head) {
+    out("omc finalize run: the repository has no commit to test.");
+    return 1;
+  }
+  if (!state.clean) {
+    out("omc finalize run: the working tree has uncommitted changes outside the state directory; commit them first so the receipts name a tested commit.");
+    return 1;
+  }
   let failed = 0;
   for (const command of commands as FinalizeCommand[]) {
     const receipt = (await runCheck(command, { cwd, omcRoot })) as FinalizeReceipt;

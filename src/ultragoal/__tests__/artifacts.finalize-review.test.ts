@@ -4,6 +4,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkpointUltragoal, createUltragoalPlan, startNextUltragoal } from '../artifacts.js';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { repoState } from '../../../scripts/lib/finalize-receipts.mjs';
+
+// The review file of the repository, in its own state directory under the repository's .omc.
+function reviewFile(cwd: string): string {
+  return join(repoState(cwd, join(cwd, '.omc')).dir, 'review.json');
+}
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -57,7 +64,7 @@ describe('ultragoal checkpoint review receipt', () => {
     const cwd = await repoWithFinalGoal();
     process.env.OMC_FINALIZE = '1';
     await completeFinalGoal(cwd);
-    const review = JSON.parse(readFileSync(join(cwd, '.omc', 'finalize', 'review.json'), 'utf8'));
+    const review = JSON.parse(readFileSync(reviewFile(cwd), 'utf8'));
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
     expect(review).toMatchObject({ head, verdict: 'APPROVE', kind: 'approval', source: 'ultragoal-checkpoint' });
   });
@@ -65,6 +72,6 @@ describe('ultragoal checkpoint review receipt', () => {
   it('without OMC_FINALIZE the checkpoint writes no finalize receipt', async () => {
     const cwd = await repoWithFinalGoal();
     await completeFinalGoal(cwd);
-    expect(existsSync(join(cwd, '.omc', 'finalize', 'review.json'))).toBe(false);
+    expect(existsSync(reviewFile(cwd))).toBe(false);
   });
 });

@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { finalizeCheck, finalizeInit, finalizeRun } from '../cli/commands/finalize.js';
 import { loadConfig } from '../config/loader.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { repoState } from '../../scripts/lib/finalize-receipts.mjs';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateEndGates, requireFinalize } from '../../scripts/lib/end-gates.mjs';
 
 const GIT_ENV = {
@@ -55,7 +57,8 @@ describe('one reader of the finalize section', () => {
     process.env.OMC_FINALIZE = '1';
     try {
       // The premise: the loader reads the user-level section, so the CLI and the hook can disagree.
-      expect(loadConfig(dir).finalize?.commands).toHaveLength(1);
+      const merged = loadConfig(dir) as unknown as { finalize?: { commands?: unknown[] } };
+      expect(merged.finalize?.commands).toHaveLength(1);
       const lines: string[] = [];
       expect(finalizeCheck({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
       expect(lines[0]).toBe('verdict: NOT_CONFIGURED');
@@ -113,7 +116,7 @@ describe('omc finalize run', () => {
     const lines: string[] = [];
     expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
     expect(lines.join('\n')).toContain('uncommitted');
-    expect(existsSync(join(dir, '.omc', 'finalize', 'receipts', 'unit.json'))).toBe(false);
+    expect(existsSync(join(repoState(dir, join(dir, '.omc')).dir, 'receipts', 'unit.json'))).toBe(false);
   });
 
   it('exits 1 with a hint when no commands are configured', async () => {

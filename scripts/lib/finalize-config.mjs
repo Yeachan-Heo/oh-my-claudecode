@@ -1,5 +1,6 @@
-// Project configuration of the finalize gate: the `finalize` section of `.claude/omc.jsonc`.
-// Plain JavaScript so the Stop hook and the TypeScript CLI share one reader.
+// Project configuration of the finalize gate: the `finalize` section of `.claude/omc.jsonc`. The Stop hook, the CLI and the
+// ultragoal gate all read it through readProjectFinalizeSection, so they agree on the same section. Plain JavaScript so the
+// standalone hook can import it.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -42,9 +43,17 @@ export function readProjectConfigObject(cwd) {
   return JSON.parse(stripJsonc(readFileSync(path, 'utf8')));
 }
 
-/** The `finalize` section of the project config, or null when there is none. */
+/**
+ * The `finalize` section of the project config, or null when there is none. A config that cannot be read counts as no
+ * section: the gate then reports that nothing is configured instead of failing the caller.
+ */
 export function readProjectFinalizeSection(cwd) {
-  return readProjectConfigObject(cwd).finalize ?? null;
+  try {
+    const section = readProjectConfigObject(cwd).finalize;
+    return section !== null && typeof section === 'object' && !Array.isArray(section) ? section : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

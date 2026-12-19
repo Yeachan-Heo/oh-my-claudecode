@@ -723,20 +723,21 @@ omc checkpoint rollback <id> --force
 
 ### `omc finalize`
 
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false).
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read; a `finalize` section in the user config is ignored.
 
 ```bash
 omc finalize init            # propose commands from package.json
 omc finalize init --yes      # save the proposal (after you confirm it)
 omc finalize run             # run every command and write its receipt
 omc finalize check [--lanes unit,types-lint] [--json]
-omc finalize record-review --verdict APPROVE --evidence "what was reviewed"
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
 omc finalize require --session <id>
 ```
 
-- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale.
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
+- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
 - `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
-- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing. It names the missing commands. It blocks at most 3 times per session and commit, and re-blocks on a stop_hook_active re-entry only when the missing set changed.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
 - `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
 
 ### `omc lookout`

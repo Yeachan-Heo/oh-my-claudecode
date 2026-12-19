@@ -2070,7 +2070,7 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
-      // Finalize gate on re-entry: blocks again only when the missing receipts changed since the last block.
+      // Finalize gate on re-entry: it releases with a message and never blocks (see the re-entry note above).
       const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
       if (reentryEndGate) {
         emit(reentryEndGate);
