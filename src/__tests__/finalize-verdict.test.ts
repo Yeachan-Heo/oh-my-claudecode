@@ -114,6 +114,50 @@ describe('finalize verdict', () => {
     expect(result.reasons.join('\n')).toContain('command unit has no valid receipt for HEAD');
   });
 
+  it('two repositories that share one state root keep their own receipts', async () => {
+    const first = makeRepo('shared-first');
+    const second = makeRepo('shared-second');
+    commit(second, 'second.txt');
+    const omcRoot = join(TMP, 'shared-omc');
+    const config = { commands: [CONFIG.commands[0]] };
+    await runCheck(CONFIG.commands[0], { cwd: first, omcRoot });
+    await runCheck(CONFIG.commands[0], { cwd: second, omcRoot });
+    expect(evaluateFinalizeFromReceipts(first, { omcRoot, config }).verdict).toBe('COMPLETE');
+    expect(evaluateFinalizeFromReceipts(second, { omcRoot, config }).verdict).toBe('COMPLETE');
+  });
+
+  it('a command without a lane is required whatever lanes are selected', async () => {
+    const repo = makeRepo('unlaned');
+    const omcRoot = join(repo, '.omc');
+    const config = { commands: [CONFIG.commands[0], { name: 'build', run: 'true' }] };
+    await passAll(repo, omcRoot, [CONFIG.commands[0]]);
+    const result = evaluateFinalizeFromReceipts(repo, { omcRoot, config, lanes: ['unit'] });
+    expect(result.verdict).toBe('BLOCKED');
+    expect(result.missing).toEqual(['build']);
+  });
+
+  it('one evaluation runs git status at most once, however many commands it checks', async () => {
+    const repo = makeRepo('git-calls');
+    const omcRoot = join(repo, '.omc');
+    const commands = [0, 1, 2, 3].map((index) => ({ name: `check${index}`, run: 'true' }));
+    await passAll(repo, omcRoot, commands);
+    const shimDir = join(TMP, 'git-shim');
+    mkdirSync(shimDir, { recursive: true });
+    const log = join(TMP, 'git-calls.log');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(shimDir, 'git'), `#!/bin/sh\necho "$1" >> "${log}"\nexec "${realGit}" "$@"\n`);
+    chmodSync(join(shimDir, 'git'), 0o755);
+    rmSync(log, { force: true });
+    process.env.PATH = `${shimDir}:${ORIGINAL_PATH}`;
+    try {
+      expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config: { commands } }).verdict).toBe('COMPLETE');
+    } finally {
+      process.env.PATH = ORIGINAL_PATH;
+    }
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    expect(calls.filter((call) => call === 'status')).toHaveLength(1);
+  });
+
   it('lanes select the commands that must pass; without lanes every command must pass', async () => {
     const repo = makeRepo('lanes');
     const omcRoot = join(repo, '.omc');

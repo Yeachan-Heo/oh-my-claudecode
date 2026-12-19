@@ -30,16 +30,18 @@ function cleanQualityGate(): object {
 }
 
 // A repository with a committed finalize section and one final ultragoal story, started and ready to complete.
-async function startedFinalGoal(): Promise<{ cwd: string; goalId: string; objective: string }> {
+// The .omc state directory is ignored, as in a real repository.
+async function startedFinalGoal(
+  commands: Array<{ name: string; run: string; lane?: string }> = [{ name: 'unit', run: 'true', lane: 'unit' }],
+): Promise<{ cwd: string; goalId: string; objective: string }> {
   const cwd = mkdtempSync(join(tmpdir(), 'omc-ultragoal-finalize-gate-'));
   cleanup.push(cwd);
   const git = (args: string[]) => execFileSync('git', args, { cwd, env: { ...process.env, ...GIT_ENV } });
   git(['init', '-q', '-b', 'main']);
+  writeFileSync(join(cwd, '.gitignore'), '.omc/\n');
   mkdirSync(join(cwd, '.claude'), { recursive: true });
-  writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({
-    finalize: { commands: [{ name: 'unit', run: 'true', lane: 'unit' }] },
-  }));
-  git(['add', '.claude/omc.jsonc']);
+  writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ finalize: { commands } }));
+  git(['add', '.gitignore', '.claude/omc.jsonc']);
   git(['commit', '-q', '-m', 'finalize section']);
   await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
   const started = await startNextUltragoal(cwd);
@@ -61,6 +63,16 @@ describe('ultragoal final checkpoint and the finalize receipts', () => {
     const { cwd, goalId, objective } = await startedFinalGoal();
     process.env.OMC_FINALIZE = '1';
     await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/command unit has no valid receipt for HEAD/);
+  });
+
+  it('refuses completion when a command without a lane has no receipt, even on a clean default-branch tree', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal([
+      { name: 'unit', run: 'true', lane: 'unit' },
+      { name: 'build', run: 'true' },
+    ]);
+    process.env.OMC_FINALIZE = '1';
+    await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd, omcRoot: join(cwd, '.omc') });
+    await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/command build has no valid receipt for HEAD/);
   });
 
   it('completes with OMC_FINALIZE on once every configured command has a receipt for HEAD', async () => {

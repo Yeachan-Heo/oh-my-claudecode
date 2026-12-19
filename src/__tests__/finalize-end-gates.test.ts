@@ -64,6 +64,11 @@ describe('completion claim', () => {
     expect(claimsCompletion('all done')).toBe(true);
     expect(claimsCompletion('still working on the parser')).toBe(false);
   });
+
+  it('does not count a negated English claim', () => {
+    expect(claimsCompletion('The parser is not done yet.')).toBe(false);
+    expect(claimsCompletion('It is not fixed.')).toBe(false);
+  });
 });
 
 describe('finalize end gate', () => {
@@ -104,15 +109,53 @@ describe('finalize end gate', () => {
     expect(again.systemMessage).toBeTruthy();
   });
 
-  it('a stop_hook_active re-entry with a changed missing set blocks again', async () => {
+  it('a stop_hook_active re-entry never blocks, even when the missing set changed', async () => {
     const { repo, omcRoot } = makeProject();
     requireFinalize(omcRoot, 's5');
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's5', data: CLAIM, reentry: false }).decision).toBe('block');
     await runCheck({ name: 'unit', run: 'false', lane: 'unit' }, { cwd: repo, omcRoot });
     const changed = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's5', data: CLAIM, reentry: true });
-    expect(changed.decision).toBe('block');
-    expect(changed.reason).toContain('unit failed');
+    expect(changed.decision).toBeUndefined();
+    expect(changed.systemMessage).toBeTruthy();
   });
+
+  it('a malformed project config is not an error: the gate releases with the not-configured message', () => {
+    const { repo, omcRoot } = makeProject();
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
+    requireFinalize(omcRoot, 's9');
+    const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
+    expect(out).toMatchObject({ continue: true, suppressOutput: true });
+    expect(out.systemMessage).toContain('no finalize commands are configured');
+  });
+
+  it('an ultragoal stop in a session without a session directory blocks and creates the gate file', () => {
+    const { repo, omcRoot } = makeProject();
+    const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 'ultragoal-only', data: CLAIM, reentry: false, ultragoalActive: true });
+    expect(out).toMatchObject({ decision: 'block' });
+    expect(existsSync(join(omcRoot, 'state', 'sessions', 'ultragoal-only', 'finalize-gate.json'))).toBe(true);
+  });
+
+  it('a completion claim phrased as a question does not block', () => {
+    const { repo, omcRoot } = makeProject();
+    requireFinalize(omcRoot, 's10');
+    const data = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data, reentry: false })).toBeNull();
+  });
+
+  it('a negated claim does not block', () => {
+    const { repo, omcRoot } = makeProject();
+    requireFinalize(omcRoot, 's11');
+    const data = { last_assistant_message: 'The parser is not done yet.' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's11', data, reentry: false })).toBeNull();
+  });
+
+  it('only the last 2000 characters of a long message are read for a claim', () => {
+    const { repo, omcRoot } = makeProject();
+    requireFinalize(omcRoot, 's12');
+    const data = { last_assistant_message: `all done. ${'still working on the lexer. '.repeat(200)}` };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's12', data, reentry: false })).toBeNull();
+  });
+});
 
   it('three blocks for one HEAD, then release; a new HEAD starts the count again', () => {
     const { repo, omcRoot } = makeProject();

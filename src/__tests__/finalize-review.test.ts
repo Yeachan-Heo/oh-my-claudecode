@@ -74,6 +74,16 @@ describe('omc finalize record-review', () => {
   });
 });
 
+describe('a review verdict is not overwritten by an automatic source', () => {
+  it.each(['REQUEST_CHANGES', 'OWNER_CONFIRMATION_REQUIRED'])('an advisor GO keeps a %s recorded for the same HEAD', async (verdict) => {
+    const repo = makeRepo(`keep-${verdict.toLowerCase()}`);
+    expect(finalizeRecordReview({ cwd: repo, verdict, evidence: 'needs a decision', out: () => undefined })).toBe(0);
+    process.env.OMC_FINALIZE = '1';
+    await recordAdvisorGo(repo);
+    expect(reviewOf(repo)).toMatchObject({ verdict, source: 'manual', evidence: 'needs a decision' });
+  });
+});
+
 describe('advisor final gate GO', () => {
   it('records an approval for HEAD only when OMC_FINALIZE is on', async () => {
     const repo = makeRepo('advisor');
