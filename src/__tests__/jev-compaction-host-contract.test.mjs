@@ -1,3 +1,4 @@
+/* global URL */
 /**
  * Host contract of the hooks module hooks/jev-compaction.mjs. The host loads the module only when it imports plain files of
  * its plugin and every handler it registers is a function declared at the top of the file. A plugin file that the module
