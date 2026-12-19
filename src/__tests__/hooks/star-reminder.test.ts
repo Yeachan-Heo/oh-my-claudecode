@@ -377,6 +377,19 @@ describe('star reminder line at session start (session-start.mjs)', () => {
     expect(typeof state.checkedAt).toBe('string');
   }, 60_000);
 
+  it('does not wait for a slow gh: the hook returns before the check ends, and the check lands later', async () => {
+    setConfig({ starReminder: true });
+    // A gh that outlasts the 5 s hook budget. If the check ran inline, the hook would block for the whole sleep.
+    const slow = fakeGh(root, 'gh-slow', 'sleep 8\nexit 0');
+
+    const { out, ms } = runStart({}, { pathDirs: [slow] });
+    expect(ms).toBeLessThan(4_000);
+    expect(out.systemMessage ?? '').not.toContain(LINE);
+    expect(existsSync(stateFile)).toBe(false);
+
+    await waitFor(() => existsSync(stateFile) && readState().starred === true, 30_000);
+  }, 60_000);
+
   it('keeps the request in an output that the text cap shortens, because the cap keeps the tail', () => {
     setConfig({ starReminder: true });
     seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });

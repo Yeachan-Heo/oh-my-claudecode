@@ -152,6 +152,37 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for
     tempDirs = [];
   });
 
+  it('joins the rows a wrapped line takes, so a secret longer than the pane width is masked whole', async () => {
+    const secret = `sk-ant-api03-${'Ab3xQ9'.repeat(16)}`; // 109 characters: 80 on the first row, 29 on the second
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        // With -J the pane returns the wrapped line as one line; without it, the two rows the terminal shows.
+        `  *-J*) echo "${secret}" ;;`,
+        `  *) printf "%s\\n" "${secret.slice(0, 80)}" "${secret.slice(80)}" ;;`,
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ pane: '%1', out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      const text = readFileSync(join(out, file), 'utf8');
+      expect(text, file).not.toContain(secret.slice(80));
+      expect(text, file).not.toContain(secret.slice(40, 90));
+    }
+  });
+
   it('captures plain and ANSI text with two capture-pane calls', async () => {
     const dir = tempDir();
     const bin = join(dir, 'bin');
@@ -164,8 +195,8 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for
         `echo "$@" >> "${log}"`,
         'case "$*" in',
         '  *display-message*) echo "80 24" ;;',
-        '  *"-e -p"*) printf "\\033[31mred\\033[0m\\n" ;;',
-        '  *"-p -t"*) echo "red" ;;',
+        '  *"-e -p -J"*) printf "\\033[31mred\\033[0m\\n" ;;',
+        '  *"-p -J -t"*) echo "red" ;;',
         'esac',
         '',
       ].join('\n'),

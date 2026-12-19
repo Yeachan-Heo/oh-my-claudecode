@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -37,6 +37,33 @@ describe('session discovery', () => {
 
     expect(found).toHaveLength(1);
     expect(found[0]).toMatchObject({ path: join(day, 'rollout-2026-12-01T10-00-00-here.jsonl'), cwd: project });
+  });
+
+  it('lists a Codex rollout whose session_meta line is longer than 64 KiB', () => {
+    const codexHome = join(root, 'codex');
+    const day = join(codexHome, 'sessions', '2026', '12', '01');
+    mkdirSync(day, { recursive: true });
+    // Current Codex versions can put the instructions into session_meta, so the first line can be large.
+    const meta = { type: 'session_meta', payload: { id: 'long-meta', cwd: project, instructions: 'x'.repeat(100 * 1024) } };
+    const event = { type: 'event_msg', payload: { type: 'user_message', message: 'hi' } };
+    writeFileSync(join(day, 'rollout-2026-12-01T10-00-00-long.jsonl'), `${JSON.stringify(meta)}\n${JSON.stringify(event)}\n`);
+
+    expect(discoverCodexSessions(project, codexHome).map((entry) => entry.sessionId)).toEqual(['long-meta']);
+  });
+
+  it('lists the matching Codex rollouts newest first', () => {
+    const codexHome = join(root, 'codex');
+    const day = join(codexHome, 'sessions', '2026', '12', '01');
+    mkdirSync(day, { recursive: true });
+    const meta = (id: string): string => `${JSON.stringify({ type: 'session_meta', payload: { id, cwd: project } })}\n`;
+    const older = join(day, 'rollout-2026-12-01T10-00-00-older.jsonl');
+    const newer = join(day, 'rollout-2026-12-01T11-00-00-newer.jsonl');
+    writeFileSync(older, meta('older'));
+    writeFileSync(newer, meta('newer'));
+    utimesSync(older, new Date('2026-12-01T10:00:00Z'), new Date('2026-12-01T10:00:00Z'));
+    utimesSync(newer, new Date('2026-12-02T10:00:00Z'), new Date('2026-12-02T10:00:00Z'));
+
+    expect(discoverCodexSessions(project, codexHome).map((entry) => entry.sessionId)).toEqual(['newer', 'older']);
   });
 
   it('lists the transcripts of the current Claude Code project and nothing from other projects', () => {
