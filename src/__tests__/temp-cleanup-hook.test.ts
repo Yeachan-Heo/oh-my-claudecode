@@ -174,15 +174,19 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-mktemp-default').map((entry) => entry.path)).toEqual([realpathSync(template)]);
   });
 
-  it('writes no state with the switch off', () => {
+  it('writes no state with the switch unset or set to off', () => {
     const target = file(join(work, 'omc-off'), 'test_off.py');
+    const payload = { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { type: 'create', filePath: target } };
 
-    postTool('hook-off', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { type: 'create', filePath: target } });
-
-    expect(existsSync(join(project, '.omc', 'state', 'sessions', 'hook-off'))).toBe(false);
+    // Unset, and set to a value the module reads as off: the hook loads the module only when the switch is set, so the second call
+    // reaches the mode check inside the hook.
+    postTool('hook-off', payload);
+    postTool('hook-off-value', payload, 'off');
+    expect(existsSync(join(project, '.omc', 'state', 'sessions', 'hook-off', 'temp-tracked.json'))).toBe(false);
+    expect(existsSync(join(project, '.omc', 'state', 'sessions', 'hook-off-value', 'temp-tracked.json'))).toBe(false);
 
     // The same call with the switch on tracks the file, so the missing state above is the switch's doing.
-    postTool('hook-off-control', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { type: 'create', filePath: target } }, 'track');
+    postTool('hook-off-control', payload, 'track');
     expect(trackedEntries('hook-off-control')).toHaveLength(1);
   });
 });

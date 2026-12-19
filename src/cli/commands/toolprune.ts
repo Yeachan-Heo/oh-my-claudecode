@@ -16,7 +16,8 @@ Usage: omc toolprune status|propose|apply|restore
   propose   List the unused tools (needs OMC_TOOLPRUNE=propose or apply)
   apply     Write their deny rules to .claude/settings.local.json (needs OMC_TOOLPRUNE=apply;
             refused while a session of this project was active within OMC_TOOLPRUNE_QUIET_MINUTES)
-  restore   Remove the deny rules apply added; rules you wrote stay`;
+  restore   Remove the deny rules apply added; rules you wrote stay. With OMC_TOOLPRUNE=apply still set,
+            the next quiet SessionStart writes them again`;
 
 export interface ToolPruneCommandOptions {
   env?: Record<string, string | undefined>;
@@ -85,6 +86,9 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
       console.log(result.removed.length > 0
         ? `Removed ${result.removed.length} deny rule(s) added by apply: ${result.removed.join(', ')}`
         : 'Nothing to restore.');
+      if (result.removed.length > 0 && mode === 'apply') {
+        console.log('OMC_TOOLPRUNE=apply is still set: the next quiet SessionStart writes these rules again. Unset OMC_TOOLPRUNE to keep them off.');
+      }
       return 0;
     }
     case 'help':

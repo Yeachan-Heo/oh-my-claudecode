@@ -3,8 +3,8 @@
  * Tool pruning (OMC_TOOLPRUNE=off|propose|apply). A candidate tool that no recent session of the project used is proposed
  * for a permissions.deny rule, which removes it from the model's context. The idea follows the TokenEconomizer README (MIT
  * licence); the defaults are a window of five sessions (OMC_TOOLPRUNE_SESSIONS) and twenty calls per session
- * (OMC_TOOLPRUNE_MIN_CALLS). A tool that the skills or AGENTS.md name is never a candidate: the guidance tells the model
- * to call it, and a mode may need it in a session that does not use it often.
+ * (OMC_TOOLPRUNE_MIN_CALLS). A tool that the skills, the agents, the commands or AGENTS.md name is never a candidate: the
+ * guidance tells the model to call it, and a mode may need it in a session that does not use it often.
  *
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
@@ -19,20 +19,20 @@ export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
 // (named by skills/external-context) are never pruned; see TOOLPRUNE_NEVER_PRUNED.
 const BUILTIN_CANDIDATES = ['NotebookEdit'];
 
-// MCP tools of the OMC server (src/mcp/tool-registry.ts) that no skill or AGENTS.md names. A parity test checks that every
-// registry tool is either a candidate or in MCP_NEVER_PRUNED.
+// MCP tools of the OMC server (src/mcp/tool-registry.ts) that no skill, agent, command or AGENTS.md names. A parity test checks
+// that every registry tool is either a candidate or in MCP_NEVER_PRUNED.
 const MCP_CANDIDATES = [
-  'lsp_goto_definition', 'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve',
-  'python_repl', 'session_search',
+  'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve', 'session_search',
   'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
   'deepinit_manifest',
 ];
 
-// MCP tools that are never pruned: the ones the skills and AGENTS.md name (the guidance tells the model to call them), and the
-// state, notepad, project-memory and skill-loader tools that mode lifecycles depend on. The task list tool is never pruned too.
+// MCP tools that are never pruned: the ones the skills, the agents, the commands and AGENTS.md name (the guidance tells the model
+// to call them, python_repl is the only execution tool of the scientist agent), and the state, notepad, project-memory and
+// skill-loader tools that mode lifecycles depend on. The task list tool is never pruned too.
 const MCP_NEVER_PRUNED = [
-  'lsp_hover', 'lsp_find_references', 'lsp_document_symbols', 'lsp_workspace_symbols', 'lsp_diagnostics',
-  'lsp_diagnostics_directory', 'lsp_servers', 'ast_grep_search', 'ast_grep_replace',
+  'lsp_hover', 'lsp_goto_definition', 'lsp_find_references', 'lsp_document_symbols', 'lsp_workspace_symbols', 'lsp_diagnostics',
+  'lsp_diagnostics_directory', 'lsp_servers', 'ast_grep_search', 'ast_grep_replace', 'python_repl',
   'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
   'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
   'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
@@ -245,5 +245,5 @@ export function applyToolPruneAtSessionStart(projectDir, { env = process.env, st
   if (proposal.length === 0) return null;
   const result = applyTools(projectDir, proposal);
   if (!result.ok || result.added.length === 0) return null;
-  return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore`;
+  return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }
