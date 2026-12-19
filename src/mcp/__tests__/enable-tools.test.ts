@@ -76,8 +76,9 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // The telegram_send_file entry: 626 bytes, the figure recorded with the group. The tool file is unchanged since the r3 base,
-  // where the budget was 600.
+  // The telegram_send_file entry is recorded at 626 bytes. Its inputs (telegram-tools.ts, zod-json-schema.ts and
+  // buildListToolsResponse) are unchanged since the r3 base, where the budget was 600, and the cause of the difference is not
+  // identified. The budget is the recorded figure, with no slack.
   telegram: 626,
   codegraph: 900,
   hindsight: 1200,

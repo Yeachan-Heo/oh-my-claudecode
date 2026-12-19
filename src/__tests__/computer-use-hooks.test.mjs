@@ -31,13 +31,15 @@ const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
 
 const FOCUS_ROW = 900;
 // A window snapshot of about 98 KB: a header line and one element line per row, in the driver's row shape (the role without
-// its AX prefix, the quoted label, then the bare fields such as `focused`). The row FOCUS_ROW carries the focused field.
-const treeText = (rows = 1400, row = (i) => `  - [${i}] Button "Button ${i} ${'x'.repeat(40)}"${i === FOCUS_ROW ? ' focused' : ''}`) => {
+// its AX prefix, the quoted label, then the bare fields such as `focused`), as the app snapshot renders it (project_app_nodes and
+// format_app_body in platform-macos ax/tree.rs and ax/projection.rs): `[N]` at the depth indent, with no bullet. The row FOCUS_ROW
+// carries the focused field.
+const treeText = (rows = 1400, row = (i) => `  [${i}] Button "Button ${i} ${'x'.repeat(40)}"${i === FOCUS_ROW ? ' focused' : ''}`) => {
   const lines = [`window_id=7 pid=42 elements=${rows}`, ''];
   for (let i = 0; i < rows; i++) lines.push(row(i));
   return lines.join('\n');
 };
-const hasFocusedRow = (text) => text.split('\n').some(line => line.startsWith(`  - [${FOCUS_ROW}] `) && line.endsWith(' focused'));
+const hasFocusedRow = (text) => text.split('\n').some(line => line.startsWith(`  [${FOCUS_ROW}] `) && line.endsWith(' focused'));
 
 // Sets environment variables for one call and restores them after it.
 function withEnv(vars, run) {
@@ -227,7 +229,7 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
   });
 
   it('does not take a row for focused when the word is only in a label', () => {
-    const decoy = '  - [1200] Button "focused report"';
+    const decoy = '  [1200] Button "focused report"';
     const lines = treeText().split('\n');
     lines[1200 + 2] = decoy;
     const cut = trimTree(lines.join('\n'), TREE_BUDGET_BYTES);
@@ -236,10 +238,17 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
 
   it('keeps a focused row from the driver shape even when it falls after the cut, and says how to read the rest', () => {
     const focusedLate = 1300;
-    const tree = treeText(1400, (i) => `  - [${i}] Button "Button ${i} ${'x'.repeat(40)}"${i === focusedLate ? ' focused' : ''}`);
+    const tree = treeText(1400, (i) => `  [${i}] Button "Button ${i} ${'x'.repeat(40)}"${i === focusedLate ? ' focused' : ''}`);
+    const cut = trimTree(tree, TREE_BUDGET_BYTES);
+    expect(cut.split('\n').some(line => line.startsWith(`  [${focusedLate}] `) && line.endsWith(' focused'))).toBe(true);
+    expect(cut).toContain('get_window_state again with query or max_elements');
+  });
+
+  it('keeps a late focused row in the bullet form of the other renderer (format_node_line_with_index)', () => {
+    const focusedLate = 1300;
+    const tree = treeText(1400, (i) => `  - [${i}] AXButton "Button ${i} ${'x'.repeat(40)}"${i === focusedLate ? ' focused' : ''}`);
     const cut = trimTree(tree, TREE_BUDGET_BYTES);
     expect(cut.split('\n').some(line => line.startsWith(`  - [${focusedLate}] `) && line.endsWith(' focused'))).toBe(true);
-    expect(cut).toContain('get_window_state again with query or max_elements');
   });
 });
 
@@ -310,8 +319,8 @@ describe('composeToolOutput with the computer-use cut and the output masking', (
 
   it('cuts a tree over 12000 bytes and masks the token in the kept part', () => {
     const tree = treeText(1400, (i) => (i === 0
-      ? `  - [0] Button "${GITHUB_TOKEN}"`
-      : `  - [${i}] Button "Button ${i} ${'x'.repeat(40)}"`));
+      ? `  [0] Button "${GITHUB_TOKEN}"`
+      : `  [${i}] Button "Button ${i} ${'x'.repeat(40)}"`));
     const composed = withEnv(on, () => composeToolOutput(treeData(tree), 'message'));
     const text = composed.updatedToolOutput[0].text;
     expect(bytes(text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
@@ -320,7 +329,7 @@ describe('composeToolOutput with the computer-use cut and the output masking', (
   });
 
   it('masks a token in a short tree that needs no cut', () => {
-    const short = `window_id=7 pid=42 elements=1\n\n  - [0] Button "${GITHUB_TOKEN}"`;
+    const short = `window_id=7 pid=42 elements=1\n\n  [0] Button "${GITHUB_TOKEN}"`;
     const composed = withEnv(on, () => composeToolOutput(treeData(short), 'message'));
     const text = composed.updatedToolOutput[0].text;
     expect(text).not.toContain(GITHUB_TOKEN);
@@ -334,7 +343,7 @@ describe('composeToolOutput with the computer-use cut and the output masking', (
   });
 
   it('leaves a short tree without a token as it is', () => {
-    const composed = withEnv(on, () => composeToolOutput(treeData('window_id=7 pid=42 elements=1\n\n  - [0] Button "OK"'), 'message'));
+    const composed = withEnv(on, () => composeToolOutput(treeData('window_id=7 pid=42 elements=1\n\n  [0] Button "OK"'), 'message'));
     expect(composed.updatedToolOutput).toBeUndefined();
   });
 
