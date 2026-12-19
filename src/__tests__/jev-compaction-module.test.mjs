@@ -2582,9 +2582,11 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
     const boundary = Math.floor(Date.now() / 60000) * 60000 + 60000;
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(boundary - 1);
+    // Breaker read 1 is the preliminary guard's, read 2 the admission's: the clock moves during read 2, after the admission took its time.
+    let breakerReads = 0;
     let crossed = false;
     try {
-      const run = await compactShared(c, conversation(30), { onBreakerRead: () => { if (!crossed) { crossed = true; vi.setSystemTime(boundary + 1); } } });
+      const run = await compactShared(c, conversation(30), { onBreakerRead: () => { breakerReads += 1; if (breakerReads === 2) { crossed = true; vi.setSystemTime(boundary + 1); } } });
       expect(run.calls.fetch).toHaveLength(1);
     } finally {
       vi.useRealTimers();
@@ -2599,8 +2601,8 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
     mkdirSync(c.settings.dir, { recursive: true });
     const file = join(c.settings.dir, `rpm-${minuteKey(Date.now())}`);
     writeFileSync(file, 'other-process 100\n');
-    // Read 1 is the read of the reservation; read 2 is the read appendLine makes before it writes the slot, and it fails.
-    const run = await compactShared(c, conversation(30), { rpmReadFails: [2] });
+    // Read 1 is the preliminary peek, read 2 the read of the reservation; read 3 is the read appendLine makes before it writes the slot, and it fails.
+    const run = await compactShared(c, conversation(30), { rpmReadFails: [3] });
     expect(run.calls.fetch).toHaveLength(1);
     expect(readFileSync(file, 'utf8')).toBe('other-process 100\n');
   }, 20_000);
@@ -3805,15 +3807,16 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a score that is a boolean or outside 0-3 leaves its result unrated: only the numbers in range are answers', async () => {
     const scores = new Map();
     const answers = (body) => Object.fromEntries(Object.keys(body.questions).map((q, k) => {
-      const score = [4, true, 3][k % 3];
+      const score = [4, true, 3, 2, 1][k % 5];
       scores.set(q, score);
       return [q, { type: 'score', score, confidence: 0.9 }];
     }));
     const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
-    const threes = [...scores.values()].filter((s) => s === 3).length;
-    expect(threes).toBeGreaterThan(0);
-    expect(threes).toBeLessThan(scores.size);
-    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered: threes, unanswered: scores.size - threes });
+    // The numbers 0 to 3 are answers; the rest leave their results unrated. Most of the batch is answered, so the batch counts as a compaction by Jev.
+    const answered = [...scores.values()].filter((s) => typeof s === 'number' && s >= 0 && s <= 3).length;
+    expect(answered).toBeGreaterThan(scores.size / 2);
+    expect(answered).toBeLessThan(scores.size);
+    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered, unanswered: scores.size - answered });
   });
 
   it('an answer that lacks some of the asked results leaves them unrated: they may be kept short, the rated-0 ones are traces', async () => {
