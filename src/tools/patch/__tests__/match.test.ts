@@ -86,4 +86,36 @@ describe('applyHunks', () => {
     );
     expect(out).toEqual(['1', 'b', 'c', '2']);
   });
+
+  it('keeps the file text of an unchanged context line that differs from the patch in trailing spaces', () => {
+    const lines = ['value = 1   ', 'other'];
+    expect(applyHunks(lines, [hunk({ old: ['value = 1', 'other'], next: ['value = 1', 'OTHER'] })], 'f.txt')).toEqual([
+      'value = 1   ',
+      'OTHER',
+    ]);
+  });
+
+  it('keeps a curly quote in an unchanged context line and rewrites only the changed line', () => {
+    const lines = ['print(\u201Chi\u201D)', 'b'];
+    const out = applyHunks(lines, [hunk({ old: ['print("hi")', 'b'], next: ['print("hi")', 'B'] })], 'f.txt');
+    expect(out).toEqual(['print(\u201Chi\u201D)', 'B']);
+  });
+
+  it('writes the file line ending on added lines of a CRLF file and keeps the file lines', () => {
+    const lines = ['a\r', 'b\r', 'c\r'];
+    expect(applyHunks(lines, [hunk({ old: ['a', 'b'], next: ['a', 'B'] })], 'f.txt', true)).toEqual(['a\r', 'B\r', 'c\r']);
+  });
+
+  it('refuses context whose indentation differs from the file', () => {
+    expect(() => applyHunks(['    return x'], [hunk({ old: ['  return x'], next: ['  return y'] })], 'f.py')).toThrow(
+      'Failed to find context for hunk 1 in f.py',
+    );
+  });
+
+  it('finds a header line whatever its indentation', () => {
+    const lines = ['class A:', '    def greet():', '        return 1'];
+    expect(
+      applyHunks(lines, [hunk({ header: 'def greet():', old: ['        return 1'], next: ['        return 2'] })], 'f.py'),
+    ).toEqual(['class A:', '    def greet():', '        return 2']);
+  });
 });
