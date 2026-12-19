@@ -167,11 +167,12 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     batch.lines = [
       { custom_id: 'a__1', result: { type: 'succeeded', message: { content: [{ type: 'text', text: TEXT_A }], stop_reason: 'end_turn' } } },
       { custom_id: 'b__1', result: { type: 'succeeded', message: { content: [{ type: 'text', text: TEXT_B }], stop_reason: 'max_tokens' } } },
-      { custom_id: 'c__1', result: { type: 'errored', error: { type: 'api_error', message: 'internal' } } },
+      { custom_id: 'c__1', result: { type: 'errored', error: { type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long' }, request_id: 'req_c1' } } },
     ];
     const out = await run(['collect', ctx.taskA, '--wait'], { cwd: project, env });
     expect(out.status).toBe(0);
     expect(out.stdout).toContain('1 delivered, 2 failed');
+    expect(out.stdout).toContain('c: failed (errored: invalid_request_error: prompt is too long)');
     expect(readFileSync(join(project, 'out/a.md'), 'utf8')).toBe(TEXT_A);
     expect(existsSync(join(project, 'out/b.md'))).toBe(false);
     expect(existsSync(join(project, 'out/c.md'))).toBe(false);
