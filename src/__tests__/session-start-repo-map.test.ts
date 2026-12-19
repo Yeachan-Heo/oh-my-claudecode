@@ -156,13 +156,13 @@ describe('repo map in the SessionStart context', () => {
       OMC_REPO_MAP_START_TOKENS: '60',
     }));
 
-    const defLines = (block: string) => block.split('\n').filter((line) => /^  L\d+ /.test(line)).length;
+    const defLines = (block: string) => block.split('\n').filter((line) => /^ {2}L\d+ /.test(line)).length;
     expect(full).toBeDefined();
     expect(cut).toBeDefined();
     expect(cut!.length).toBeLessThanOrEqual(60 * 4 + 40);
     expect(defLines(cut!)).toBeGreaterThan(0);
     expect(defLines(cut!)).toBeLessThan(defLines(full!));
-    for (const line of cut!.split('\n').slice(1, -1)) expect(line).toMatch(/^(\S.*:|  L\d+ .+)$/);
+    for (const line of cut!.split('\n').slice(1, -1)) expect(line).toMatch(/^(\S.*:| {2}L\d+ .+)$/);
   }, 30_000);
 
   it('starts with the switch off even when the block modules are missing from the plugin copy', async () => {
