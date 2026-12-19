@@ -138,7 +138,7 @@ beforeEach(() => {
   state.maxActive = 0;
   state.delayMs = 0;
   state.override = undefined;
-  standIns.add(GLINER_OR_GLICLASS);
+  standIns.add(GLICLASS);
   standIns.add(DEBERTA);
 });
 
@@ -148,35 +148,35 @@ afterEach(() => {
 
 describe('the ONNX classifier on its real code', () => {
   it('gives each label the logit that names it, in the order of the labels, as probabilities', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS], runtimeLoader });
-    const probabilities = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c0', 'c1', 'c2'], GLINER_OR_GLICLASS);
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
+    const probabilities = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c0', 'c1', 'c2'], GLICLASS);
     const expected = softmax([0, 1, 2]);
     expect(probabilities).toHaveLength(3);
     probabilities.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 12));
     expect(probabilities.reduce((total, value) => total + value, 0)).toBeCloseTo(1, 12);
 
-    const reversed = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c2', 'c1', 'c0'], GLINER_OR_GLICLASS);
+    const reversed = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c2', 'c1', 'c0'], GLICLASS);
     expect(reversed[0]).toBeCloseTo(expected[2], 12);
     expect(reversed[2]).toBeCloseTo(expected[0], 12);
     await classifier.close();
   });
 
   it('refuses a reserved marker in the state, the instructions or a label, before any run', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS], runtimeLoader });
-    await expect(classifier.classify({ instructions: '', state: 'a <<SEP>> b' }, ['c0', 'c1'], GLINER_OR_GLICLASS))
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
+    await expect(classifier.classify({ instructions: '', state: 'a <<SEP>> b' }, ['c0', 'c1'], GLICLASS))
       .rejects.toThrow(JevOnnxInputError);
-    await expect(classifier.classify({ instructions: 'rubric <<LABEL>>', state: 'x' }, ['c0', 'c1'], GLINER_OR_GLICLASS))
+    await expect(classifier.classify({ instructions: 'rubric <<LABEL>>', state: 'x' }, ['c0', 'c1'], GLICLASS))
       .rejects.toThrow(JevOnnxInputError);
-    await expect(classifier.classify({ instructions: '', state: 'x' }, ['c0', 'x <<LABEL>>'], GLINER_OR_GLICLASS))
+    await expect(classifier.classify({ instructions: '', state: 'x' }, ['c0', 'x <<LABEL>>'], GLICLASS))
       .rejects.toThrow(JevOnnxInputError);
     expect(state.runs).toHaveLength(0);
     await classifier.close();
   });
 
   it('cuts the state to the token limit and keeps the instructions and the criteria whole', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS], runtimeLoader });
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
     const long = 'w '.repeat(2000);
-    await classifier.classify({ instructions: 'Rubric.', state: long }, ['c0', 'c1', 'c2'], GLINER_OR_GLICLASS);
+    await classifier.classify({ instructions: 'Rubric.', state: long }, ['c0', 'c1', 'c2'], GLICLASS);
     const [run] = state.runs;
     expect(run.ids.length).toBeLessThanOrEqual(512);
     expect(run.ids.length).toBeGreaterThan(500);
@@ -186,16 +186,16 @@ describe('the ONNX classifier on its real code', () => {
   });
 
   it('refuses with an input error when the instructions and the criteria alone exceed the token limit', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS], runtimeLoader });
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
     const instructions = 'word '.repeat(600);
-    await expect(classifier.classify({ instructions, state: 'short' }, ['c0', 'c1'], GLINER_OR_GLICLASS))
+    await expect(classifier.classify({ instructions, state: 'short' }, ['c0', 'c1'], GLICLASS))
       .rejects.toThrow(JevOnnxInputError);
     expect(state.runs).toHaveLength(0);
     await classifier.close();
   });
 
   it('refuses a label-logit tensor of the wrong shape', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS], runtimeLoader });
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
     state.override = () => ({ logits: new FakeTensor('float32', Float32Array.from([0, 0]), [1, 2]) });
     await expect(classifier.classify({ instructions: '', state: 'x' }, ['c0', 'c1', 'c2'], GLICLASS))
       .rejects.toThrow(/unexpected shape/);
@@ -221,10 +221,10 @@ describe('the ONNX classifier on its real code', () => {
   });
 
   it('releases the least recently used session when a second model needs the one slot', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS, DEBERTA], maxLoaded: 1, runtimeLoader });
-    await classifier.classify({ instructions: '', state: 'x' }, ['c0', 'c1'], GLINER_OR_GLICLASS);
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS, DEBERTA], maxLoaded: 1, runtimeLoader });
+    await classifier.classify({ instructions: '', state: 'x' }, ['c0', 'c1'], GLICLASS);
     await classifier.classify({ instructions: '', state: 'x' }, ['c0', 'c1'], DEBERTA);
-    expect(state.created.map((session) => session.model)).toEqual([GLINER_OR_GLICLASS, DEBERTA]);
+    expect(state.created.map((session) => session.model)).toEqual([GLICLASS, DEBERTA]);
     expect(state.created[0].released).toBe(true);
     expect(state.created[1].released).toBe(false);
     await classifier.close();
@@ -232,11 +232,11 @@ describe('the ONNX classifier on its real code', () => {
   });
 
   it('runs two concurrent classify calls one after the other, never overlapping in the session', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLINER_OR_GLICLASS], runtimeLoader });
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
     state.delayMs = 5;
     const [first, second] = await Promise.all([
-      classifier.classify({ instructions: '', state: 'a' }, ['c0', 'c1'], GLINER_OR_GLICLASS),
-      classifier.classify({ instructions: '', state: 'b' }, ['c0', 'c1', 'c2'], GLINER_OR_GLICLASS),
+      classifier.classify({ instructions: '', state: 'a' }, ['c0', 'c1'], GLICLASS),
+      classifier.classify({ instructions: '', state: 'b' }, ['c0', 'c1', 'c2'], GLICLASS),
     ]);
     expect(state.maxActive).toBe(1);
     expect(first).toHaveLength(2);
