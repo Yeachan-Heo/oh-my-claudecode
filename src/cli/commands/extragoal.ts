@@ -97,7 +97,7 @@ interface GateState {
 }
 
 function git(root: string, args: string[]) {
-  return spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  return spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, windowsHide: true });
 }
 
 function gitText(root: string, args: string[], message: string): string {
