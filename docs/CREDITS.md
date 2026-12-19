@@ -53,6 +53,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
+| `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over `omc ask`, read-only seats, synthesis without applying the verdict |
+| `scripts/debate-tally.mjs` | mechanism | claude-octopus council-verdicts (MIT) | verdict counting, quorum and panel-independence statuses re-expressed in OMC's own code |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
