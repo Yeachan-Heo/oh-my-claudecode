@@ -3,8 +3,10 @@
 /** One item of a list: a task of a list tool, TodoWrite or TaskCreate. `id` is set for a task made by TaskCreate. */
 export interface TaskListItem {
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'abandoned';
   note?: string;
+  /** The group the task belongs to (the heading of TODO.md); set only by the task list tool. */
+  phase?: string;
   id?: string;
 }
 
@@ -23,6 +25,8 @@ export interface TaskListRecord {
   dropped?: number;
   replaced?: boolean;
   folded?: string[];
+  /** The last edit of the user (omc tasks): when it was made. */
+  user_edit?: { ts: string };
 }
 
 /** The fields of a PostToolUse input that the storage reads. */
@@ -35,12 +39,18 @@ export interface TaskListCallInput {
   agent_id?: string;
   agent_type?: string;
   prompt_id?: string;
+  /** 'user' for a list call the user made through omc tasks; no agent_id then, so the list is the main thread's. */
+  edited_by?: 'user';
 }
 
 /** Matches the list tool name, with or without the plugin prefix. */
 export const LIST_TOOL_RE: RegExp;
 /** The key of the main thread's list. */
 export const MAIN: 'main';
+/** The most tasks a list holds. */
+export const ITEMS_MAX: number;
+/** The most characters of a phase. */
+export const PHASE_MAX: number;
 
 /** The file key of the agent that made a call: MAIN without an agent_id. */
 export function agentKey(data: { agent_id?: unknown } | null | undefined): string;
@@ -56,3 +66,5 @@ export function hookEnv(data: { cwd?: unknown } | null | undefined, env?: NodeJS
 export function recordListCall(data: TaskListCallInput, env?: NodeJS.ProcessEnv, now?: number): TaskListRecord | null;
 /** The list of one agent with the events not yet folded; null without a list. */
 export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+/** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
+export function updateRejection(items: TaskListItem[], input: unknown): string | null;
