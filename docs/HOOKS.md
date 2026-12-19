@@ -836,6 +836,37 @@ A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or
 
 The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 
+#### Tool Policy Catalog (`pre-tool-enforcer.mjs`, `omc tool-policy`)
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and under `dontAsk`. Not run yet; it needs a logged-in Claude Code session. `scripts/tool-policy-probe.sh <mode>` starts that session, once per mode, in a scratch project that enables `infra-kubectl-delete`. A question labelled `[plugin:oh-my-claudecode]` keeps the `ask` variant in that mode; a command that runs without a question means the mode shows no prompt, and the policy answers `deny` there. Until the outcome is recorded here, a destructive policy answers `deny` under `bypassPermissions` and `dontAsk`.
+
+Opt-in catalog of named policies. Each policy reads one call (the argv of a `Bash` command, or the path of a write tool) and decides `allow`, `ask`, `deny` or `instruct`. A policy runs only when a switch file enables it: `.omc/tool-policies.json` (project), `.omc/tool-policies.local.json` (local, meant for git ignore) or `~/.omc/tool-policies.json` (user). Each file may hold an `enabledPolicies` array; the names add up over the files. `policyParams.<name>` comes whole from the first file that defines that policy. `mode` is `enforce` (default) or `observe`, and `hint` (the first file that sets it) is appended to each refusal. `OMC_TOOL_POLICIES=0` turns the catalog off. Without a switch file the hook gives no decision.
+
+| Policy | Category | Refuses or instructs |
+|--------|----------|----------------------|
+| `block-sudo` | privilege | sudo, also behind `env`, `timeout`, an assignment or `bash -c` |
+| `block-rm-rf` | destructive | a recursive `rm` of anything but the directories directly under the working directory named in `allow` (default `node_modules`, `dist`, `build`, `.next`, `__pycache__`, `coverage`, `.turbo`); a `policyParams` `allow` list replaces the default |
+| `block-sql-destructive` | destructive | `DROP TABLE`, `DROP DATABASE`, `DROP SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE` given to `psql`, `mysql`, `mariadb` or `sqlite3` |
+| `block-curl-pipe-sh` | remote | input piped into a shell or an interpreter (`curl ... \| sh`, `cat x \| python3`) |
+| `block-var-exec` | remote | a command whose name comes from a variable or a substitution (`$CMD arg`) |
+| `block-chmod-777` | permissions | `chmod` to 777 or `a+rwx` |
+| `infra-kubectl-delete` | destructive | `kubectl delete` |
+| `infra-terraform-destroy` | destructive | `terraform destroy` |
+| `infra-docker-destroy` | destructive | `docker rm -f`, `docker system prune` |
+| `infra-cloud-delete` | destructive | `delete`, `rm` and `terminate-instances` calls of `aws`, `gcloud` and `az` |
+| `protect-env-files` | secrets | `Read`, `Edit`, `Write`, `MultiEdit` and `Bash` access to a `.env` file (`.env.example` is allowed) |
+| `block-outside-project` | workspace | a write tool whose target the kernel does not reach inside the project root |
+| `warn-package-manager` | advice | `npm install` in a project with `pnpm-lock.yaml`: instructs to use pnpm |
+
+The policies read the simple commands of a `Bash` text: a wrapper (`sudo`, `env`, `timeout` and the rest of the `DEV_WRAPPERS` table) and the assignments in front of a command are skipped, the text of a `bash -c` is read in turn, and the commands of `$(...)` and backticks are read too. `echo "sudo"` is not a command. A text the tokenizer cannot read matches nothing. The git commands are not here: `scripts/git-guardrails.mjs` covers them.
+
+A destructive policy's deny becomes `ask` where a prompt can answer it: in the `auto` permission mode, and in the `default` mode while the session guard's careful state is on (`OMC_SESSION_GUARD=1`). Otherwise it stays `deny`, and so does every destructive deny under `bypassPermissions` and `dontAsk`, where no prompt shows (see the probe above). Its reason ends with a line telling the user to run the command after confirming it, or to disable the policy.
+
+In `observe` mode a hit is not refused: the row says `would-deny`, `would-ask` or `would-instruct`, and the call goes through. Every hit, in both modes, adds one row to `tool-policy-log.jsonl` in the state directory: time, policy, decision, tool and the argv or path, at most 300 characters, with the values of secrets masked. `omc tool-policy review` counts the rows per policy and decision.
+
+Limits, by design. The catalog checks the four write tools and the argv of `Bash`: a write made by a redirect or by a script that `Bash` runs is not seen by `block-outside-project`. The session guard's careful mode runs before this catalog, so its `ask` comes first for the commands it covers.
+
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
