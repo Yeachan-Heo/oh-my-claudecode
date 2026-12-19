@@ -200,7 +200,7 @@ describe('herdr lifecycle bridge: seq store', () => {
     const lockModule = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'state-lock.mjs')).href;
     // A live holder: it takes the seq lock and keeps it for the whole test.
     const holder = spawn(process.execPath, ['--input-type=module', '-e', `import { withStateFileLockSync } from ${JSON.stringify(lockModule)};
-withStateFileLockSync(process.argv[1], () => { process.stdout.write('held\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); });`, seqPath]);
+withStateFileLockSync(process.argv[1], () => { console.log('held'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); });`, seqPath]);
     let holderError = '';
     holder.stderr.on('data', (chunk) => { holderError += chunk; });
     try {
