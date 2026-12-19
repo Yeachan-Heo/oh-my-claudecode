@@ -40,6 +40,15 @@ describe('failureSignature', () => {
     expect(failureSignature('\n\n  second is not the first \nend')).toBe(failureSignature('second is not the first'));
   });
 
+  it('keeps the output line after a Bash `Exit code N` first line and the exit code itself', () => {
+    // Claude Code sends a failed Bash call as `Exit code N` followed by its output.
+    expect(failureSignature('Exit code 1\nnpm ERR! test failed')).not.toBe(failureSignature('Exit code 1\nerror TS2304: x'));
+    expect(failureSignature('Exit code 1\nFAIL src/a.test.ts:42')).toBe(failureSignature('Exit code 1\nFAIL src/a.test.ts:99'));
+    expect(failureSignature('Exit code 1')).not.toBe(failureSignature('Exit code 2'));
+    expect(failureSignature('Exit code 127')).toBe('Exit code 127');
+    expect(failureSignature('Exit code 1\n3 tests failed')).toBe('Exit code 1 # tests failed');
+  });
+
   it('cuts the signature to SIGNATURE_MAX characters deterministically', () => {
     const long = `Error: ${'x'.repeat(400)}`;
     expect(failureSignature(long).length).toBe(SIGNATURE_MAX);
@@ -85,6 +94,22 @@ describe('errorSeriesKey', () => {
     expect(a.key).toMatch(/^Bash\|[0-9a-f]{16}$/);
     expect(a.path).toBeNull();
     expect(a.pathHash).toBeNull();
+  });
+
+  it('keys bare Exit code failures of Bash by the command head, so unrelated commands do not share a series', () => {
+    const grep = errorSeriesKey('Bash', { command: 'grep foo x' }, 'Exit code 1');
+    const diff = errorSeriesKey('Bash', { command: 'git diff --exit-code' }, 'Exit code 1');
+    expect(grep.key).not.toBe(diff.key);
+    expect(grep.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(grep.key).toBe(errorSeriesKey('Bash', { command: 'grep foo y' }, 'Exit code 1').key); // same command head, same series
+    // Different output after the exit code: different series, whatever the command.
+    const npm = errorSeriesKey('Bash', { command: 'npm test' }, 'Exit code 1\nnpm ERR! test failed');
+    const tsc = errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x');
+    expect(npm.key).not.toBe(tsc.key);
+    expect(npm.key).toMatch(/^Bash\|[0-9a-f]{16}$/);
+    // Same command and error with other line numbers: one series.
+    expect(errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x at a.ts:4').key)
+      .toBe(errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x at a.ts:9').key);
   });
 
   it('keys mutating commands on the same file by (tool, path)', () => {
