@@ -62,6 +62,30 @@ const OPEN_SPY_DRIVER = [
   "    json.dump(seen, open(log, 'w'))",
 ].join('\n');
 
+// Makes the first two removals of the probe's pause file, or every replace of settings.json (mode replace), fail the way Windows does for a file
+// another program holds open. The wrapper is the driver of the tool: the tool runs in this process.
+const LOCK_DRIVER = [
+  'import os, runpy, sys',
+  'mode, target = sys.argv[1], sys.argv[2]',
+  'sys.argv = sys.argv[3:]',
+  'count = [0]',
+  'real_unlink = os.unlink',
+  'real_replace = os.replace',
+  'def unlink(path, *args, **kwargs):',
+  "    if mode == 'pause' and os.path.basename(str(path)) == 'pause.json':",
+  '        count[0] += 1',
+  '        if count[0] <= 2:',
+  "            raise PermissionError(13, 'in use', str(path))",
+  '    return real_unlink(path, *args, **kwargs)',
+  'def replace(src, dst, *args, **kwargs):',
+  "    if mode == 'replace' and os.path.abspath(str(dst)) == os.path.abspath(target):",
+  "        raise PermissionError(13, 'in use', str(dst))",
+  '    return real_replace(src, dst, *args, **kwargs)',
+  'os.unlink = unlink',
+  'os.replace = replace',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+
 /** shlex.quote of Python: what `add` writes around a path. */
 const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
 
@@ -340,7 +364,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(nodir.stderr).toMatch(/the directory of .* does not exist/);
   });
 
-  it.skipIf(IS_WINDOWS)('the default settings path takes CLAUDE_CONFIG_DIR like the guard and OMC do: surrounding blanks removed, a leading ~ expanded', () => {
+  it('the default settings path takes CLAUDE_CONFIG_DIR like the guard and OMC do: surrounding blanks removed, a leading ~ expanded', () => {
     const f = fixture('settings-tilde');
     const home = join(f.dir, 'home');
     mkdirSync(join(home, 'cfg'), { recursive: true });
@@ -353,7 +377,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const viaBackslash = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '~\\cfg' } });
     expect(viaBackslash.stdout, 'the ~\\ form is expanded like OMC does').toContain(native(join(home, 'cfg', 'settings.json')));
     const blank = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '   ' } });
-    expect(blank.stdout, 'a blank value counts as unset').toContain(join(home, '.claude', 'settings.json'));
+    expect(blank.stdout, 'a blank value counts as unset').toContain(native(join(home, '.claude', 'settings.json')));
   });
 
   it('the registration block of the README installs and checks, it does not remove (copying it whole must leave the hook registered)', () => {
@@ -1028,7 +1052,7 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     expect(g.stdout, 'the entry that add wrote').not.toMatch(/WARNING/);
   });
 
-  it('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8: add, check and remove work (on Windows also where the code page is not UTF-8)', () => {
+  it.skipIf(!IS_WINDOWS)('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8 under a code page that is not UTF-8: add, check and remove work (Windows only)', () => {
     const f = fixture('settings-cfg-utf8');
     const dir = join(f.dir, 'za\u017c\u00f3\u0142\u0107');   // a directory named with non-ASCII letters
     mkdirSync(dir, { recursive: true });
@@ -1038,11 +1062,10 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     writeFileSync(cfg, JSON.stringify({ pause_file: f.pause, settings_file: settings, hook_log_file: f.hookLog }), 'utf8');
     // -X utf8=0 keeps the locale encoding for files and the standard streams even where UTF-8 mode would be the default (Python 3.15+,
     // the C locale), as on a Windows machine whose locale is not UTF-8; -I keeps PYTHON* variables of the environment out.
-    // The premise (a non-UTF-8 locale) is checked on Windows only. On the other systems this test checks the round trip of the non-ASCII
-    // paths; it does not check the locale, which there is UTF-8 or may be coerced to UTF-8 (PEP 538).
+    // The test runs on Windows only: on the other systems the locale is UTF-8 or coerced to UTF-8 (PEP 538), so it would prove nothing there.
     const env: NodeJS.ProcessEnv = { ...ENV };
     const py = (args: string[]) => spawnSync(PYBIN, ['-X', 'utf8=0', '-I', SETTINGS_TOOL, ...args], { encoding: 'utf8', env, timeout: 60000 });
-    if (IS_WINDOWS) {
+    {
       // the codec name, not the alias: a UTF-8 code page is reported as cp65001
       const locale = spawnSync(PYBIN, ['-X', 'utf8=0', '-I', '-c', 'import codecs, locale; print(codecs.lookup(locale.getpreferredencoding(False)).name)'], { encoding: 'utf8', env });
       expect(locale.stdout.trim(), 'the premise: the process does not read files as UTF-8').not.toBe('utf-8');
@@ -1058,6 +1081,36 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     expect(removed.status, `${removed.stdout}${removed.stderr}`).toBe(0);
     expect(removed.stdout).toMatch(/remove: done/);
     expect(readJson(settings), 'nothing of ours is left, and the other keys (note, model) are as they were').toEqual(base());
+  });
+
+  it('add waits out a pause file that another program holds open for a moment, and reports a settings file that is in use as status 2 with nothing written (no traceback)', () => {
+    const f = fixture('settings-pause-in-use');
+    write(f, base());
+    const r = runPyCode(LOCK_DRIVER, ['pause', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(r.stderr).not.toMatch(/Traceback/);
+    expect(readJson(f.settings)).toEqual(expect.objectContaining({ hooks: expect.anything() }));
+
+    const busy = fixture('settings-replace-in-use');
+    write(busy, base());
+    const before = readText(busy.settings);
+    const r2 = runPyCode(LOCK_DRIVER, ['replace', busy.settings, SETTINGS_TOOL, 'add', '--settings', busy.settings, '--pause-file', busy.pause, '--hook-log', busy.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
+    expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
+    expect(r2.stderr).toMatch(/in use by another program/);
+    expect(r2.stderr).not.toMatch(/Traceback/);
+    expect(readText(busy.settings), 'nothing was written').toBe(before);
+    expect(backups(busy), 'the backup made for the replace is removed').toHaveLength(0);
+  });
+
+  it.skipIf(IS_WINDOWS)('add names the POSIX sh that the probe needs when the process has no sh on its PATH, and what to do about it', () => {
+    const f = fixture('settings-no-sh');
+    write(f, base());
+    const empty = join(f.dir, 'no-bin');
+    mkdirSync(empty);
+    const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)], { env: { ...ENV, PATH: empty } });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/needs a POSIX sh on the PATH/);
+    expect(readText(f.settings), 'nothing was written').toBe(JSON.stringify(base(), null, 2) + '\n');
   });
 
   it('add refuses a timeout that does not cover a pause (21600 s): Claude Code cancels the hook when it runs longer and the tool call goes on', () => {
@@ -1121,7 +1174,7 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     }
   });
 
-  it.skipIf(IS_WINDOWS)('settings path: --settings, then settings_file of the configuration, then CLAUDE_CONFIG_DIR, then the home directory; an unreadable file is an error, not a write', () => {
+  it('settings path: --settings, then settings_file of the configuration, then CLAUDE_CONFIG_DIR, then the home directory; an unreadable file is an error, not a write', () => {
     const f = fixture('settings-path', { config: {} });
     const target = join(f.dir, 'from-config.json');
     writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: target }), 'utf8');
@@ -1139,7 +1192,7 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     const noConfigDir: NodeJS.ProcessEnv = { ...ENV, HOME: home, USERPROFILE: home };
     delete noConfigDir.CLAUDE_CONFIG_DIR;
     const viaHome = runSync(SETTINGS_TOOL, ['check'], { env: noConfigDir });
-    expect(viaHome.stdout).toContain(join(home, '.claude', 'settings.json'));
+    expect(viaHome.stdout).toContain(native(join(home, '.claude', 'settings.json')));
 
     const broken = join(f.dir, 'broken.json');
     writeFileSync(broken, '{ nope', 'utf8');
