@@ -286,6 +286,9 @@ describe('star reminder line at session start (session-start.mjs)', () => {
         XDG_STATE_HOME: join(root, 'state'),
         CLAUDE_CONFIG_DIR: claudeDir,
         OMC_NOTIFY: '0',
+        // The hook spawns a long-lived legacy-cleanup stabilizer unless it is told this is a test.
+        NODE_ENV: 'test',
+        OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
         PATH: [...pathDirs, process.env.PATH ?? ''].join(delimiter),
         ...options.env,
       },
