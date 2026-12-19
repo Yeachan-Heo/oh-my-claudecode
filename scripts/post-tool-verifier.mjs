@@ -30,6 +30,7 @@ import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1418,6 +1419,7 @@ async function main() {
     }
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const composed = composeToolOutput(
       data,
       combineMessages(
@@ -1428,6 +1430,7 @@ async function main() {
           structuredWriteFailure,
           toolInput,
         }),
+        pageRecoveryHint,
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
       ),
       { contentRules },

@@ -33,6 +33,8 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   IMAGE: 'image',
   BINARY: 'binary',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
   ARTIFACT: 'artifact',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];

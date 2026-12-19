@@ -34,6 +34,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'binary': 'binary',
+  'patch': 'patch',
+  'encoding': 'encoding',
   'artifact': 'artifact',
 };
 
@@ -51,6 +53,8 @@ const OPT_IN_GROUPS = [
   'ssh',
   'image',
   'binary',
+  'patch',
+  'encoding',
   'artifact',
 ];
 

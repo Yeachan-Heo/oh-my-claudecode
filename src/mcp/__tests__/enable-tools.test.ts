@@ -83,6 +83,8 @@ const BUDGET_BYTES: Record<string, number> = {
   ssh: 1900,
   image: 2600,
   binary: 2500,
+  patch: 1700,
+  encoding: 2000,
   artifact: 1800,
 };
 
