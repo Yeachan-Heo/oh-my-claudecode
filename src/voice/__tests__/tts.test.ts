@@ -3,8 +3,7 @@ import { spawn, spawnSync } from "child_process";
 import { EventEmitter } from "events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { dirname, join } from "path";
-import { fileURLToPath } from "url";
+import { join } from "path";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
 import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../tts.js";
 
@@ -17,8 +16,6 @@ vi.mock("../../platform/process-utils.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../platform/process-utils.js")>();
   return { ...actual, getProcessStartIdentitySync: vi.fn(actual.getProcessStartIdentitySync) };
 });
-
-const TTS_SOURCE = join(dirname(fileURLToPath(import.meta.url)), "..", "tts.ts");
 
 function fakeEngine(dir: string, name: string, body: string): void {
   const path = join(dir, name);
@@ -162,10 +159,14 @@ describe("speak", () => {
     }
   });
 
-  it("starts the engine runner and the engine without a console window on Windows", () => {
-    const source = readFileSync(TTS_SOURCE, "utf8");
-    expect(source).toMatch(/detached: true,\s*stdio: "ignore",\s*windowsHide: true/);
-    expect(source).toMatch(/spawn\(cmd, args, \{ stdio: "ignore", windowsHide: true \}\)/);
+  it("starts the engine runner detached, with stdio ignored and no console window", () => {
+    vi.mocked(spawn).mockClear();
+    speak("hi", { env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-tts {text_path}" } });
+    expect(spawn).toHaveBeenCalledWith(
+      process.execPath,
+      expect.any(Array),
+      expect.objectContaining({ detached: true, stdio: "ignore", windowsHide: true }),
+    );
   });
 
   it("does not signal a process that does not hold the start identity in the speaker record", async () => {
