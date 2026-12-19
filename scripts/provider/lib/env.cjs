@@ -34,13 +34,13 @@ function windowOf(profile, tier) {
   return profile.windows?.[tier]?.contextWindow ?? profile.contextWindow;
 }
 
-// Compaction window of the session. With the catalog switch on the model window is set too, and the compaction window is at least 100000.
+// Compaction window of the session. With the catalog switch on the compaction window is at least 100000, and the model window is set too unless the
+// default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would then be a guess.
 function compactWindowEnv(profile) {
   if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
-  return {
-    CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(profile.contextWindow),
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, profile.contextWindow)),
-  };
+  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, profile.contextWindow)) };
+  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(profile.contextWindow);
+  return env;
 }
 
 function displayDescription(profile, tier) {

@@ -48,8 +48,6 @@ try {
   throw e;
 }
 const profile = loaded.profile;
-// The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start.
-startCatalogRefresh(process.env, stateDirOf(profile, process.env));
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);
@@ -106,6 +104,9 @@ if (read.error) fail(3, read.error);
     throw e;
   }
   if (!slot.ok) fail(3, slot.reason);
+  // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start. It starts only for a start that is
+  // allowed to go on: a refusal (keys, gate, slot, binary) downloads nothing.
+  startCatalogRefresh(process.env, stateDirOf(profile, process.env));
   // spawn, not spawnSync: SIGTERM/SIGINT/SIGHUP sent to the launcher go to the child, and the launcher ends only after the child
   // (with its exit code or 128 + the signal number); the slot is released when the child ends. A launcher killed with SIGKILL
   // passes nothing on and leaves the child orphaned: the quota guard ends the tree at STOP.

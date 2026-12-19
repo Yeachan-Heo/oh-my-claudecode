@@ -7,7 +7,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
-const { catalogEnabled, limitsFor, loadModelCatalog } = require('./model-catalog.cjs');
+const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -465,6 +465,14 @@ function requireFields(profile, name) {
   for (const tier of ['opus', 'sonnet', 'haiku']) {
     if (profile.models[tier] !== undefined) need(typeof profile.models[tier].id === 'string' && profile.models[tier].id.trim() !== '', `models.${tier}.id`);
   }
+  // A profile translates all of its tiers or none: a mix would send one tier to the translated route and another to <baseUrl>/v1/messages.
+  const wireOf = (tier) => (profile.models[tier] ?? profile.models.sonnet).wireApi ?? 'anthropic';
+  for (const tier of TIERS) {
+    const translatedTier = wireOf(tier) !== 'anthropic';
+    if (translatedTier !== (wireOf('opus') !== 'anthropic')) {
+      throw new ProfileError('bad_field', `provider profile "${name}" mixes wireApi values: models.${tier}.wireApi is "${wireOf(tier)}" but models.opus.wireApi is "${wireOf('opus')}"; set one value on every tier, or none`);
+    }
+  }
 }
 
 function loadProfile(env = process.env, { name, file, onWarning } = {}) {
@@ -533,14 +541,18 @@ function accountsOf(profile) {
 }
 
 // Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
-// then the catalog entry of the tier's model id, then the profile default. A tier without its own entry (haiku) follows the sonnet entry.
+// then a one-million id marker ("[1m]"), then the catalog's prompt window of the tier's model id, then the profile default. A tier without its own
+// entry (haiku) follows the sonnet entry. `fallback` is true when the window is only the profile default.
+const ONE_MILLION_WINDOW = 1000000;
 function resolveWindows(profile, catalogDoc) {
   const windows = {};
   for (const tier of TIERS) {
     const entry = profile.models[tier] ?? profile.models.sonnet;
-    const known = limitsFor(catalogDoc, entry.id);
-    const explicit = entry.contextWindow ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined);
-    windows[tier] = { contextWindow: explicit ?? known?.context ?? profile.contextWindow };
+    const known = promptWindowOf(limitsFor(catalogDoc, entry.id));
+    const explicit = entry.contextWindow
+      ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined)
+      ?? (hasOneMillionMarker(entry.id) ? ONE_MILLION_WINDOW : undefined);
+    windows[tier] = { contextWindow: explicit ?? known ?? profile.contextWindow, fallback: explicit === undefined && known === undefined };
   }
   return windows;
 }

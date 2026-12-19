@@ -35,20 +35,41 @@ const probeFile = join(sandbox, 'probe.txt');
 writeFileSync(probeFile, 'PROBE-CONTENT\n');
 const stateDir = join(sandbox, 'state');
 
-const seen = { toolResult: false };
+const seen = { toolResult: false, mismatch: null };
 const requests = [];
+
+// What the gateway must send for this probe: the chat-completions path, the provider key as a bearer token and the probe model. Anything else is
+// recorded and answered with 404, so a wrong path, key or model cannot look like a pass.
+function mismatchOf(req, body) {
+  if (body === null || typeof body !== 'object') return 'the request body is not a JSON object';
+  if (req.url !== '/chat/completions') return `path ${req.url} is not /chat/completions`;
+  if (req.headers.authorization !== `Bearer ${PROVIDER_KEY}`) return 'the bearer key is not the profile key';
+  if (body.model !== 'probe-model') return `model ${body.model} is not probe-model`;
+  return null;
+}
+
 const fake = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    let body = null;
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* reported by mismatchOf */ }
+    const mismatch = mismatchOf(req, body);
+    if (mismatch) {
+      seen.mismatch ??= mismatch;
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: mismatch } }));
+      return;
+    }
     requests.push(body);
-    const toolResult = (body.messages ?? []).some((m) => m.role === 'tool' && m.tool_call_id === 'call_abc' && String(m.content).includes('PROBE-CONTENT'));
+    const messages = body.messages ?? [];
+    const toolResult = messages.some((m) => m.role === 'tool' && m.tool_call_id === 'call_abc' && String(m.content).includes('PROBE-CONTENT'));
     if (toolResult) seen.toolResult = true;
     const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const id = `chatcmpl-${requests.length}`;
-    if (requests.length === 1) {
+    // The first turn has no tool result yet: the fake asks for the tool call, every later turn answers in text.
+    if (!messages.some((m) => m.role === 'tool')) {
       send({ id, choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_abc', type: 'function', function: { name: 'Read', arguments: JSON.stringify({ file_path: probeFile }) } }] }, finish_reason: null }] });
       send({ id, choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
     } else {
@@ -94,19 +115,27 @@ try {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
     const timer = setTimeout(() => child.kill('SIGKILL'), CLAUDE_TIMEOUT_MS);
+    // A missing binary (ENOENT) is an error event, not an exit: without this listener the probe would crash and skip its cleanup.
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      done({ code: null, error: e.code ?? e.message, out });
+    });
     child.on('close', (code) => {
       clearTimeout(timer);
-      done({ code, out });
+      done({ code, error: null, out });
     });
   });
 
-  if (claude.code === null) result = 'claude did not finish within the time limit';
+  if (claude.error) result = `claude could not be started (${claude.error})`;
+  else if (seen.mismatch) result = `provider request not as expected: ${seen.mismatch}`;
+  else if (claude.code === null) result = 'claude did not finish within the time limit';
   else if (!seen.toolResult) result = `tool result for call_abc not seen (claude exit ${claude.code}, ${requests.length} provider requests)`;
   else result = 'ok';
-  await runGateway(['stop', '--state-dir', stateDir], gatewayEnv);
 } catch (error) {
   result = error.message;
 } finally {
+  // Stop is idempotent and always runs: the gateway is a detached daemon that never stops on its own.
+  await runGateway(['stop', '--state-dir', stateDir], gatewayEnv);
   await new Promise((done) => fake.close(done));
   rmSync(sandbox, { recursive: true, force: true });
 }

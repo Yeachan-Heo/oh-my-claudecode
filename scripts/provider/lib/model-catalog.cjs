@@ -50,6 +50,9 @@ function catalogKey(id) {
 
 const positiveInt = (value) => (Number.isSafeInteger(value) && value > 0 ? value : undefined);
 
+// Claude Code's one-million marker on a model id ("model[1m]"). The catalog key drops it, so it is read here.
+const hasOneMillionMarker = (id) => typeof id === 'string' && /\[1m\]$/i.test(id.trim());
+
 // The limits of one models.dev model, only the positive whole ones.
 function limitsOf(model) {
   const limit = model.limit ?? {};
@@ -133,6 +136,13 @@ function limitsFor(doc, modelId) {
   return key !== null && Object.hasOwn(doc.models, key) ? doc.models[key] : undefined;
 }
 
+// The prompt window of one catalog entry: the smaller of its context and input limits, because the provider rejects a prompt above its input
+// limit. Undefined when the entry has neither.
+function promptWindowOf(limits) {
+  const sizes = [limits?.context, limits?.input].filter((size) => size !== undefined);
+  return sizes.length > 0 ? Math.min(...sizes) : undefined;
+}
+
 // Downloads the models.dev payload. Resolves { notModified: true } on 304 (only when an etag was sent),
 // else { api, etag }. Any failure, a silent upstream included, rejects; the timeout covers the whole download.
 async function downloadModelsDev({ url = MODELS_DEV_URL, fetchImpl = fetch, timeoutMs = REFRESH_TIMEOUT_MS, etag = null } = {}) {
@@ -200,7 +210,9 @@ async function refreshCatalog({ stateDir, url = MODELS_DEV_URL, fetchImpl = fetc
     const projected = trimModelsDevCatalog(got.api, new Date(now).toISOString(), url);
     const count = Object.keys(projected.models).length;
     if (count === 0) throw new Error('the model registry payload has no usable models');
-    writeCacheAtomic(file, { ...projected, etag: got.etag ?? undefined });
+    // A partial or degraded payload must not drop the models it does not list: the bundled entries stay under the payload's own.
+    const merged = { ...projected, models: { ...readBundledSnapshot().models, ...projected.models } };
+    writeCacheAtomic(file, { ...merged, etag: got.etag ?? undefined });
     return { status: 'updated', models: count };
   } catch (error) {
     return { status: 'failed', reason: error.message };
@@ -233,6 +245,8 @@ module.exports = {
   readBundledSnapshot,
   loadModelCatalog,
   limitsFor,
+  promptWindowOf,
+  hasOneMillionMarker,
   cacheFile,
   downloadModelsDev,
   refreshCatalog,
