@@ -231,6 +231,12 @@ describe('git-guardrails hook', () => {
     ['f() { git push; }', 'git push'],
     ['command { git push; }', 'git push'],
     ['A=1 { git push; }', 'git push'],
+    // An assignment or `!` after `{` is skipped as before the command word: bash runs git push (or git reset --hard) there.
+    ['{ A=1 git push origin main; }', 'git push'],
+    ["{ GIT_SSH_COMMAND='ssh -i k' git push origin main; }", 'git push'],
+    ['{ ! git push; }', 'git push'],
+    ['{ { A=1 git push; }; }', 'git push'],
+    ['time { A=1 git reset --hard; }', 'git reset --hard'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
@@ -754,6 +760,7 @@ describe('git-guardrails hook', () => {
     'command -v git',
     'function f { echo ok; }; f',
     'git status',
+    '{ A=1 git status; }',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
     'echo "git push"',
