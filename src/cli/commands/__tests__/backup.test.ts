@@ -221,7 +221,7 @@ describe('omc backup', () => {
       expect(config).toContain('"maxTokens": 4096');
     });
 
-    it('masks the credentials that sit outside an env block: MCP headers and URLs, top-level AWS and database keys, passphrase, dsn, authorization, apiKeys and secrets', async () => {
+    it('masks the credentials that sit outside an env block: MCP headers, the password of a URL, top-level AWS and database keys, passphrase, authorization, apiKeys and secrets', async () => {
       write(
         join(claudeDir, '.omc-config.json'),
         JSON.stringify({
@@ -229,7 +229,7 @@ describe('omc backup', () => {
           AWS_SECRET_ACCESS_KEY: 'top-aws-secret',
           DATABASE_URL: 'postgres://u:db-secret@host/db',
           passphrase: 'phrase-secret',
-          dsn: 'https://dsn-secret@sentry.example/1',
+          dsn: 'https://u:dsn-secret@sentry.example/1',
           authorization: 'auth-secret',
           apiKeys: ['plural-key-secret'],
           secrets: { vault: 'vault-secret' },
@@ -247,6 +247,50 @@ describe('omc backup', () => {
       }
       expect(config).toContain('"keyboard": "keyboard-visible"');
       expect(config).toContain('"maxTokens": 4096');
+    });
+
+    it('keeps maxTokens visible and masks authTokens and refresh_token', async () => {
+      write(
+        join(claudeDir, '.omc-config.json'),
+        JSON.stringify({ maxTokens: 4096, authTokens: 'auth-tokens-secret', refresh_token: 'refresh-secret' }),
+      );
+
+      const { code, file } = await exportTo('tokens-masked.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      expect(config).not.toContain('auth-tokens-secret');
+      expect(config).not.toContain('refresh-secret');
+      expect(config).toContain('"authTokens": "[redacted]"');
+      expect(config).toContain('"refresh_token": "[redacted]"');
+      expect(config).toContain('"maxTokens": 4096');
+    });
+
+    it('replaces only the password of a Uri value that has userinfo', async () => {
+      write(
+        join(claudeDir, '.omc-config.json'),
+        JSON.stringify({ databaseUri: 'postgres://app:uri-pass-secret@db.example:5432/app' }),
+      );
+
+      const { code, file } = await exportTo('uri-userinfo.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      expect(config).not.toContain('uri-pass-secret');
+      expect(config).toContain('"databaseUri": "postgres://app:[redacted]@db.example:5432/app"');
+    });
+
+    it('keeps a url value without userinfo unchanged', async () => {
+      write(
+        join(claudeDir, '.omc-config.json'),
+        JSON.stringify({ mcpServers: { docs: { url: 'https://docs.example/sse' } } }),
+      );
+
+      const { code, file } = await exportTo('uri-plain.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      expect(config).toContain('"url": "https://docs.example/sse"');
     });
 
     it('refuses a state root larger than the archive limit before it reads the file that takes it over, and writes nothing', async () => {
