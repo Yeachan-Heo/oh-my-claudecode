@@ -152,6 +152,8 @@ export class GeoipDatabaseStore {
 
   /** Fetches the first release that is published, validates it, and replaces the file only after validation. */
   private async download(config: GeoipConfig, file: string): Promise<void> {
+    // The optional package is needed to read the file: a missing package fails here, before any request or write.
+    await this.loadMaxmind();
     let body: Buffer | undefined;
     for (const url of releaseUrls(config.databaseUrl, this.options.now())) {
       const check = validateUrlForSSRF(url);

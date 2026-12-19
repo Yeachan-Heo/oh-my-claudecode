@@ -4,6 +4,7 @@ import {
   applyEdits,
   findNodeAtLocation,
   format,
+  type Edit,
   type FormattingOptions,
   modify,
   parseTree,
@@ -95,18 +96,60 @@ function applyJsoncEdit(
   isArrayInsertion: boolean,
   file: string,
 ): JsoncAst {
-  const edits = modify(
-    ast.raw,
-    path,
-    jsoncValueToJson(newValue, `oc://${file}/${path.join("/")}`),
-    { isArrayInsertion },
-  );
+  const json = jsoncValueToJson(newValue, `oc://${file}/${path.join("/")}`);
+  if (isArrayInsertion && path[path.length - 1] === 0) {
+    const onOwnLine = insertFirstElementOnOwnLine(ast.raw, path.slice(0, -1), JSON.stringify(json));
+    if (onOwnLine !== null) {
+      return reparse(onOwnLine);
+    }
+  }
+  const edits = modify(ast.raw, path, json, { isArrayInsertion });
   if (edits.length !== 1) {
     throw new OcPathEditError("unresolved");
   }
   const [edit] = edits;
-  const inserted = applyEdits(ast.raw, edits);
-  return reparse(formatEditedRange(inserted, edit.offset, edit.content.length));
+  const moved = keepLineCommentWithPreviousMember(ast.raw, edit);
+  const inserted = applyEdits(ast.raw, [moved]);
+  return reparse(formatEditedRange(inserted, moved.offset, moved.content.length));
+}
+
+/** A line comment that follows the previous member on its line, with the comma before it when the member has one. */
+const COMMENT_AFTER_MEMBER = /^([ \t]*,)?[ \t]*\/\/[^\r\n]*/;
+
+/**
+ * modify() puts the new member right after the previous one, which is in front of that member's line comment, so the comment
+ * would end up on the new member's line. The edit is moved past the comment: the member keeps its comment, and the new member
+ * starts on the next line.
+ */
+function keepLineCommentWithPreviousMember(raw: string, edit: Edit): Edit {
+  const match = COMMENT_AFTER_MEMBER.exec(raw.slice(edit.offset));
+  if (match === null || !edit.content.startsWith(",")) {
+    return edit;
+  }
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const member = edit.content.slice(1);
+  const comment = match[0];
+  const content = match[1] === undefined ? `,${comment}${eol}${member}` : `${comment}${eol}${member},`;
+  return { offset: edit.offset, length: comment.length, content };
+}
+
+/**
+ * An element inserted at index 0 goes in front of the first element. When that element starts its own line, the new element
+ * takes its own line too, with the same indentation; a single-line array keeps the edit modify() makes.
+ */
+function insertFirstElementOnOwnLine(raw: string, arrayPath: JsoncEditPath, value: string): string | null {
+  const tree = parseTree(raw, [], { allowTrailingComma: true });
+  const array = tree ? findNodeAtLocation(tree, arrayPath) : undefined;
+  const first = array?.type === "array" ? array.children?.[0] : undefined;
+  if (first === undefined) {
+    return null;
+  }
+  const indent = raw.slice(raw.lastIndexOf("\n", first.offset - 1) + 1, first.offset);
+  if (!/^[ \t]*$/.test(indent)) {
+    return null;
+  }
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  return applyEdits(raw, [{ offset: first.offset, length: 0, content: `${value},${eol}${indent}` }]);
 }
 
 /** Formats only the `length` characters at `offset`; edits never reach outside that range. */

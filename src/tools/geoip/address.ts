@@ -18,13 +18,22 @@ function isNonPublicIPv4(ip: string): boolean {
   );
 }
 
+/** The 16-bit groups of hex text, where a dotted IPv4 tail (`::ffff:1.2.3.4`) counts as its two groups. */
+function toGroups(parts: string[]): number[] {
+  return parts.flatMap((part) => {
+    if (!part.includes('.')) return [parseInt(part, 16)];
+    const [a, b, c, d] = part.split('.').map(Number);
+    return [(a << 8) | b, (c << 8) | d];
+  });
+}
+
 /** The eight 16-bit groups of an IPv6 address written with `::` or in full. The address must be valid. */
 function ipv6Groups(ip: string): number[] {
   const [head, tail] = ip.split('::');
-  const headGroups = head ? head.split(':') : [];
-  const tailGroups = tail ? tail.split(':') : [];
-  const zeros = Array.from({ length: 8 - headGroups.length - tailGroups.length }, () => '0');
-  return [...headGroups, ...zeros, ...tailGroups].map((group) => parseInt(group, 16));
+  const headGroups = head ? toGroups(head.split(':')) : [];
+  const tailGroups = tail ? toGroups(tail.split(':')) : [];
+  const zeros = Array.from({ length: 8 - headGroups.length - tailGroups.length }, () => 0);
+  return [...headGroups, ...zeros, ...tailGroups];
 }
 
 function isNonPublicIPv6(groups: number[]): boolean {
@@ -38,16 +47,23 @@ function isNonPublicIPv6(groups: number[]): boolean {
   );
 }
 
+/** The IPv4 address an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, in any spelling) holds, or undefined. */
+function mappedIPv4(groups: number[]): string | undefined {
+  if (!groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return undefined;
+  return [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.');
+}
+
 /** True when the address must not be looked up. The address must already be a valid IPv4 or IPv6 address. */
 export function isNonPublicAddress(ip: string): boolean {
   if (isIP(ip) === 4) return isNonPublicIPv4(ip);
-  const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  if (dotted) return isNonPublicIPv4(dotted[1]);
   const groups = ipv6Groups(ip);
-  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
-    return isNonPublicIPv4(
-      [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.'),
-    );
-  }
+  const mapped = mappedIPv4(groups);
+  if (mapped !== undefined) return isNonPublicIPv4(mapped);
   return isNonPublicIPv6(groups);
+}
+
+/** The address a database is asked for: the IPv4 address of an IPv4-mapped IPv6 address, any other address as it is. */
+export function unmappedAddress(ip: string): string {
+  if (isIP(ip) !== 6) return ip;
+  return mappedIPv4(ipv6Groups(ip)) ?? ip;
 }

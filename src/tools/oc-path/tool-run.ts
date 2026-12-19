@@ -30,6 +30,7 @@ export interface OcPathInput {
   readonly address: string;
   readonly value?: string;
   readonly dryRun?: boolean;
+  readonly valueJson?: boolean;
 }
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
@@ -154,7 +155,7 @@ function findOutput(ast: OcAst, pattern: ReturnType<typeof parseOcPath>, address
   let bytes = 0;
   let shown = 0;
   for (const m of matches) {
-    const line = `line ${m.match.kind === "root" ? 1 : m.match.line}: ${formatOcPath(m.path)}`;
+    const line = `line ${m.match.kind === "root" ? 1 : m.match.line}: ${formatOcPath(m.path, { forRead: true })}`;
     const size = Buffer.byteLength(line, "utf8") + 1;
     if (bytes + size > FIND_OUTPUT_MAX_BYTES - 80) {
       break;
@@ -194,7 +195,7 @@ export function runOcPath(input: OcPathInput): ToolResult {
     if (typeof input.value !== "string") {
       return fail("set: value is required.");
     }
-    const edited = setOcPath(loaded.ast, pattern, input.value);
+    const edited = setOcPath(loaded.ast, pattern, input.value, { valueJson: input.valueJson === true });
     const diff = unifiedDiff(pattern.file, loaded.raw, edited.raw);
     if (input.dryRun === true) {
       return text(diff === "" ? "no change" : capOutput(diff));

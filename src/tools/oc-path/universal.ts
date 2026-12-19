@@ -581,8 +581,13 @@ function coerceJsoncLeaf(valueText: string, existing: JsoncValue): JsoncValue | 
     return { kind: "string", value: valueText, ...lineExt };
   }
   if (existing.kind === "number") {
-    const n = valueText.trim() === "" ? Number.NaN : Number(valueText);
-    return Number.isFinite(n) ? { kind: "number", value: n, ...lineExt } : null;
+    const text = valueText.trim();
+    const n = text === "" ? Number.NaN : Number(text);
+    // Number rounds an integer literal beyond 2^53; refuse it rather than write a different number (as YAML does).
+    if (!Number.isFinite(n) || (/^-?\d+$/.test(text) && !Number.isSafeInteger(n))) {
+      return null;
+    }
+    return { kind: "number", value: n, ...lineExt };
   }
   if (existing.kind === "boolean") {
     if (valueText === "true") {
@@ -627,7 +632,8 @@ function jsonToJsoncValue(v: unknown): JsoncValue | null {
     return { kind: "string", value: v };
   }
   if (typeof v === "number") {
-    if (!Number.isFinite(v)) {
+    // JSON.parse rounds a number it cannot hold exactly: refuse a non-finite one and an integer beyond 2^53, as YAML does.
+    if (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v))) {
       return null;
     }
     return { kind: "number", value: v };

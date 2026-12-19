@@ -27,9 +27,19 @@ export const ocPathTool = {
     address: z.string().max(4096).describe("oc:// address, for example oc://config.jsonc/plugins/github/enabled"),
     value: z.string().optional().describe("set: the new value as text; coerced to the type of the existing value"),
     dryRun: z.boolean().optional().describe("set: return the unified diff and leave the file unchanged"),
+    valueJson: z
+      .boolean()
+      .optional()
+      .describe("set on JSON, JSONC or JSONL: parse value as a JSON value, so a null, object or array leaf can be replaced"),
   },
   handler: async (args: unknown): Promise<ToolResult> => {
-    const input = (args ?? {}) as { action?: string; address?: string; value?: string; dryRun?: boolean };
+    const input = (args ?? {}) as {
+      action?: string;
+      address?: string;
+      value?: string;
+      dryRun?: boolean;
+      valueJson?: boolean;
+    };
     if (typeof input.action !== "string" || !(ACTIONS as readonly string[]).includes(input.action)) {
       return fail(`action: one of ${ACTIONS.join(", ")}.`);
     }
@@ -42,6 +52,7 @@ export const ocPathTool = {
       address: input.address,
       value: input.value,
       dryRun: input.dryRun,
+      valueJson: input.valueJson,
     });
   },
 };

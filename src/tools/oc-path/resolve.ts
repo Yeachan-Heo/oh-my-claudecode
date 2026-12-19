@@ -9,6 +9,28 @@ import {
   unquoteSeg,
 } from "./oc-path.js";
 
+/**
+ * The first element whose key is `key`, found through an index built once per list: a find resolves every match again,
+ * and a list of many sections or items would otherwise be searched once per match.
+ */
+const firstByIndex = new WeakMap<readonly object[], ReadonlyMap<string, object>>();
+
+function firstBy<T extends object>(list: readonly T[], keyOf: (item: T) => string, key: string): T | undefined {
+  let index = firstByIndex.get(list);
+  if (index === undefined) {
+    const built = new Map<string, object>();
+    for (const item of list) {
+      const itemKey = keyOf(item);
+      if (!built.has(itemKey)) {
+        built.set(itemKey, item);
+      }
+    }
+    firstByIndex.set(list, built);
+    index = built;
+  }
+  return index.get(key) as T | undefined;
+}
+
 export function resolveMdOcPath(ast: MdAst, path: OcPath) {
   if (path.section === "[frontmatter]") {
     if (path.item !== undefined && path.field !== undefined) {
@@ -54,7 +76,7 @@ export function resolveMdOcPath(ast: MdAst, path: OcPath) {
     }
     item = block.items[Number(concrete)];
   } else {
-    item = block.items.find((i) => i.slug === unquoteSeg(path.item!).toLowerCase());
+    item = firstBy(block.items, (i) => i.slug, unquoteSeg(path.item!).toLowerCase());
   }
   if (item === undefined) {
     return null;
@@ -79,5 +101,5 @@ function findMdBlock(ast: MdAst, section: string): AstBlock | undefined {
     return n === null ? undefined : ast.blocks.at(n);
   }
   const slug = unquoteSeg(section).toLowerCase();
-  return ast.blocks.find((b) => b.slug === slug);
+  return firstBy(ast.blocks, (b) => b.slug, slug);
 }

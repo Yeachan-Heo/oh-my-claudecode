@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { CityResponse, Reader } from 'maxmind';
 import { getGlobalOmcConfigPath } from '../utils/paths.js';
 import type { ToolDefinition } from './types.js';
-import { isNonPublicAddress } from './geoip/address.js';
+import { isNonPublicAddress, unmappedAddress } from './geoip/address.js';
 import { readGeoipConfig, type GeoipEnv } from './geoip/config.js';
 import { errorMessage, GeoipDatabaseStore, type FetchLike, type MaxmindModule } from './geoip/db.js';
 
@@ -31,7 +31,8 @@ type AddressResult =
 function lookupAddress(reader: Reader<CityResponse>, ip: string): AddressResult {
   if (isIP(ip) === 0) return { ip, status: 'error', error: 'not an IP address' };
   if (isNonPublicAddress(ip)) return { ip, status: 'not-found', reason: 'private' };
-  const record = reader.get(ip);
+  // An IPv4-mapped address is looked up by its IPv4 address, the same address the privacy rule classifies it by.
+  const record = reader.get(unmappedAddress(ip));
   if (record === null) return { ip, status: 'not-found' };
   return {
     ip,

@@ -205,7 +205,11 @@ function normalizeDeepJsonPathSegments(
   ];
 }
 
-export function formatOcPath(path: OcPath): string {
+/**
+ * The oc:// text of a path. A path that contains the masking marker is refused, so it is never written back; `forRead` lists
+ * it as it is (find shows the keys of the file, and one key with the marker must not fail the whole listing).
+ */
+export function formatOcPath(path: OcPath, options: { readonly forRead?: boolean } = {}): string {
   if (!path.file) {
     fail("oc:// path requires a file", "OC_PATH_FILE_REQUIRED");
   }
@@ -271,7 +275,7 @@ export function formatOcPath(path: OcPath): string {
       "OC_PATH_TOO_LONG",
     );
   }
-  if (out.includes(REDACTED_SENTINEL)) {
+  if (options.forRead !== true && out.includes(REDACTED_SENTINEL)) {
     throw new OcEmitSentinelError(out);
   }
   return out;

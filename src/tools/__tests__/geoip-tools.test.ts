@@ -355,14 +355,14 @@ describe('ip_lookup download, cache and refresh', () => {
     utimesSync(cached, old, old);
     const before = readFileSync(cached);
     const garbage = gzipSync(Buffer.from('not a database'));
-    // The lookup parses the cached copy and the refresh parses the download: two parses in all.
-    // Both parse calls resolve at once, so when the second one has run, the refresh has settled.
+    // The lookup parses the cached copy (one load); the refresh loads the package before its download (two) and parses the
+    // download (three). Once the third load has run, the refresh has settled.
     const loadMaxmind = vi.fn(() => Promise.resolve(maxmind));
     const fetchImpl = fetchStub(() => new Response(garbage));
     const lookup = tool({ fetchImpl, loadMaxmind });
     const payload = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
     expect(payload.results[0]).toMatchObject({ status: 'found' });
-    await vi.waitFor(() => expect(loadMaxmind).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(loadMaxmind).toHaveBeenCalledTimes(3));
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(readFileSync(cached).equals(before)).toBe(true);
     onlyCachedFile();

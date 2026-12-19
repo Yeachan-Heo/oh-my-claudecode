@@ -8,6 +8,25 @@ import {
 } from "../oc-path.js";
 import type { JsoncEntry, JsoncValue } from "./ast.js";
 
+/**
+ * The last entry of each key of one object, as findLast finds it. A find resolves every match again, so one object can be
+ * searched once per match: the index is built once per entries list, and a lookup is a hash lookup.
+ */
+const lastEntryIndex = new WeakMap<readonly JsoncEntry[], ReadonlyMap<string, JsoncEntry>>();
+
+function lastEntryFor(entries: readonly JsoncEntry[], key: string): JsoncEntry | undefined {
+  let index = lastEntryIndex.get(entries);
+  if (index === undefined) {
+    const built = new Map<string, JsoncEntry>();
+    for (const entry of entries) {
+      built.set(entry.key, entry);
+    }
+    lastEntryIndex.set(entries, built);
+    index = built;
+  }
+  return index.get(key);
+}
+
 export function resolveJsoncValueOcPath(root: JsoncValue, segments: readonly string[]) {
   let current: JsoncValue = root;
   let lastEntry: JsoncEntry | null = null;
@@ -25,7 +44,7 @@ export function resolveJsoncValueOcPath(root: JsoncValue, segments: readonly str
       }
     }
     if (current.kind === "object") {
-      const entry = current.entries.findLast((e) => e.key === seg);
+      const entry = lastEntryFor(current.entries, seg);
       if (entry === undefined) {
         return null;
       }
