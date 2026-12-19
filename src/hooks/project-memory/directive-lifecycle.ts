@@ -28,7 +28,7 @@ export function directiveId(directive: UserDirective): string {
 /**
  * Resolve the expiry of a new directive. `ttl` is a positive integer followed
  * by `s`, `m`, `h` or `d` and is counted from `now`. `expiresAt` is an absolute
- * epoch millisecond value. Giving both is an error.
+ * epoch millisecond value that must be later than `now`. Giving both is an error.
  */
 export function resolveExpiry(
   expiresAt: number | undefined,
@@ -38,7 +38,10 @@ export function resolveExpiry(
   if (expiresAt !== undefined && ttl !== undefined) {
     throw new Error('ttl and expiresAt cannot be used together');
   }
-  if (ttl === undefined) return expiresAt;
+  if (ttl === undefined) {
+    if (expiresAt !== undefined && expiresAt <= now) throw new Error('expiresAt is in the past');
+    return expiresAt;
+  }
 
   const match = TTL_PATTERN.exec(ttl);
   if (!match) throw new Error('invalid ttl');

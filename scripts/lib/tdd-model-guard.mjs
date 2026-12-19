@@ -63,7 +63,12 @@ export async function modelTddRefusal({ rel, data, state, env = process.env }) {
       timeoutMs: MODEL_TIMEOUT_MS,
       env,
     });
-    if (run.error || run.timedOut || run.code !== 0) return null;
+    if (run.error || run.timedOut || run.code !== 0) {
+      // Still fail-open, but visible: the child gets no provider credentials (childEnv), so an API-key or token-only login fails on every write.
+      const cause = run.timedOut ? 'timed out' : run.error ? `could not start claude (${run.error})` : `claude exited with code ${run.code}`;
+      process.stderr.write(`[tdd-guard] model check skipped: ${cause}; the write goes on. The check needs a claude login in its home directory.\n`);
+      return null;
+    }
     return parseModelAnswer(run.stdout);
   } catch {
     return null;

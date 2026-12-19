@@ -20,7 +20,13 @@ import {
   type UserDirective,
 } from '../hooks/project-memory/index.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
-import { listDirectives, removeDirectiveById, resolveExpiry } from '../hooks/project-memory/directive-lifecycle.js';
+import {
+  activeDirectives,
+  directiveId,
+  listDirectives,
+  removeDirectiveById,
+  resolveExpiry,
+} from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
 import { ToolDefinition } from './types.js';
 
@@ -216,6 +222,11 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
 // project_memory_add_directive - Add a user directive
 // ============================================================================
 
+/** The expiry of a directive as text: an ISO time, or `never` for a directive without one. */
+function formatExpiry(expiresAt: number | undefined): string {
+  return expiresAt === undefined ? 'never' : new Date(expiresAt).toISOString();
+}
+
 export const projectMemoryAddDirectiveTool: ToolDefinition<{
   directive: z.ZodString;
   context: z.ZodOptional<z.ZodString>;
@@ -254,6 +265,19 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
           };
         }
 
+        // addDirective keeps the older of two active directives with the same text: say so instead of reporting a success
+        // that ignores the lifetime of this call.
+        const existing = activeDirectives(memory.userDirectives ?? [], Date.now())
+          .find((d) => d.directive.toLowerCase() === directive.toLowerCase());
+        if (existing) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `The directive is already in project memory, so it was not added again: ${existing.directive}\n\n- **Id:** ${directiveId(existing)}\n- **Expires:** ${formatExpiry(existing.expiresAt)}\n\nThe ttl or expiresAt of this call was not applied. To change the lifetime, remove the directive by its id and add it again.`
+            }]
+          };
+        }
+
         const newDirective: UserDirective = {
           timestamp: Date.now(),
           directive,
@@ -262,6 +286,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
           priority,
           expiresAt: expiry,
         };
+        const id = directiveId(newDirective);
 
         memory.userDirectives = addDirective(memory.userDirectives, newDirective);
         await saveProjectMemory(root, memory);
@@ -269,7 +294,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}`
+            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}`
           }]
         };
       });

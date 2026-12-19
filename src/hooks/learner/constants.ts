@@ -33,11 +33,11 @@ export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
 
 /**
  * Whether skills stored in the project are used for matching.
- * OMC_TRUST_PROJECT_SKILLS=0 or false turns them off; any other value keeps them on.
+ * OMC_TRUST_PROJECT_SKILLS=0, false, off or no (any case, surrounding spaces ignored) turns them off; any other value keeps them on.
  */
 export function trustProjectSkills(): boolean {
-  const value = process.env.OMC_TRUST_PROJECT_SKILLS;
-  return value !== '0' && value !== 'false';
+  const value = String(process.env.OMC_TRUST_PROJECT_SKILLS ?? '').trim().toLowerCase();
+  return !['0', 'false', 'off', 'no'].includes(value);
 }
 
 /** Project-level compatibility skills subdirectory (read-only compatibility source) */

@@ -36,8 +36,12 @@ const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
 
 export const ORDER_REFUSAL = '[TDD GUARD] write the failing test first: no test file was edited since the last green test run. '
   + 'Edit the test for this change, run it and watch it fail, then change the source.';
+export const ORDER_REFUSAL_FIRST = '[TDD GUARD] write the failing test first: no test file was edited yet. '
+  + 'Edit the test for this change, run it and watch it fail, then change the source.';
 export const STRICT_REFUSAL = '[TDD GUARD] run the test and watch it fail first: the last red run is older than the last test edit or the last green run. '
-  + 'Run the test command directly, without a pipe (|), || or ;, so that its failure is recorded.';
+  + 'Run the test command directly, without a pipe (|), || or ;, so that its failure is recorded. '
+  + 'Accepted forms: npm test, npm run test, pnpm run test, yarn test, bun test, npx vitest, pnpm exec vitest, vitest, jest, '
+  + 'pytest, uv run pytest, go test, cargo test, make test, mvn test, ./gradlew test, dotnet test, deno test, node --test.';
 
 /** The mode of the switch OMC_TDD_GUARD, or null when the guard is off. Only the trimmed value counts. */
 export function tddGuardMode(env = process.env) {
@@ -106,7 +110,9 @@ export function tddWriteRefusal(mode, state) {
     return redIsCurrent ? null : STRICT_REFUSAL;
   }
   const editIsCurrent = isStamp(edit) && (!isStamp(green) || edit > green);
-  return editIsCurrent ? null : ORDER_REFUSAL;
+  if (editIsCurrent) return null;
+  // Refused with no test edit on record: the text says so when there was no green run either.
+  return isStamp(green) ? ORDER_REFUSAL : ORDER_REFUSAL_FIRST;
 }
 
 /** The state fields that a successful write (TDD_WRITE_TOOLS) sets: `lastTestEditAt` when the path is a test file. */
@@ -117,30 +123,49 @@ export function tddFieldsOfWrite(data, cwd) {
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+// Tool and subcommand pairs whose subcommand is the test run (go test, make test, ./gradlew test ...).
+const TEST_SUBCOMMANDS = new Map([
+  ['go', 'test'], ['cargo', 'test'], ['dotnet', 'test'], ['deno', 'test'], ['mvn', 'test'],
+  ['make', 'test'], ['gradle', 'test'], ['./gradlew', 'test'],
+]);
 
 /**
- * True for a single test command: the runners of the test list (npm test, npx vitest, go test, cargo test, bun test, pytest ...).
- * A command with any shell operator (a pipe, ||, &&, ;, &, a subshell) is not one: its exit code is not the test's.
+ * True for a single test command: the runners of the test list (npm test, npm run test, pnpm exec vitest, npx vitest, go test,
+ * cargo test, bun test, uv run pytest, make test, pytest ...). A leading `cd <dir> &&` is allowed, since the exit code is then the
+ * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's.
  */
 export function isTestCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return false;
   const { tokens, errors } = tokenizeBash(command);
-  if (errors.length > 0 || tokens.some((token) => token.type === 'op')) return false;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  if (errors.length > 0) return false;
+  const cdPrefix = tokens.length >= 3
+    && tokens[0].type === 'word' && wordValue(tokens[0], command) === 'cd'
+    && tokens[1].type === 'word'
+    && tokens[2].type === 'op' && tokens[2].value === '&&';
+  const body = cdPrefix ? tokens.slice(3) : tokens;
+  if (body.some((token) => token.type === 'op')) return false;
+  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   const [first, second, third] = words;
   if (first === undefined) return false;
-  if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
   if (TEST_RUNNERS.has(first)) return true;
-  if (PACKAGE_MANAGERS.has(first) && second === 'test') return true;
-  if ((first === 'go' || first === 'cargo') && second === 'test') return true;
+  if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
+  if (PACKAGE_MANAGERS.has(first)) {
+    if (second === 'test') return true;
+    if (second === 'run' && /^test(:|$)/.test(third ?? '')) return true;
+    if (second === 'exec' && TEST_RUNNERS.has(third)) return true;
+  }
+  if (TEST_SUBCOMMANDS.has(first) && TEST_SUBCOMMANDS.get(first) === second) return true;
+  if (first === 'uv' && second === 'run' && third === 'pytest') return true;
+  if (first === 'node' && second === '--test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
 }
 
 /**
  * The state fields that a finished Bash call sets: `lastRedAt` for a failed test run, `lastGreenAt` for a test run without a
- * failure. `failed` is true when the PostToolUseFailure event came, or the output shows a non-zero exit or a failure. A
- * PostToolUse event without a failure marker is an exit code 0: Claude Code reports a non-zero exit as a failure.
+ * failure. `failed` is true when the PostToolUseFailure event came, or the output carries Claude Code's failed-exit line (the
+ * caller decides; see post-tool-verifier.mjs). A PostToolUse event without a failure marker is an exit code 0: Claude Code
+ * reports a non-zero exit as a failure.
  */
 export function tddFieldsOfBash(command, { failed }) {
   if (!isTestCommand(command)) return [];
