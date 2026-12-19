@@ -367,7 +367,7 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     expect(result.text).toContain('| x |\n| --- |\n| 2 |');
   });
 
-  it('stops reading a table that is over 64 KB, and the text is cut to 32 KB', async () => {
+  it('pages a table that is over 64 KB: the first page is under 40 KB and names the next offset', async () => {
     const long = 'x'.repeat(100);
     const rows: string[] = [];
     for (let n = 1; n <= 2000; n++) rows.push(`<row r="${n}"><c r="A${n}" t="s"><v>0</v></c></row>`);
@@ -375,7 +375,7 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     const result = await readTool(path);
     expect(result.isError).toBe(false);
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
-    expect(result.text).toContain('bytes cut');
+    expect(result.text).toContain('next_offset:');
   });
 
   it('does not write a table whose header is over 64 KB, because a value sits far to the right', async () => {
