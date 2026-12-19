@@ -98,18 +98,21 @@ describe('ssh_exec registration', () => {
 });
 
 describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
-  it('passes BatchMode, ConnectTimeout, the host options and -- before the target, never StrictHostKeyChecking', async () => {
+  it('passes BatchMode, ConnectTimeout, StrictHostKeyChecking=yes, the host options and -- before the target', async () => {
     installFakeSsh('printf "hello\\n"');
     const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(result.isError).toBeFalsy();
     const args = argv();
     expect(args).toEqual(expect.arrayContaining(['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-p', '2222']));
+    expect(args).toEqual(expect.arrayContaining(['-o', 'StrictHostKeyChecking=yes']));
     expect(args).toEqual(expect.arrayContaining(['-i', join(root, 'id_test')]));
     const separator = args.indexOf('--');
     expect(separator).toBeGreaterThan(-1);
     expect(args[separator + 1]).toBe('deploy@example.com');
     expect(args[separator + 2]).toBe('uptime');
-    expect(args.some((arg) => arg.includes('StrictHostKeyChecking'))).toBe(false);
+    const strict = args.indexOf('StrictHostKeyChecking=yes');
+    expect(args[strict - 1]).toBe('-o');
+    expect(strict).toBeLessThan(separator);
   });
 
   it('does not start ssh for a host outside the registry, and names the registered hosts', async () => {

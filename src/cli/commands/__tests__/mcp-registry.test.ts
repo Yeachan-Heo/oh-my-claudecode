@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
@@ -240,6 +240,18 @@ describe('omc mcp add', () => {
     expect(code).toBe(0);
     expect(printed()).not.toContain('sekret-value-123');
     expect(printed()).toContain('apiKey');
+  });
+
+  it.skipIf(process.platform === 'win32')('with the default user scope, writes the registry and the synced Claude and Codex configs 0600', async () => {
+    const code = await runMcpAdd('@acme/mailer', { yes: true, input: ['apiKey=sekret-value-123'] });
+
+    expect(code).toBe(0);
+    const mode = (path: string) => statSync(path).mode & 0o777;
+    expect(mode(registryPath())).toBe(0o600);
+    expect(mode(claudeConfigPath())).toBe(0o600);
+    expect(mode(join(root, '.codex', 'config.toml'))).toBe(0o600);
+    expect(mode(join(root, 'omc'))).toBe(0o700);
+    expect(printed()).not.toContain('sekret-value-123');
   });
 
   it('rejects a number input that is not a number and an input key the server does not declare', async () => {
