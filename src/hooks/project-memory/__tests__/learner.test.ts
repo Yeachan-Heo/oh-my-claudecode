@@ -243,12 +243,12 @@ describe('Project Memory Learner', () => {
       expect(updated?.customNotes[19].content).toContain('Node.js');
     });
 
-    it('should ignore non-string Bash tool output without crashing', async () => {
+    it('should ignore a Bash result object that has no stdout or stderr text without crashing', async () => {
       const memory = createBasicMemory();
       await saveProjectMemory(tempDir, memory);
 
       await expect(
-        learnFromToolOutput('Bash', { command: 'node --version' }, { stdout: 'Node.js v20.10.0' }, tempDir)
+        learnFromToolOutput('Bash', { command: 'node --version' }, { interrupted: true, stdout: 1 }, tempDir)
       ).resolves.not.toThrow();
 
       const updated = await loadProjectMemory(tempDir);
