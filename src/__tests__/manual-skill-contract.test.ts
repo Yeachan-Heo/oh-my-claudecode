@@ -12,12 +12,15 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'adversarial-qa', maxBytes: 6500 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'deep-dive', maxBytes: 700 },
+  { name: 'find-simplifications', maxBytes: 6000 },
   { name: 'learner', maxBytes: 700 },
   { name: 'mcp-setup', maxBytes: 700 },
   { name: 'merge-readiness', maxBytes: 700 },
   { name: 'omc-reference', maxBytes: 700 },
   { name: 'omc-teams', maxBytes: 700 },
+  { name: 'repo-hygiene', maxBytes: 6000 },
   { name: 'sciomc', maxBytes: 700 },
+  { name: 'tech-debt-audit', maxBytes: 6000 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
   { name: 'writer-memory', maxBytes: 700 },
@@ -27,6 +30,12 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
 const RELATIVE_LINK = /(?<![\w./-])((?:references|scripts)\/[\w./-]+)/g;
 
 describe('manual skill contract', () => {
+  it('lists manual skills sorted by name, one entry each', () => {
+    const names = MANUAL_SKILLS.map((entry) => entry.name);
+    expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
+  });
+
   it.each(MANUAL_SKILLS)('$name is manual-only, links to existing files, and stays small', ({ name, maxBytes }) => {
     const skillDir = join(SKILLS_DIR, name);
     const skillPath = join(skillDir, 'SKILL.md');

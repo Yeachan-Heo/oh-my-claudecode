@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (100 Total)](#skills-100-total)
+|- [Skills (103 Total)](#skills-103-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -988,7 +988,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (100 Total)
+## Skills (103 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1030,6 +1030,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
 | `figure-it-out`           | Design a bespoke playbook for tasks no bundled skill fits                      | `/oh-my-claudecode:figure-it-out`           |
+| `find-simplifications`    | Periodic repo-wide sweep for dead surface; names every consumer, lands only maintainer-approved candidates | `/oh-my-claudecode:find-simplifications`    |
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
@@ -1072,6 +1073,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
+| `repo-hygiene`            | Defect-only repo sweep: read-only text-search scan to findings.json, then one verified commit per fix | `/oh-my-claudecode:repo-hygiene`            |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `sciomc`                  | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:sciomc`                  |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
@@ -1085,6 +1087,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
+| `tech-debt-audit`         | Whole-repo debt audit: churn and hot zones, nine cited dimensions, ranked TECH_DEBT_AUDIT.md; edits no source | `/oh-my-claudecode:tech-debt-audit`         |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
 | `task-list`               | Show or edit the session's task list with omc tasks (done, drop, start, rm, append, export, import) | `/oh-my-claudecode:task-list` |
 | `tdd`                     | Test-first discipline at pre-agreed seams                                     | `/oh-my-claudecode:tdd`                     |
@@ -1150,6 +1153,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:execute <task>`                      | Carry an approved task through to working, verified code                                      |
 | `/oh-my-claudecode:external-context <topic>`             | Run parallel document-specialist research                                                     |
 | `/oh-my-claudecode:figure-it-out <task-shape>`           | Design a bespoke playbook, validated against its anchors                                      |
+| `/oh-my-claudecode:find-simplifications` | Survey one slice of the repo for dead surface and file ledger candidates; reports only |
 | `/oh-my-claudecode:fix-ci`                               | Classify CI failures and fix the real ones                                                    |
 | `/oh-my-claudecode:fix-merge-conflicts`                  | Resolve conflicts preserving both sides' intent                                               |
 | `/oh-my-claudecode:get-pr-comments`                       | Fetch and triage review threads                                                               |
@@ -1186,12 +1190,14 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:refit [--scope <area>] [--last <N sessions>]` | Retrospect on OMC instrumentation and propose user-approved environment fixes            |
 | `/oh-my-claudecode:reflect`                              | Transcript mining for durable learnings, routed to skill edits                                |
 | `/oh-my-claudecode:remember <note>`                      | Save durable session memory                                                                   |
+| `/oh-my-claudecode:repo-hygiene <scan\|fix>`             | Run one phase of the defect-only repo sweep (scan writes findings; fix commits verified fixes) |
 | `/oh-my-claudecode:research <question>`                  | Investigate an open question and return grounded findings                                      |
 | `/oh-my-claudecode:self-improve <topic>`                 | Run the autonomous code-improvement workflow                                                   |
 | `/oh-my-claudecode:skill <action>`                       | Manage local skills                                                                           |
 | `/oh-my-claudecode:skillify`                             | Extract a reusable skill from the current session                                             |
 | `/oh-my-claudecode:team <N>:<agent> <task>`               | Coordinated native team workflow                                                              |
 | `/oh-my-claudecode:teach <subsystem>`                    | Explain a subsystem by composing how and why                                                 |
+| `/oh-my-claudecode:tech-debt-audit [area]`               | Audit the repo for debt: nine cited dimensions, ranked TECH_DEBT_AUDIT.md; edits no source   |
 | `/oh-my-claudecode:technical-writing`                    | Write shipping prose to the layered standard                                                  |
 | `/oh-my-claudecode:typescript-best-practices`            | Ground type-system discipline in TypeScript syntax                                            |
 | `/oh-my-claudecode:tdd`                                  | Test-first discipline at pre-agreed seams                                                     |

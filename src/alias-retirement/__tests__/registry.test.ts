@@ -104,11 +104,14 @@ describe('alias-retirement registry', () => {
     // Raised 88 -> 100 canonical when the eleven retired-name stubs and
     // adversarial-qa shipped as real skill directories; this is an addition,
     // not an alias retirement.
+    // Raised 100 -> 103 canonical when tech-debt-audit, find-simplifications and
+    // repo-hygiene shipped as real skill directories; this is an addition, not an
+    // alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(102);
+    expect(all).toHaveLength(105);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(100);
+    expect(canonical).toHaveLength(103);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

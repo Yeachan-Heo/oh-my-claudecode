@@ -1,0 +1,10 @@
+{
+  "name": "audit-fixture",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ]
+}
