@@ -48,6 +48,7 @@
     "./skills/fix-ci/",
     "./skills/fix-merge-conflicts/",
     "./skills/get-pr-comments/",
+    "./skills/goal-draft/",
     "./skills/graph/",
     "./skills/handoff/",
     "./skills/harbor/",

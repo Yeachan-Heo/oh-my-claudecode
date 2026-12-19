@@ -101,15 +101,14 @@ describe('alias-retirement registry', () => {
     // real skill directories; this is an addition, not an alias retirement.
     // Raised 87 -> 88 canonical when accounts (r2/kd-07) and task-list (#5629)
     // shipped as real skill directories; additions, not alias retirements.
-    // Raised 88 -> 90 canonical when co-change and blue-green-deploy shipped as
-    // real skill directories; additions, not alias retirements.
-    // Raised 90 -> 91 canonical when pr-program shipped as a real skill
-    // directory; an addition, not an alias retirement.
+    // Raised 88 -> 89 canonical when goal-draft shipped as a real skill
+    // directory. Raised 89 -> 91 when co-change and blue-green-deploy shipped;
+    // Raised 91 -> 92 when pr-program shipped. All additions, not alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(93);
+    expect(all).toHaveLength(94);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(91);
+    expect(canonical).toHaveLength(92);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
