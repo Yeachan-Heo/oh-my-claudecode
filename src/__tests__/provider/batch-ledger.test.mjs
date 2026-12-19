@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -50,6 +50,28 @@ describe('batch ledger lock', () => {
     const result = await ledger.withLock(dir, async () => 'ran');
     expect(result).toBe('ran');
     expect(existsSync(join(dir, 'lock'))).toBe(false);
+  });
+
+  it('a lock that changed during the takeover is put back: the live holder keeps it and the command is busy', async () => {
+    const dead = JSON.stringify({ pid: 2147483646, host: hostname(), at: new Date().toISOString() });
+    const live = `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`;
+    const dir = taskDir(`${dead}\n`);
+    let ran = false;
+    const failure = await ledger
+      .withLock(dir, async () => { ran = true; }, { beforeTakeover: () => writeFileSync(join(dir, 'lock'), live) })
+      .then(() => null, (error) => error);
+    expect(failure?.message).toContain('task is busy');
+    expect(ran).toBe(false);
+    expect(readFileSync(join(dir, 'lock'), 'utf8')).toBe(live);
+  });
+
+  it('release removes only the lock this command wrote: a lock another holder wrote meanwhile is left in place', async () => {
+    const dir = taskDir(null);
+    const other = `${JSON.stringify({ pid: 1, host: `${hostname()}-elsewhere`, at: new Date().toISOString() })}\n`;
+    await ledger.withLock(dir, async () => {
+      writeFileSync(join(dir, 'lock'), other);
+    });
+    expect(readFileSync(join(dir, 'lock'), 'utf8')).toBe(other);
   });
 
   it('a lock of another host is never taken over, whatever its age', async () => {

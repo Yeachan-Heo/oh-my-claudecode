@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -110,6 +110,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
   };
   const digestOf = (out) => out.match(/snapshot digest: ([0-9a-f]{64})/)?.[1];
   const taskOf = (out) => out.match(/task ([0-9a-f]{16})/)?.[1];
+  // A read-only directory refuses a write only for a user who is not root.
+  const isRoot = process.getuid?.() === 0;
 
   beforeAll(async () => {
     tmp = makeTmp('provider-batch-');
@@ -385,15 +387,81 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     expect(gone.status).toBe(2);
   });
 
-  it('a target path that crosses a symlink is held and nothing is written outside the project', async () => {
+  it('a target path that crosses a symlink is refused by the preview and by the real run, before anything is sent', async () => {
     const outside = join(tmp.dir, 'outside');
     mkdirSync(outside, { recursive: true });
     symlinkSync(outside, join(project, 'linked'));
-    const task = await submitPlan('plan-link.json', plan([{ id: 'l', source: 'a.md', target: 'linked/x.md' }]));
+    const name = writePlan('plan-link.json', plan([{ id: 'l', source: 'a.md', target: 'linked/x.md' }]));
+    const before = postsOf(state).length;
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    expect(dry.status).toBe(2);
+    expect(dry.stderr).toContain('linked/x.md');
+    const real = await run(['run', name, '--expect', '0'.repeat(64)], { cwd: project, env });
+    expect(real.status).toBe(2);
+    expect(postsOf(state).length).toBe(before);
+    expect(existsSync(join(outside, 'x.md'))).toBe(false);
+  });
+
+  it('a target path that becomes a symlink after the submission is held with its answer stored; retry delivers it once the path is clean', async () => {
+    const task = await submitPlan('plan-link-late.json', plan([{ id: 'l', source: 'a.md', target: 'late/x.md' }]));
+    const outside = join(tmp.dir, 'outside-late');
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(project, 'late'));
     finish(lastBatch(), [answer('l__1', 'L-OUT')]);
     const out = await run(['collect', task, '--wait'], { cwd: project, env });
     expect(out.stdout).toContain('unsafe-target');
     expect(existsSync(join(outside, 'x.md'))).toBe(false);
+
+    rmSync(join(project, 'late'));
+    const before = postsOf(state).length;
+    const freed = await run(['retry', task], { cwd: project, env });
+    expect(freed.status).toBe(0);
+    expect(freed.stdout).toContain('delivered from the stored answer');
+    expect(readFileSync(join(project, 'late/x.md'), 'utf8')).toBe('L-OUT');
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('a stored answer is not delivered when its source changed after submission; retry resubmits the item against the new source', async () => {
+    writeFileSync(join(project, 's.md'), 'v1\n');
+    const task = await submitPlan('plan-stored-src.json', plan([{ id: 's', source: 's.md', target: 'conf/stored-src.md' }]));
+    writeFileSync(join(project, 'conf/stored-src.md'), 'OTHER\n');
+    finish(lastBatch(), [answer('s__1', 'S-OUT')]);
+    const held = await run(['collect', task, '--wait'], { cwd: project, env });
+    expect(held.stdout).toContain('target-conflict');
+    writeFileSync(join(project, 's.md'), 'v2\n');
+    rmSync(join(project, 'conf/stored-src.md'));
+
+    const before = postsOf(state).length;
+    const out = await run(['retry', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(out.stdout).not.toContain('delivered from the stored answer');
+    expect(existsSync(join(project, 'conf/stored-src.md'))).toBe(false);
+    const posts = postsOf(state).slice(before);
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.requests[0].params.messages[0].content).toBe('v2\n');
+  });
+
+  it.skipIf(isRoot)('an I/O error while writing a delivered answer holds the answer; retry delivers it once the write works, with no new submission', async () => {
+    const dir = join(project, 'ro');
+    mkdirSync(dir, { recursive: true });
+    const task = await submitPlan('plan-write-fail.json', plan([{ id: 'w', source: 'a.md', target: 'ro/w.md' }]));
+    chmodSync(dir, 0o555);
+    try {
+      finish(lastBatch(), [answer('w__1', 'W-OUT')]);
+      const out = await run(['collect', task, '--wait'], { cwd: project, env });
+      expect(out.stdout).toContain('write-failed');
+      expect(existsSync(join(dir, 'w.md'))).toBe(false);
+
+      chmodSync(dir, 0o755);
+      const before = postsOf(state).length;
+      const freed = await run(['retry', task], { cwd: project, env });
+      expect(freed.status).toBe(0);
+      expect(freed.stdout).toContain('delivered from the stored answer');
+      expect(readFileSync(join(dir, 'w.md'), 'utf8')).toBe('W-OUT');
+      expect(postsOf(state).length).toBe(before);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
   });
 
   // A stop other than end_turn or stop_sequence never delivers its text: the text is partial or a refusal notice.
@@ -417,6 +485,23 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     const out = await run(['run', name, '--expect', '0'.repeat(64)], { cwd: project, env });
     expect(out.status).toBe(2);
     expect(out.stderr).toContain('exceeds plan.maxCostUsd');
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('retry counts the worst case of every earlier attempt against maxCostUsd, not only the new attempt', async () => {
+    const name = writePlan('plan-cumulative.json', plan([{ id: 'u', source: 'a.md', target: 'cum/u.md' }], { maxOutputTokens: 1000, maxCostUsd: 0.03 }));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    expect(dry.status).toBe(0);
+    const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    finish(lastBatch(), [{ custom_id: 'u__1', result: { type: 'succeeded', message: { content: [{ type: 'text', text: 'CUT' }], stop_reason: 'max_tokens' } } }]);
+    await run(['collect', task, '--wait'], { cwd: project, env });
+
+    const before = postsOf(state).length;
+    const out = await run(['retry', task, '--max-output-tokens', '1500'], { cwd: project, env });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain('cumulative');
     expect(postsOf(state).length).toBe(before);
   });
 

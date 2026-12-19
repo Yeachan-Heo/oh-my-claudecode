@@ -31,6 +31,29 @@ async function serveSteps(steps) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
+// Answers each request in order from a queue: { status, headers, body }. Records the request URLs.
+async function serveQueue(answers) {
+  const hits = [];
+  const server = createServer((req, res) => {
+    hits.push(req.url);
+    const next = answers.shift() ?? { status: 500, body: { type: 'error', error: { type: 'api_error', message: 'queue empty' } } };
+    res.writeHead(next.status, { 'content-type': 'application/json', ...(next.headers ?? {}) });
+    res.end(JSON.stringify(next.body));
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  servers.push(server);
+  return { origin: `http://127.0.0.1:${server.address().port}`, hits };
+}
+
+// A loopback port with nothing listening on it: connecting to it is refused before any byte is sent.
+async function refusedOrigin() {
+  const server = createServer();
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address();
+  await new Promise((done) => server.close(() => done()));
+  return `http://127.0.0.1:${port}`;
+}
+
 afterAll(async () => {
   for (const server of servers) {
     server.closeAllConnections?.();
@@ -39,15 +62,19 @@ afterAll(async () => {
 });
 
 describe('anthropic wire: the results body is bounded by an idle limit, not a total limit', () => {
-  it('reads a slow body whose chunks keep arriving within the idle limit', async () => {
+  it('reads a body that keeps flowing for longer than the idle limit in total', async () => {
     const origin = await serveSteps([
       { wait: 0, text: line('a__1', 'first') },
-      { wait: 100, text: line('b__1', 'second') },
+      { wait: 200, text: line('b__1', 'second') },
+      { wait: 200, text: line('c__1', 'third') },
+      { wait: 200, text: line('d__1', 'fourth') },
     ]);
-    const rows = await client.results({ baseUrl: origin, apiKey: 'k', resultsUrl: `${origin}/results`, idleMs: 400 });
+    const rows = await client.results({ baseUrl: origin, apiKey: 'k', resultsUrl: `${origin}/results`, idleMs: 300 });
     expect(rows.map((row) => [row.customId, row.text])).toEqual([
       ['a#1', 'first'],
       ['b#1', 'second'],
+      ['c#1', 'third'],
+      ['d#1', 'fourth'],
     ]);
   });
 
@@ -63,5 +90,47 @@ describe('anthropic wire: the results body is bounded by an idle limit, not a to
     expect(outcome).toBeInstanceOf(client.WireError);
     expect(outcome.message).toContain('results download stopped');
     expect(outcome.definite).toBe(false);
+  });
+});
+
+describe('anthropic wire: refusals before any byte is sent, transient reads, and the list window', () => {
+  it('a connection refused before any byte is sent is a definite refusal: nothing was created', async () => {
+    const baseUrl = await refusedOrigin();
+    const outcome = await client.submit({ baseUrl, apiKey: 'k', requests: [] }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.definite).toBe(true);
+  });
+
+  it('a redirect answer to create is a definite refusal, since the wire does not follow redirects', async () => {
+    const { origin } = await serveQueue([{ status: 307, headers: { location: '/elsewhere' }, body: {} }]);
+    const outcome = await client.submit({ baseUrl: origin, apiKey: 'k', requests: [] }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.definite).toBe(true);
+  });
+
+  it('a 529 answer to a status read is retried inside the wire, so a blip does not end a wait', async () => {
+    const { origin, hits } = await serveQueue([
+      { status: 529, headers: { 'retry-after': '0' }, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } },
+      { status: 200, body: { id: 'msgbatch_1', processing_status: 'ended', request_counts: {}, results_url: null } },
+    ]);
+    const got = await client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_1' });
+    expect(got.processingStatus).toBe('ended');
+    expect(hits).toHaveLength(2);
+  });
+
+  it('list reads the pages inside the window, stops at the first batch older than it, and asks for 1000 per page', async () => {
+    const T = Date.parse('2026-12-19T10:00:00Z');
+    const at = (ms) => new Date(ms).toISOString();
+    const { origin, hits } = await serveQueue([
+      { status: 200, body: { data: [{ id: 'b_1', created_at: at(T + 10000) }, { id: 'b_2', created_at: at(T + 5000) }], has_more: true } },
+      { status: 200, body: { data: [{ id: 'b_3', created_at: at(T + 4000) }, { id: 'b_4', created_at: at(T + 2000) }], has_more: true } },
+      { status: 200, body: { data: [{ id: 'b_5', created_at: at(T - 5000) }], has_more: true } },
+    ]);
+    const listed = await client.list({ baseUrl: origin, apiKey: 'k', notBefore: T });
+    expect(hits).toHaveLength(3);
+    expect(hits[0]).toContain('limit=1000');
+    expect(hits[1]).toContain('after_id=b_2');
+    expect(hits[2]).toContain('after_id=b_4');
+    expect(listed.map((batch) => batch.remoteId)).toEqual(['b_1', 'b_2', 'b_3', 'b_4', 'b_5']);
   });
 });
