@@ -661,6 +661,35 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\na=(x $(git push origin main)", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
+    // The omc commands that roll back or undo the work: a checkpoint rollback with --force, and undo (a reset of HEAD).
+    ['omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx omc undo --yes', 'omc undo'],
+    ['omc-cli checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx -y -p oh-my-claude-sisyphus omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx --package=oh-my-claude-sisyphus omc undo', 'omc undo'],
+    ['npx -p oh-my-claude-sisyphus omc undo', 'omc undo'],
+    ['npx --registry https://registry.example.invalid -p oh-my-claude-sisyphus omc undo', 'omc undo'],
+    ['npx --prefix ./tools omc undo', 'omc undo'],
+    ['bunx omc undo', 'omc undo'],
+    ['npm exec -p oh-my-claude-sisyphus -- omc undo', 'omc undo'],
+    ['pnpm dlx -p oh-my-claude-sisyphus omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    // The graph approval that denies a run and rolls back with --force: the same rollback as checkpoint rollback --force.
+    ['omc graph approvals decide r1 a1 denied --rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['omc graph approvals decide r1 a1 denied --force --rollback=abc123', 'omc checkpoint rollback --force'],
+    // The plugin-only forms: the bridge script and the bin script run as node or bun, with or without node options.
+    ['node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['node ${CLAUDE_PLUGIN_ROOT}/bin/oh-my-claudecode.js undo', 'omc undo'],
+    ['node --no-warnings bridge/cli.cjs undo', 'omc undo'],
+    ['node --require ./preload.cjs bridge/cli.cjs undo', 'omc undo'],
+    ['bun bridge/cli.cjs undo', 'omc undo'],
+    ['bun run bridge/cli.cjs undo', 'omc undo'],
+    ['cd repo && node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs undo', 'omc undo'],
+    ['sudo node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs undo', 'omc undo'],
+    ["bash -c 'node \"$CLAUDE_PLUGIN_ROOT\"/bridge/cli.cjs undo'", 'omc undo'],
+    ['sudo omc undo', 'omc undo'],
+    ["bash -c 'omc undo'", 'omc undo'],
+    ['npx -c "omc checkpoint rollback abc123 --force"', 'omc checkpoint rollback --force'],
+    ['xargs omc checkpoint rollback abc123', 'omc checkpoint rollback --force'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -885,6 +914,21 @@ describe('git-guardrails hook', () => {
     "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
     // Outside a here-document and quotes, an ANSI-C word is an argument as before.
     "echo $'a\\nb'",
+    // The omc commands that only list, or roll back a path without --force (the dirty-tree refusal of the command stays): not blocked.
+    'omc checkpoint list',
+    'omc checkpoint rollback abc123',
+    'npx omc checkpoint list',
+    'npx -y -p oh-my-claude-sisyphus omc checkpoint rollback abc123',
+    'echo omc undo',
+    // The graph approvals without --force: a rollback without --force refuses a dirty tree itself; a denial without rollback changes no tree.
+    'omc graph approvals decide r1 a1 denied',
+    'omc graph approvals decide r1 a1 denied --rollback abc123',
+    'omc graph approvals list',
+    // The node scripts that are not omc, and the npm commands that are not exec.
+    'node bridge/cli.cjs checkpoint list',
+    'node scripts/build.mjs undo',
+    'bunx prettier --check .',
+    'npm install -p oh-my-claude-sisyphus',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -1318,6 +1362,14 @@ describe('git-guardrails hook', () => {
       }
     });
 
+    it('omc rollback and undo pass without the switch or an active mode', async () => {
+      for (const command of ['omc checkpoint rollback abc123 --force', 'npx omc undo --yes']) {
+        const result = await runHook(command, {});
+        expect(result.code, command).toBe(0);
+        expect(result.stderr, command).toBe('');
+      }
+    });
+
     it('non-git commands exit quickly without state checks', async () => {
       const result = await runHook('npm install', {});
       expect(result.code).toBe(0);
@@ -1545,6 +1597,18 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('max-bytes');
+  });
+
+  it('reads the directory of an omc rollback from the shell, so require does not refuse a clean repository', async () => {
+    const repo = freshGitDir();
+    writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+    git(repo, ['add', 'tracked.txt']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+
+    const result = await runHook('omc checkpoint rollback abc123 --force', { OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain('target-unknown');
   });
 
   it('snapshots a command whose label the guard cannot read, with the guard off', async () => {
