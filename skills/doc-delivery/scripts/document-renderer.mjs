@@ -14,6 +14,8 @@ import process from 'node:process';
 const FORMATS = ['pptx', 'docx', 'xlsx', 'pdf'];
 // Formats that omc docs export renders when no skill is advertised for them.
 const BUILTIN_FORMATS = ['pptx', 'docx', 'pdf'];
+// Formats for which omc docs export takes --reference-doc.
+const REFERENCE_FORMATS = ['pptx', 'docx'];
 const BUILTIN_RENDERER = 'omc-docs-export';
 const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const VALUE_OPTIONS = new Set(['format', 'renderer', 'template', 'config', 'out']);
@@ -68,7 +70,8 @@ function resolvePath(value) {
   return resolve(value);
 }
 
-// The project's .omc directory sits at the nearest git root above the working directory (or the directory itself).
+// The project's .omc directory sits at the nearest .git above the working directory (a directory, or a file in a linked
+// worktree). Workspace markers and OMC_STATE_DIR are not consulted; references/renderers.md says to pass --config then.
 function defaultConfigPath() {
   const start = process.cwd();
   let dir = start;
@@ -143,6 +146,9 @@ function selectRenderer({ format, available, renderer, template, entry, markdown
   if (choice === null) {
     if (!BUILTIN_FORMATS.includes(format)) {
       throw new RendererError(`No renderer for ${format}: no advertised skill renders it, and omc docs export does not`);
+    }
+    if (templatePath !== null && !REFERENCE_FORMATS.includes(format)) {
+      throw new RendererError(`--template applies only to pptx and docx in omc docs export (${format} given)`);
     }
     const outPath = out ?? join(dirname(markdown), `${basename(markdown, extname(markdown))}.${format}`);
     const command = ['omc', 'docs', 'export', markdown, '--to', format, '--out', outPath];

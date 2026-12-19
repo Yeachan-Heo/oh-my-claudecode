@@ -8,7 +8,9 @@ installs a skill or writes a configuration file.
 1. `--renderer NAME` is given: that skill is used. The saved configuration is ignored, even when it is malformed.
 2. A saved choice exists in `.omc/document-renderers.json` at the git root, or in the file named by `--config`:
    `{"pptx":{"skill":"house:slides","template":"/abs/board.pptx"}}`. Keys are `pptx`, `docx`, `xlsx` and `pdf`.
-   The user writes this file; the skill never does.
+   The user writes this file; the skill never does. The root is the nearest `.git` above the working directory: a
+   directory, or a file in a linked worktree, which then reads its own root and not the main checkout's. A `.omc-workspace`
+   marker and `OMC_STATE_DIR` are not consulted. For a saved choice kept elsewhere, pass `--config FILE`.
 3. `document-skills:<format>` is advertised: that skill is used.
 4. Exactly one advertised `<format>` or `<namespace>:<format>` skill: that skill is used.
 5. Several candidates: exit 2 with the list. Ask the user which one. Do not save the answer unless the user asks.
@@ -18,12 +20,17 @@ installs a skill or writes a configuration file.
 An explicit or saved renderer that is not advertised is an error. Nothing is replaced silently, and the fallback is not
 used in its place.
 
+Discovery (step 3 and 4) is the default by design, with no switch. When a skill is advertised for a format, `/doc-delivery`
+hands the document to that skill, not to pandoc, for that format. The skill's manual-only status is the only guard. The
+script has no option that picks `omc docs export` over an advertised skill for that format: pandoc is used for it only when
+no skill for the format is advertised in the session.
+
 ## Formats
 
 - `pptx`: a skill renderer when one is advertised, because its template and layouts come from that skill. Otherwise
   `omc docs export`; each `#` heading starts a slide.
 - `docx`: `omc docs export` with `--reference-doc` keeps the styles of a reference document.
-- `pdf`: `omc docs export`. It needs typst or xelatex on PATH.
+- `pdf`: `omc docs export`. It needs typst or xelatex on PATH. A `--template` cannot be applied to pdf: the script exits 1.
 - `xlsx`: a skill renderer only.
 
 ## Template
