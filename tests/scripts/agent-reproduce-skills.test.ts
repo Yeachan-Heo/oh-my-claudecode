@@ -220,6 +220,68 @@ describe("compare_traces.py", () => {
   });
 });
 
+// OpenAI Responses API traces: tool calls and tool results are input items without a `content` key.
+function responsesTrace(callId: string, output: string): string {
+  const input = [
+    { role: "user", content: "list the files" },
+    { type: "function_call", call_id: callId, name: "list_files", arguments: '{"dir":"."}' },
+    { type: "function_call_output", call_id: callId, output },
+  ];
+  return JSON.stringify({
+    request: {
+      method: "POST",
+      url: "https://x/v1/responses",
+      body: { json: { model: "gpt-test", stream: true, input } },
+    },
+    response: { status_code: 200 },
+  });
+}
+
+describe("normalize_trace.py Responses API items", () => {
+  it("hashes the tool result output, so a different result is a content_hash difference", () => {
+    const refJsonl = join(work, "responses-ref.jsonl");
+    const candJsonl = join(work, "responses-cand.jsonl");
+    writeFileSync(refJsonl, responsesTrace("call_1", "exit 0\nok") + "\n", "utf-8");
+    writeFileSync(candJsonl, responsesTrace("call_1", '{"status":"ok"}') + "\n", "utf-8");
+    const refOut = join(work, "responses-ref.json");
+    const candOut = join(work, "responses-cand.json");
+    const ref = run("python3", [NORMALIZE, refJsonl]);
+    const cand = run("python3", [NORMALIZE, candJsonl]);
+    expect(ref.status, ref.stderr).toBe(0);
+    expect(cand.status, cand.stderr).toBe(0);
+    writeFileSync(refOut, ref.stdout, "utf-8");
+    writeFileSync(candOut, cand.stdout, "utf-8");
+
+    const refMessages = JSON.parse(ref.stdout).requests[0].messages;
+    const candMessages = JSON.parse(cand.stdout).requests[0].messages;
+    expect(refMessages[2].type).toBe("function_call_output");
+    expect(refMessages[1].type).toBe("function_call");
+    expect(refMessages[2].content_hash).not.toBe(candMessages[2].content_hash);
+
+    const result = run("python3", [COMPARE, refOut, candOut]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("messages[2].content_hash");
+  });
+
+  it("ignores the call_id, which changes on every run", () => {
+    const refJsonl = join(work, "responses-id-ref.jsonl");
+    const candJsonl = join(work, "responses-id-cand.jsonl");
+    writeFileSync(refJsonl, responsesTrace("call_1", "ok") + "\n", "utf-8");
+    writeFileSync(candJsonl, responsesTrace("call_9", "ok") + "\n", "utf-8");
+    const ref = run("python3", [NORMALIZE, refJsonl]);
+    const cand = run("python3", [NORMALIZE, candJsonl]);
+    expect(ref.status, ref.stderr).toBe(0);
+    expect(cand.status, cand.stderr).toBe(0);
+    const refOut = join(work, "responses-id-ref.json");
+    const candOut = join(work, "responses-id-cand.json");
+    writeFileSync(refOut, ref.stdout, "utf-8");
+    writeFileSync(candOut, cand.stdout, "utf-8");
+
+    const result = run("python3", [COMPARE, refOut, candOut]);
+    expect(result.status, result.stdout).toBe(0);
+  });
+});
+
 describe("run_with_mitm.sh", () => {
   it("exports proxy and CA variables to the wrapped command", async () => {
     const port = await freePort();

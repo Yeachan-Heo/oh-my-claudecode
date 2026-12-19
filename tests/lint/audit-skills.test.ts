@@ -16,8 +16,16 @@ const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
 
 const AUDIT_SKILLS = ['tech-debt-audit', 'find-simplifications', 'repo-hygiene'] as const;
 
-type WorkflowStep = { uses?: string; run?: string; with?: Record<string, unknown> };
-type WorkflowShape = { jobs: Record<string, { needs?: string | string[]; steps: WorkflowStep[] }> };
+type WorkflowStep = {
+  id?: string;
+  uses?: string;
+  run?: string;
+  with?: Record<string, unknown>;
+  env?: Record<string, string>;
+};
+type WorkflowShape = {
+  jobs: Record<string, { needs?: string | string[]; permissions?: Record<string, string>; steps: WorkflowStep[] }>;
+};
 
 function read(rel: string): string {
   return readFileSync(join(REPO_ROOT, rel), 'utf8');
@@ -113,12 +121,30 @@ describe('repo-hygiene example workflow', () => {
     expect(fix).toBeGreaterThan(install);
   });
 
-  it('lets the fix phase run the npm lint gate and commit with a git identity', () => {
-    const workflow = yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape;
-    const fixRun = workflow.jobs.fix.steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+  it('lets the fix phase run the npm lint gate and commits with a git identity set before it', () => {
+    const steps = (yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape).jobs.fix.steps;
+    const fixRun = steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+    const branchRun = steps.find((step) => step.id === 'branch')?.run ?? '';
     expect(fixRun).toContain('"Bash(npm run lint:*)"');
-    expect(fixRun).toContain('git config user.name');
-    expect(fixRun).toContain('git config user.email');
+    expect(branchRun).toContain('git config user.name');
+    expect(branchRun).toContain('git config user.email');
+  });
+
+  it('keeps the write token out of the checkout and out of the fix phase, and pushes in a later step', () => {
+    const steps = (yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape).jobs.fix.steps;
+    const checkout = steps.find((step) => step.uses?.startsWith('actions/checkout'));
+    expect(checkout?.with?.['persist-credentials']).toBe(false);
+    const fix = steps.find((step) => step.run?.includes('repo-hygiene fix'));
+    expect(fix?.env).not.toHaveProperty('GITHUB_TOKEN');
+    const push = steps.find((step) => step.env !== undefined && 'GITHUB_TOKEN' in step.env);
+    expect(push?.run).toContain('git push');
+    expect(steps.indexOf(push as WorkflowStep)).toBeGreaterThan(steps.indexOf(fix as WorkflowStep));
+  });
+
+  it('gives the scan job read-only contents access and no write scope', () => {
+    const scan = (yaml.load(read('skills/repo-hygiene/example-workflow.yml')) as WorkflowShape).jobs.scan;
+    expect(scan.permissions?.contents).toBe('read');
+    expect(Object.values(scan.permissions ?? {})).not.toContain('write');
   });
 });
 
