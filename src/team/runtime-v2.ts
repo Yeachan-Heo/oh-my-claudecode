@@ -2829,6 +2829,52 @@ async function cleanupRecoveryPaneAttempt(
   return false;
 }
 
+function recoveryDescriptorError(
+  error: unknown,
+): RecoverDeadWorkerV2Error {
+  return error instanceof Error &&
+    error.message.startsWith("worker_binary_attestation_failed:")
+    ? "worker_binary_attestation_failed"
+    : "launch_descriptor_unresolvable";
+}
+
+/**
+ * Stops a recovery pane that this attempt split or adopted but cannot give a context. The split marker is cleared only
+ * when the pane is proven dead; otherwise it stays, so the unverified pane remains recorded.
+ */
+async function discardRecoveryPane(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+): Promise<void> {
+  await killOwnedWorkerPane(ownership).catch(() => undefined);
+  const liveness = await getOwnedWorkerLiveness(ownership).catch(
+    () => "unknown" as const,
+  );
+  if (liveness === "dead")
+    await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+}
+
+/**
+ * Ends an adopted recovery pane whose binary fails attestation: no context will reach it, so it is stopped instead of
+ * being left without an owner. Only this refusal stops a pane; every other descriptor failure leaves it as it was.
+ */
+async function refuseAdoptedRecoveryPane(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+  error: unknown,
+): Promise<RecoverDeadWorkerV2Error> {
+  await withTeamInstanceLifecycleLock(instance.cwd, instance.team_name, async () => {
+    await assertTeamInstanceUnderLock(instance);
+    await discardRecoveryPane(input, recoveryId, ownership, paneAttemptId);
+  });
+  return recoveryDescriptorError(error);
+}
+
 async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
@@ -5110,6 +5156,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               if (!adopted.ok)
                 return { ok: false, error: "worker_activation_failed" };
               try {
+                assertWorkerBinaryAttested(
+                  launchDescriptor.provider,
+                  launchDescriptor.binary_attestation,
+                );
+              } catch (error) {
+                return {
+                  ok: false,
+                  error: await refuseAdoptedRecoveryPane(
+                    instance,
+                    input,
+                    sagaInput.recoveryId,
+                    adopted.ownership,
+                    committedPane.paneAttemptId,
+                    error,
+                  ),
+                };
+              }
+              try {
                 pending = await buildRecoveryPaneContext(
                   input,
                   sagaInput,
@@ -5216,6 +5280,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             });
             if (!adopted.ok)
               return { ok: false, error: "worker_activation_failed" };
+            try {
+              assertWorkerBinaryAttested(
+                launchDescriptor.provider,
+                launchDescriptor.binary_attestation,
+              );
+            } catch (error) {
+              return {
+                ok: false,
+                error: await refuseAdoptedRecoveryPane(
+                  instance,
+                  input,
+                  sagaInput.recoveryId,
+                  adopted.ownership,
+                  context.pane_attempt_id,
+                  error,
+                ),
+              };
+            }
             const resumed = await buildRecoveryPaneContext(
               input,
               sagaInput,
@@ -5367,6 +5449,14 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         } catch {
           return { ok: false, error: "launch_descriptor_unresolvable" };
         }
+        try {
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
+        } catch (error) {
+          return { ok: false, error: recoveryDescriptorError(error) };
+        }
 
         const paneAttemptId = randomUUID();
         const livePaneIds: string[] = [];
@@ -5503,6 +5593,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
         pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
         try {
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
