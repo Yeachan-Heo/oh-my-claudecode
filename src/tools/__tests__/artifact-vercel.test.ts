@@ -256,6 +256,83 @@ describe('Vercel provider: server function, Blob stores and crons', () => {
     expect(seen).toEqual([]);
   });
 
+  /** Publishes the server with one cron on `path`, and returns the CRON_SECRET the project was given. */
+  const cronSite = async (path: string): Promise<string> => {
+    serverSite({ crons: [{ schedule: '0 0 * * *', path }] });
+    expect((await publish(vercelEnv())).isError).toBe(false);
+    const upsert = seen.find((request) => request.url === '/v10/projects/prj_1/env?upsert=true');
+    return (JSON.parse(upsert?.body ?? '{}') as { value: string }).value;
+  };
+
+  /** The launcher of the last deployment, with its server module replaced by `server`. */
+  const loadLauncher = (server: object): { fetch(request: Request): Response | Promise<Response> } => {
+    const launchers = outputBodies().filter((body) => body.includes('import server from "./server.js";'));
+    const source = launchers[launchers.length - 1];
+    if (source === undefined) throw new Error('the deployment has no launcher');
+    const body = source.replace('import server from "./server.js";', '').replace('export default {', 'return {');
+    return new Function('server', body)(server);
+  };
+
+  /** A request to the production domain, as the launcher receives it. */
+  const request = (path: string, headers: Record<string, string> = {}) =>
+    new Request(`https://omc-demo.vercel.app${path}`, { headers: { 'x-forwarded-host': 'omc-demo.vercel.app', ...headers } });
+
+  it('answers 401 to an outside request on a cron path, whatever its spelling, and runs the cron with the secret', async () => {
+    const secret = await cronSite('/tasks');
+    const calls: string[] = [];
+    const launcher = loadLauncher({
+      fetch: (req: Request) => {
+        const url = new URL(req.url);
+        calls.push(url.pathname + url.search);
+        return new Response('ok');
+      },
+    });
+    process.env.CRON_SECRET = secret;
+    try {
+      for (const path of ['/tasks', '/TASKS/', '//tasks', '/%74asks', '/tasks?x=1']) {
+        expect((await launcher.fetch(request(path))).status, path).toBe(401);
+      }
+      expect(calls).toEqual([]);
+      expect((await launcher.fetch(request('/tasks', { authorization: `Bearer ${secret}` }))).status).toBe(200);
+      expect(calls).toEqual(['/tasks']);
+    } finally {
+      delete process.env.CRON_SECRET;
+    }
+  });
+
+  it('guards a cron path with a query by its pathname, and passes the query on with the secret', async () => {
+    const secret = await cronSite('/api/purge?full=1');
+    const calls: string[] = [];
+    const launcher = loadLauncher({
+      fetch: (req: Request) => {
+        const url = new URL(req.url);
+        calls.push(url.pathname + url.search);
+        return new Response('ok');
+      },
+    });
+    process.env.CRON_SECRET = secret;
+    try {
+      expect((await launcher.fetch(request('/api/purge'))).status).toBe(401);
+      expect((await launcher.fetch(request('/api/purge?full=1'))).status).toBe(401);
+      expect(calls).toEqual([]);
+      expect((await launcher.fetch(request('/api/purge?full=1', { authorization: `Bearer ${secret}` }))).status).toBe(200);
+      expect(calls).toEqual(['/api/purge?full=1']);
+    } finally {
+      delete process.env.CRON_SECRET;
+    }
+  });
+
+  it('keeps an undecodable cron path from breaking the launcher, and guards it', async () => {
+    const secret = await cronSite('/a%zz');
+    const launcher = loadLauncher({ fetch: () => new Response('ok') });
+    process.env.CRON_SECRET = secret;
+    try {
+      expect((await launcher.fetch(request('/a%zz'))).status).toBe(401);
+    } finally {
+      delete process.env.CRON_SECRET;
+    }
+  });
+
   it('refuses key-value and SQLite bindings before any request', async () => {
     serverSite({ bindings: [{ name: 'CACHE', kind: 'kv' }] });
     const result = await publish(vercelEnv());
