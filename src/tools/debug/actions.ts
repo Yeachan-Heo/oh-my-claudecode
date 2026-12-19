@@ -29,15 +29,10 @@ import type { DebugArgs } from './tool.js';
 
 /** The most text one result carries, the untrusted frame included. */
 const RESULT_BYTES = 16 * 1024;
-
 const DEFAULT_TIMEOUT_SECONDS = 30;
-
 const MIN_TIMEOUT_SECONDS = 5;
-
 const MAX_TIMEOUT_SECONDS = 300;
-
 const TERMINATE_TIMEOUT_MS = 5_000;
-
 const STOP_EVENTS = ['stopped', 'terminated'];
 
 /** The text of a thrown error. The adapter's messages carry program-controlled text, so they are framed like the rest of the output. */
@@ -49,8 +44,6 @@ export async function runDebugAction(args: DebugArgs): Promise<string> {
   switch (args.action) {
     case 'launch':
       return launch(args);
-    case 'attach':
-      return attach(args);
     case 'continue':
       return runUntilStop(args, 'continue');
     case 'step_over':
@@ -61,14 +54,6 @@ export async function runDebugAction(args: DebugArgs): Promise<string> {
       return runUntilStop(args, 'stepOut');
     case 'pause':
       return runUntilStop(args, 'pause');
-    case 'terminate':
-      return terminate();
-    case 'sessions':
-      return listSessions();
-    case 'set_breakpoint':
-      return setBreakpoint(args);
-    case 'remove_breakpoint':
-      return removeBreakpoint(args);
     case 'threads':
       return threadList(args);
     case 'stack_trace':
@@ -79,11 +64,44 @@ export async function runDebugAction(args: DebugArgs): Promise<string> {
       return variables(args);
     case 'evaluate':
       return evaluate(args);
+    case 'set_instruction_breakpoint':
+      return setInstructionBreakpoint(args);
+    case 'remove_instruction_breakpoint':
+      return removeInstructionBreakpoint(args);
+    case 'data_breakpoint_info':
+      return dataBreakpointInfo(args);
+    case 'set_data_breakpoint':
+      return setDataBreakpoint(args);
+    case 'remove_data_breakpoint':
+      return removeDataBreakpoint(args);
+    case 'disassemble':
+      return disassemble(args);
+    case 'read_memory':
+      return readMemory(args);
+    case 'write_memory':
+      return writeMemory(args);
+    case 'modules':
+      return modules(args);
+    case 'loaded_sources':
+      return loadedSources(args);
+    case 'custom_request':
+      return customRequest(args);
+    case 'attach':
+      return attach(args);
+    case 'terminate':
+      return terminate();
+    case 'sessions':
+      return listSessions();
+    case 'set_breakpoint':
+      return setBreakpoint(args);
+    case 'remove_breakpoint':
+      return removeBreakpoint(args);
     case 'output':
       return adapterText(requireSession().outputText(), 'output');
   }
 }
 
+// A short value from the program or the adapter that goes on one line of a report: no colour codes, secrets masked, capped.
 function reportText(text: string): string {
   return capToolText(redactTokens(stripControl(text), { keyShapes: true }).replace(/[\r\n]+/g, ' '), 200);
 }
@@ -457,6 +475,192 @@ async function removeBreakpoint(args: DebugArgs): Promise<string> {
     return `Function breakpoints: ${session.functionBreakpoints.map((bp) => bp.name).join(', ') || 'none'}`;
   }
   throw new Error('remove_breakpoint requires file+line or function');
+}
+
+async function sendInstructionBreakpoints(session: DebugSession, limit: number): Promise<void> {
+  await session.client.request(
+    'setInstructionBreakpoints',
+    {
+      breakpoints: session.instructionBreakpoints.map((bp) => ({
+        instructionReference: bp.instructionReference,
+        ...(bp.condition !== undefined ? { condition: bp.condition } : {}),
+      })),
+    },
+    limit,
+  );
+}
+
+async function setInstructionBreakpoint(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsInstructionBreakpoints', 'instruction breakpoints');
+  const reference = requireText(args.memory_reference, 'memory_reference is required for set_instruction_breakpoint');
+  session.instructionBreakpoints = session.instructionBreakpoints
+    .filter((bp) => bp.instructionReference !== reference)
+    .concat([
+      { instructionReference: reference, ...(args.condition !== undefined ? { condition: args.condition } : {}) },
+    ]);
+  await sendInstructionBreakpoints(session, timeoutMs(args));
+  return `Instruction breakpoints: ${session.instructionBreakpoints.map((bp) => bp.instructionReference).join(', ')}`;
+}
+
+async function removeInstructionBreakpoint(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsInstructionBreakpoints', 'instruction breakpoints');
+  const reference = requireText(args.memory_reference, 'memory_reference is required for remove_instruction_breakpoint');
+  session.instructionBreakpoints = session.instructionBreakpoints.filter((bp) => bp.instructionReference !== reference);
+  await sendInstructionBreakpoints(session, timeoutMs(args));
+  return `Instruction breakpoints: ${session.instructionBreakpoints.map((bp) => bp.instructionReference).join(', ') || 'none'}`;
+}
+
+async function dataBreakpointInfo(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsDataBreakpoints', 'data breakpoints');
+  const name = requireText(args.name, 'name is required for data_breakpoint_info');
+  const body = (await session.client.request(
+    'dataBreakpointInfo',
+    {
+      name,
+      ...(args.variable_ref !== undefined ? { variablesReference: args.variable_ref } : {}),
+      ...(args.frame_id !== undefined ? { frameId: args.frame_id } : {}),
+    },
+    timeoutMs(args),
+  )) as { dataId?: string | null; description?: string; accessTypes?: string[] } | undefined;
+  if (!body?.dataId) {
+    return adapterText(body?.description ?? 'The adapter gave no data id for this name.', 'data_breakpoint_info');
+  }
+  const access = (body.accessTypes ?? []).join(', ');
+  return adapterText(`dataId: ${body.dataId}\n${body.description ?? ''}\naccessTypes: ${access}`, 'data_breakpoint_info');
+}
+
+async function sendDataBreakpoints(session: DebugSession, limit: number): Promise<void> {
+  await session.client.request(
+    'setDataBreakpoints',
+    {
+      breakpoints: session.dataBreakpoints.map((bp) => ({
+        dataId: bp.dataId,
+        accessType: bp.accessType,
+        ...(bp.condition !== undefined ? { condition: bp.condition } : {}),
+      })),
+    },
+    limit,
+  );
+}
+
+/** Data breakpoints stop on writes; the access type is not an argument of the tool. */
+async function setDataBreakpoint(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsDataBreakpoints', 'data breakpoints');
+  const dataId = requireText(args.data_id, 'data_id is required for set_data_breakpoint');
+  session.dataBreakpoints = session.dataBreakpoints
+    .filter((bp) => bp.dataId !== dataId)
+    .concat([{ dataId, accessType: 'write', ...(args.condition !== undefined ? { condition: args.condition } : {}) }]);
+  await sendDataBreakpoints(session, timeoutMs(args));
+  return `Data breakpoints: ${session.dataBreakpoints.map((bp) => bp.dataId).join(', ')}`;
+}
+
+async function removeDataBreakpoint(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsDataBreakpoints', 'data breakpoints');
+  const dataId = requireText(args.data_id, 'data_id is required for remove_data_breakpoint');
+  session.dataBreakpoints = session.dataBreakpoints.filter((bp) => bp.dataId !== dataId);
+  await sendDataBreakpoints(session, timeoutMs(args));
+  return `Data breakpoints: ${session.dataBreakpoints.map((bp) => bp.dataId).join(', ') || 'none'}`;
+}
+
+async function disassemble(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsDisassembleRequest', 'disassembly');
+  const count = args.instruction_count;
+  if (count === undefined) throw new Error('instruction_count is required for disassemble');
+  if (count < 1) throw new Error('instruction_count must be at least 1');
+  const limit = timeoutMs(args);
+  let memoryReference = args.memory_reference;
+  if (memoryReference === undefined) {
+    if (session.frames.length === 0) await loadFrames(session, limit);
+    memoryReference = session.frames.length > 0 ? session.frames[0].instructionPointerReference : undefined;
+  }
+  if (memoryReference === undefined) {
+    throw new Error(
+      'disassemble requires memory_reference unless the current stop location has an instruction pointer reference',
+    );
+  }
+  const body = (await session.client.request(
+    'disassemble',
+    { memoryReference, instructionCount: count, resolveSymbols: true },
+    limit,
+  )) as { instructions?: Array<{ address: string; instruction: string }> } | undefined;
+  const lines = (body?.instructions ?? []).map((item) => `${item.address} ${item.instruction}`);
+  return adapterText(lines.join('\n') || 'No instructions.', 'disassemble');
+}
+
+async function readMemory(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsReadMemoryRequest', 'memory reads');
+  const memoryReference = requireText(args.memory_reference, 'memory_reference is required for read_memory');
+  if (args.count === undefined) throw new Error('count is required for read_memory');
+  const body = (await session.client.request(
+    'readMemory',
+    { memoryReference, count: args.count },
+    timeoutMs(args),
+  )) as { address?: string; unreadableBytes?: number; data?: string } | undefined;
+  const text = `address: ${body?.address ?? 'unknown'}\nunreadable: ${body?.unreadableBytes ?? 0}\ndata: ${body?.data ?? ''}`;
+  return adapterText(text, 'read_memory');
+}
+
+async function writeMemory(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsWriteMemoryRequest', 'memory writes');
+  const memoryReference = requireText(args.memory_reference, 'memory_reference is required for write_memory');
+  const data = requireText(args.data, 'data is required for write_memory');
+  const body = (await session.client.request(
+    'writeMemory',
+    { memoryReference, data },
+    timeoutMs(args),
+  )) as { bytesWritten?: number } | undefined;
+  return `bytes written: ${body?.bytesWritten ?? Buffer.from(data, 'base64').length}`;
+}
+
+async function modules(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsModulesRequest', 'modules');
+  const body = (await session.client.request(
+    'modules',
+    {
+      ...(args.start_module !== undefined ? { startModule: args.start_module } : {}),
+      ...(args.module_count !== undefined ? { moduleCount: args.module_count } : {}),
+    },
+    timeoutMs(args),
+  )) as { modules?: Array<{ id: number | string; name: string; path?: string }> } | undefined;
+  const lines = (body?.modules ?? []).map(
+    (item) => `${item.id} ${item.name}${item.path !== undefined ? ` ${item.path}` : ''}`,
+  );
+  return adapterText(lines.join('\n') || 'No modules.', 'modules');
+}
+
+async function loadedSources(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  requireCapability(session, 'supportsLoadedSourcesRequest', 'loaded sources');
+  const body = (await session.client.request('loadedSources', {}, timeoutMs(args))) as
+    | { sources?: Array<{ name?: string; path?: string }> }
+    | undefined;
+  const lines = (body?.sources ?? []).map((source) => source.path ?? source.name ?? '?');
+  return adapterText(lines.join('\n') || 'No sources.', 'loaded_sources');
+}
+
+/** Any DAP request by name. The result is the response body as JSON. */
+async function customRequest(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  const command = requireText(args.command, 'command is required for custom_request');
+  let requestArgs: unknown;
+  if (args.arguments !== undefined) {
+    try {
+      requestArgs = JSON.parse(args.arguments) as unknown;
+    } catch {
+      throw new Error('arguments must be a JSON value');
+    }
+  }
+  const body = await session.client.request(command, requestArgs, timeoutMs(args));
+  return adapterText(JSON.stringify(body ?? null, null, 2), 'custom_request');
 }
 
 const LOOPBACK = '127.0.0.1';

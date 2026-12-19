@@ -234,6 +234,16 @@ describe('debug tool inputs and errors', () => {
     expect(text(named)).toContain('Unknown debug adapter: js-debug-adapter');
   });
 
+  it('refuses read_memory when the adapter does not advertise memory reads, and sends nothing', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const before = sentCommands('readMemory').length;
+    const result = await call({ action: 'read_memory', memory_reference: '0x1000', count: 4 });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('supportsReadMemoryRequest');
+    expect(sentCommands('readMemory').length).toBe(before);
+    await call({ action: 'terminate' });
+  }, 30_000);
+
   it('caps the output of a noisy program to 16 KB inside the untrusted frame, without control codes', async () => {
     await call({ action: 'launch', program: 'noisy.py', cwd: project, adapter: 'fake' });
     const result = await call({ action: 'output' });
@@ -289,6 +299,77 @@ describe('debug tool run control and breakpoints', () => {
     const removed = await call({ action: 'remove_breakpoint', function: 'main' });
     expect(removed.isError).toBeFalsy();
     expect(sentCommands('setFunctionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends instruction breakpoints by memory reference', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_instruction_breakpoint', memory_reference: '0x1000' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x1000' }] });
+    const removed = await call({ action: 'remove_instruction_breakpoint', memory_reference: '0x1000' });
+    expect(removed.isError).toBeFalsy();
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('asks for a data id by name, then sends the data breakpoint with the write access type', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const info = await call({ action: 'data_breakpoint_info', name: 'x', variable_ref: 5 });
+    expect(info.isError).toBeFalsy();
+    expect(sentCommands('dataBreakpointInfo').at(-1)).toEqual({ name: 'x', variablesReference: 5 });
+    expect(text(info)).toContain('dataId: d1');
+    const set = await call({ action: 'set_data_breakpoint', data_id: 'd1' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd1', accessType: 'write' }] });
+    const removed = await call({ action: 'remove_data_breakpoint', data_id: 'd1' });
+    expect(removed.isError).toBeFalsy();
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('disassembles from a memory reference and needs an instruction count', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const missing = await call({ action: 'disassemble', memory_reference: '0x1000' });
+    expect(missing.isError).toBe(true);
+    expect(text(missing)).toContain('instruction_count is required for disassemble');
+    const result = await call({ action: 'disassemble', memory_reference: '0x1000', instruction_count: 2 });
+    expect(result.isError).toBeFalsy();
+    expect(sentCommands('disassemble').at(-1)).toEqual({ memoryReference: '0x1000', instructionCount: 2, resolveSymbols: true });
+    expect(text(result)).toContain('0x1000 nop');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('writes base64 bytes at a memory reference and reports the count the adapter wrote', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const result = await call({ action: 'write_memory', memory_reference: '0x1000', data: 'AAEC' });
+    expect(result.isError).toBeFalsy();
+    expect(sentCommands('writeMemory').at(-1)).toEqual({ memoryReference: '0x1000', data: 'AAEC' });
+    expect(text(result)).toContain('bytes written: 3');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('lists modules with their paging arguments, and lists the loaded sources', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const modules = await call({ action: 'modules', start_module: 0, module_count: 5 });
+    expect(modules.isError).toBeFalsy();
+    expect(sentCommands('modules').at(-1)).toEqual({ startModule: 0, moduleCount: 5 });
+    expect(text(modules)).toContain('libc.so.6');
+    const sources = await call({ action: 'loaded_sources' });
+    expect(sources.isError).toBeFalsy();
+    expect(text(sources)).toContain('prog.py');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends a custom request with its JSON arguments, returns the body, and refuses arguments that are not JSON', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const echoed = await call({ action: 'custom_request', command: 'x-echo', arguments: '{"a":1,"b":[2]}' });
+    expect(echoed.isError).toBeFalsy();
+    expect(sentCommands('x-echo').at(-1)).toEqual({ a: 1, b: [2] });
+    expect(text(echoed)).toContain('"a": 1');
+    const bad = await call({ action: 'custom_request', command: 'x-echo', arguments: '{nope' });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain('arguments must be a JSON value');
     await call({ action: 'terminate' });
   }, 30_000);
 
