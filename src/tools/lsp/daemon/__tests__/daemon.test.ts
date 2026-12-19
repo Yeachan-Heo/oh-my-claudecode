@@ -522,6 +522,45 @@ describe('LSP daemon ensure', () => {
     expect(spawns).toBe(0);
   });
 
+  it.runIf(process.platform !== 'win32')('a daemon directory that is open to others is made private before a daemon starts', async () => {
+    const paths = pathsIn('open-dir');
+    fs.chmodSync(paths.dir, 0o755);
+    let modeAtSpawn = -1;
+
+    // The spawn is a no-op, so the start waits out its timeout and fails; the mode is checked as the daemon would start.
+    await expect(
+      ensureLspDaemonConnection({
+        paths,
+        entryPath: fileURLToPath(import.meta.url),
+        spawnDaemon: () => {
+          modeAtSpawn = fs.statSync(paths.dir).mode & 0o777;
+        },
+      }),
+    ).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    expect(modeAtSpawn).toBe(0o700);
+  }, 20_000);
+
+  it.runIf(process.platform !== 'win32')('a daemon directory owned by another uid is refused, and nothing is spawned', async () => {
+    const paths = pathsIn('foreign-dir');
+    // The directory belongs to this uid; the process is made to look like another user.
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue((process.getuid?.() ?? 0) + 1);
+    let spawns = 0;
+    try {
+      await expect(
+        ensureLspDaemonConnection({
+          paths,
+          entryPath: fileURLToPath(import.meta.url),
+          spawnDaemon: () => {
+            spawns += 1;
+          },
+        }),
+      ).rejects.toThrow(/not a real directory owned by this user/);
+    } finally {
+      getuid.mockRestore();
+    }
+    expect(spawns).toBe(0);
+  });
+
   it.runIf(process.platform !== 'win32')('a daemon directory that is a symlink is refused, and nothing is spawned', async () => {
     const real = path.join(scratch, 'real-dir');
     fs.mkdirSync(real, { mode: 0o700 });
