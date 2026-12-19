@@ -4,12 +4,10 @@
  * of EMBED_BATCH_SIZE. A network error, a timeout, 429 and 5xx answers are retried up to three times with a growing wait.
  */
 
-import { createRequire } from 'module';
 import type { SemanticConfig, SemanticProvider } from './config.js';
-
-const { mask } = createRequire(import.meta.url)('../../../scripts/provider/lib/redact.cjs') as {
-  mask: (text: string) => string;
-};
+// A static import, so the bundles of scripts/build-*.mjs carry the module. A path resolved at run time would point
+// outside the package from bridge/.
+import { mask } from '../../../scripts/provider/lib/redact.cjs';
 
 export const EMBED_BATCH_SIZE = 32;
 const MAX_RETRIES = 3;
@@ -20,6 +18,8 @@ const ERROR_DETAIL_CHARS = 200;
 export interface EmbedOptions {
   /** The first wait between retries; the next waits double. */
   retryBaseMs?: number;
+  /** Retries after the first attempt. */
+  retries?: number;
   /** The time limit of one request. */
   timeoutMs?: number;
 }
@@ -64,14 +64,22 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
   if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
   const body = JSON.stringify({ model: config.model, input: batch });
   const retryBaseMs = options.retryBaseMs ?? RETRY_BASE_MS;
+  const maxRetries = options.retries ?? MAX_RETRIES;
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
 
   for (let attempt = 0; ; attempt++) {
     let response: Response;
     try {
-      response = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(timeoutMs) });
+      // A redirect is not followed: the body would be sent again to the target, which may be another host.
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
     } catch {
-      if (attempt >= MAX_RETRIES) throw new Error(`embedding provider unreachable: ${config.baseUrl}`);
+      if (attempt >= maxRetries) throw new Error(`embedding provider unreachable: ${config.baseUrl}`);
       await wait(retryBaseMs * 2 ** attempt);
       continue;
     }
@@ -80,8 +88,8 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
       return vectorsOf(config.provider, body, batch.length);
     }
     if (response.status === 429 || response.status >= 500) {
-      if (attempt >= MAX_RETRIES) {
-        throw new Error(`embedding provider returned HTTP ${response.status} after ${MAX_RETRIES} retries`);
+      if (attempt >= maxRetries) {
+        throw new Error(`embedding provider returned HTTP ${response.status} after ${maxRetries} retries`);
       }
       await wait(retryBaseMs * 2 ** attempt);
       continue;

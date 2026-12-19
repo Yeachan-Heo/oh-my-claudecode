@@ -5,12 +5,14 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, rmSync, statSync } from 'fs';
+import { existsSync, rmSync } from 'fs';
+import { logSwallowedError } from '../../lib/swallowed-error.js';
 import type { SemanticConfig } from './config.js';
-import { chunkSource } from './chunker.js';
+import { chunkSource, type Chunk } from './chunker.js';
 import { embedTexts, maskText, type EmbedOptions } from './embedder.js';
 import { listIndexableFiles, readIndexableText } from './walker.js';
 import {
+  clearAutoBuildError,
   countRows,
   deleteFiles,
   indexedFileHashes,
@@ -71,7 +73,14 @@ export async function buildIndex(options: BuildOptions): Promise<BuildResult> {
         continue;
       }
       // Secrets are masked on the whole file before it is cut, so a secret cannot be split across two chunks.
-      const chunks = await chunkSource(file.path, maskText(text));
+      let chunks: Chunk[];
+      try {
+        chunks = await chunkSource(file.path, maskText(text));
+      } catch (error) {
+        // Only the provider and the model stop the build; a file the chunker cannot read is left out.
+        logSwallowedError(`semantic index: skipped ${file.path}`, error);
+        continue;
+      }
       const vectors = chunks.length === 0 ? [] : await embedTexts(config, chunks.map((chunk) => chunk.text), embed);
       if (vectors.length > 0) {
         if (dim === null) {
@@ -85,7 +94,7 @@ export async function buildIndex(options: BuildOptions): Promise<BuildResult> {
       replaceFile(db, {
         path: file.path,
         sha256,
-        mtimeMs: statSync(file.absolute).mtimeMs,
+        mtimeMs: file.mtimeMs,
         chunks: chunks.map((chunk, i) => ({ ...chunk, vector: vectors[i] })),
       });
       // Recorded per file, so a build that stops midway still knows the model its vectors came from.
@@ -126,7 +135,8 @@ export function indexStatus(dbPath: string): IndexStatus {
   }
 }
 
-/** Deletes the index file and its WAL files. */
+/** Deletes the index file, its WAL files and the record of a failed automatic build. */
 export function clearIndex(dbPath: string): void {
   for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });
+  clearAutoBuildError(dbPath);
 }

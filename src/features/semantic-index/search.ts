@@ -6,7 +6,16 @@
 
 import { semanticIndexEnabled, readSemanticConfig } from './config.js';
 import { embedTexts, type EmbedOptions } from './embedder.js';
-import { chunkText, loadVectorRows, normalizeVector, openExistingStore, readMeta, semanticIndexDbPath } from './store.js';
+import {
+  chunkText,
+  loadVectorRows,
+  normalizeVector,
+  openExistingStore,
+  readAutoBuildError,
+  readMeta,
+  semanticIndexDbPath,
+  type AutoBuildError,
+} from './store.js';
 
 export const SEARCH_SNIPPET_CHARS = 800;
 const DEFAULT_LIMIT = 10;
@@ -24,7 +33,7 @@ export interface SemanticHit {
 
 export type SemanticSearchResult =
   | { state: 'disabled' }
-  | { state: 'empty' }
+  | { state: 'empty'; autoBuildError: AutoBuildError | null }
   | { state: 'ok'; hits: SemanticHit[] };
 
 export interface SearchOptions {
@@ -42,11 +51,12 @@ export interface SearchOptions {
 export async function searchSemantic(query: string, options: SearchOptions): Promise<SemanticSearchResult> {
   const env = options.env ?? process.env;
   if (!semanticIndexEnabled(env)) return { state: 'disabled' };
-  const db = openExistingStore(options.dbPath ?? semanticIndexDbPath(options.root));
-  if (db === null) return { state: 'empty' };
+  const dbPath = options.dbPath ?? semanticIndexDbPath(options.root);
+  const db = openExistingStore(dbPath);
+  if (db === null) return { state: 'empty', autoBuildError: readAutoBuildError(dbPath) };
   try {
     const rows = loadVectorRows(db);
-    if (rows.length === 0) return { state: 'empty' };
+    if (rows.length === 0) return { state: 'empty', autoBuildError: readAutoBuildError(dbPath) };
     const meta = readMeta(db);
     const config = readSemanticConfig(env);
     if (meta !== null && meta.model !== config.model) {

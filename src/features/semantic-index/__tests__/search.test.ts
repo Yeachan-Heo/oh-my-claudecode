@@ -76,7 +76,7 @@ describe('searchSemantic', () => {
       env: { ...ENABLED, OMC_SEMANTIC_BASE_URL: server.url },
     });
 
-    expect(result).toEqual({ state: 'empty' });
+    expect(result).toEqual({ state: 'empty', autoBuildError: null });
   });
 
   it('ranks the chunk with the query words first, with its line range', async () => {

@@ -1,8 +1,9 @@
 /**
  * Splits a source file into the chunks the semantic index embeds. Functions, classes and methods are found with
  * ast-grep and start a new chunk once the current one has CHUNK_MIN_CHARS characters; the rest is cut into chunks of at
- * most CHUNK_MAX_CHARS characters at line breaks where possible. Languages without a parser, and Markdown, are cut at
- * line boundaries only. The chunks cover the file exactly: their texts joined give the file content.
+ * most CHUNK_MAX_CHARS characters at line breaks. Only a line longer than CHUNK_MAX_CHARS is cut inside. Languages
+ * without a parser, and Markdown, are cut at line boundaries in the same way. The chunks cover the file exactly: their
+ * texts joined give the file content.
  */
 
 import { extname } from 'path';
@@ -65,6 +66,11 @@ export async function chunkSource(relPath: string, content: string): Promise<Chu
     // The line break stays with its line, so the chunk texts rebuild the file.
     let rest = index < lines.length - 1 ? `${lines[index]}\n` : lines[index];
     while (rest.length > 0) {
+      // A line that fits an empty chunk but not the rest of the current one starts the next chunk.
+      if (current !== null && rest.length <= CHUNK_MAX_CHARS && rest.length > CHUNK_MAX_CHARS - current.text.length) {
+        chunks.push(current);
+        current = null;
+      }
       if (current === null) current = { startLine: index + 1, endLine: index + 1, text: '' };
       const room = CHUNK_MAX_CHARS - current.text.length;
       current.endLine = index + 1;

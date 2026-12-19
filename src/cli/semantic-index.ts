@@ -8,7 +8,7 @@ import { Command } from 'commander';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { semanticIndexEnabled, readSemanticConfig } from '../features/semantic-index/config.js';
 import { buildIndex, clearIndex, indexStatus } from '../features/semantic-index/indexer.js';
-import { semanticIndexDbPath } from '../features/semantic-index/store.js';
+import { readAutoBuildError, semanticIndexDbPath } from '../features/semantic-index/store.js';
 
 export interface IndexCommandResult {
   exitCode: number;
@@ -22,6 +22,7 @@ function failure(message: string): IndexCommandResult {
 
 export async function runIndexBuild(root: string, env: NodeJS.ProcessEnv = process.env): Promise<IndexCommandResult> {
   if (!semanticIndexEnabled(env)) {
+    if (env.OMC_SEMANTIC_INDEX === '1') return failure('The semantic group is disabled by OMC_DISABLE_TOOLS.');
     return failure('The semantic index is off. Set OMC_SEMANTIC_INDEX=1 to build it.');
   }
   try {
@@ -41,7 +42,10 @@ export async function runIndexBuild(root: string, env: NodeJS.ProcessEnv = proce
 export function runIndexStatus(root: string, json: boolean): IndexCommandResult {
   const dbPath = semanticIndexDbPath(root);
   const status = indexStatus(dbPath);
-  if (json) return { exitCode: 0, stdout: [JSON.stringify({ dbPath, ...status }, null, 2)], stderr: [] };
+  const autoBuildError = readAutoBuildError(dbPath);
+  if (json) {
+    return { exitCode: 0, stdout: [JSON.stringify({ dbPath, ...status, autoBuildError }, null, 2)], stderr: [] };
+  }
   return {
     exitCode: 0,
     stdout: [
@@ -50,6 +54,9 @@ export function runIndexStatus(root: string, json: boolean): IndexCommandResult 
       `  files: ${status.files}, chunks: ${status.chunks}`,
       `  model: ${status.model ?? '-'}, vector size: ${status.dim ?? '-'}`,
       `  last run: ${status.lastRunAt ?? '-'}`,
+      ...(autoBuildError === null
+        ? []
+        : [`  last automatic build failed at ${autoBuildError.at}: ${autoBuildError.message}`]),
     ],
     stderr: [],
   };

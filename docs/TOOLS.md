@@ -851,7 +851,7 @@ codegraph(op="status")
 
 ## Semantic Index
 
-Finds project code by meaning. The index is off by default. `OMC_SEMANTIC_INDEX=1` registers the `semantic_search` tool when the MCP server starts, enables `omc index build`, and makes SessionStart build the index in a background process. With the switch off, no process starts and no file is read for the index.
+Finds project code by meaning. The index is off by default. `OMC_SEMANTIC_INDEX=1` registers the `semantic_search` tool when the MCP server starts, enables `omc index build`, and makes SessionStart build the index in a background process. With the switch off, or with the `semantic` group named in `OMC_DISABLE_TOOLS`, no process starts and no file is read for the index.
 
 ### Settings
 
@@ -867,16 +867,18 @@ With a remote provider the masked text of the project leaves the machine. With O
 
 ### What is indexed
 
-Text files under the project root. Left out: matches of `.gitignore` and `.omcignore` (same syntax; only the root files are read), `node_modules`, `dist`, `.git`, `.omc`, `.env*`, private key files (`id_rsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), binary files and files over 1 MB. Symbolic links are not followed.
+Text files under the project root. Left out: matches of `.gitignore` and `.omcignore` (only the root files are read; the patterns are `*`, `?`, `**`, `[...]` classes, a leading `/`, a trailing `/` and `!`; backslash escapes are not supported), `node_modules`, `dist`, `.git`, `.omc`, `.env*`, private keys and certificates (`id_rsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`), credential files (`.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`, `.htpasswd`, `.pypirc`, `*.tfstate`, `credentials*`, `secrets*`), binary files and files over 1 MB. Symbolic links are not followed.
 
-Chunks have 100 to 1000 characters. JavaScript, TypeScript, Python, Go, Rust and Java files are cut at functions, classes and methods; other files are cut at lines. Secrets are masked before the text is embedded and stored.
+Chunks have at most 1000 characters. JavaScript, TypeScript, Python, Go, Rust and Java files are cut at functions, classes and methods; other files are cut at line breaks, and only a line longer than 1000 characters is cut inside. Secrets are masked before the text is embedded and stored.
 
 The index is `<omcRoot>/state/semantic-index/index.db`. The first build fixes the model and the vector size. Changing either one needs `omc index clear`.
+
+One automatic build per project runs at a time and stops after 15 minutes; the files it finished are kept, and the next session goes on. A failed automatic build is recorded and shown by `omc index status` and by `semantic_search` on an empty index.
 
 ### Commands
 
 - `omc index build`: embeds the changed files (needs `OMC_SEMANTIC_INDEX=1`).
-- `omc index status [--json]`: files, chunks, model, vector size and time of the last run.
+- `omc index status [--json]`: files, chunks, model, vector size, time of the last run, and the failure of the last automatic build if there was one.
 - `omc index clear`: deletes the index.
 
 ### Tool
@@ -1277,7 +1279,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
-| `semantic` | `semantic_search` |
+| `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `binary` | all `binary_*` tools |
 

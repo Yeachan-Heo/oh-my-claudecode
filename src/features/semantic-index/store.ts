@@ -6,8 +6,9 @@
 
 import type { Database } from 'better-sqlite3';
 import { createRequire } from 'module';
-import { existsSync, mkdirSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
+import { formatSwallowedError } from '../../lib/swallowed-error.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const require = createRequire(import.meta.url);
@@ -62,13 +63,47 @@ export function semanticIndexDbPath(root: string): string {
   return join(getOmcRoot(root), 'state', 'semantic-index', 'index.db');
 }
 
+/** Why the last automatic (SessionStart) build failed. `at` is an ISO time. */
+export interface AutoBuildError {
+  at: string;
+  message: string;
+}
+
+function autoBuildErrorPath(dbPath: string): string {
+  return join(dirname(dbPath), 'auto-build-error.json');
+}
+
+/** Records a failed automatic build next to the index. The next build that succeeds clears the record. */
+export function writeAutoBuildError(dbPath: string, error: unknown): void {
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const record: AutoBuildError = { at: new Date().toISOString(), message: formatSwallowedError(error) };
+  writeFileSync(autoBuildErrorPath(dbPath), JSON.stringify(record));
+}
+
+export function clearAutoBuildError(dbPath: string): void {
+  rmSync(autoBuildErrorPath(dbPath), { force: true });
+}
+
+/** The record of the last failed automatic build, or null. A record that cannot be read counts as none. */
+export function readAutoBuildError(dbPath: string): AutoBuildError | null {
+  try {
+    const record = JSON.parse(readFileSync(autoBuildErrorPath(dbPath), 'utf8')) as Partial<AutoBuildError>;
+    return typeof record.at === 'string' && typeof record.message === 'string'
+      ? { at: record.at, message: record.message }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Opens the store, creating the file and the schema when they do not exist. The caller closes it. */
 export function openStore(dbPath: string): Database {
   mkdirSync(dirname(dbPath), { recursive: true });
   const Database = require('better-sqlite3') as DatabaseConstructor;
   const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
+  // The busy timeout comes first: the switch to WAL takes a lock that a concurrent open may hold.
   db.pragma('busy_timeout = 5000');
+  db.pragma('journal_mode = WAL');
   db.exec(SCHEMA);
   return db;
 }

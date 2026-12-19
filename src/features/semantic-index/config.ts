@@ -5,6 +5,7 @@
  */
 
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { parseDisabledGroups } from '../../../scripts/lib/tool-groups.mjs';
 
 export type SemanticProvider = 'ollama' | 'openai-compatible';
 
@@ -19,7 +20,7 @@ export interface SemanticConfig {
 const OLLAMA_DEFAULT_BASE_URL = 'http://127.0.0.1:11434';
 
 export function semanticIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.OMC_SEMANTIC_INDEX === '1';
+  return env.OMC_SEMANTIC_INDEX === '1' && !parseDisabledGroups(env.OMC_DISABLE_TOOLS ?? '').has('semantic');
 }
 
 export function readSemanticConfig(env: NodeJS.ProcessEnv = process.env): SemanticConfig {

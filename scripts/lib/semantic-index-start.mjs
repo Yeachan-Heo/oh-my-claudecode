@@ -1,8 +1,9 @@
 /* global process */
 // Starts the semantic index build of a project in a detached child at SessionStart, while OMC_SEMANTIC_INDEX is 1. With
-// the switch off, or inside a background child, no process starts. The child is session-start.mjs itself, run with the
+// the switch off, with the semantic group named in OMC_DISABLE_TOOLS, or inside a background child, no process starts. The child is session-start.mjs itself, run with the
 // build flag, so it answers the hook at once and loads the build module only in the child.
 import { spawn as nodeSpawn } from 'node:child_process';
+import { parseDisabledGroups } from './tool-groups.mjs';
 
 export const SEMANTIC_INDEX_BUILD_FLAG = '--semantic-index-build';
 
@@ -13,6 +14,7 @@ export const SEMANTIC_INDEX_BUILD_FLAG = '--semantic-index-build';
  */
 export function startSemanticIndexBuild(directory, { env = process.env, execPath = process.execPath, script, spawn = nodeSpawn }) {
   if (env.OMC_SEMANTIC_INDEX !== '1' || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
+  if (parseDisabledGroups(env.OMC_DISABLE_TOOLS ?? '').has('semantic')) return false;
   try {
     const child = spawn(execPath, [script, SEMANTIC_INDEX_BUILD_FLAG, directory], {
       detached: true,

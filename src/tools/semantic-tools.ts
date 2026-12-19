@@ -6,11 +6,15 @@
 
 import { z } from 'zod';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import type { EmbedOptions } from '../features/semantic-index/embedder.js';
 import { searchSemantic, type SemanticHit } from '../features/semantic-index/search.js';
+import type { AutoBuildError } from '../features/semantic-index/store.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const OUTPUT_MAX_BYTES = 24 * 1024;
 const EMPTY_ADVICE = 'The semantic index is empty. Run `omc index build` in the project first.';
+// A query is interactive: one attempt and a 10 s limit, so a stopped or hung provider answers the tool call at once.
+const QUERY_EMBED: EmbedOptions = { retries: 0, timeoutMs: 10_000 };
 
 const semanticSchema = {
   query: z
@@ -31,6 +35,11 @@ interface SemanticResult {
 
 function fail(text: string): SemanticResult {
   return { content: [{ type: 'text', text }], isError: true };
+}
+
+function emptyAdvice(autoBuildError: AutoBuildError | null): string {
+  if (autoBuildError === null) return EMPTY_ADVICE;
+  return `${EMPTY_ADVICE} The last automatic build failed at ${autoBuildError.at}: ${autoBuildError.message}`;
 }
 
 function render(query: string, hits: SemanticHit[]): string {
@@ -58,11 +67,12 @@ async function semanticHandler(args: unknown): Promise<SemanticResult> {
       root: validateWorkingDirectory(),
       limit: input.limit,
       path: input.path,
+      embed: QUERY_EMBED,
     });
     if (result.state === 'disabled') {
       return fail('The semantic index is off. Set OMC_SEMANTIC_INDEX=1 and restart the MCP server.');
     }
-    if (result.state === 'empty') return { content: [{ type: 'text', text: EMPTY_ADVICE }] };
+    if (result.state === 'empty') return { content: [{ type: 'text', text: emptyAdvice(result.autoBuildError) }] };
     if (result.hits.length === 0) return { content: [{ type: 'text', text: `No chunk matched "${input.query}".` }] };
     return { content: [{ type: 'text', text: framed(render(input.query, result.hits)) }] };
   } catch (error) {

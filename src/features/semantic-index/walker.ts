@@ -4,19 +4,23 @@
  * Symbolic links are not followed. Only the root .gitignore and .omcignore are read.
  */
 
-import { readdirSync, readFileSync, statSync } from 'fs';
+import { readdirSync, readFileSync, statSync, type Stats } from 'fs';
 import { join } from 'path';
 
 export const MAX_INDEXABLE_BYTES = 1024 * 1024;
 const BINARY_PROBE_BYTES = 8000;
 const EXCLUDED_DIRECTORIES = new Set(['node_modules', 'dist', '.git', '.omc']);
-// .env and .env.local, id_rsa and similar private keys, and *.pem, *.key, *.p12, *.pfx certificates and keys.
-const SECRET_FILE = /^\.env|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx)$/i;
+// .env and .env.local; id_rsa and similar private keys; certificates and keys (*.pem, *.key, *.p12, *.pfx, *.keystore,
+// *.jks); tool credential files (.npmrc, .netrc, .pgpass, .git-credentials, .htpasswd, .pypirc); Terraform state
+// (*.tfstate); and files named credentials* or secrets*. Their contents need not have a token shape that mask recognises.
+const SECRET_FILE =
+  /^\.env|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|keystore|jks|tfstate)$|^\.(npmrc|netrc|pgpass|git-credentials|htpasswd|pypirc)$|^(credentials|secrets)/i;
 
 export interface IndexableFile {
   /** Posix path relative to the project root. */
   path: string;
   absolute: string;
+  mtimeMs: number;
 }
 
 interface IgnoreRule {
@@ -41,6 +45,21 @@ function globToRegExp(glob: string): string {
       out += '[^/]*';
     } else if (char === '?') {
       out += '[^/]';
+    } else if (char === '[') {
+      // A bracket class as in gitignore: [abc], [a-z], and [!abc] for the negated class. A ']' first is a member. An
+      // unclosed '[' is a plain character.
+      let start = i + 1;
+      const negated = glob[start] === '!';
+      if (negated) start++;
+      if (glob[start] === ']') start++;
+      const close = glob.indexOf(']', start);
+      if (close === -1) {
+        out += '\\[';
+      } else {
+        const members = glob.slice(negated ? i + 2 : i + 1, close).replace(/[\\\][]/g, '\\$&');
+        out += `[${negated ? '^' : ''}${members}]`;
+        i = close;
+      }
     } else {
       out += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
     }
@@ -76,6 +95,12 @@ function ignoredBy(rules: IgnoreRule[], relPath: string, name: string, isDirecto
   return ignored;
 }
 
+/** A file or directory that vanished or cannot be read is left out of the index; the build goes on with the rest. */
+export function isSkippableFileError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'EACCES';
+}
+
 function readRules(file: string): IgnoreRule[] {
   try {
     return parseIgnoreRules(readFileSync(file, 'utf8'));
@@ -98,11 +123,22 @@ export function listIndexableFiles(root: string): IndexableFile[] {
       const absolute = join(directory, entry.name);
       if (entry.isDirectory()) {
         if (EXCLUDED_DIRECTORIES.has(entry.name) || ignoredBy(rules, relPath, entry.name, true)) continue;
-        visit(absolute, relPath);
+        try {
+          visit(absolute, relPath);
+        } catch (error) {
+          if (!isSkippableFileError(error)) throw error;
+        }
       } else if (entry.isFile()) {
         if (SECRET_FILE.test(entry.name) || ignoredBy(rules, relPath, entry.name, false)) continue;
-        if (statSync(absolute).size > MAX_INDEXABLE_BYTES) continue;
-        files.push({ path: relPath, absolute });
+        let stats: Stats;
+        try {
+          stats = statSync(absolute);
+        } catch (error) {
+          if (isSkippableFileError(error)) continue;
+          throw error;
+        }
+        if (stats.size > MAX_INDEXABLE_BYTES) continue;
+        files.push({ path: relPath, absolute, mtimeMs: stats.mtimeMs });
       }
     }
   };
@@ -112,8 +148,14 @@ export function listIndexableFiles(root: string): IndexableFile[] {
 
 /** The text of a file, or null when it is binary (a NUL byte in its first 8000 bytes) or over 1 MB. */
 export function readIndexableText(absolute: string): string | null {
-  if (statSync(absolute).size > MAX_INDEXABLE_BYTES) return null;
-  const bytes = readFileSync(absolute);
+  let bytes: Buffer;
+  try {
+    if (statSync(absolute).size > MAX_INDEXABLE_BYTES) return null;
+    bytes = readFileSync(absolute);
+  } catch (error) {
+    if (isSkippableFileError(error)) return null;
+    throw error;
+  }
   if (bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)) return null;
   return bytes.toString('utf8');
 }
