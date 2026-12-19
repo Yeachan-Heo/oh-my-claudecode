@@ -1,0 +1,106 @@
+/**
+ * render_mermaid: renders a Mermaid diagram to plain text for the terminal (opt-in group `mermaid`). The text comes from
+ * beautiful-mermaid, run in the tool worker under a time limit, so a slow render cannot block the MCP server. The full
+ * text is saved as an artifact under .omc/artifacts/mermaid/, and the result names that file on its last line.
+ */
+
+import { createHash } from 'crypto';
+import { writeFileSync } from 'fs';
+import { z } from 'zod';
+import { ensureOmcDir, resolveOmcPath } from '../lib/worktree-paths.js';
+import { capToolText } from './tool-output.js';
+import { runInWorker, toolWorkerScriptPath } from './run-in-worker.js';
+import type { ToolDefinition } from './types.js';
+
+/** Time limit of one render, in milliseconds. */
+export const MERMAID_RENDER_TIMEOUT_MS = 15_000;
+
+/** Largest text of the tool result, in bytes. The artifact line counts inside it. */
+const RESULT_MAX_BYTES = 16 * 1024;
+
+/** Options passed to beautiful-mermaid. Colors are always off: the result is plain text. */
+interface RenderOptions {
+  useAscii?: boolean;
+  paddingX?: number;
+  paddingY?: number;
+  boxBorderPadding?: number;
+  colorMode: 'none';
+}
+
+const renderMermaidSchema = {
+  mermaid: z.string().max(20_000).describe('Mermaid source; header alone on its line, e.g. graph LR'),
+  config: z
+    .object({
+      useAscii: z.boolean().optional().describe('ASCII instead of box drawing'),
+      paddingX: z.number().min(0).max(20).optional().describe('Horizontal spacing'),
+      paddingY: z.number().min(0).max(20).optional().describe('Vertical spacing'),
+      boxBorderPadding: z.number().min(0).max(20).optional().describe('Box inner padding'),
+    })
+    .optional(),
+};
+
+/**
+ * Renders in the tool worker. Without a worker bundle (the sources run without a build) the package is loaded in this
+ * process. The package name is joined at run time, so esbuild does not bundle it into bridge/mcp-server.cjs.
+ */
+async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs: number): Promise<string> {
+  let workerBuilt = true;
+  try {
+    toolWorkerScriptPath();
+  } catch {
+    workerBuilt = false;
+  }
+  if (workerBuilt) {
+    return (await runInWorker('mermaid', { mermaid, options }, timeoutMs)) as string;
+  }
+  const name = 'beautiful-' + 'mermaid';
+  let renderer: typeof import('beautiful-mermaid');
+  try {
+    renderer = await import(name);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Mermaid renderer is not available; run \`npm run build\` (${reason})`);
+  }
+  return renderer.renderMermaidASCII(mermaid, options);
+}
+
+/** Writes the full text to .omc/artifacts/mermaid/<sha256 of { mermaid, config }, 12 hex characters>.txt. */
+function saveArtifact(text: string, mermaid: string, options: RenderOptions): string {
+  const key = createHash('sha256').update(JSON.stringify({ mermaid, config: options })).digest('hex').slice(0, 12);
+  ensureOmcDir('artifacts/mermaid');
+  const path = resolveOmcPath(`artifacts/mermaid/${key}.txt`);
+  writeFileSync(path, text, 'utf8');
+  return path;
+}
+
+/** The render_mermaid tool with the given time limit. buildOptInTools registers it with the default limit. */
+export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEOUT_MS): ToolDefinition<typeof renderMermaidSchema> {
+  return {
+    name: 'render_mermaid',
+    description:
+      'Renders a Mermaid diagram to plain text. The full text goes to an artifact file named on the last line.',
+    schema: renderMermaidSchema,
+    annotations: { readOnlyHint: true },
+    handler: async (args) => {
+      try {
+        const options: RenderOptions = {
+          useAscii: args.config?.useAscii,
+          paddingX: args.config?.paddingX,
+          paddingY: args.config?.paddingY,
+          boxBorderPadding: args.config?.boxBorderPadding,
+          colorMode: 'none',
+        };
+        const diagram = await renderDiagram(args.mermaid, options, timeoutMs);
+        const artifact = saveArtifact(diagram, args.mermaid, options);
+        const footer = `\nSaved artifact: ${artifact}`;
+        const body = capToolText(diagram, RESULT_MAX_BYTES - Buffer.byteLength(footer));
+        return { content: [{ type: 'text' as const, text: body + footer }] };
+      } catch (error) {
+        return {
+          content: [{ type: 'text' as const, text: `Error rendering Mermaid: ${error instanceof Error ? error.message : String(error)}` }],
+          isError: true,
+        };
+      }
+    },
+  };
+}
