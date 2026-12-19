@@ -173,9 +173,11 @@ describe('checkOwner', () => {
 
   it('answers unknown when the probe gives no identity, within the 500 ms limit', () => {
     writeOwner(process.ppid, 'some-start');
-    const probe = vi.fn(() => null);
+    // The host's own identity is known; only the owner gives no answer.
+    const probe = vi.fn((pid: number) => (pid === process.pid ? 'own-start' : null));
     expect(checkOwner(SESSION, process.pid, { probe })).toBe('unknown');
     expect(probe).toHaveBeenCalledWith(process.ppid, 500);
+    expect(probe).toHaveBeenCalledWith(process.pid, 500);
   });
 
   it('takes over a dead owner and answers own', () => {
