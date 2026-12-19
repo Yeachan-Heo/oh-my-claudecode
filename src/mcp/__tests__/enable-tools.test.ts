@@ -83,6 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   ssh: 1900,
   image: 2600,
   edit: 2600,
+  debug: 3800,
 };
 
 let savedHome: string | undefined;
