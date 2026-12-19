@@ -617,7 +617,7 @@ describe('ultragoal persistence and Claude /goal enforcement', () => {
     expect(blockers.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
-  it('a plan resolved by a split and its replacements no longer blocks Stop or the /goal guard', async () => {
+  it('a plan resolved by a split and its replacements no longer blocks Stop or the /goal guard with OMC_JEV_STOP_PROGRESS=1', async () => {
     const cwd = makeTempProject('omc-ultragoal-resolved-split-');
     writeUltragoalState(cwd);
     const artifacts = await import('../../../ultragoal/artifacts.js');
@@ -649,8 +649,10 @@ describe('ultragoal persistence and Claude /goal enforcement', () => {
       },
     });
 
-    const stop = runHook(persistentModeScript, { cwd, session_id: 'session-a' });
-    const tests = runHook(preToolScript, { cwd, session_id: 'session-a', tool_name: 'Bash', tool_input: { command: 'npm test' } });
+    // The split plan is judged by its own verdict and superseded goals, which only the switch (or a plan_id) enables.
+    const switchOn = { OMC_JEV_STOP_PROGRESS: '1' };
+    const stop = runHook(persistentModeScript, { cwd, session_id: 'session-a' }, switchOn);
+    const tests = runHook(preToolScript, { cwd, session_id: 'session-a', tool_name: 'Bash', tool_input: { command: 'npm test' } }, switchOn);
 
     expect(stop.decision).toBeUndefined();
     expect(tests.hookSpecificOutput?.permissionDecision).not.toBe('deny');

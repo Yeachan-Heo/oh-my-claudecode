@@ -455,7 +455,8 @@ describe('omc extragoal review, later rounds and secrets', () => {
       const sequence = { FAKE_SEQUENCE: 'stop,go', FAKE_COUNTER: join(scratch, 'counter.txt'), FAKE_PROMPT_COPY: promptCopy };
       expect(review(root, binDir, [], sequence).status).toBe(10);
       writeRepoFile(root, 'src/a.txt', 'line one\nline two fixed\nline three\n');
-      git(root, 'add', '-A');
+      // Only the fix is staged: round 1 left the gate's own artifacts under .omc, which a branch must not track.
+      git(root, 'add', 'src/a.txt');
       git(root, 'commit', '-q', '-m', 'address concern');
       const head = git(root, 'rev-parse', 'HEAD');
       expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(0);
