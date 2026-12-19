@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CRASH_RULES, sanitizeCrashText } from '../../scripts/lib/crash-sanitize.mjs';
 
@@ -33,12 +33,40 @@ describe('sanitizeCrashText', () => {
   });
 
   it('removes a path listed in OMC_JEV_COMPACT_PRIVATE_PATHS from the result', () => {
+    // With the path rule off only the private-path mask can hide the path: without it the residue scan refuses.
     const result = sanitizeCrashText('open /srv/client-secret-dir/file.txt now', {
       env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/srv/client-secret-dir' },
+      rules: WITHOUT_PATH_RULE,
     });
     expect(result.refused).toBe(false);
     if (result.refused) return;
+    expect(result.text).toContain('[private path]');
     expect(result.text).not.toContain('client-secret-dir');
+  });
+
+  it('removes a file:// frame path, posix and Windows forms, or refuses the text', () => {
+    for (const input of ['at file:///opt/x/y.mjs:10', 'at file:///C:/Users/jan/x.mjs:10']) {
+      const result = sanitizeCrashText(input, { env: {} });
+      expect(result.refused || !/opt\/x|Users|jan/.test(result.text), input).toBe(true);
+    }
+  });
+
+  it('removes a Windows path written with forward slashes, or refuses the text', () => {
+    const result = sanitizeCrashText('stack at C:/Users/jan/x.js:3', { env: {} });
+    expect(result.refused || !/Users|jan/.test(result.text)).toBe(true);
+  });
+
+  it('replaces the home directory written with forward slashes', () => {
+    vi.stubEnv('HOME', 'C:\\Users\\jan');
+    try {
+      const result = sanitizeCrashText('at C:/Users/jan/projekt/x.js', { env: {} });
+      expect(result.refused).toBe(false);
+      if (result.refused) return;
+      expect(result.text).toContain('~/projekt/x.js');
+      expect(result.text).not.toContain('jan');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('keeps a path under the plugin root as a path relative to it', () => {

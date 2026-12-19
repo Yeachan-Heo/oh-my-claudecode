@@ -68,6 +68,24 @@ describe('crash-log recordCrash', () => {
     expect(normalizeFrame('    at f (/home/jan/a/run.js:10:5)')).toBe('at f (run.js:10)');
   });
 
+  it('drops the directories of an ESM file:// frame, posix and Windows forms, so two roots give one signature', () => {
+    expect(normalizeFrame('    at file:///home/jan/p/scripts/x.mjs:10:5')).toBe('at x.mjs:10');
+    expect(normalizeFrame('    at file:///C:/Users/jan/x.mjs:10:5')).toBe('at x.mjs:10');
+    const home = crashSignature({
+      kind: 'uncaught',
+      hook: 'x.mjs',
+      exitCode: 1,
+      stack: 'Error: boom\n    at file:///home/jan/.claude/plugins/cache/omc/x.mjs:10:5',
+    });
+    const srv = crashSignature({
+      kind: 'uncaught',
+      hook: 'x.mjs',
+      exitCode: 1,
+      stack: 'Error: boom\n    at file:///srv/work/clientX/x.mjs:10:5',
+    });
+    expect(home).toBe(srv);
+  });
+
   it('rotates crashes.jsonl at 2 MiB and keeps two old files', () => {
     mkdirSync(logDir);
     writeFileSync(join(logDir, 'crashes.jsonl'), 'x'.repeat(2 * MIB + 1));

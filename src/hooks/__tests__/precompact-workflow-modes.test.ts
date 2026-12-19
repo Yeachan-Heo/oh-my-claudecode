@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -120,7 +120,7 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
     });
   });
 
-  it('records one registry event with the story id when OMC_JEV names the compaction point', async () => {
+  it('writes no Jev registry event for the modes, although OMC_JEV names the compaction point', async () => {
     const sessionId = 'ultragoal-registry-session';
     const logDir = mkdtempSync(join(homedir(), 'precompact-registry-'));
     try {
@@ -132,11 +132,7 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
 
       await processPreCompact(makePreCompactInput(project, sessionId));
 
-      const path = registryPath(sessionId, undefined, process.env);
-      expect(existsSync(path)).toBe(true);
-      const events = readFileSync(path, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({ t: 'mode', mode: 'ultragoal', id: 'G002-second' });
+      expect(existsSync(registryPath(sessionId, undefined, process.env))).toBe(false);
     } finally {
       rmSync(logDir, { recursive: true, force: true });
     }

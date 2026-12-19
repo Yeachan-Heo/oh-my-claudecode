@@ -94,3 +94,66 @@ describe('buildValidationPlan (git)', () => {
     expect(() => buildValidationPlan(root, { base: 'no-such-ref-xyz' })).toThrow();
   });
 });
+
+describe('buildValidationPlan against the default branch (git)', () => {
+  let root: string;
+
+  function git(args: string[]): string {
+    return execFileSync('git', args, {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' },
+    });
+  }
+
+  async function commitFile(path: string): Promise<void> {
+    await mkdir(join(root, 'src'), { recursive: true });
+    await writeFile(join(root, path), 'export const x = 1;\n');
+    git(['add', path]);
+    git(['commit', '-q', '-m', `add ${path}`]);
+  }
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), 'omc-validation-plan-main-'));
+    git(['init', '-q']);
+    git(['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    await commitFile('src/base.ts');
+    git(['checkout', '-q', '-b', 'feature']);
+    await commitFile('src/feature.ts');
+    git(['checkout', '-q', 'main']);
+    await commitFile('src/main-only.ts');
+    git(['checkout', '-q', 'feature']);
+  });
+
+  afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('on a feature branch lists the commits since the merge-base, not the commits only the default branch has', () => {
+    const plan = buildValidationPlan(root, {});
+    expect(plan.paths).toEqual(['src/feature.ts']);
+    expect(plan.note).toBeUndefined();
+  });
+
+  it('on the default branch with a clean tree lists no commit and says so, naming the --base workaround', () => {
+    git(['checkout', '-q', 'main']);
+    try {
+      const plan = buildValidationPlan(root, {});
+      expect(plan.paths).toEqual([]);
+      expect(plan.note).toMatch(/--base/);
+    } finally {
+      git(['checkout', '-q', 'feature']);
+    }
+  });
+
+  it('with an explicit base lists the commits since that base and carries no note', () => {
+    git(['checkout', '-q', 'main']);
+    try {
+      const plan = buildValidationPlan(root, { base: 'HEAD~1' });
+      expect(plan.paths).toEqual(['src/main-only.ts']);
+      expect(plan.note).toBeUndefined();
+    } finally {
+      git(['checkout', '-q', 'feature']);
+    }
+  });
+});
