@@ -455,6 +455,20 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 
 ---
 
+## Knowledge Work Context
+
+`omc km on|off|auto|status` stores the work context of a project (`<omc root>/state/work-context.json`): dev, knowledge or auto. The keyword hook adds a short note for document work (research, writing, analysis) only when the switch is on. The switch is off by default and is set in the `env` block of `settings.json`:
+
+```json
+{ "env": { "OMC_KNOWLEDGE_MODE": "1" } }
+```
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_KNOWLEDGE_MODE` | unset | Set to `1`; only this value turns the switch on, `true` does not. While it is unset, the hook reads neither the stored mode nor the project files and adds no note. While it is set, the hook reads the stored mode and, when the prompt terms do not decide, lists the project's files (at most 500, two directory levels, dot directories and `node_modules` skipped) to choose between code and document work. |
+
+The note is a fixed block of at most 520 bytes. It names the agent roles to use for document work and asks for sources. It is given once per session, and again after a confident dev reading in that session. `omc km status` prints the stored mode and whether the switch is on.
+
 ## Task List
 
 Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.

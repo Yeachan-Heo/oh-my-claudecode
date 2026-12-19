@@ -2509,7 +2509,7 @@ async function main() {
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {
       const workContext = detectWorkContext({
         prompt: cleanPrompt,
-        files: scanProjectFiles(directory),
+        files: () => scanProjectFiles(directory),
         state: readWorkContextMode(omcRoot),
       });
       const workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
