@@ -471,7 +471,14 @@ describe('session import: limits and errors', () => {
 
   it('stores at most 2048 characters of a quarantined record, with its hash over the whole record', () => {
     const source = join(root, 'wide-unknown.jsonl');
-    writeFileSync(source, `${JSON.stringify({ type: 'unknown-kind', blob: 'y'.repeat(10000) })}\n`);
+    // A Claude transcript line first, so the file is detected; the unknown record after it is quarantined.
+    writeFileSync(
+      source,
+      [
+        JSON.stringify({ type: 'user', sessionId: 'wide', cwd: '/work/app', message: { role: 'user', content: 'hi' } }),
+        JSON.stringify({ type: 'unknown-kind', blob: 'y'.repeat(10000) }),
+      ].join('\n') + '\n',
+    );
 
     const result = importSessionFile(source, { importsDir });
 
