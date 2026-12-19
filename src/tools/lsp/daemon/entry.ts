@@ -7,10 +7,13 @@
  * server starts once for every session that shares this daemon.
  */
 
+import { hardenWindowsExeSearch } from '../../../utils/windows-search.js';
 import { disconnectAll } from '../client.js';
 import { lspLocalTools } from '../../lsp-tools.js';
 import { readLspDaemonStatus, resolveLspDaemonPaths } from './ensure.js';
 import { startLspDaemonServer, type LspDaemonTool } from './server.js';
+
+hardenWindowsExeSearch();
 
 function argValue(name: string): string {
   const index = process.argv.indexOf(name);

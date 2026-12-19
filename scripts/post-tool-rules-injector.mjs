@@ -143,7 +143,7 @@ async function main() {
     // Each part fails on its own: an error in one leaves the other part in place. The hashline tag line of a Read comes
     // first (OMC_HASHLINE=1); rules come next and the directory context gets the budget that the rules left.
     const hashlineText = process.env.OMC_HASHLINE === '1' && toolName === 'Read'
-      ? hashlineForRead({ cwd, sessionId, displayPath: rawPath, filePath, offset: toolInput.offset, limit: toolInput.limit })
+      ? hashlineForRead({ displayPath: rawPath, filePath })
       : '';
     const budget = CONTEXT_LIMIT_CHARS - (hashlineText ? hashlineText.length + PART_SEPARATOR.length : 0);
     const rules = await rulesContextFor(args, budget).catch(() => null);

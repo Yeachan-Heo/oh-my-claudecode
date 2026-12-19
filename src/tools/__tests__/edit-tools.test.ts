@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { snapshotTag } from '../../../scripts/lib/edit-apply.mjs';
-import { recordHashlineView } from '../../../scripts/lib/hashline-state.mjs';
 import { getSgModule } from '../ast-tools.js';
 import { editTools } from '../edit-tools.js';
 
@@ -177,20 +176,18 @@ describe('edit_file', () => {
     expect(result.text).toContain('ambiguous_boundary');
   });
 
-  it('refuses an anchor on a line the model has not seen with unseen_lines', async () => {
-    const text = '1\n2\n3\n';
+  it('refuses an anchor on a line longer than 2000 characters with unseen_lines', async () => {
+    const text = `short\n${'x'.repeat(2001)}\n`;
     writeFileSync(file('a.txt'), text);
-    process.env.OMC_SESSION_ID = 'edit-tools-session';
-    recordHashlineView({ cwd: sandbox.root, sessionId: 'edit-tools-session', filePath: file('a.txt'), offset: 1, limit: 2 });
-    const refused = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 3.=3:\n+x`);
+    const refused = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+x`);
     expect(refused.isError).toBe(true);
     expect(refused.text).toContain('unseen_lines');
-    const allowed = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+x`);
+    const allowed = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 1.=1:\n+x`);
     expect(allowed.isError).toBe(false);
   });
 
-  it('refuses an anchor on a line that the Read hook showed no view of, with no session id in the tool process', async () => {
-    // The Read hook records its view under the session id of its own payload; the MCP server has no OMC_SESSION_ID.
+  it('applies an anchor on a short line that no Read showed: the tag is the only hashline check', async () => {
+    // A Read records no view of its lines (hashline-state.mjs), so nothing refuses this anchor.
     const text = '1\n2\n3\n';
     writeFileSync(file('a.txt'), text);
     delete process.env.OMC_SESSION_ID;
@@ -200,9 +197,8 @@ describe('edit_file', () => {
       env: { ...process.env, DISABLE_OMC: '', OMC_HASHLINE: '1' },
       encoding: 'utf8',
     });
-    const refused = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 3.=3:\n+x`);
-    expect(refused.isError).toBe(true);
-    expect(refused.text).toContain('unseen_lines');
+    const applied = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 3.=3:\n+x`);
+    expect(applied.isError).toBe(false);
   });
 
 });

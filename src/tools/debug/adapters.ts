@@ -2,12 +2,11 @@
  * Debug adapters the debug tool can start. The built-in table below takes its values (command, arguments, file types,
  * root markers and launch defaults) from oh-my-pi's packages/coding-agent/src/dap/defaults.json, and the selection
  * rules from its dap/config.ts (both MIT). Two files add adapters:
- * - the user file, <OMC home>/dap.json, may define any adapter, including a command;
- * - the project file, <project>/.omc/dap.json, may only change the args and the defaults of an adapter that is built
- *   in. A command, a new name, or any other field in it is ignored with a warning, so a checked-out project cannot
- *   make the tool run a program the user did not configure.
+ * - the user file, <OMC home>/dap.json, may define any adapter, including a command, and change a built-in one;
+ * - the project file, <project>/.omc/dap.json, is never read for adapters. A checked-out project cannot set the command,
+ *   the arguments or the launch defaults of a debug adapter, because those decide what runs on the user's machine.
  *
- * Both files use the form { "adapters": { "<name>": { ... } } }.
+ * The user file uses the form { "adapters": { "<name>": { ... } } }.
  */
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'fs';
 import { homedir } from 'os';
@@ -41,8 +40,6 @@ export interface AdapterConfig {
   warnings: string[];
 }
 
-const PROJECT_FIELDS = ['args', 'launchDefaults', 'attachDefaults'];
-
 const userEntrySchema = z.object({
   command: z.string().min(1).optional(),
   args: z.array(z.string()).optional(),
@@ -55,18 +52,12 @@ const userEntrySchema = z.object({
   skipAttachRequest: z.boolean().optional(),
 });
 
-const projectEntrySchema = z.object({
-  args: z.array(z.string()).optional(),
-  launchDefaults: z.record(z.unknown()).optional(),
-  attachDefaults: z.record(z.unknown()).optional(),
-});
-
 const adaptersFileSchema = z.object({ adapters: z.record(z.unknown()) });
 
 /** Replaced in an argument by the path of dapDebugServer.js (see resolveJsDebugServer). */
 const JS_DEBUG_SERVER_PLACEHOLDER = '$' + '{jsDebugServer}';
 
-/** Built-in adapters. The project file may change these; the user file may replace them. */
+/** Built-in adapters. The user file may change or replace them; the project file cannot. */
 const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   gdb: {
     command: 'gdb',
@@ -170,37 +161,18 @@ function readAdaptersFile(path: string): Record<string, unknown> | null {
 }
 
 /**
- * The adapters for a project and a user directory. `projectRoot` holds the project file (.omc/dap.json), `userRoot`
- * the user file (dap.json). Files that do not exist are skipped.
- * @throws Error when the user file, or the project file, is not valid JSON of the right shape.
+ * The adapters for a user directory (`userRoot` holds the user file, dap.json). `projectRoot` only names the project whose
+ * .omc/dap.json is ignored: the tool warns about that file. A missing user file is skipped.
+ * @throws Error when the user file is not valid JSON of the right shape.
  */
 export function loadAdapterConfig(projectRoot: string, userRoot: string): AdapterConfig {
   const adapters: Record<string, AdapterSpec> = { ...BUILTIN_ADAPTERS };
   const warnings: string[] = [];
 
-  const projectAdapters = readAdaptersFile(join(projectRoot, '.omc', 'dap.json'));
-  for (const [name, raw] of Object.entries(projectAdapters ?? {})) {
-    const entry = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-    for (const field of Object.keys(entry)) {
-      if (!PROJECT_FIELDS.includes(field)) {
-        warnings.push(
-          `.omc/dap.json: field "${field}" of adapter ${name} is ignored; the project file can only set ${PROJECT_FIELDS.join(', ')}`,
-        );
-      }
-    }
-    const picked: Record<string, unknown> = {};
-    for (const field of PROJECT_FIELDS) if (field in entry) picked[field] = entry[field];
-    const parsed = projectEntrySchema.safeParse(picked);
-    if (!parsed.success) {
-      warnings.push(`.omc/dap.json: adapter ${name} is ignored; ${parsed.error.issues[0]?.message ?? 'invalid fields'}`);
-      continue;
-    }
-    const base = adapters[name];
-    if (!base) {
-      warnings.push(`.omc/dap.json: ${name} is not a built-in adapter; define it in the user dap.json`);
-      continue;
-    }
-    adapters[name] = { ...base, ...definedFields(parsed.data) };
+  if (existsSync(join(projectRoot, '.omc', 'dap.json'))) {
+    warnings.push(
+      '.omc/dap.json in the project is ignored: a project cannot set how a debug adapter runs; define adapters in the user dap.json',
+    );
   }
 
   const userAdapters = readAdaptersFile(join(userRoot, 'dap.json'));
@@ -227,14 +199,6 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
   }
 
   return { adapters, warnings };
-}
-
-function definedFields<T extends Record<string, unknown>>(fields: T): Partial<T> {
-  const out: Partial<T> = {};
-  for (const key of Object.keys(fields) as Array<keyof T>) {
-    if (fields[key] !== undefined) out[key] = fields[key];
-  }
-  return out;
 }
 
 /**

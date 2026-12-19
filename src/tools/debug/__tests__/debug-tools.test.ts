@@ -286,7 +286,7 @@ describe('debug tool inputs and errors', () => {
     await call({ action: 'terminate' });
   }, 30_000);
 
-  it('ignores a command in the project dap.json with a warning, and uses one from the user dap.json', () => {
+  it('ignores the project dap.json with a warning, and uses the adapters of the user dap.json', () => {
     const projectRoot = join(work, 'project-with-dap');
     mkdirSync(join(projectRoot, '.omc'), { recursive: true });
     writeFileSync(
@@ -297,7 +297,7 @@ describe('debug tool inputs and errors', () => {
     try {
       const fromProject = loadAdapterConfig(projectRoot, omcHome);
       expect(fromProject.adapters.fake.command).toBe(process.execPath);
-      expect(fromProject.warnings.some((line) => line.includes('command'))).toBe(true);
+      expect(fromProject.warnings.some((line) => line.includes('.omc/dap.json') && line.includes('ignored'))).toBe(true);
     } finally {
       warn.mockRestore();
     }

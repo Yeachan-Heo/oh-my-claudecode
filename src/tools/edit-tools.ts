@@ -22,9 +22,8 @@ import {
   splitLines,
   type Op,
 } from '../../scripts/lib/edit-apply.mjs';
-import { forgetHashlineView, unseenLines } from '../../scripts/lib/hashline-state.mjs';
+import { unseenLines } from '../../scripts/lib/hashline-state.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
-import { resolveSessionId } from '../lib/session-id.js';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
@@ -195,15 +194,9 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
   };
   const anchors = anchorsOf(parsed.ops, lines.length);
   if (current !== tag) throw new EditError('stale_tag', staleMessage(path, current, lines, anchors));
-  const unseen = unseenLines({
-    cwd: validateWorkingDirectory(),
-    sessionId: resolveSessionId({ context: 'cli' }),
-    filePath: target.real,
-    text: target.text,
-    lines: [...anchors],
-  });
+  const unseen = unseenLines({ text: target.text, lines: [...anchors] });
   if (unseen.length > 0) {
-    throw new EditError('unseen_lines', `lines ${unseen.join(', ')} were not shown by the last read of ${path}; read them again`);
+    throw new EditError('unseen_lines', `lines ${unseen.join(', ')} of ${path} are longer than 2000 characters, which a read cuts; edit them by another means`);
   }
   if (!parsed.rem) plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), trailingNewline);
   if (parsed.mv !== null) plan.moveTo = destinationOf(parsed.mv);
@@ -360,11 +353,6 @@ async function editFile(args: { input: string; dry_run?: boolean }): Promise<Edi
     const notes = await checkParse(plans);
     if (!args.dry_run) {
       writePlans(plans);
-      const cwd = validateWorkingDirectory();
-      const sessionId = resolveSessionId({ context: 'cli' });
-      for (const plan of plans) {
-        if (plan.after !== null || plan.remove || plan.moveTo !== null) forgetHashlineView({ cwd, sessionId, filePath: plan.real });
-      }
     }
     return text(report(plans, args.dry_run === true, notes));
   } catch (error) {

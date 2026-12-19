@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { snapshotTag } from '../../scripts/lib/edit-apply.mjs';
-import { hashlineTagLine, recordHashlineView, unseenLines } from '../../scripts/lib/hashline-state.mjs';
+import { hashlineTagLine, unseenLines } from '../../scripts/lib/hashline-state.mjs';
 
 const INJECTOR = fileURLToPath(new URL('../../scripts/post-tool-rules-injector.mjs', import.meta.url));
 
@@ -32,21 +32,13 @@ describe('hashlineTagLine', () => {
 });
 
 describe('unseenLines', () => {
-  it('without a view record refuses only anchors on lines longer than 2000 characters', () => {
+  it('refuses only anchors on lines longer than 2000 characters', () => {
     const text = `short\n${'x'.repeat(2001)}\n`;
-    expect(unseenLines({ cwd: root, sessionId: 's1', filePath: join(root, 'a.txt'), text, lines: [1, 2] })).toEqual([2]);
+    expect(unseenLines({ text, lines: [1, 2] })).toEqual([2]);
   });
 
-  it('with a view record refuses the anchors outside the viewed range', () => {
-    recordHashlineView({ cwd: root, sessionId: 's1', filePath: join(root, 'a.txt'), offset: 1, limit: 2 });
-    const text = '1\n2\n3\n';
-    expect(unseenLines({ cwd: root, sessionId: 's1', filePath: join(root, 'a.txt'), text, lines: [2, 3] })).toEqual([3]);
-  });
-
-  it('with a view record without a limit sees the whole file from the offset', () => {
-    recordHashlineView({ cwd: root, sessionId: 's1', filePath: join(root, 'a.txt'), offset: 2 });
-    const text = '1\n2\n3\n';
-    expect(unseenLines({ cwd: root, sessionId: 's1', filePath: join(root, 'a.txt'), text, lines: [1, 3] })).toEqual([1]);
+  it('does not refuse a short line, which no Read records as seen', () => {
+    expect(unseenLines({ text: '1\n2\n3\n', lines: [3] })).toEqual([]);
   });
 });
 
@@ -67,13 +59,10 @@ describe('post-tool-rules-injector with OMC_HASHLINE', () => {
     return JSON.parse(result.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
   };
 
-  it('puts the tag line first and records the viewed range with mode 0600', () => {
+  it('puts the tag line first and records no view of the lines', () => {
     const output = run({ OMC_HASHLINE: '1' });
     expect(output.hookSpecificOutput?.additionalContext?.startsWith(`[a.txt#${snapshotTag('1\n2\n3\n')}]`)).toBe(true);
-    const record = join(root, '.omc', 'state', 'hashline', 's2');
-    const [recordFile] = readdirSync(record);
-    expect(JSON.parse(readFileSync(join(record, recordFile), 'utf8')).ranges).toEqual([[1, 2]]);
-    expect(statSync(join(record, recordFile)).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(root, '.omc', 'state', 'hashline'))).toBe(false);
   });
 
   it('adds no tag line without the switch', () => {

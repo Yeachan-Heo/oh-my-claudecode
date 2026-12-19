@@ -2233,16 +2233,6 @@ async function main() {
       childRalphRelease = null;
     };
 
-    // An open checkpoint (OMC_CHECKPOINT=1) holds the turn until its rewind, up to STOP_BLOCK_LIMIT times. The module loads only with the switch on.
-    if (hasValidSessionId && process.env.OMC_CHECKPOINT === "1") {
-      const { checkpointFileIn, checkpointStopReason } = await import(pathToFileURL(join(__dirname, "lib", "checkpoint-rewind.mjs")).href);
-      const checkpointReason = checkpointStopReason(await checkpointFileIn(directory, sessionId));
-      if (checkpointReason) {
-        emit({ decision: "block", reason: checkpointReason });
-        return;
-      }
-    }
-
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
     ralphPriority: if (

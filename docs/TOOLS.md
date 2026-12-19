@@ -888,7 +888,6 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
-<<<<<<< HEAD
 ## Edit
 
 Edits project files in one call. Opt-in: register it with `OMC_ENABLE_TOOLS=edit`.
@@ -897,14 +896,12 @@ Edits project files in one call. Opt-in: register it with `OMC_ENABLE_TOOLS=edit
 
 Edits one or more files. A section starts with `[PATH#TAG]` (hashline) or `@@:open PATH` (find). TAG is the 4-character tag that the Read hook shows when `OMC_HASHLINE=1`. Hashline operations: `PUT N.=M:`, `PUT <N:`, `PUT >N:`, `PUT N*:`, `CUT N.=M`, `CUT N*`, `REM`, `MV DEST`. Find operations: `@@:find` with `@@:rep`, `@@:repn`, `@@:before` or `@@:after`.
 
-Every section is parsed and checked before any file is written. A call that fails in one section writes nothing. Errors name their kind: `stale_tag`, `unseen_lines`, `overlap`, `out_of_range`, `no_match`, `ambiguous_boundary`, `no_change`, `parse`, `invalid_utf8`. `dry_run` shows the result without writing.
+The opt-in write guards judge every path that a call names in its sections (`OMC_PLANNER_WRITE_GUARD`, `OMC_PLAN_PHASE_WRITE_GUARD`, `OMC_GENERATED_FILE_GUARD` and the `/dev` check of `OMC_SHELL_CHECKS`). Every section is parsed and checked before any file is written. A call that fails in one section writes nothing. Errors name their kind: `stale_tag`, `unseen_lines`, `overlap`, `out_of_range`, `no_match`, `ambiguous_boundary`, `no_change`, `parse`, `invalid_utf8`. `dry_run` shows the result without writing.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_HASHLINE` | unset | `1` adds the `[PATH#TAG]` line to Read results and refuses an anchor on a line the last Read did not show. |
-| `OMC_MAGIC_EDIT` | unset | `1` registers the `magic_edit` tool in the hooks module: a helper model applies one described change to one file, in up to three rounds. The file is written only when every replacement matches once. |
-| `OMC_MAGIC_EDIT_MODEL` | `haiku` | Model that `magic_edit` asks. |
-=======
+| `OMC_HASHLINE` | unset | `1` adds the `[PATH#TAG]` line to Read results. edit_file checks the tag against the file and refuses an anchor on a line longer than 2000 characters, which a Read cuts. |
+
 ## Debug
 
 Drives one Debug Adapter Protocol (DAP) session: a program is launched or attached, run to breakpoints, stepped, and inspected. The tool is an opt-in group ([Enabling Tool Groups](#enabling-tool-groups)). Program output, variable values and evaluation results are returned as untrusted data, capped at 16 KB per result.
@@ -935,8 +932,7 @@ Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `rdbg`, `js-
 
 Adapters are defined in `dap.json` in the OMC home directory (`OMC_HOME`, or the XDG config directory). The file has the form `{ "adapters": { "<name>": { "command": "...", "args": [], "connectMode": "stdio", "fileTypes": [".py"], "rootMarkers": [], "launchDefaults": {}, "attachDefaults": {}, "acceptsDirectoryProgram": false, "skipAttachRequest": false } } }`. The fields are optional except `command` for a new adapter. `connectMode` is `stdio` (default), `tcp` (the adapter listens on a loopback port that replaces `${port}` in `args`), or `socket` (the adapter listens on a unix socket path that replaces `${socket}`).
 
-A `.omc/dap.json` file in the project changes only the `args`, `launchDefaults` and `attachDefaults` of a built-in adapter. Any other field, including `command`, is ignored with a warning on stderr, so a project cannot make the tool run a program that the user did not configure.
->>>>>>> fork/r3/e17-09
+A `.omc/dap.json` file in the project is not read for adapters. A project cannot change the command, the arguments or the launch and attach defaults of an adapter, because those decide what runs on the user's machine. The tool warns on stderr that the file is ignored, and only the user file defines adapters.
 
 ## Enabling Tool Groups
 
