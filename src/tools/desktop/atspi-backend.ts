@@ -8,7 +8,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DESKTOP_ERROR_CODES,
@@ -25,10 +25,14 @@ const SNAPSHOT_TIMEOUT_MS = 10_000;
 const ACT_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
-/** Finds scripts/desktop/atspi_dump.py from both src/tools/desktop and dist/tools/desktop (both are three levels deep). */
+/**
+ * Finds scripts/desktop/atspi_dump.py from src/tools/desktop or dist/tools/desktop (three levels below the package root), and
+ * from the bundled bridge/mcp-server.cjs (one level below it). The bundle has __dirname, and its import.meta.url is shimmed.
+ */
 function dumpScriptPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const script = join(here, '..', '..', '..', 'scripts', 'desktop', 'atspi_dump.py');
+  const here = typeof __dirname !== 'undefined' && __dirname ? __dirname : dirname(fileURLToPath(import.meta.url));
+  const root = basename(here) === 'bridge' ? join(here, '..') : join(here, '..', '..', '..');
+  const script = join(root, 'scripts', 'desktop', 'atspi_dump.py');
   if (!existsSync(script)) {
     throw new DesktopError('backend_unavailable', 'The AT-SPI helper script is missing from this installation.');
   }
