@@ -69,16 +69,19 @@ function normalize(raw) {
 
 /** The `autoCheck` settings of the project at `cwd`, with defaults for every missing or invalid field. */
 export function readAutoCheckConfig(cwd) {
+  // The user file is read first and the project file after it: an `autoCheck` key of the project file wins.
   const candidates = [join(getClaudeConfigDir(), '.omc-config.json'), join(cwd, '.omc', 'config.json')];
+  let section;
   for (const path of candidates) {
     if (!existsSync(path)) continue;
     try {
-      return normalize(JSON.parse(readFileSync(path, 'utf-8')).autoCheck);
+      const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+      if (parsed && Object.hasOwn(parsed, 'autoCheck')) section = parsed.autoCheck;
     } catch {
       // A file that does not parse is skipped, as loadOmcConfig skips it.
     }
   }
-  return normalize(undefined);
+  return normalize(section);
 }
 
 /** The argv that lints `file`, or null when no command is set for its extension. */

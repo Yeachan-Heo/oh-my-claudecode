@@ -23,7 +23,7 @@ import { fileURLToPath } from 'url';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
-import { formatAfterEdit, formatterConfigFor, loadFormatterSetting } from './lib/formatter.mjs';
+import { formatAfterEdit, loadFormatterSetting } from './lib/formatter.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 const LINT_OUTPUT_LINES = 40;
@@ -102,7 +102,9 @@ async function stateFileFor(cwd, sessionId) {
 
 // The formatter of scripts/post-tool-formatter.mjs, run in this process. Returns the formatter name when it changed the file.
 async function formatEdited(cwd, file) {
-  const config = formatterConfigFor(loadFormatterSetting(cwd), process.env);
+  // The same switch and config as the formatter note of post-tool-formatter.mjs: OMC_FORMATTER=1, then the user config.
+  if (process.env.OMC_FORMATTER !== '1') return null;
+  const config = await loadFormatterSetting(cwd);
   if (config === false) return null;
   const result = formatAfterEdit({ filePath: file, cwd, config });
   if (result.errors.length > 0) await logFormatterErrors(cwd, file, result.errors);

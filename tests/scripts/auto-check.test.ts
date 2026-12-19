@@ -189,16 +189,20 @@ function findFile(dir: string, name: string): string | undefined {
   return undefined;
 }
 
+// The formatter commands come from the user config only (scripts/lib/formatter.mjs); the project file may only switch one off.
+function userFormatter(sb: Sandbox, formatter: unknown): void {
+  mkdirSync(join(sb.home, '.claude'), { recursive: true });
+  writeFileSync(join(sb.home, '.claude', '.omc-config.json'), JSON.stringify({ formatter }));
+}
+
 describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK=1)', () => {
   it('formats the edited file before the lint command reads it', () => {
-    const sb = sandbox(JSON.stringify({
-      formatter: { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
-      autoCheck: { lint: { '.ts': FORMATTED_LINT } },
-    }));
+    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'const  x=1');
-    const run = runHook(sb, [], edit(file));
+    const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
     expect(run.status).toBe(0);
     expect(readFileSync(file, 'utf-8')).toBe('const x = 1;\n');
     expect(run.additionalContext).not.toContain('UNFORMATTED');
@@ -209,20 +213,18 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
     const sb = sandbox(JSON.stringify({ formatter: false, autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'const  x=1');
-    const run = runHook(sb, [], edit(file));
+    const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
     expect(readFileSync(file, 'utf-8')).toBe('const  x=1');
     expect(run.additionalContext).toContain('UNFORMATTED');
   });
 
   it('a failing formatter is logged, and the lint command still runs', () => {
-    const sb = sandbox(JSON.stringify({
-      formatter: { failing: { command: [process.execPath, 'fail-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
-      autoCheck: { lint: { '.ts': FORMATTED_LINT } },
-    }));
+    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    userFormatter(sb, { failing: { command: [process.execPath, 'fail-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'fail-fmt.mjs'), "process.stderr.write('boom\\n');\nprocess.exit(1);\n");
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'const  x=1');
-    const run = runHook(sb, [], edit(file));
+    const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
     expect(run.additionalContext).toContain('UNFORMATTED');
     const logPath = findFile(sb.proj, 'formatter.log') ?? findFile(sb.home, 'formatter.log');
     expect(logPath).toBeDefined();
@@ -230,14 +232,12 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
   });
 
   it('a formatter that changes nothing adds no note', () => {
-    const sb = sandbox(JSON.stringify({
-      formatter: { noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
-      autoCheck: { lint: { '.ts': FORMATTED_LINT } },
-    }));
+    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    userFormatter(sb, { noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'noop-fmt.mjs'), 'process.exitCode = 0;\n');
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'const x = 1;\n');
-    const run = runHook(sb, [], edit(file));
+    const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
     expect(run.json).toEqual({ continue: true, suppressOutput: true });
   });
 });
