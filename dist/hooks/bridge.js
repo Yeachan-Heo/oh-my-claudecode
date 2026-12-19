@@ -2414,6 +2414,8 @@ async function processHookImpl(hookType, rawInput) {
                     hook_event_name: "SubagentStop",
                     output: normalizedStop.output,
                     success: normalizedStop.success,
+                    last_assistant_message: normalizedStop.last_assistant_message,
+                    stop_hook_active: normalizedStop.stop_hook_active,
                 };
                 // recordAgentStop is already called inside processSubagentStop,
                 // so we don't call it here to avoid duplicate session replay entries.

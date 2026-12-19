@@ -57,6 +57,8 @@ export interface HookOutput {
     message?: string;
     /** Reason for blocking (when continue=false) */
     reason?: string;
+    /** Holds back a SubagentStop; `reason` is shown to the agent */
+    decision?: "block";
     /** Modified tool input (for pre-tool hooks) */
     modifiedInput?: unknown;
 }
