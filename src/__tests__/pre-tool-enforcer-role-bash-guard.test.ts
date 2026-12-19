@@ -195,6 +195,23 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__ast_grep_replace', { dryRun: false }, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: refuses binary_edit and binary_script for the read-only profile only', () => {
+    expect(verdictOf(callTool('mcp__t__binary_edit', { name: 'add', rename: 'sum' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__binary_script', { code: 'print(1)' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__binary_list', { kind: 'functions' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__binary_script', { code: 'print(1)' }, SCIENTIST))).toBe('allow');
+  });
+
+  it('deny: refuses lsp_replace_symbol and lsp_rename with apply true for the read-only profile only', () => {
+    expect(verdictOf(callTool('mcp__t__lsp_replace_symbol', { file: 'a.ts', symbol: 'add', new_body: 'x' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__lsp_replace_symbol', { file: 'a.ts', symbol: 'add', new_body: 'x' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__lsp_rename', { file: 'a.ts', line: 1, character: 0, newName: 'b', apply: true }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__lsp_rename', { file: 'a.ts', line: 1, character: 0, newName: 'b', apply: false }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__lsp_rename', { file: 'a.ts', line: 1, character: 0, newName: 'b' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__lsp_replace_symbol', { file: 'a.ts', symbol: 'add', new_body: 'x' }, SCIENTIST))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__lsp_rename', { file: 'a.ts', line: 1, character: 0, newName: 'b', apply: true }, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
