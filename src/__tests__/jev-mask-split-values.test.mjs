@@ -202,6 +202,10 @@ describe('the other copies read the same rules', () => {
     expect(maskListText(`TOKEN:\n|${VALUE}`)).not.toContain(VALUE);
   });
 
+  it('the series mask masks an hf_ token behind an underscore', () => {
+    expect(cleanForJevLong(`env_hf_${'a1'.repeat(10)}`)).toBe('env_hf_***');
+  });
+
   it('the series mask masks an sk- key behind an underscore', () => {
     expect(cleanForJevLong(`env_sk-${'a'.repeat(12)}`)).toBe('env_sk-***');
   });
