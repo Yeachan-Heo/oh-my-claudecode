@@ -1771,22 +1771,12 @@ def windows_literal_entries(command, env, recovered, search=()):
             yield OTHER_PROGRAM, path
             if len(recovered) >= MAX_COMMAND_PROGRAMS:
                 return
-    # A joined name that does not exist is kept only where it is one of the files the guard writes, once its links are resolved (path_key,
-    # as same_file compares them): a file that exists can be a hard link of one, and nothing else can be the same file. The look is done
-    # once per directory, not once per name.
-    written = {path_key(path) for _, path in written_files() if path}
-    resolved = {}
     for word in words:
         if word and not os.path.dirname(word) and not is_operator(word):
             for directory in directories:
                 path = os.path.join(directory, word)
                 if path in recovered:
                     continue
-                if not os.path.lexists(path):
-                    if directory not in resolved:
-                        resolved[directory] = os.path.realpath(directory)
-                    if os.path.normcase(os.path.join(resolved[directory], word)) not in written:
-                        continue
                 recovered.add(path)
                 yield OTHER_PROGRAM, path
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
