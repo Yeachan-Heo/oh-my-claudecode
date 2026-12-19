@@ -313,9 +313,10 @@ describe('omc connectors github-reply-monitor', () => {
 
   it('resumes from a cursor in the middle of the stream without repeating what was reported', async () => {
     mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
+    // The cursor the monitor writes after it reported the review comment 21 (the newest item, at 12:00:00Z).
     writeFileSync(
       join(connectorsDir(), 'cursors', 'o__r__1.json'),
-      JSON.stringify({ issue: 'https://github.com/o/r/pull/1', since: '2026-12-02T12:00:00Z' }),
+      JSON.stringify({ issue: 'https://github.com/o/r/pull/1', since: '2026-12-02T12:00:00Z', seen_at_since: ['review_comment:21'] }),
     );
     const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/pull/1', json: true, env });
     expect(result.exitCode).toBe(0);

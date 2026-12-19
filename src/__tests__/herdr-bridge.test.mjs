@@ -209,8 +209,18 @@ withStateFileLockSync(process.argv[1], () => { console.log('held'); Atomics.wait
         holder.once('error', reject);
         holder.once('exit', (code) => reject(new Error(`lock holder exited with ${code}: ${holderError}`)));
       });
+      // The hook entry point: its report waits for the seq lock inside the hook budget.
+      const previous = { ...process.env };
+      Object.assign(process.env, { ...PANE_ENV, HERDR_BIN_PATH: bin });
       const started = Date.now();
-      await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+      try {
+        await reportHerdrHook('UserPromptSubmit', { cwd: dir }, { stateRoot });
+      } finally {
+        for (const key of Object.keys(PANE_ENV).concat(['HERDR_BIN_PATH'])) {
+          if (previous[key] === undefined) delete process.env[key];
+          else process.env[key] = previous[key];
+        }
+      }
       expect(Date.now() - started).toBeLessThan(400);
     } finally {
       holder.kill('SIGKILL');

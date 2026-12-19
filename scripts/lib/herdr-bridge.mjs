@@ -22,9 +22,11 @@ export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
 export const HERDR_BRIDGE_AGENT = 'claude';
 
 const CLI_TIMEOUT_MS = 5000;
-// The seq lock is taken synchronously, before the report's first await. Its waits are short so a hook never stalls on it:
-// a few 10 ms retries, a 50 ms probe of a dead owner, and at most 100 ms overall.
-const SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
+// The seq lock is taken synchronously, before the report's first await, so a hook's report waits for it inside the hook budget:
+// a few short retries, a 50 ms probe of a dead owner, and at most 100 ms overall. A contended seq then falls back to an unpersisted
+// clock value. A standalone report (herdr-report.mjs) has no budget race and waits up to 3 s, the transport's own limit.
+const HOOK_SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
+const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 3000 };
 export const MAX_MESSAGE_LEN = 120;
 // A state file that has not been written for this long no longer counts as an active workflow (persistent-mode reads it the same way).
 const LEGACY_STATE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
@@ -109,7 +111,7 @@ function readSeq(path) {
  * process. Every value is timestamp-scale (never below the clock), so a value
  * issued without the lock still sorts above the persisted values before it.
  */
-export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE) {
+export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE, lock = STANDALONE_SEQ_LOCK) {
   const path = herdrSeqPath(stateRoot, source);
   const candidate = () => Math.max(readSeq(path) + 1, Date.now());
   mkdirSync(dirname(path), { recursive: true });
@@ -121,10 +123,10 @@ export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE) {
       atomicWriteFileSync(path, `${JSON.stringify({ seq: persisted, updated_at: new Date().toISOString() })}\n`);
     },
     false,
-    SEQ_LOCK.attempts,
-    SEQ_LOCK.busyTimeoutMs,
-    SEQ_LOCK.processProbeTimeoutMs,
-    SEQ_LOCK.overallTimeoutMs,
+    lock.attempts,
+    lock.busyTimeoutMs,
+    lock.processProbeTimeoutMs,
+    lock.overallTimeoutMs,
   );
   // Written under the lock; a failed release after the write still leaves a valid, unsent value.
   if (persisted !== undefined) return persisted;
@@ -473,8 +475,8 @@ function skipped(reason) {
  * @param {string} event Claude Code hook event name
  * @param {object} input hook payload (cwd, notification_type, blocking, ...)
  * @param {NodeJS.ProcessEnv} env environment carrying HERDR_* and OMC_HERDR_BRIDGE
- * @param {{stateRoot?: string, timeoutMs?: number}} [options] state root override (default: resolved from
- *   input.cwd) and the per-call time limit
+ * @param {{stateRoot?: string, timeoutMs?: number, seqLock?: object}} [options] state root override (default: resolved from
+ *   input.cwd), the per-call time limit, and the seq lock wait limits (the hook entry point passes a short one)
  */
 export async function reportHerdrLifecycle(event, input = {}, env = process.env, options = {}) {
   if (!herdrBridgeEnabled(env)) return skipped('herdr-not-detected');
@@ -488,9 +490,10 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const paneId = env.HERDR_PANE_ID;
     const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
     if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
+    const seqLock = options.seqLock ?? STANDALONE_SEQ_LOCK;
     if (event === 'SessionEnd' && !workflowActive(stateRoot, sessionId)) {
       // Whole-session shutdown with no workflow left: hand the pane back to Herdr.
-      const seq = nextSeq(stateRoot);
+      const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
       const released = await deliver(env, {
         method: 'pane.release_agent',
         params: { pane_id: paneId, source: HERDR_BRIDGE_SOURCE, seq },
@@ -500,7 +503,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       return { attempted: true, ok: released.ok, skipped: false, reason: released.detail, seq, released: released.ok };
     }
     const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId, env);
-    const seq = nextSeq(stateRoot);
+    const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
     // Only a notification carries free text; every other state is reported without a message.
     const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
     const transport = await deliver(env, {
@@ -536,7 +539,7 @@ export async function reportHerdrHook(event, input, options = {}) {
   });
   try {
     return await Promise.race([
-      reportHerdrLifecycle(event, input, process.env, { ...options, timeoutMs: budgetMs }),
+      reportHerdrLifecycle(event, input, process.env, { ...options, timeoutMs: budgetMs, seqLock: HOOK_SEQ_LOCK }),
       deadline,
     ]);
   } finally {
