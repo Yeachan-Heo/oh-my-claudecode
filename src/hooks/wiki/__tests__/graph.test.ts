@@ -58,7 +58,7 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
     expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
   });
 
-  it('round-trips relations, aliases and merged_from', () => {
+  it('round-trips relations and aliases', () => {
     const relation: WikiRelation = {
       rel: 'CONTRIBUTED_TO',
       to: 'billing.md',
@@ -72,7 +72,6 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
       frontmatter: {
         ...FRONTMATTER_BASE,
         aliases: ['Alice A.'],
-        merged_from: ['seu.md'],
         relations: [relation],
       },
       content: '\n# Alice\n',
@@ -82,7 +81,6 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
 
     expect(parsed?.frontmatter.relations).toEqual([relation]);
     expect(parsed?.frontmatter.aliases).toEqual(['Alice A.']);
-    expect(parsed?.frontmatter.merged_from).toEqual(['seu.md']);
   });
 
   it('keeps the blank lines inside an unknown block scalar and writes them back', () => {

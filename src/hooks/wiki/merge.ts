@@ -59,15 +59,19 @@ function proposeMerges(root: string): WikiMergeProposal[] {
 
       const na = neighbours.get(a.filename)!;
       const nb = neighbours.get(b.filename)!;
+      // A link between the two candidates is a connection, the same as a shared neighbour: a stub that links to the full page is a merge candidate.
+      const linked = na.has(b.filename);
       const shared = [...na].filter(n => nb.has(n) && n !== a.filename && n !== b.filename).sort();
-      if (na.size > 0 && nb.size > 0 && shared.length === 0) continue;
+      if (!linked && na.size > 0 && nb.size > 0 && shared.length === 0) continue;
 
       const evidence = [...keys.evidence];
+      if (linked) evidence.push('the two pages link to each other');
       if (shared.length > 0) evidence.push(`shared neighbours: ${shared.join(', ')}`);
+      const connected = linked || shared.length > 0;
       const hasNeighbourInfo = na.size > 0 && nb.size > 0;
       const confidence: WikiMergeProposal['confidence'] =
-        keys.exact && shared.length > 0 ? 'high'
-          : (keys.exact && !hasNeighbourInfo) || (!keys.exact && shared.length > 0) ? 'medium'
+        keys.exact && connected ? 'high'
+          : (keys.exact && !hasNeighbourInfo) || (!keys.exact && connected) ? 'medium'
             : 'low';
       proposals.push({ a: a.filename, b: b.filename, evidence, confidence });
     }

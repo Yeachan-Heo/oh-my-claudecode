@@ -142,7 +142,6 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
     const relations = parseRelations(fm.relations);
     const aliases = parseYamlArray(fm.aliases);
-    const mergedFrom = parseYamlArray(fm.merged_from);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
     if (relations === null) claimed.delete('relations');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
@@ -158,7 +157,6 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
       ...(aliases.length > 0 ? { aliases } : {}),
       ...(relations && relations.length > 0 ? { relations } : {}),
-      ...(mergedFrom.length > 0 ? { merged_from: mergedFrom } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -170,7 +168,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
 /** Frontmatter keys this version reads and writes; any other key is kept as a raw line in `extra`. */
 const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
-  'aliases', 'relations', 'merged_from',
+  'aliases', 'relations',
 ]);
 
 /**
@@ -212,14 +210,27 @@ function knownFrontmatterLines(yamlBlock: string): string {
   return lines.join('\n');
 }
 
-/** Raw lines of the frontmatter keys that are not in `claimed`, in file order. */
+/**
+ * Raw lines of the frontmatter keys that are not in `claimed`, in file order. A blank line inside such a key's block is
+ * content (a block scalar keeps it), so it is kept; the blank lines after the block's last line are not part of it.
+ */
 function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): string[] {
   const lines: string[] = [];
   let inUnknownKey = false;
+  let blanks: string[] = [];
   for (const line of yamlBlock.split('\n')) {
     const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
-    if (key !== undefined) inUnknownKey = !claimed.has(key);
-    if (inUnknownKey && line.trim() !== '') lines.push(line);
+    if (key !== undefined) {
+      inUnknownKey = !claimed.has(key);
+      blanks = [];
+    }
+    if (!inUnknownKey) continue;
+    if (line.trim() === '') {
+      blanks.push(line);
+    } else {
+      lines.push(...blanks, line);
+      blanks = [];
+    }
   }
   return lines;
 }
@@ -278,7 +289,6 @@ export function serializePage(page: WikiPage): string {
     `schemaVersion: ${fm.schemaVersion}`,
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
-    ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
     ...(fm.extra ?? []),
   ].join('\n');
 

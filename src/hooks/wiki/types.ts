@@ -37,8 +37,6 @@ export interface WikiPageFrontmatter {
   aliases?: string[];
   /** Typed relations asserted by this page (graph mode) */
   relations?: WikiRelation[];
-  /** Filenames of pages merged into this one (graph mode) */
-  merged_from?: string[];
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }

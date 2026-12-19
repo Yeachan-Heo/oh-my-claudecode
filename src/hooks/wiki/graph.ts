@@ -292,8 +292,13 @@ function toJsonLd(graph: WikiGraph, pages: WikiPage[]): string {
   return JSON.stringify(document, null, 2);
 }
 
+// Characters XML 1.0 does not allow at all, not even as character references: control characters other than tab, line
+// feed and carriage return, U+FFFE and U+FFFF, and lone surrogates. Each one becomes U+FFFD so the document stays well-formed.
+const XML_INVALID = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
 function escapeXml(value: string): string {
   return value
+    .replace(XML_INVALID, '\uFFFD')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
