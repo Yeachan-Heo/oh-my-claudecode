@@ -25,7 +25,17 @@ describe('parsePatch', () => {
         kind: 'update',
         path: 'src/app.py',
         moveTo: 'src/main.py',
-        hunks: [{ header: 'def greet():', old: ['print("Hi")'], next: ['print("Hello")'], eof: false, line: 6 }],
+        hunks: [
+          {
+            header: 'def greet():',
+            lines: [
+              { kind: 'remove', text: 'print("Hi")' },
+              { kind: 'add', text: 'print("Hello")' },
+            ],
+            eof: false,
+            line: 6,
+          },
+        ],
       },
       { kind: 'delete', path: 'old.txt' },
     ]);
@@ -34,7 +44,19 @@ describe('parsePatch', () => {
   it('reads context lines with their leading space and a blank line as empty context', () => {
     const input = [BEGIN, '*** Update File: f.txt', '@@', ' a', '', '-b', '+c', END].join('\n');
     const [op] = parsePatch(input);
-    expect(op).toMatchObject({ kind: 'update', hunks: [{ old: ['a', '', 'b'], next: ['a', '', 'c'] }] });
+    expect(op).toMatchObject({
+      kind: 'update',
+      hunks: [
+        {
+          lines: [
+            { kind: 'context', text: 'a' },
+            { kind: 'context', text: '' },
+            { kind: 'remove', text: 'b' },
+            { kind: 'add', text: 'c' },
+          ],
+        },
+      ],
+    });
   });
 
   it('leaves the header of a hunk without text out of the hunk', () => {

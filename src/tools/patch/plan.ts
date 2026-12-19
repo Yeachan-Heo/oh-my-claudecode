@@ -4,6 +4,7 @@
  */
 
 import { readFileSync, statSync } from 'fs';
+import { dominantNewline } from '../encoding/detect.js';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
 
@@ -62,7 +63,8 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
       const state = stateOf(source, op.path);
       if (state.current === null) throw new PatchError(`Update File: ${op.path} does not exist`);
       const { lines, keepEnd } = splitText(state.current);
-      const updated = joinText(applyHunks(lines, op.hunks, op.path), keepEnd);
+      const crlf = dominantNewline(state.current) === '\r\n';
+      const updated = joinText(applyHunks(lines, op.hunks, op.path, crlf), keepEnd);
       if (op.moveTo === undefined) {
         state.current = updated;
       } else {

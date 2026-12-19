@@ -23,13 +23,17 @@ export class PatchError extends Error {
   }
 }
 
+/** One line of a hunk: `context` is in the file and in the new text, `remove` only in the file, `add` only in the new text. */
+export interface HunkLine {
+  kind: 'context' | 'remove' | 'add';
+  text: string;
+}
+
 export interface PatchHunk {
   /** Text after `@@`; absent for a hunk without a header. */
   header?: string;
-  /** Lines the file must contain: context and removed lines. */
-  old: string[];
-  /** Lines that replace them: context and added lines. */
-  next: string[];
+  /** The lines of the hunk in patch order. */
+  lines: HunkLine[];
   /** The hunk ends at the end of the file. */
   eof: boolean;
   /** Line of the patch that starts the hunk, 1-based. */
@@ -164,29 +168,27 @@ function parseHunks(lines: string[], start: number): { hunks: PatchHunk[]; next:
     i++;
   }
   for (const h of hunks) {
-    if (h.old.length === 0 && h.next.length === 0) throw syntaxError(h.line, 'hunk has no lines');
+    if (h.lines.length === 0) throw syntaxError(h.line, 'hunk has no lines');
   }
   return { hunks, next: i };
 }
 
 function newHunk(line: number, header?: string): PatchHunk {
-  return { ...(header !== undefined ? { header } : {}), old: [], next: [], eof: false, line };
+  return { ...(header !== undefined ? { header } : {}), lines: [], eof: false, line };
 }
 
 function addHunkLine(hunk: PatchHunk, text: string, lineNo: number): void {
   if (text === '') {
-    hunk.old.push('');
-    hunk.next.push('');
+    hunk.lines.push({ kind: 'context', text: '' });
     return;
   }
   const marker = text.charAt(0);
   if (marker === ' ') {
-    hunk.old.push(text.slice(1));
-    hunk.next.push(text.slice(1));
+    hunk.lines.push({ kind: 'context', text: text.slice(1) });
   } else if (marker === '-') {
-    hunk.old.push(text.slice(1));
+    hunk.lines.push({ kind: 'remove', text: text.slice(1) });
   } else if (marker === '+') {
-    hunk.next.push(text.slice(1));
+    hunk.lines.push({ kind: 'add', text: text.slice(1) });
   } else {
     throw syntaxError(lineNo, 'expected a hunk line that starts with space, "-" or "+", or a "@@" header');
   }

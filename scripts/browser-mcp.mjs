@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import {
   buildPlaywrightArgs,
@@ -33,6 +34,8 @@ import {
   releaseBrowser,
   resolveAttachEndpoint,
 } from './lib/browser-session.mjs';
+
+hardenWindowsExeSearch();
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SERVER_NAME = 'omc-browser';

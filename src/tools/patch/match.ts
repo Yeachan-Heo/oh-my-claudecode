@@ -1,6 +1,9 @@
 /**
- * Matching of hunks against the lines of one file. A line matches exactly first; when no place matches exactly, a line
- * matches when it is equal after its ends are trimmed and Unicode punctuation is folded to ASCII.
+ * Matching of hunks against the lines of one file. A context or removed line matches exactly first; when no place
+ * matches exactly, it matches when it is equal after its trailing spaces are dropped and Unicode punctuation is folded
+ * to ASCII. A header line is found the same way, but its indentation is ignored too.
+ *
+ * Only the changed lines of a hunk are written from the patch. A context line keeps the file's own text.
  */
 
 import { PatchError, type PatchHunk } from './parser.js';
@@ -16,12 +19,14 @@ type LineEquals = (fileLine: string, patchLine: string) => boolean;
 
 const exactly: LineEquals = (fileLine, patchLine) => fileLine === patchLine;
 
-const foldedAndTrimmed: LineEquals = (fileLine, patchLine) => fold(fileLine) === fold(patchLine);
+const foldedContext: LineEquals = (fileLine, patchLine) => fold(fileLine) === fold(patchLine);
+
+const foldedHeader: LineEquals = (fileLine, patchLine) => fold(fileLine).trim() === fold(patchLine).trim();
 
 function fold(line: string): string {
   let out = line;
   for (const [pattern, replacement] of PUNCTUATION) out = out.replace(pattern, replacement);
-  return out.trim();
+  return out.trimEnd();
 }
 
 /** Whether `block` occurs at `at`. */
@@ -35,7 +40,7 @@ function occursAt(lines: string[], block: string[], at: number, equals: LineEqua
 
 /** Index of the first line from `from` that equals `text`, or -1. Exact match first, then folded. */
 function findLine(lines: string[], text: string, from: number): number {
-  for (const equals of [exactly, foldedAndTrimmed]) {
+  for (const equals of [exactly, foldedHeader]) {
     for (let i = from; i < lines.length; i++) {
       if (equals(lines[i], text)) return i;
     }
@@ -50,16 +55,17 @@ function findLine(lines: string[], text: string, from: number): number {
  */
 function locateContext(
   lines: string[],
-  hunk: PatchHunk,
+  old: string[],
+  eof: boolean,
   number: number,
   label: string,
   from: number,
   pickByHeader: boolean,
 ): number {
-  for (const equals of [exactly, foldedAndTrimmed]) {
+  for (const equals of [exactly, foldedContext]) {
     const found: number[] = [];
-    for (let at = from; at + hunk.old.length <= lines.length; at++) {
-      if (occursAt(lines, hunk.old, at, equals) && (!hunk.eof || at + hunk.old.length === lines.length)) {
+    for (let at = from; at + old.length <= lines.length; at++) {
+      if (occursAt(lines, old, at, equals) && (!eof || at + old.length === lines.length)) {
         found.push(at);
         if (pickByHeader) break;
       }
@@ -76,11 +82,32 @@ function locateContext(
 }
 
 /**
- * Applies the hunks to the lines of one file and returns the new lines. Hunks apply in order: each one is searched
- * after the place where the previous one ended. Nothing is written here; a PatchError means the file cannot be changed.
+ * The lines that take the place of the matched block. A context line keeps the file's own text, which may differ from
+ * the patch's in punctuation or trailing spaces. A removed line is dropped. An added line is the patch's text, with a
+ * carriage return when the file uses CRLF.
  */
-export function applyHunks(lines: string[], hunks: PatchHunk[], label: string): string[] {
+function replacement(hunk: PatchHunk, matched: string[], added: string): string[] {
+  const out: string[] = [];
+  let k = 0;
+  for (const line of hunk.lines) {
+    if (line.kind === 'add') {
+      out.push(line.text + added);
+    } else {
+      if (line.kind === 'context') out.push(matched[k]);
+      k++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Applies the hunks to the lines of one file and returns the new lines. Hunks apply in order: each one is searched
+ * after the place where the previous one ended. `crlf` says the file uses CRLF line ends. Nothing is written here; a
+ * PatchError means the file cannot be changed.
+ */
+export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, crlf = false): string[] {
   const out = lines.slice();
+  const added = crlf ? '\r' : '';
   let cursor = 0;
   hunks.forEach((hunk, index) => {
     const number = index + 1;
@@ -95,14 +122,16 @@ export function applyHunks(lines: string[], hunks: PatchHunk[], label: string): 
       from = at + 1;
     }
 
+    const old = hunk.lines.filter((line) => line.kind !== 'add').map((line) => line.text);
     let at: number;
-    if (hunk.old.length > 0) {
-      at = locateContext(out, hunk, number, label, from, anchor !== undefined);
+    if (old.length > 0) {
+      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined);
     } else {
       at = anchor !== undefined ? anchor + 1 : out.length;
     }
-    out.splice(at, hunk.old.length, ...hunk.next);
-    cursor = at + hunk.next.length;
+    const next = replacement(hunk, out.slice(at, at + old.length), added);
+    out.splice(at, old.length, ...next);
+    cursor = at + next.length;
   });
   return out;
 }
