@@ -10,6 +10,9 @@ import { DesktopError } from '../types.js';
 
 const HELPER = fileURLToPath(new URL('../../../../scripts/desktop/atspi_dump.py', import.meta.url));
 
+// The live check needs the bindings as well as a display: a machine without gir1.2-atspi-2.0 skips it.
+const hasAtspi = process.platform !== 'win32' && spawnSync('python3', ['-c', "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"]).status === 0;
+
 // A stand-in for the PyGObject Atspi module: a desktop with one application, one window, one push button and one
 // editable text field ("Log"). The field's behaviour follows OMC_FAKE_FIELD: "" (takes focus and text), "no-focus"
 // (does not take focus) or "rejects-text" (keeps its text when it is set). Like libatspi, its accessibles have no
@@ -74,10 +77,14 @@ class _Component:
         # x,y,width,height; the default is 10,20 and 100 by 40, so the centre is (60, 40).
         x, y, width, height = (int(part) for part in os.environ.get('OMC_FAKE_EXTENTS', '10,20,100,40').split(','))
         return types.SimpleNamespace(x=x, y=y, width=width, height=height)
+    def get_accessible_at_point(self, x, y, coord_type):
+        # The deepest accessible at the point: the field, or the button with OMC_FAKE_HIT=other.
+        return _SAVE if os.environ.get('OMC_FAKE_HIT') == 'other' else _FIELD
 
 class Accessible:
-    def __init__(self, role, name, children=(), text=None, editable=False, component=False, takes_focus=False, accepts_text=True):
+    def __init__(self, role, name, children=(), text=None, editable=False, component=False, takes_focus=False, accepts_text=True, broken=False):
         self._role = role
+        self.broken = broken
         self._name = name
         self._children = list(children)
         self.text = text
@@ -88,7 +95,8 @@ class Accessible:
         self.focused = False
         self._parent = None
         for child in self._children:
-            child._parent = self
+            if child is not None:
+                child._parent = self
     def get_name(self):
         return self._name
     def get_parent(self):
@@ -100,7 +108,9 @@ class Accessible:
     def get_child_at_index(self, index):
         return self._children[index]
     def get_state_set(self):
-        flags = {StateType.SHOWING}
+        if self.broken and os.environ.get('OMC_FAKE_BROKEN_NODE'):
+            raise RuntimeError('node frozen')
+        flags = set() if os.environ.get('OMC_FAKE_HIDDEN') else {StateType.SHOWING}
         if self.focused:
             flags.add(StateType.FOCUSED)
         if self.editable:
@@ -126,14 +136,32 @@ def _documents():
     names = int(os.environ.get('OMC_FAKE_NAME_NODES', '0') or '0')
     return [Accessible('text', 'Doc', [], '\u017c' * 1000) for _ in range(count)] + [Accessible('heading', 'h' * 1000) for _ in range(names)]
 
+class _FrozenApp(Accessible):
+    # An application whose children cannot be counted: its reads raise, as a frozen process does.
+    def get_child_count(self):
+        raise RuntimeError('application frozen')
+
+def _plain():
+    # OMC_FAKE_PLAIN_NODES labels without text, after the rest of the window.
+    return [Accessible('label', 'p') for _ in range(int(os.environ.get('OMC_FAKE_PLAIN_NODES', '0') or '0'))]
+
+_FIELD = _field(os.environ.get('OMC_FAKE_FIELD', ''))
+_SAVE = Accessible('push button', 'Save', broken=True)
+_WINDOW = [_SAVE, _FIELD] + _documents() + _plain() + ([None] if os.environ.get('OMC_FAKE_NULL_CHILD') else [])
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
-        Accessible('frame', 'Notes window', [Accessible('push button', 'Save'), _field(os.environ.get('OMC_FAKE_FIELD', ''))] + _documents(), component=True),
+        Accessible('frame', 'Notes window', _WINDOW, component=True),
     ]),
-])
+] + ([_FrozenApp('application', 'Broken')] if os.environ.get('OMC_FAKE_BROKEN_APP') else []))
 
 def init():
     return None
+
+def set_timeout(delay, timeout):
+    log = os.environ.get('OMC_FAKE_TIMEOUT_LOG')
+    if log:
+        with open(log, 'w') as handle:
+            handle.write('%d %d' % (delay, timeout))
 
 def get_desktop(index):
     return _desktop
@@ -156,6 +184,7 @@ describe('parseSnapshot', () => {
     expect(parsed.complete).toBe(true);
     expect(parsed.nodes[0]).not.toHaveProperty('text');
     expect(parsed.nodes[1]).toMatchObject({ text: 'abc' });
+    expect(parsed.nodes[0].parent).toEqual({ owner: ':1.1', path: '/window' });
   });
 
   it('refuses a dump whose node lacks an identity, with backend_unavailable', () => {
@@ -170,7 +199,7 @@ describe('parseSnapshot', () => {
 
   // Needs a real session: an X display and the AT-SPI bindings. Skipped elsewhere. NOT CHECKED in CI unless the runner has both.
   // The message tells the missing-window answer apart from a helper that crashed (its message is the exception name).
-  it.skipIf(!process.env.DISPLAY)('reports backend_unavailable for a window title that is not on the screen', async () => {
+  it.skipIf(!process.env.DISPLAY || !hasAtspi || process.platform === 'win32')('reports backend_unavailable for a window title that is not on the screen', async () => {
     await expect(createAtspiBackend().snapshot('omc-test-window-that-does-not-exist')).rejects.toMatchObject({
       code: 'backend_unavailable',
       message: 'No window has that title.',
@@ -278,6 +307,7 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     const parsed = parseSnapshot(body);
     expect(parsed.nodes.map((node) => node.text)).toEqual([undefined, undefined, 'x'.repeat(1000)]);
     expect(parsed.nodes[2].textTruncated).toBe(true);
+    expect(parsed.nodes[1].parent).toEqual({ owner: 'Notes', path: '0/0' });
   });
 
   it.skipIf(process.platform === 'win32')('finds the element of an identity, and reports element_stale for an identity that is gone', () => {
@@ -398,6 +428,7 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     const snapshot = await withStandIn({}, () => createAtspiBackend().snapshot('Notes window'));
     expect(snapshot.root).toEqual({ owner: 'Notes', path: '0/0' });
     expect(snapshot.complete).toBe(true);
+    expect(snapshot.nodes.map((node) => node.parent)).toEqual([null, { owner: 'Notes', path: '0/0' }, { owner: 'Notes', path: '0/0' }]);
     expect(snapshot.nodes.map((node) => [node.role, node.name])).toEqual([
       ['frame', 'Notes window'],
       ['push button', 'Save'],
@@ -449,4 +480,64 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
       withStandIn({ OMC_FAKE_SLEEP: '1' }, () => createAtspiBackend({ snapshotTimeoutMs: 300 }).snapshot('Notes window')),
     ).rejects.toMatchObject({ code: 'backend_unavailable', message: expect.stringContaining('did not finish') });
   }, 30_000);
+
+  it.skipIf(process.platform === 'win32')('sets a short limit on the AT-SPI calls, so a frozen application cannot hold the dump', () => {
+    const log = join(fakeRoot, 'timeout.log');
+    rmSync(log, { force: true });
+    runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_TIMEOUT_LOG: log });
+    expect(readFileSync(log, 'utf8')).toBe('2000 2000');
+  });
+
+  it.skipIf(process.platform === 'win32')('skips an application whose children cannot be read, and still dumps the window', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_BROKEN_APP: '1' });
+    expect(status).toBe(0);
+    expect(body.root).toEqual({ owner: 'Notes', path: '0/0' });
+    expect(body.complete).toBe(true);
+    expect((body.nodes as unknown[]).length).toBe(3);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports a node whose reads raise as an incomplete tree, and keeps the other nodes', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_BROKEN_NODE: '1' });
+    expect(status).toBe(0);
+    expect(body.complete).toBe(false);
+    expect((body.nodes as Array<{ role: string }>).map((node) => node.role)).toEqual(['frame', 'text']);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a click when another element is on top at its point, before xdotool runs', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const covered = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' }, foreground: true }, '', { OMC_FAKE_HIT: 'other' });
+    expect(covered.body).toMatchObject({ error: 'write_not_applied', message: 'The element is not at the top at that point.' });
+    expect(existsSync(xdotoolLog())).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a click on an element that is not showing, or whose centre is above the screen, before xdotool runs', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const hidden = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' } }, '', { OMC_FAKE_HIDDEN: '1' });
+    expect(hidden.body).toMatchObject({ error: 'write_not_applied', message: 'The element is not showing, so it has no place to click.' });
+    const above = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' } }, '', { OMC_FAKE_EXTENTS: '10,-200,100,40' });
+    expect(above.body).toMatchObject({ error: 'write_not_applied', message: 'The element is off the screen.' });
+    expect(existsSync(xdotoolLog())).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('stops at 2000 nodes with complete false, and a window of 2000 nodes stays under the 512 KiB size gate', () => {
+    const { stdout, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_PLAIN_NODES: '2100' });
+    expect((body.nodes as unknown[]).length).toBe(2000);
+    expect(body.complete).toBe(false);
+    expect(Buffer.byteLength(stdout, 'utf8')).toBeLessThan(512 * 1024);
+  });
+
+  it.skipIf(process.platform === 'win32')('marks the tree incomplete when a child cannot be read, and keeps the other nodes', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_NULL_CHILD: '1' });
+    expect(status).toBe(0);
+    expect(body.complete).toBe(false);
+    expect((body.nodes as unknown[]).length).toBe(3);
+  });
+
+  it.skipIf(process.platform === 'win32')('charges the names against the same budget as the texts', () => {
+    const { body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_NAME_NODES: '600' });
+    const nodes = body.nodes as Array<{ name: string; text?: string }>;
+    const kept = nodes.reduce((sum, node) => sum + node.name.length + (node.text?.length ?? 0), 0);
+    expect(kept).toBeLessThanOrEqual(100_000);
+    expect(nodes[nodes.length - 1]).toMatchObject({ name: '', name_truncated: true });
+  });
 });

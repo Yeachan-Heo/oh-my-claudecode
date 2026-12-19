@@ -97,7 +97,7 @@ describe('desktop_observe and desktop_act', () => {
     const saveToken = first.nodes.find((n: { id: string }) => n.id === 'b1').token;
 
     const done = t.parse(await t.act({ token: saveToken, action: 'invoke' }));
-    expect(done).toEqual({ ok: true, action: 'invoke' });
+    expect(done).toEqual({ ok: true, action: 'invoke', target: { role: 'push button', name: 'Save' } });
     expect(t.acts).toHaveLength(1);
     expect(t.acts[0]).toMatchObject({ identity: { owner: ':1.1', path: '/n1' }, role: 'push button', name: 'Save', foreground: false });
   });
@@ -192,7 +192,7 @@ describe('desktop_act sends each action to the backend', () => {
 
   it('sends set_text with its text', async () => {
     const t = setup();
-    expect(t.parse(await t.act({ token: await nameToken(t), action: 'set_text', text: 'hello' }))).toEqual({ ok: true, action: 'set_text' });
+    expect(t.parse(await t.act({ token: await nameToken(t), action: 'set_text', text: 'hello' }))).toEqual({ ok: true, action: 'set_text', target: { role: 'text', name: 'Name' } });
     expect(t.acts[0].action).toEqual({ kind: 'set_text', text: 'hello' });
   });
 
@@ -235,7 +235,7 @@ describe('desktop_act sends each action to the backend', () => {
     const clicked = t.parse(await t.act({ token, action: 'click', foreground: false }));
     expect(clicked).toMatchObject({ ok: true, note: expect.stringContaining('not on the element') });
     expect(t.acts[0].foreground).toBe(false);
-    expect(t.parse(await t.act({ token, action: 'focus' }))).toEqual({ ok: true, action: 'focus' });
+    expect(t.parse(await t.act({ token, action: 'focus' }))).toEqual({ ok: true, action: 'focus', target: { role: 'text', name: 'Name' } });
   });
 
   it('passes action_unknown from the backend through, so the caller observes before it repeats the action', async () => {
@@ -243,6 +243,13 @@ describe('desktop_act sends each action to the backend', () => {
     const token = await nameToken(t);
     t.fake.fail(new DesktopError('action_unknown', 'The action did not finish in 10 s and may have been applied.'));
     expect(t.parse(await t.act({ token, action: 'invoke' }))).toMatchObject({ error: 'action_unknown' });
+  });
+
+  it('sends the digest of a cut name with the action, so the helper compares the whole name', async () => {
+    const t = setup([node('/h1', 'h'.repeat(200), { role: 'heading', nameTruncated: true, nameDigest: 'd1' })]);
+    const first = t.parse(await t.observe({ window: 'W' }));
+    await t.act({ token: first.nodes[0].token, action: 'invoke' });
+    expect(t.acts[0]).toMatchObject({ name: 'h'.repeat(200), nameDigest: 'd1' });
   });
 });
 

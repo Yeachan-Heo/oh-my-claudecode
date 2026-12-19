@@ -192,6 +192,16 @@ describe('runMcpPayloadFilterProxy with filtering enabled', () => {
     expect(second.result.content[0].text).toBe('[[x:6162]]');
   });
 
+  it('forwards a line that no term changes byte for byte, so a big integer keeps its digits', async () => {
+    const session = startSession(matcherFor(['acme']));
+    // A literal line: JSON.parse of 1234567890123456789 would already lose the last digits in JavaScript.
+    const line = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"plain","id":1234567890123456789}}}';
+    session.input.end(`${line}\n`);
+
+    expect(await session.run).toBe(0);
+    expect(session.received()).toBe(`${line}\n`);
+  });
+
   it('reassembles a message split across input chunks', async () => {
     const session = startSession(matcherFor(['acme']));
     const line = `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'Acme' } } })}\n`;

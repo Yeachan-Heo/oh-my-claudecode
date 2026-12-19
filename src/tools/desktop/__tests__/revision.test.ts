@@ -189,6 +189,13 @@ describe('DesktopRevisionEngine', () => {
     expect(result.set).toMatchObject([{ id: 'b2', textTruncated: true }]);
   });
 
+  it('gives the resolved token the digest of the whole name when the observation cut it', () => {
+    const engine = new DesktopRevisionEngine();
+    const result = engine.observe('W', snapshot([node('/h1', 'h'.repeat(200), { role: 'heading', nameTruncated: true, nameDigest: 'd1' })]));
+    const token = result.mode === 'full' ? result.nodes[0].token ?? '' : '';
+    expect(engine.resolveToken(token)).toMatchObject({ role: 'heading', name: 'h'.repeat(200), nameDigest: 'd1' });
+  });
+
   it('rejects a token that was never issued', () => {
     const engine = new DesktopRevisionEngine();
     expect(errorCode(() => engine.resolveToken('not-issued'))).toBe('element_stale');

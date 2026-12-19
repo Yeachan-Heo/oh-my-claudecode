@@ -20,9 +20,9 @@ describe('OMC_DESKTOP switch', () => {
   it('keeps the desktop tools out of the standalone registry by default, and in it with the switch', async () => {
     const registry = await import('../../../mcp/tool-registry.js');
     const names = (env: Record<string, string>) => registry.buildAllTools(env).map((tool) => tool.name);
-    const switchedOff: Array<Record<string, string>> = [{}, { OMC_DESKTOP: '0' }];
+    const switchedOff: Array<Record<string, string>> = [{}, { OMC_DESKTOP: '0' }, { OMC_DESKTOP: 'true' }];
     for (const env of switchedOff) {
-      expect(names(env)).not.toEqual(expect.arrayContaining(['desktop_observe', 'desktop_act']));
+      expect(names(env).filter((name) => name.startsWith('desktop_'))).toEqual([]);
     }
     const on = registry.buildAllTools({ OMC_DESKTOP: '1' });
     expect(on.filter((tool) => tool.name.startsWith('desktop_')).map((tool) => [tool.name, tool.category])).toEqual([

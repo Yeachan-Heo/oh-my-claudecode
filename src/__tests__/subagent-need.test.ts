@@ -340,6 +340,30 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     }
   });
 
+  it("gates a NEED report whose question could not be recorded, as a short report", () => {
+    const previousGate = process.env.OMC_SUBAGENT_STOP_GATE;
+    process.env.OMC_SUBAGENT_STOP_GATE = "1";
+    try {
+      // A dot is not a safe id, so the question is refused and nothing is recorded: the stop must be gated.
+      startAgent("a.7", "oh-my-claudecode:critic");
+      const output = processSubagentStop({
+        session_id: SESSION,
+        transcript_path: transcriptPath(),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop",
+        agent_id: "a.7",
+        last_assistant_message: "NEED: Ship? | yes | no",
+      });
+      flushPendingWrites();
+      expect(output).toMatchObject({ decision: "block" });
+      expect(existsSync(pendingFile("a.7"))).toBe(false);
+    } finally {
+      if (previousGate === undefined) delete process.env.OMC_SUBAGENT_STOP_GATE;
+      else process.env.OMC_SUBAGENT_STOP_GATE = previousGate;
+    }
+  });
+
   it("records no pending question when the switch is off", () => {
     process.env.OMC_SUBAGENT_QUESTIONS = "";
     startAgent("a4");

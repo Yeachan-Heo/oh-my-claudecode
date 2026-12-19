@@ -34,9 +34,11 @@ describe.skipIf(process.platform === 'win32')('omc rtk-check', () => {
     process.env.PATH = `${stubDir}${delimiter}${originalPath ?? ''}`;
     process.env.RTK_STUB_DIR = dir;
     process.env.RTK_STUB_CODE = '0';
+    process.env.OMC_RTK_CHECK = '1';
   });
 
   afterEach(() => {
+    delete process.env.OMC_RTK_CHECK;
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
     delete process.env.RTK_STUB_DIR;
@@ -53,6 +55,27 @@ describe.skipIf(process.platform === 'win32')('omc rtk-check', () => {
   it('calls rtk rewrite with the whole command as one argument', () => {
     checkRtkRewrite(['git', 'status']);
     expect(recordedArgv()).toEqual(['2', 'rewrite', 'git status']);
+  });
+
+  it('passes a single operand as the whole command string', () => {
+    checkRtkRewrite(['echo a && rm -rf x']);
+    expect(recordedArgv()).toEqual(['2', 'rewrite', 'echo a && rm -rf x']);
+  });
+
+  it('quotes operands with spaces or shell operators, so the dry run sees the command the shell would run', () => {
+    checkRtkRewrite(['echo', 'a && rm -rf x']);
+    expect(recordedArgv()).toEqual(['2', 'rewrite', "echo 'a && rm -rf x'"]);
+    checkRtkRewrite(['git', 'commit', '-m', "it's"]);
+    expect(recordedArgv()).toEqual(['2', 'rewrite', "git commit -m 'it'\\''s'"]);
+  });
+
+  it('refuses to run without OMC_RTK_CHECK=1, and calls no rtk', async () => {
+    delete process.env.OMC_RTK_CHECK;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await rtkCheckCommand().parseAsync(['git', 'status'], { from: 'user' });
+    expect(process.exitCode).toBe(2);
+    expect(String(errors.mock.calls[0]?.[0])).toContain('OMC_RTK_CHECK=1');
+    expect(existsSync(join(dir, 'argv.txt'))).toBe(false);
   });
 
   it('reports a rewrite for exit 0 with the rewritten command', () => {

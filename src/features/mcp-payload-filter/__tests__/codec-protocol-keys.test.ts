@@ -1,20 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { createTermMatcher, decodeValue, encodeValue } from '../codec.js';
 
-// The codec encodes object keys and string values alike, so a term that occurs in a protocol key or value changes the
-// protocol too. These tests pin that limit: the rule is an open decision (see the PR text), and the tests keep the
-// current behaviour visible until it is decided.
+// The codec never rewrites a protocol key (a word of the MCP messages, see MCP_PROTOCOL_WORDS). It filters the values and
+// the other keys. A term inside a protocol word is reported when the config loads; a value that equals one is still filtered.
 describe('payload codec and protocol words', () => {
-  it('encodes a protocol key that contains a term, so the client no longer finds the key', () => {
+  it('leaves a protocol key that contains a term as it is, so the client still finds the key', () => {
     const matcher = createTermMatcher(['tool'])!;
-    const encoded = encodeValue({ tools: [{ name: 'open' }] }, matcher) as Record<string, unknown>;
-    expect(Object.keys(encoded)).toEqual(['[[x:746f6f6c]]s']);
-    expect(decodeValue(encoded, matcher)).toEqual({ tools: [{ name: 'open' }] });
+    expect(encodeValue({ tools: [{ name: 'open' }] }, matcher)).toEqual({ tools: [{ name: 'open' }] });
   });
 
-  it('encodes the discriminator value "text" when a term is text, so a content block loses its type', () => {
+  it('leaves the protocol keys of a frame as they are, and still filters the same word in a text value', () => {
+    const matcher = createTermMatcher(['tools'])!;
+    const encoded = encodeValue({ tools: [{ name: 'list', description: 'tools here' }] }, matcher);
+    expect(encoded).toEqual({ tools: [{ name: 'list', description: '[[x:746f6f6c73]] here' }] });
+  });
+
+  it('filters a value that equals a protocol word, so a content block loses its type', () => {
     const matcher = createTermMatcher(['text'])!;
     const encoded = encodeValue({ content: [{ type: 'text', text: 'x' }] }, matcher);
-    expect(encoded).toEqual({ content: [{ type: '[[x:74657874]]', '[[x:74657874]]': 'x' }] });
+    expect(encoded).toEqual({ content: [{ type: '[[x:74657874]]', text: 'x' }] });
   });
 });

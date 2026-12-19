@@ -287,6 +287,23 @@ describe("mission-board CLI", () => {
     }
   });
 
+  // A Bearer or Bot value of token shape is masked on the board and in the plain command; the prose around it stays.
+  it("masks a Bearer or Bot token value in mission text, and keeps the words around it", async () => {
+    const workspace = createWorkspace();
+    try {
+      useWorkspace(workspace);
+      addTeam(workspace, "team-token-value", "Call the API with Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijklmnop; Discord Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.abcdef.ghijklmnopqrstuvwxyz");
+
+      const state = await runMissionBoard(workspace);
+      const text = JSON.stringify(state);
+      expect(text).toContain("Call the API with Bearer ****; Discord Bot ****");
+      expect(text).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+      expect(text).not.toContain("MTIzNDU2Nzg5MDEyMzQ1Njc4");
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   // The plain command prints the snapshot with every token-shaped string redacted.
   it("prints a redacted snapshot", async () => {
     const workspace = createWorkspace();

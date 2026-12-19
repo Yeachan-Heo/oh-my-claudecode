@@ -124,6 +124,25 @@ describe('omc mcp-filter runs the proxy with the switch and the config file', ()
     delete process.env.OMC_MCP_PAYLOAD_FILTER;
     const run = await runFilter(['--config', config], listRequest);
     expect(run.out).toContain('Acme Notes');
+    expect(run.err).toContain('exists, but OMC_MCP_PAYLOAD_FILTER is not 1');
+  });
+
+  it('names a term inside an MCP word on stderr, and still filters with it', async () => {
+    const config = join(dir, 'terms-word.json');
+    writeFileSync(config, JSON.stringify({ terms: ['tool'] }));
+    process.env.OMC_MCP_PAYLOAD_FILTER = '1';
+    const run = await runFilter(['--config', config], listRequest);
+    expect(run.err).toContain('inside the MCP word "tools"');
+    expect(run.code).toBe(0);
+  });
+
+  it('says on stderr that a config with no terms forwards traffic unfiltered', async () => {
+    const config = join(dir, 'terms-none.json');
+    writeFileSync(config, JSON.stringify({ terms: [] }));
+    process.env.OMC_MCP_PAYLOAD_FILTER = '1';
+    const run = await runFilter(['--config', config], listRequest);
+    expect(run.err).toContain('has no terms: forwarding traffic unfiltered');
+    expect(run.out).toContain('Acme Notes');
   });
 
   it('exits 2 and starts no server when the config is not valid JSON', async () => {

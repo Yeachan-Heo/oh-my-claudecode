@@ -124,6 +124,13 @@ describe('encodeValue and decodeValue', () => {
     });
   });
 
+  it('encodes a blob or an image data that is an object, because only a base64 string is kept whole', () => {
+    const resource = { contents: [{ blob: { owner: 'Acme' } }, { type: 'image', data: { owner: 'Acme' } }] };
+    expect(encodeValue(resource, matcher)).toEqual({
+      contents: [{ blob: { owner: '[[x:41636d65]]' } }, { type: 'image', data: { owner: '[[x:41636d65]]' } }],
+    });
+  });
+
   it('decodes nested values and leaves non-string scalars alone', () => {
     expect(decodeValue({ app: '[[x:41636d65]] Notes', list: ['[[x:712d77656e]]'], count: 2, ok: true, none: null }, matcher)).toEqual({
       app: 'Acme Notes',

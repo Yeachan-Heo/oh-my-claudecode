@@ -56,6 +56,16 @@ describe('loadMcpPayloadFilterMatcher', () => {
     expect(notices).toEqual([expect.stringContaining('the term "tool" is inside the MCP word "tools"')]);
   });
 
+  it('names a term that is a schema word or a content block type, which the codec would otherwise encode', () => {
+    writeFileSync(configPath, JSON.stringify({ terms: ['image', 'required'] }));
+    const notices: string[] = [];
+    loadMcpPayloadFilterMatcher({ candidates: [configPath], env: ON, onNotice: (m) => notices.push(m) });
+    expect(notices).toEqual([
+      expect.stringContaining('the term "image" is inside the MCP word "image"'),
+      expect.stringContaining('the term "required" is inside the MCP word "required"'),
+    ]);
+  });
+
   it('says nothing about a term that overlaps no MCP word', () => {
     writeFileSync(configPath, JSON.stringify({ terms: ['acme'] }));
     const notices: string[] = [];
