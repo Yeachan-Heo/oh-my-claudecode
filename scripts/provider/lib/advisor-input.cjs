@@ -176,10 +176,11 @@ function parseDiff(text) {
       continue;
     }
     if (!current) continue;
-    if (hunk === null && line.startsWith('--- a/') && !current.file) { current.file = gitPathName(line.slice(6)); continue; }
+    // A quoted name carries its a/ or b/ prefix inside the quotes, so the prefix is removed after the unquoting.
+    if (hunk === null && line.startsWith('--- ') && line !== '--- /dev/null' && !current.file) { current.file = gitPathName(line.slice(4)).replace(/^a\//, ''); continue; }
     if (hunk === null && line.startsWith('+++ b/')) { current.file = gitPathName(line.slice(6)); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
-    if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)); continue; }
+    if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)).replace(/^b\//, ''); continue; }
     if (line.startsWith('Binary files ') && line.endsWith(' differ')) { current.binary = true; continue; }
     const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (h) { hunk = { header: line, newStart: Number(h[1]), lines: [] }; current.hunks.push(hunk); continue; }
