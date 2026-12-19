@@ -213,6 +213,14 @@ describe('secret-scan-hint command', () => {
     });
   });
 
+  it('finds the trace files at the top of the repository when the directory is a subdirectory', () => {
+    const dir = gitRepo();
+    write(dir, '.pre-commit-config.yaml', 'repo: https://github.com/gitleaks/gitleaks\n');
+    const run = runHint(join(dir, 'packages', 'app'), ON);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
   it('runs alone: a copy of the script in a directory without the rest of the package prints the hint', () => {
     const copy = join(sandbox, 'alone', 'scripts', 'omc-doctor.mjs');
     mkdirSync(dirname(copy), { recursive: true });
