@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (91 Total)](#skills-91-total)
+|- [Skills (92 Total)](#skills-92-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -736,6 +736,52 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
 
+### `omc mcp search`
+
+Search the Smithery MCP registry by server name. Read-only: it fetches results and never writes configuration.
+
+```bash
+omc mcp search github
+omc mcp search github --limit 5 --json
+```
+
+- Up to three result pages are read; results are sorted by use count, highest first
+- Each result shows the name, description, use count, connection type, input fields from the server schema (`required`/`optional`, `sensitive`), and warnings
+- Each request times out after 15 seconds; a response larger than 2 MB is rejected
+- `--json` prints the full result list; exit code `1` when the registry answers with an error
+- `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
+
+### `omc mcp add`
+
+Add a Smithery server after showing its configuration and asking for confirmation.
+
+```bash
+omc mcp add @owner/server                                   # user scope, asks first
+omc mcp add @owner/server --input apiKey=... --yes          # required input, no prompt
+omc mcp add @owner/server --scope project --yes             # Claude Code project scope
+```
+
+- `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it
+- `--scope project` runs `claude mcp add-json --scope project <name> <json>`; it refuses any sensitive input, because the value would go into the repository's `.mcp.json` (meant to be committed) and onto the `claude` command line (visible in `ps`). Use `--scope user` for such a server
+- The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
+- A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
+- `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
+- Sensitive input values are never printed
+- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
+- Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
+- Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+
+### `omc gui install`
+
+Add the `qwen-cua-driver` MCP server for desktop control. Off by default: it needs `OMC_COMPUTER=1` and exits `1` without it.
+
+```bash
+OMC_COMPUTER=1 omc gui install
+```
+
+- Adds the server `qwen-cua-driver` (`qwen-cua-driver mcp`) to the OMC MCP registry and syncs Claude and Codex config from it
+- Sets `CUA_DRIVER_PERMISSION_MODE=standard`, the driver's promptless default; the driver must be installed separately
+- Running it again replaces the same entry
 ### Graph approval gates (remote approvals)
 
 Graph runtime `human-approval` nodes support two gate styles via `omc graph run`:
@@ -1028,7 +1074,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (91 Total)
+## Skills (92 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1054,6 +1100,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `bro`                     | Restate the last message in plain language, keeping every fact                  | `/oh-my-claudecode:bro`                     |
 | `cancel`                  | Unified cancellation for active modes                                          | `/oh-my-claudecode:cancel`                  |
 | `cancel-ralph`            | Deprecated compatibility alias for `cancel`                                   | `/oh-my-claudecode:cancel-ralph`            |
+| `computer-use`            | Desktop control over the opt-in qwen-cua-driver MCP server (OMC_COMPUTER=1): read state before acting, verify after, stop at guard denials | `/oh-my-claudecode:computer-use`            |
 | `co-change`               | Lists companion files a change must also touch, checked against the diff       | `/oh-my-claudecode:co-change`               |
 | `configure-notifications` | Configure Telegram, Discord, and Slack notification integrations               | `/oh-my-claudecode:configure-notifications` |
 | `correct`                 | Make repeated agent mistakes impossible at the highest enforcing level         | `/oh-my-claudecode:correct`                 |
