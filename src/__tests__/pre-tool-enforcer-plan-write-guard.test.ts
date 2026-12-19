@@ -109,6 +109,29 @@ function parseOutput(result: ReturnType<typeof runHook>): Record<string, any> | 
   }
 }
 
+describe('planner write guard and the patch and text writers', () => {
+  it('denies apply_patch from the planner when the patch names a source file', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File: src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner when any one of its files is outside .omc/plans', () => {
+    const input = {
+      input: ['*** Begin Patch', '*** Add File: .omc/plans/ok.md', '+ok', '*** Update File: src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\n'),
+    };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('allows apply_patch from the planner when every file is a plan file', () => {
+    const input = { input: ['*** Begin Patch', '*** Add File: .omc/plans/ok.md', '+ok', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('allow');
+  });
+
+  it('denies text_edit from the planner on a source file', () => {
+    expect(verdictOf(callTool('mcp__t__text_edit', 'src/a.js'))).toBe('deny');
+  });
+});
+
 function verdictOf(result: ReturnType<typeof runHook>): 'allow' | 'deny' {
   expect(result.status, result.stderr).toBe(0);
   return parseOutput(result)?.hookSpecificOutput?.permissionDecision === 'deny' ? 'deny' : 'allow';

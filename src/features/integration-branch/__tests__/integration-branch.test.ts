@@ -111,6 +111,14 @@ describe('configure', () => {
     expect(existsSync(payload.plan_file)).toBe(true);
   });
 
+  it('writes the plan under OMC_STATE_DIR when that puts the state root outside the repository', () => {
+    const repo = scenarioRepo();
+    vi.stubEnv('OMC_STATE_DIR', join(root, 'state'));
+    const payload = configure(repo);
+    expect(payload.plan_file.startsWith(join(root, 'state'))).toBe(true);
+    expect(existsSync(payload.plan_file)).toBe(true);
+  });
+
   it('refuses a plan file that the repository does not ignore', () => {
     const repo = createRepo(false);
     commitFile(repo, 'base.txt', 'base\n', 'base');
@@ -335,6 +343,52 @@ describe('--candidate-ref', () => {
   });
 });
 
+describe('integration head of a supplied candidate after the base moves', () => {
+  it('refuses a rebuild that would drop the head of a supplied candidate once the base moved', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', '-b', 'manual', localHead);
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'a');
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'b');
+    git(repo, 'checkout', '-q', 'main');
+    expect(syncIntegrationBranch({ repoPath: repo, candidateRef: 'manual', execute: true }).status).toBe('synced');
+    const suppliedHead = git(repo, 'rev-parse', 'refs/heads/integration');
+
+    // The base moves, so no incremental candidate applies and a rebuild from the base and sources drops fix.txt.
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    const preview = syncIntegrationBranch({ repoPath: repo });
+    expect(preview.dropped_integration_sha).toBe(suppliedHead);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(suppliedHead);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(suppliedHead);
+  });
+});
+
+describe('pushed integration branch and rewritten sources', () => {
+  it('does not keep the old merge of the pushed branch when a source was rewritten', () => {
+    const repo = scenarioRepo();
+    const remote = join(root, 'remote.git');
+    git(root, 'init', '-q', '--bare', remote);
+    git(repo, 'remote', 'add', 'origin', remote);
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    git(repo, 'push', '-q', '-u', 'origin', 'integration');
+
+    // Rewrite source a so that a.txt, which the pushed branch holds, is gone.
+    git(repo, 'checkout', '-q', 'a');
+    git(repo, 'reset', '-q', '--hard', 'main');
+    commitFile(repo, 'a3.txt', 'a3\n', 'a3 replaces a');
+    git(repo, 'checkout', '-q', 'main');
+
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
+    expect(() => git(repo, 'cat-file', '-e', 'refs/heads/integration:a.txt')).toThrow();
+    expect(git(repo, 'show', 'refs/heads/integration:a3.txt')).toBe('a3');
+  });
+});
+
 describe('boundaries of --execute', () => {
   it('refuses to move a dirty checked-out integration branch and leaves its head unchanged', () => {
     const repo = scenarioRepo();
@@ -389,10 +443,16 @@ describe('integration head that a candidate would drop', () => {
     expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(localHead);
   });
 
-  it('accepts a supplied candidate that merges the integration head with the sources', () => {
+  it('accepts a supplied candidate that merges the integration head with sources that moved', () => {
     const repo = scenarioRepo();
     configure(repo);
     syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    // Both sources move after the first sync, so the merges below are real merges.
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'b');
+    commitFile(repo, 'b2.txt', 'b2\n', 'b2');
 
     git(repo, 'checkout', '-q', 'integration');
     const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
@@ -407,6 +467,8 @@ describe('integration head that a candidate would drop', () => {
     const synced = syncIntegrationBranch({ repoPath: repo, candidateRef: 'manual', execute: true });
     expect(synced.status).toBe('synced');
     expect(isAncestor(repo, localHead, 'refs/heads/integration')).toBe(true);
+    expect(git(repo, 'show', 'refs/heads/integration:a2.txt')).toBe('a2');
+    expect(git(repo, 'show', 'refs/heads/integration:b2.txt')).toBe('b2');
   });
 
   it('refuses the first sync over a branch that already holds commits of its own', () => {

@@ -36,6 +36,14 @@ describe('resolvePatchTarget', () => {
     expect(resolvePatchTarget('inside.txt', true)).toEqual({ path: join(sandbox.root, 'inside.txt'), exists: true });
   });
 
+  it('reports a symbolic link as a link and resolves it to the file it points to', () => {
+    expect(resolvePatchTarget('escape.txt', true)).toEqual({
+      path: join(outside, 'secret.txt'),
+      exists: true,
+      symlink: true,
+    });
+  });
+
   it('resolves a new file, also one in directories that do not exist yet', () => {
     expect(resolvePatchTarget('new/deep/file.txt', false)).toEqual({
       path: join(sandbox.root, 'new', 'deep', 'file.txt'),

@@ -8,7 +8,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -27,7 +27,7 @@ import {
   resolveExecutable,
   resolveNpx,
 } from '../../scripts/lib/browser-profiles.mjs';
-import { resolveAttachEndpoint, startTimeOf } from '../../scripts/lib/browser-session.mjs';
+import { acquireBrowser, resolveAttachEndpoint, startTimeOf } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -309,6 +309,27 @@ describe('endpoint shapes and redaction', () => {
     expect(redactUrl('http://h:9222/json?token=SECRET&x=1')).toBe('http://h:9222/json?token=***&x=1');
   });
 
+  it('masks apiKey, access_token and signature values, and every userinfo in one message', () => {
+    expect(redactUrl('wss://connect.example.com/?apiKey=abc123')).not.toContain('abc123');
+    expect(redactUrl('wss://connect.example.com/?access_token=abc123&x=1')).not.toContain('abc123');
+    expect(redactUrl('https://h.example/a?signature=abc123')).not.toContain('abc123');
+    const both = redactUrl('see https://u1:p1@a.example/ and https://u2:p2@b.example/');
+    expect(both).not.toContain('u1:p1');
+    expect(both).not.toContain('u2:p2');
+  });
+
+  it('finds chrome.exe on PATH and the standard Program Files install on Windows', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeExecutable(join(sb.bin, 'chrome.exe'), '');
+    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'win32' })).toBe(join(sb.bin, 'chrome.exe'));
+
+    const programFiles = join(sb.root, 'Program Files');
+    const installed = join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe');
+    mkdirSync(dirname(installed), { recursive: true });
+    writeExecutable(installed, '');
+    expect(resolveExecutable({ env: { PATH: '', ProgramFiles: programFiles }, platform: 'win32' })).toBe(installed);
+  });
+
   it('resolves CHROME_PATH before PATH names and reports a missing binary', () => {
     const sb = makeSandbox({ chrome: true });
     expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'chrome'), PATH: '' }, platform: 'linux' })).toBe(join(sb.bin, 'chrome'));
@@ -349,11 +370,70 @@ describe('launcher run, enable, disable, doctor', () => {
     const calls = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     expect(calls).toEqual([
       // enable first drops any entry an earlier enable left; here there is none, so the removal finds nothing.
-      ['mcp', 'remove', 'omc-browser'],
+      ['mcp', 'remove', '--scope', 'user', 'omc-browser'],
       ['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', SCRIPT, 'run'],
-      ['mcp', 'remove', 'omc-browser'],
+      ['mcp', 'remove', '--scope', 'user', 'omc-browser'],
     ]);
   });
+
+  it('enable --profile registers the server with that profile, so every session uses the profile the user named', () => {
+    const sb = makeSandbox({ chrome: true });
+    expect(launcher(sb, ['enable', '--profile', 'work']).status).toBe(0);
+    const adds = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line)).filter((call) => call[1] === 'add');
+    expect(adds[0]).toEqual(['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', SCRIPT, 'run', '--profile', 'work']);
+  });
+
+  it('run starts Chrome on a port that another profile records in its state, not the first free port', () => {
+    const sb = makeSandbox({ chrome: true });
+    mkdirSync(browserStateDir(sb), { recursive: true });
+    writeFileSync(join(browserStateDir(sb), 'other.json'), JSON.stringify({
+      chromePid: 999_999,
+      chromeStart: null,
+      port: 18800,
+      webSocketDebuggerUrl: 'ws://127.0.0.1:18800/devtools/browser/other',
+      startedAt: new Date().toISOString(),
+    }));
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'm1' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    const chromeArgv: string[] = JSON.parse(readFileSync(join(sb.root, 'chrome-argv.json'), 'utf8'));
+    expect(chromeArgv).not.toContain('--remote-debugging-port=18800');
+  }, 60_000);
+
+  it('run with the default profile works from a plugin copy without node_modules when the project config has no browser key', () => {
+    const sb = makeSandbox({ chrome: true });
+    const copy = join(sb.root, 'plugin');
+    cpSync(join(REPO, 'scripts'), join(copy, 'scripts'), { recursive: true });
+    mkdirSync(join(sb.root, '.claude'), { recursive: true });
+    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({ tools: { example: true } }));
+    const result = spawnSync(process.execPath, [join(copy, 'scripts', 'browser-mcp.mjs'), 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { FAKE_NPX_ID: 'h1' }),
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(existsSync(join(sb.root, 'npx-h1.json'))).toBe(true);
+  }, 60_000);
+
+  it('run exits 1 before any browser starts when npx is not on PATH', () => {
+    const sb = makeSandbox({ chrome: true });
+    rmSync(join(sb.bin, 'npx'));
+    const result = launcher(sb, ['run']);
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/npx not found/);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(0);
+  });
+
+  it('run exits with the npx status and releases the lease and the Chrome when npx fails', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeExecutable(join(sb.bin, 'npx'), 'process.exit(3);\n');
+    const result = launcher(sb, ['run']);
+    expect(result.status).toBe(3);
+    const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+    await waitFor(() => !isAlive(chromePid));
+    const leases = join(browserStateDir(sb), 'omc', 'leases');
+    expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+  }, 60_000);
 
   it('enable again replaces the entry of an earlier enable, so a plugin update that moved the script path takes effect', () => {
     const sb = makeSandbox({ chrome: true });
@@ -704,6 +784,19 @@ describe('dialog guard', () => {
     await guard.close();
   });
 
+  it('auto_dismiss rejects the dialog at once with accept:false and sets no timer', async () => {
+    received = [];
+    const clock = timersFake();
+    const guard = await startDialogGuard({ wsUrl, policy: 'auto_dismiss', schedule: clock.schedule });
+    await waitFor(() => received.some((m) => m.method === 'Page.enable'));
+
+    serverSend({ method: 'Page.javascriptDialogOpening', sessionId: 'S1', params: { type: 'confirm', message: 'w', url: 'https://a.com' } });
+    await waitFor(() => received.some((m) => m.method === 'Page.handleJavaScriptDialog'));
+    expect(received.find((m) => m.method === 'Page.handleJavaScriptDialog')?.params).toEqual({ accept: false });
+    expect(clock.timers).toHaveLength(0);
+    await guard.close();
+  });
+
   it('auto_accept accepts the dialog at once', async () => {
     received = [];
     const clock = timersFake();
@@ -784,6 +877,92 @@ describe('browser launcher repo and install rules', () => {
     const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{}");');
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "jsonc-parser"');
+  }, 60_000);
+});
+
+describe('browser launcher state, leases and start failures', () => {
+  function managedProfile(name: string) {
+    return { name, mode: 'managed', headless: true, dialogPolicy: 'must_respond', allowedOrigins: [] };
+  }
+
+  it('stops a Chrome that never opens its DevTools endpoint when the start fails', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeExecutable(join(sb.bin, 'silent-chrome'), `
+const fs = require('fs');
+const path = require('path');
+fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'silent-pid.txt'), String(process.pid));
+setInterval(() => {}, 1000);
+`);
+    const env = sandboxEnv(sb, { CHROME_PATH: join(sb.bin, 'silent-chrome') });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile: managedProfile('silent'), ownerPid: process.pid, env, startTimeoutMs: 500 }),
+      ).rejects.toThrow(/DevTools endpoint/);
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    const pidFile = join(sb.root, 'silent-pid.txt');
+    await waitFor(() => existsSync(pidFile));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await waitFor(() => !isAlive(pid));
+  }, 60_000);
+
+  it('does not stop a Chrome that other live sessions use when its endpoint does not answer', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const victim = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const stateDir = join(sb.home, '.omc', 'browser', '.state');
+    mkdirSync(join(stateDir, 'quiet2', 'leases'), { recursive: true });
+    writeFileSync(join(stateDir, 'quiet2.json'), JSON.stringify({
+      chromePid: victim.pid,
+      chromeStart: startTimeOf(victim.pid as number),
+      port: 1,
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/x',
+      startedAt: new Date().toISOString(),
+    }));
+    writeFileSync(join(stateDir, 'quiet2', 'leases', `${other.pid}-1.json`), JSON.stringify({
+      ownerPid: other.pid,
+      runPid: other.pid,
+      createdAt: new Date().toISOString(),
+    }));
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile: managedProfile('quiet2'), ownerPid: process.pid, env: sandboxEnv(sb) }),
+      ).rejects.toThrow(/in use/);
+      expect(isAlive(victim.pid as number)).toBe(true);
+    } finally {
+      process.env.HOME = savedHome;
+      victim.kill();
+      other.kill();
+    }
+  }, 60_000);
+
+  it('clears a lock whose owner file was never written once it is stale', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const lockDir = join(sb.home, '.omc', 'browser', '.state', 'lockprof.lock');
+    mkdirSync(lockDir, { recursive: true });
+    const past = new Date(Date.now() - 120_000);
+    utimesSync(lockDir, past, past);
+    const profile = {
+      name: 'lockprof',
+      mode: 'attach',
+      headless: true,
+      dialogPolicy: 'must_respond',
+      allowedOrigins: [],
+      cdpUrl: 'ws://127.0.0.1:9/devtools/browser/x',
+    };
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const acquired = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(acquired.wsEndpoint).toBe('ws://127.0.0.1:9/devtools/browser/x');
+    } finally {
+      process.env.HOME = savedHome;
+    }
   }, 60_000);
 });
 

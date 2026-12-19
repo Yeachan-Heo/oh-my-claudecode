@@ -99,6 +99,44 @@ describe('integration-branch command', () => {
     expect(process.exitCode).toBe(0);
   });
 
+  it('exits 1 with merge_failed when two sources conflict, so a script does not read the failed merge as success', async () => {
+    git(repo, 'checkout', '-q', '-b', 'c', 'main');
+    writeFileSync(join(repo, 'a.txt'), 'other\n');
+    git(repo, 'add', 'a.txt');
+    git(repo, 'commit', '-q', '-m', 'c');
+    git(repo, 'checkout', '-q', 'main');
+    const command = integrationBranchCommand();
+    await command.parseAsync(
+      ['configure', '--repo-path', repo, '--base-ref', 'main', '--integration-branch', 'integration', '--source-branch', 'a', '--source-branch', 'c'],
+      { from: 'user' },
+    );
+
+    await command.parseAsync(['sync', '--repo-path', repo, '--execute'], { from: 'user' });
+    expect(lastPayload().status).toBe('merge_failed');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('exits 2 with invalid_state when --execute refuses a dirty integration checkout', async () => {
+    const command = integrationBranchCommand();
+    await command.parseAsync(
+      ['configure', '--repo-path', repo, '--base-ref', 'main', '--integration-branch', 'integration', '--source-branch', 'a'],
+      { from: 'user' },
+    );
+    await command.parseAsync(['sync', '--repo-path', repo, '--execute'], { from: 'user' });
+    expect(process.exitCode).toBe(0);
+
+    git(repo, 'checkout', '-q', 'a');
+    writeFileSync(join(repo, 'a3.txt'), 'a3\n');
+    git(repo, 'add', 'a3.txt');
+    git(repo, 'commit', '-q', '-m', 'a3');
+    git(repo, 'checkout', '-q', 'integration');
+    writeFileSync(join(repo, 'dirty.txt'), 'dirty\n');
+
+    await command.parseAsync(['sync', '--repo-path', repo, '--execute'], { from: 'user' });
+    expect(lastPayload().status).toBe('invalid_state');
+    expect(process.exitCode).toBe(2);
+  });
+
   it('exits 2 with an invalid_state payload when the plan is missing', async () => {
     await integrationBranchCommand().parseAsync(['status', '--repo-path', repo], { from: 'user' });
     expect(lastPayload().status).toBe('invalid_state');

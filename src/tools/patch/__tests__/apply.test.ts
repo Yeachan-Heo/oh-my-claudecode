@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
-import { applyPatch, writeChange, type ApplyPatchOptions, type PatchWriter } from '../apply.js';
+import { applyPatch, writeChange, type ApplyPatchOptions, type PatchRestorer, type PatchWriter } from '../apply.js';
+import { undoPatch } from '../undo.js';
+import { writeProjectFile } from '../project-files.js';
 import { PatchError } from '../parser.js';
 import type { PatchTargetResolver } from '../plan.js';
 
@@ -42,6 +44,45 @@ function options(write?: PatchWriter): ApplyPatchOptions {
 function patch(lines: string[]): string {
   return [BEGIN, ...lines, END].join('\n');
 }
+
+describe('applyPatch when a restore fails after a failed write', () => {
+  it('names the stuck file and the undo id, keeps the record, and the undo puts the file back', () => {
+    let writes = 0;
+    const write: PatchWriter = (path, content, mode) => {
+      writes++;
+      if (writes === 2) throw new Error('disk full');
+      writeChange(path, content, mode);
+    };
+    const restore: PatchRestorer = (path, before, mode) => {
+      if (path.endsWith('a.txt')) throw new Error('file is locked');
+      writeProjectFile(path, before as Buffer, mode);
+    };
+
+    const failure = (() => {
+      try {
+        applyPatch(
+          patch(['*** Add File: a.txt', '+hello', '*** Update File: src/app.py', '@@', '-print("Hi")', '+print("Hello")']),
+          { ...options(write), restore },
+        );
+        return null;
+      } catch (error) {
+        return error as PatchError;
+      }
+    })();
+    expect(failure).toBeInstanceOf(PatchError);
+    const message = (failure as PatchError).message;
+    expect(message).toMatch(/Restoring a\.txt failed; undo with id /);
+    expect(message).not.toMatch(/No file was changed/);
+    const id = /undo with id ([0-9a-f-]{36})/.exec(message)?.[1] ?? '';
+    expect(UUID.test(id)).toBe(true);
+    expect(existsSync(join(undoDir, id, 'manifest.json'))).toBe(true);
+    expect(existsSync(join(root, 'a.txt'))).toBe(true);
+
+    undoPatch(undoDir, id, resolver);
+    expect(existsSync(join(root, 'a.txt'))).toBe(false);
+    expect(readFileSync(join(root, 'src', 'app.py'), 'utf8')).toBe('import os\nprint("Hi")\n');
+  });
+});
 
 describe('applyPatch', () => {
   it('applies add, move with an edit, and delete, and reports three operations', () => {

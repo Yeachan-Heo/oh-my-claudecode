@@ -39,6 +39,28 @@ const resolver: PatchTargetResolver = (file, mustExist) => {
   return { path, exists };
 };
 
+describe('undoPatch after the files were edited again', () => {
+  it('refuses to restore a changed file and leaves the later edit and the record in place', () => {
+    const { id } = applyPatch(
+      patch(['*** Update File: src/app.py', '@@', '-print("Hi")', '+print("Hello")']),
+      { root, undoDir, resolve: resolver },
+    );
+    writeFileSync(join(root, 'src', 'app.py'), 'edited later\n');
+
+    expect(() => undoPatch(undoDir, id as string, resolver)).toThrow(/src\/app\.py/);
+    expect(readFileSync(join(root, 'src', 'app.py'), 'utf8')).toBe('edited later\n');
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
+
+  it('refuses to delete an added file that the user kept working in', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    writeFileSync(join(root, 'a.txt'), 'hello\nmore\n');
+
+    expect(() => undoPatch(undoDir, id as string, resolver)).toThrow(/a\.txt/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('hello\nmore\n');
+  });
+});
+
 describe('undoPatch', () => {
   it('restores the bytes of the changed files and removes the added one', () => {
     const appBefore = readFileSync(join(root, 'src', 'app.py'));

@@ -7,6 +7,16 @@ const removed = (text: string): HunkLine => ({ kind: 'remove', text });
 const added = (text: string): HunkLine => ({ kind: 'add', text });
 const hunk = (over: Partial<PatchHunk>): PatchHunk => ({ lines: [], eof: false, line: 1, ...over });
 
+describe('applyHunks on a CRLF file without a final newline', () => {
+  it('reports every match of a one-line context, not only the unterminated last line', () => {
+    // Lines of a CRLF file carry a trailing carriage return, except the last line when the file has no final newline.
+    const lines = ['x\r', '}\r', 'y\r', '}'];
+    expect(() => applyHunks(lines, [hunk({ lines: [ctx('}'), added('z')] })], 'f.txt', true, false)).toThrow(
+      'Found 2 matches for hunk 1 in f.txt',
+    );
+  });
+});
+
 describe('applyHunks', () => {
   it('replaces the matched lines', () => {
     const lines = ['a', 'b', 'c'];

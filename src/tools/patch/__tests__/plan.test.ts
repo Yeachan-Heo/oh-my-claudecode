@@ -29,6 +29,24 @@ const resolver: PatchTargetResolver = (file, mustExist) => {
   return { path, exists };
 };
 
+describe('planPatch on a symbolic link', () => {
+  it('refuses to delete a link, which would delete the file it points to', () => {
+    const linked: PatchTargetResolver = () => ({ path: join(dir, 'old.txt'), exists: true, symlink: true });
+    expect(() => planPatch(parsePatch([BEGIN, '*** Delete File: link.txt', END].join('\n')), linked)).toThrow(
+      /symbolic link/,
+    );
+  });
+
+  it('refuses to move a link away, which would move the file it points to', () => {
+    const linked: PatchTargetResolver = (file) =>
+      file === 'link.txt'
+        ? { path: join(dir, 'old.txt'), exists: true, symlink: true }
+        : { path: resolve(dir, file), exists: false };
+    const ops = parsePatch([BEGIN, '*** Update File: link.txt', '*** Move to: moved.txt', '@@', '-gone', '+here', END].join('\n'));
+    expect(() => planPatch(ops, linked)).toThrow(/symbolic link/);
+  });
+});
+
 function plan(lines: string[]): PlannedChange[] {
   return planPatch(parsePatch([BEGIN, ...lines, END].join('\n')), resolver);
 }

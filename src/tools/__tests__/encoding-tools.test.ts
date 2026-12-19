@@ -43,6 +43,22 @@ afterAll(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+describe('text_read and text_edit size limit', () => {
+  const big = () => fileWith(Buffer.alloc(16 * 1024 * 1024 + 1, 0x61));
+
+  it('text_read refuses a file over 16 MiB and does not decode it', async () => {
+    const result = await read({ path: big(), encoding: 'utf8' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('16 MiB');
+  });
+
+  it('text_edit refuses a file over 16 MiB before it reads it', async () => {
+    const result = await edit({ path: big(), old_string: 'a', new_string: 'b', encoding: 'utf8' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('16 MiB');
+  });
+});
+
 describe('text_read', () => {
   // chardet gives a text of 10 or fewer double-byte characters a confidence of 10, so this sample needs the encoding named.
   it('shows a header with the named encoding, line ends and BOM, then the numbered lines', async () => {
