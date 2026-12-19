@@ -8,12 +8,11 @@
  */
 
 import { statSync } from 'node:fs';
-import { snapshotTag, splitLines } from './edit-apply.mjs';
+import { snapshotTag } from './edit-apply.mjs';
 import { readRegularFile } from './regular-file.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const TAG_LINE_MAX = 120;
-const LONG_LINE = 2000;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 
 /** The line that opens a Read result: [PATH#TAG], at most 120 characters. The path is cut from the left when it is too long. */
@@ -22,12 +21,6 @@ export function hashlineTagLine(displayPath, text) {
   const room = TAG_LINE_MAX - 1 - tag.length;
   const path = displayPath.length > room ? displayPath.slice(displayPath.length - room) : displayPath;
   return `[${path}${tag}`;
-}
-
-/** The anchor lines (1-based) that are longer than 2000 characters. `lines` are the anchor lines; `text` is the file on disk. */
-export function unseenLines({ text, lines }) {
-  const all = splitLines(text).lines;
-  return lines.filter((n) => (all[n - 1] ?? '').length > LONG_LINE);
 }
 
 /**
