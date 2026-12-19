@@ -208,7 +208,7 @@ describe('global recovery request store', () => {
   it('publishes a final failure with worker_binary_attestation_failed, the code a recovery reports when the worker binary changed', () => {
     reserveForFinal('binary-changed', 'recovery-binary');
     const result = { ...failureResult('binary-changed', 'recovery-binary'), error: 'worker_binary_attestation_failed' as const };
-    writeRecoveryFinal(cwd, { schema_version: 1, kind: 'final', request_id: 'binary-changed', recovery_id: 'recovery-binary', team_name: 'deleted-team', worker_name: 'worker-a', outcome: 'failed', result, continuation: 'none', adoption: 'not_started', services: 'synced', manifest: 'synced', completed_at: new Date().toISOString(), expires_at: '2099-01-01T00:00:00.000Z' });
+    writeRecoveryFinal(cwd, { schema_version: 1, kind: 'final', request_id: 'binary-changed', recovery_id: 'recovery-binary', team_name: 'deleted-team', worker_name: 'worker-a', outcome: 'failed', result, error: { code: 'worker_binary_attestation_failed', commit_uncertain: false }, continuation: 'none', adoption: 'not_started', services: 'terminal_degraded', manifest: 'repair_required', completed_at: new Date().toISOString(), expires_at: '2099-01-01T00:00:00.000Z' });
     expect(readRecoveryFinalState(cwd, 'binary-changed')).toMatchObject({ kind: 'valid', final: { result: { error: 'worker_binary_attestation_failed' } } });
   });
 
