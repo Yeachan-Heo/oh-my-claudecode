@@ -1480,6 +1480,7 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 ```bash
 omc hud                              # Render the current HUD statusline
 omc team status <team-name>          # Inspect a running team job
+omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```

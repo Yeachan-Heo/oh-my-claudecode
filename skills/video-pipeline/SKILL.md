@@ -1,6 +1,6 @@
 ---
 name: video-pipeline
-description: "Plan and run a multi-agent video production with omc team: intake, approved brief, role library, requirement check, team start, dependent tasks, monitoring."
+description: "Plan and run a multi-agent video production with omc team: intake, approved brief, role library, requirement check, team start per phase, monitoring."
 disable-model-invocation: true
 level: 3
 ---
@@ -21,7 +21,7 @@ Adapted from the kanban video orchestrator in hermes-agent (MIT), `optional-skil
 ## Workflow
 
 ```
-DISCOVER -> BRIEF -> TEAM DESIGN -> REQUIREMENTS -> START -> DISPATCH -> MONITOR
+DISCOVER -> BRIEF -> TEAM DESIGN -> REQUIREMENTS -> START -> NEXT PHASE -> MONITOR
 ```
 
 ### 1. Discover
@@ -34,7 +34,7 @@ Write `.omc/video/<slug>/brief.md` from `assets/brief.md.tmpl`. Fill the `requir
 
 ### 3. Team design
 
-Pick roles from `references/role-archetypes.md`. The session is the director; it does not work as a worker. Compose 4 to 7 worker roles: at least one renderer and an editor, plus whatever the brief needs. For each worker write `.omc/video/<slug>/roles/<role>.md` with its scope, its tools, its output files, and the skills it may load.
+Pick roles from `references/role-archetypes.md`. The session is the director; it does not work as a worker. Compose 4 to 7 worker roles: at least one renderer and an editor, plus whatever the brief needs. The editor reads the clips, so it runs in a later phase (step 6). For each worker write `.omc/video/<slug>/roles/<role>.md` with its scope, its tools, its output files, and the skills it may load.
 
 ### 4. Requirements
 
@@ -51,29 +51,31 @@ Exit code 1 lists the missing names as `missing env: NAME` or `missing bin: NAME
 
 ### 5. Start
 
-Start one team with a shared launch text that points every worker at the brief. Use `--json` so the reply carries the team name:
+Start one team for the current phase. Each worker gets one numbered line of the launch text as its whole task, so every line names the worker's role, the brief, the role file and the output files. Every line is numbered, and `N` is the number of lines. Use `--json` so the reply carries the team name:
 
 ```bash
-omc team N:claude:executor --no-decompose --json "Video <slug>: read .omc/video/<slug>/brief.md and your task with omc team api list-tasks. Your task names your role file under .omc/video/<slug>/roles/. Write only to .omc/video/<slug>/."
+omc team 3:claude:executor --json "1. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-01/clip.mp4. Write only to .omc/video/<slug>/.
+2. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-02/clip.mp4. Write only to .omc/video/<slug>/.
+3. Writer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/writer.md. Produce .omc/video/<slug>/script.md. Write only to .omc/video/<slug>/."
 ```
 
-`N` is the number of worker roles. `--no-decompose` gives every worker the full launch text instead of splitting it.
+Do not add `--no-decompose`: it gives every worker the whole launch text instead of its line. The start splits the numbered lines into one scope per worker, and it refuses a count that does not match `N`.
 
-The start creates one startup task per worker, owned by `worker-1` to `worker-N`, each with the launch text as its description. A worker claims its own startup task and marks it done before it exits. The launch text names no role for a particular worker, so the role for each worker comes from the dispatch tasks in step 6.
+The start creates one startup task per worker, owned by `worker-1` to `worker-N`. Its description is that worker's line, so the task is the worker's real work. A worker claims its task, does it, marks it done and exits. No task is created for a running worker after the start; see step 6.
 
 The reply's `teamName` is the team name for every later `omc team api` call. The runtime may add a suffix to the slug to avoid a name in use, so do not build the name from the launch text.
 
-### 6. Dispatch
+### 6. Next phase
 
-Create one task per scene or deliverable with `omc team api create-task --json`, using the `teamName` from step 5. Set `owner` to the worker that does it. Put the role name in the first sentence of the description, then the output file paths and the role file path. Leave `blocked_by` out for a task that can start at once. Give it the ids of the tasks it waits for only when those ids come from earlier `create-task` replies (`data.task.id`); do not reuse the ids of the startup tasks or ids from examples:
+A worker exits after its task, so a task added to a running team has no worker to run it. A role that needs the output of an earlier role goes in a later phase. Finish the earlier phase first:
 
-```bash
-omc team api create-task --input '{"team_name":"<teamName from step 5>","subject":"renderer: scene 1","description":"Renderer role. Read .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-01/clip.mp4.","owner":"worker-2"}' --json
-```
+1. Check with `omc team api list-tasks --input '{"team_name":"<teamName from step 5>"}' --json` that every task of the team is `completed`.
+2. Shut the team down with `omc team shutdown <teamName from step 5>`.
+3. Start the next team with the numbered lines of the next phase (step 5). Its lines read the files the earlier phase wrote.
 
-Create the renderer tasks first, then the editor's task with `blocked_by` set to the ids of every clip task. Use `update-task` to change `blocked_by` later. Owner is set at creation time. Use the smallest graph that still runs in parallel.
+For example, phase 1 renders the clips, and phase 2 is the editor, whose line reads `.omc/video/<slug>/scenes/*/clip.mp4`. Use the smallest number of phases that still runs in parallel within each one.
 
-After the first dispatch, check with `list-tasks` that the owner has claimed the task (status `in_progress`). This flow has not been run end to end on a live team. If a task created after start stays pending while its owner is idle or gone, stop, report it to the user, and do not create the rest of the graph.
+If a task fails, or stays `in_progress` after its worker has exited, stop, report it to the user, and do not start the next phase. This phased flow is built from the start path above but has not been run end to end on a live team: check the first phase's task list before starting the second.
 
 ### 7. Monitor
 
@@ -82,7 +84,7 @@ Follow the team with `omc team status <team>` and `omc team api list-tasks --inp
 ## Rules
 
 1. Interview before the brief. Three baseline questions, then 2 to 4 at a time.
-2. The brief is the contract. Get the user's approval, and re-create tasks when it changes. Never edit a running team's scope in place.
+2. The brief is the contract. Get the user's approval, and start the affected phase again when it changes. Never edit a running team's scope in place.
 3. One work directory per video: `.omc/video/<slug>/`. Every worker reads and writes there.
 4. The director never executes. Concrete work is always a task for a worker.
 5. Do not over-decompose. Aim for the smallest task graph that still parallelizes well.

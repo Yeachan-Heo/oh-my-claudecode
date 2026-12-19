@@ -22,10 +22,10 @@ Run `omc team api --help` to see the operations available in your version.
 
 ## Healthy signs
 
-- Tasks move from pending to in progress to completed in dependency order.
+- Each task of the team moves from pending to in progress to completed.
 - A worker's output files appear in `.omc/video/<slug>/` as the task description says.
 - No task is retried more than once.
-- Dependent tasks start once their `blocked_by` tasks complete.
+- The next phase starts only after every task of the previous team is completed.
 
 ## Warning signs
 
@@ -33,25 +33,24 @@ Run `omc team api --help` to see the operations available in your version.
 |---------|--------------|--------|
 | A task is in progress with no new output for a long time | Worker is stuck or waiting on input | Read its pane or `read-task`; send a note with `send-message`. |
 | The same task fails twice | Reproducible error: missing key, bad spec, missing binary | Read the error, fix the cause (set the variable, install the binary), then re-run. |
-| Tasks stay pending | Dependency on a task that never completes, or a wrong `blocked_by` id | Check `blocked_by` with `list-tasks`; correct it with `update-task`. |
+| Tasks stay pending | The worker of the task exited, or never started | Check `omc team status`. A task of an exited worker will not run: shut the team down and start the phase again. |
 | Tasks finish in seconds with empty output | The task description was too thin | Re-create the task with the scene, file paths, and the role file path. |
-| A renderer keeps failing on the same scene | The brief asks for something the tool cannot do | Change the brief, then re-create the affected tasks. Do not keep retrying the renderer. |
-| No worker picks up a task | Team not started, or the task has no owner | Check `omc team status`; set `owner` when the task is created. |
+| A renderer keeps failing on the same scene | The brief asks for something the tool cannot do | Change the brief, then start the affected phase again. Do not keep retrying the renderer. |
+| No worker picks up its task | Team not started, or the worker did not claim its task | Check `omc team status`; start the phase again. |
 
 ## Interventions
 
 ### Reject output
-1. Send the worker a note with the exact fix: which file, which scene, what to change.
-2. Create a follow-up task for the same role with `blocked_by` set to the original task id, and a description that names the rejected file.
+If the worker is still running, send it a note with the exact fix: which file, which scene, what to change. If it has exited, shut the team down and start a rework team with one numbered line that names the rejected file, the scene and the role file.
 
-### Add a task mid-run
-Create the task with `omc team api create-task` and `blocked_by` pointing at the tasks it needs. Then update the tasks that now depend on it, using `update-task` with `blocked_by`.
+### Add work mid-run
+Do not add a task to a running team. Start a new team with the numbered lines of the added work once the running team has finished or been shut down.
 
 ### Stop a stuck worker
 Send a note first. If the worker still does not respond, shut the team down with `omc team shutdown <team>` and re-start it with the remaining tasks. Shutdown ends every worker in the team.
 
 ### Change the brief
-Stop the team, edit `brief.md`, get the user's approval again, then re-create the affected tasks. Do not edit scope while workers are running.
+Stop the team, edit `brief.md`, get the user's approval again, then start the affected phase again. Do not edit scope while workers are running.
 
 ## Finish
 

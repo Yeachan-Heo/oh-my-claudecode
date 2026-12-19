@@ -20,7 +20,7 @@ export const ESCALATION_SEVERITIES = ["MEDIUM", "HIGH", "CRITICAL"] as const;
 export type EscalationSeverity = (typeof ESCALATION_SEVERITIES)[number];
 
 /** Where an escalation goes: `inbox` is the SessionStart view, the others are notification platforms. */
-export const ESCALATION_ROUTES = ["inbox", "telegram", "discord", "slack", "webhook"] as const;
+export const ESCALATION_ROUTES = ["inbox", "telegram", "discord", "slack", "feishu", "webhook"] as const;
 export type EscalationRoute = (typeof ESCALATION_ROUTES)[number];
 
 export interface EscalationSettings {
@@ -184,6 +184,7 @@ const ROUTE_PLATFORMS: Record<Exclude<EscalationRoute, "inbox">, NotificationPla
   telegram: ["telegram"],
   discord: ["discord", "discord-bot"],
   slack: ["slack", "slack-bot"],
+  feishu: ["feishu"],
   webhook: ["webhook"],
 };
 

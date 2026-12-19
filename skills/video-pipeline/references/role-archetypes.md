@@ -2,7 +2,7 @@
 
 A library of roles for video production. Compose a team from it; do not clone a fixed roster. Most videos need 4 to 7 roles. The director is always present, and it is the session running this skill, not a worker.
 
-Each role becomes one worker in `omc team` and one role file `.omc/video/<slug>/roles/<role>.md`. `omc team` has a fixed list of agent roles, so the library role name is written into the first sentence of the worker task instead of the agent role.
+Each role becomes one worker in `omc team` and one role file `.omc/video/<slug>/roles/<role>.md`. `omc team` has a fixed list of agent roles, so the library role name is written into the first sentence of the worker's numbered line instead of the agent role.
 
 Tools use Claude Code names. Skills named below that are not part of OMC (for example `ascii-video`, `manim-video`, `comfyui`) are external: the user must have them installed before the team starts, and the brief lists them under `requires:` or in the scene notes.
 
@@ -28,7 +28,7 @@ Tools use Claude Code names. Skills named below that are not part of OMC (for ex
 
 ### director
 
-The vision holder. Reads the brief, approves the team, creates the tasks with `omc team api create-task`, reads worker output, and asks for changes through task updates. The director never renders, edits media, or writes scene files itself. Any concrete work becomes a task for a worker.
+The vision holder. Reads the brief, approves the team, starts each phase's team with its numbered lines, reads worker output, and asks for changes by starting a rework phase. The director never renders, edits media, or writes scene files itself. Any concrete work becomes a worker's line in a team's start.
 
 - **Tools:** none beyond coordination (`omc team api`, `omc team status`)
 - **Outputs:** `brief.md`

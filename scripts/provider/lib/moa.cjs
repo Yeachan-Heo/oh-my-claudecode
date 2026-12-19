@@ -131,8 +131,8 @@ function textOf(content) {
   return content.filter((block) => block && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
 }
 
-// Key of the turn a request belongs to: a hash of the text of its opening user message (a user message without
-// tool_result) and the number of user turns up to it. Tool iterations of one turn share the key. Null without a user turn.
+// Key of the turn a request belongs to inside one conversation: a hash of the text of its opening user message (a user
+// message without tool_result) and the number of user turns up to it. Tool iterations of one turn share the key. Null without a user turn.
 function turnKeyOf(messages) {
   let turns = 0;
   let opening = null;
@@ -144,6 +144,18 @@ function turnKeyOf(messages) {
   if (opening === null) return null;
   const digest = createHash('sha256').update(textOf(opening.content)).digest('hex');
   return `${digest}:${turns}`;
+}
+
+// Key of the advice of a request. Advice is shared only by the requests of one session, one agent and one preset, so two
+// conversations that open with the same text never read each other's advice. A request without a session header has no
+// identity to share by: its key is its whole message history, so nothing is shared. Null without a user turn.
+function adviceKeyOf({ preset, session, agent, messages }) {
+  const turn = turnKeyOf(messages);
+  if (turn === null) return null;
+  if (session === null) {
+    return JSON.stringify([preset, null, null, createHash('sha256').update(JSON.stringify(messages)).digest('hex')]);
+  }
+  return JSON.stringify([preset, session, agent ?? null, turn]);
 }
 
 const lastUserIsToolResult = (messages) => {
@@ -193,7 +205,7 @@ function adviceBlock(answers) {
   return `<moa-advice>\nAnswers of reference models to the same request. Weigh them, then answer yourself and call tools as needed.\n\n${parts.join('\n\n')}\n</moa-advice>`;
 }
 
-// Advice of recent turns, keyed by turn key. Least recently used entries leave first.
+// Advice of recent turns, keyed by adviceKeyOf. Least recently used entries leave first.
 class AdviceCache {
   constructor(size = ADVICE_CACHE_SIZE) {
     this.size = size;
@@ -229,7 +241,7 @@ module.exports = {
   describePresets,
   presetOfModel,
   textOf,
-  turnKeyOf,
+  adviceKeyOf,
   runsReferences,
   referenceBody,
   aggregatorBody,
