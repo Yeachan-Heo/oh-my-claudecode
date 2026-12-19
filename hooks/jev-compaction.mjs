@@ -415,6 +415,8 @@ const USER_CHARS = 4000;
 // Text is cut before masking so a huge result or message costs bounded time; the cut keeps this much more
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
+// The characters of a serialised call input the state keeps (its input field).
+const STATE_INPUT_JSON_CHARS = STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS;
 const USER_MESSAGES = 3;
 const MIN_TURNS_BETWEEN = 5;
 // The checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT): the model that writes the summary and its timeout; the characters of the conversation it reads.
@@ -667,12 +669,12 @@ const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
 const SECRET_PATH = new RegExp([
-  String.raw`[\\/][^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
+  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
   `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
   String.raw`\.git-credentials\b`,
-  String.raw`[\\/]\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
+  String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`[\\/][^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
+  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
   `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
@@ -1690,10 +1692,13 @@ export function omitSecretLines(text, privatePaths) {
   return s.split('\n').map((line) => (namesSecretPath(line, privatePaths) ? SECRET_LINE : line)).join('\n');
 }
 
-// The input of a call as sent: every string and every key through omitSecretLines.
-function sentInputJson(input, privatePaths) {
+// The input of a call as sent: every string through omitSecretLines and maskSecrets before it is serialised (as archMaskedInput does), so a quoted
+// value (`curl -u "alice:x"`) is read as written and not in its escaped form; every key through omitSecretLines. A string is cut to `keep` plus
+// MASK_SLACK_CHARS characters before maskSecrets, `keep` being the most of the serialised input the caller keeps (a serialised string is never shorter
+// than its text), so a long input costs bounded time. Exported for the tests of the sent input.
+export function sentInputJson(input, privatePaths, keep) {
   const clean = (v) => {
-    if (typeof v === 'string') return omitSecretLines(v, privatePaths);
+    if (typeof v === 'string') return maskSecrets(omitSecretLines(v, privatePaths).slice(0, keep + MASK_SLACK_CHARS));
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [omitSecretLines(k, privatePaths), x]));
     return v;
   };
@@ -6548,7 +6553,7 @@ export async function reduceToLimit(c) {
 async function askTie($, cfg, group, ctx) {
   const named = group.map((x, n) => ({ x, name: `t${n + 1}` }));
   const fieldsOf = ({ x }) => (x.kind === 'result'
-    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
+    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
     : x.kind === 'series'
       ? { row: x.item.row, kind: 'trace_series', author: 'module', text: seriesQuestion(x.item.body), length: x.item.chars, age_turns: x.item.age_turns, current_turn: x.item.current_turn, in_tail: x.item.in_tail, has_file: true, repeated: x.item.repeated, agent_session: x.item.agent_session, series: x.item.f2 }
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
@@ -8085,7 +8090,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
       c.question = `r${k + 1}`;
       results[c.question] = {
         tool: c.note ? NOTE_LABEL : c.use.tool,
-        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS),
+        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS),
         result: maskedHeadTail(c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths),
         chars: c.resultChars,
         ...(c.res.isError ? { error: true } : {}),
@@ -8097,7 +8102,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     if (cfg.fullInput) {
       const keys = batch.map((c) => c.question);
       const cap = windowBytesOf(cfg);
-      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, cap + MASK_SLACK_CHARS)))));
+      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, cap + MASK_SLACK_CHARS).slice(0, cap + MASK_SLACK_CHARS)))));
       const texts = batch.map((c) => maskedHeadTail(c.res.text || '', Math.ceil((cap * 2) / 3), Math.floor(cap / 3), cfg.privatePaths));
       const fit = fitBatchTexts(cfg, user, keys, results, questions, inputs, texts);
       if (fit) keys.forEach((key, i) => { results[key].input = fit[i].input; results[key].result = fit[i].result; });
