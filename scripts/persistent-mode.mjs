@@ -29,7 +29,7 @@ import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
-import { currentBlockerClassification, isCappedReviewRefusalCurrent, ultragoalPlanDir } from "./lib/ultragoal-plan.mjs";
+import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -1159,16 +1159,11 @@ function isUltragoalTerminalState(state, omcRoot) {
   const phase = normalizePhaseValue(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(ultragoalPlanDir(omcRoot, state.plan_id), "goals.json"));
-  if (!plan || typeof plan !== "object") return false;
-  // The plan's own verdict (written with every save) decides first; plans written before the field existed use the rule below.
-  if (typeof plan.resolved === "boolean") return plan.resolved;
-  if (plan.aggregateCompletion?.status === "complete") return true;
-  if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
-  return plan.goals.filter((goal) => goal?.steeringStatus !== "superseded").every((goal) => {
-    const status = normalizePhaseValue(goal?.status);
-    return status === "complete" || status === "review_blocked";
-  });
+  // The plan-aware judgement (the plan the state names, or the only plan under plans/, and the plan's own verdict) runs with
+  // OMC_JEV_STOP_PROGRESS=1 or when the state names a plan. Otherwise the legacy goals.json decides, as before.
+  const planAware = stopProgressEnabled() || hasPlanId(state.plan_id);
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, state.plan_id) : join(omcRoot, "ultragoal");
+  return ultragoalPlanTerminal(readJsonFile(join(planDir, "goals.json")), planAware);
 }
 
 function getUltragoalObjective(state, omcRoot) {

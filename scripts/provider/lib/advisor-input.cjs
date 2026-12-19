@@ -59,9 +59,14 @@ const MARKER_RESERVE = 64;
 // provider answers under .omc/artifacts while a review is running, and those writes must not make the diff hash stale or
 // enter the reviewed input. Other .omc paths (committed project skills under .omc/skills) stay in the diff.
 const OMC_STATE_EXCLUDE = [':(exclude).omc/state', ':(exclude).omc/artifacts'];
+const OMC_STATE_PATHS = ['.omc/state', '.omc/artifacts'];
 // The diff text is parsed by prefix, so it must not depend on the user's git configuration (external diff tools, colour,
 // textconv, mnemonicPrefix or noprefix). Every `git diff` of the review passes these flags.
-const GIT_DIFF_FORMAT = ['--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
+// A rename is shown as a deletion and an addition with their lines (--no-renames), so a file moved without a change is reviewed.
+const GIT_DIFF_FORMAT = ['--no-ext-diff', '--no-color', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
+// A blank context line is printed as a space, whatever diff.suppressBlankEmpty says: parseDiff keeps only rows that start with
+// ' ', '+' or '-', and the line numbers depend on every context row.
+const GIT_DIFF_CONFIG = ['-c', 'diff.suppressBlankEmpty=false'];
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
@@ -303,8 +308,8 @@ function buildInput({ env, question, planSection, context, token }) {
   const git = (args) => spawnSync('git', ['-C', base, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   const gitOk = (result) => result && result.status === 0 ? String(result.stdout || '') : null;
   const head = base ? gitOk(git(['rev-parse', 'HEAD']))?.trim() || null : null;
-  const statText = base ? gitOk(git(['diff', ...GIT_DIFF_FORMAT, diffBase, '--stat', '--', '.', ...OMC_STATE_EXCLUDE])) : null;
-  const diffText = base ? gitOk(git(['diff', ...GIT_DIFF_FORMAT, diffBase, '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const statText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--stat', '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const diffText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', '.', ...OMC_STATE_EXCLUDE])) : null;
   const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE])) || '').split('\n').filter(Boolean) : [];
   // Fixed sections: context, plan, question (fields; materials trimmed to head plus tail).
   const sections = [];
@@ -328,6 +333,10 @@ function buildInput({ env, question, planSection, context, token }) {
   const core = sections.join('\n');
   let left = S.input - core.length;
   const skippedDiff = [];
+  // Tracked changes under the excluded state paths are not in the diff. They are reported as omitted, so the gate refuses
+  // instead of approving a diff that holds files the reviewer did not see.
+  const excludedTracked = base ? (gitOk(git(['diff', '--name-only', '--no-renames', '-z', diffBase, '--', ...OMC_STATE_PATHS])) || '').split('\0').filter(Boolean) : [];
+  for (const name of excludedTracked) skippedDiff.push(`${name} (tracked under .omc/state or .omc/artifacts, excluded from the review)`);
   const skippedFiles = [];
   const skippedUntracked = [];
   const partialFiles = []; // embedded only up to the input budget
@@ -351,7 +360,7 @@ function buildInput({ env, question, planSection, context, token }) {
       if (wp.binary) { skippedDiff.push(`${wp.file} (binary)`); continue; }
       // A file without hunks (mode-only change, pure rename, empty new file) has no lines the reviewer can cite; its header
       // rows are not embedded, so it is reported as omitted and the gate refuses.
-      if (wp.hunks.length === 0) { skippedDiff.push(`${wp.file} (no hunks: mode, rename or empty file; header not embedded)`); continue; }
+      if (wp.hunks.length === 0) { skippedDiff.push(`${wp.file} (no hunks: a mode-only change or an empty file; header not embedded)`); continue; }
       const embedded = embedDiffFile(wp, Infinity);
       const block = embedded.lines.join('\n');
       if (wp.deleted) {
@@ -508,7 +517,7 @@ function redactPatterns(text) {
 // worktree or on a git failure.
 function collectTaskDiff(base, diffBase = 'HEAD') {
   if (!base) return { ok: false, text: '' };
-  const g = spawnSync('git', ['-C', base, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const g = spawnSync('git', ['-C', base, ...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (!g || g.status !== 0) return { ok: false, text: '' };
   let text = String(g.stdout || '');
   const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });

@@ -58,6 +58,8 @@ Exit codes:
   12  refused: secret-like text in the diff; the provider was not called
   13  round limit reached; escalate to the user
   14  refused: a changed file is not shown to the reviewer in full (named on stderr); the provider was not called
+
+Windows: not supported yet. The whole prompt is one command-line argument, and the Windows limit is about 32 000 characters.
 `;
 
 class GateExit extends Error {
@@ -220,7 +222,7 @@ interface Judgment {
 
 // The changed files of the task: the merge-base diff names and the untracked files, the set the reviewer input is built from.
 function changedFiles(root: string, mergeBase: string): string[] {
-  const tracked = git(root, ['diff', '--name-only', '-z', mergeBase, '--', '.', ...OMC_STATE_EXCLUDES]);
+  const tracked = git(root, ['diff', '--name-only', '--no-renames', '-z', mergeBase, '--', '.', ...OMC_STATE_EXCLUDES]);
   const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.', ...OMC_STATE_EXCLUDES]);
   if (tracked.status !== 0 || untracked.status !== 0) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'cannot list the changed files');
   return [...tracked.stdout.split('\0'), ...untracked.stdout.split('\0')].filter((name) => name.length > 0);
@@ -358,8 +360,14 @@ function runReview(args: readonly string[]): number {
     );
   }
   const prompt = `${role}\n\n${built.prompt}`;
+  // The input cap counts characters; the prompt goes to the provider as one argument, which is limited in bytes. A prompt over
+  // the byte limit is not sent: the review is incomplete, not failed.
   if (Buffer.byteLength(prompt) > PROMPT_BYTES) {
-    throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `prompt over ${PROMPT_BYTES} bytes after the input cap`);
+    throw new GateExit(
+      EXTRAGOAL_EXIT.INCOMPLETE_INPUT,
+      `review incomplete, not sent to the provider: the prompt is over ${PROMPT_BYTES} bytes (100000 bytes in total, the input cap counts characters). `
+      + 'Split the branch so that the review fits.',
+    );
   }
 
   const startHash = createHash('sha256').update(diff.text).digest('hex');

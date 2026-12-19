@@ -189,12 +189,30 @@ describe('omc ultragoal CLI', () => {
       await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first']);
       await ultragoalCommand(['complete-goals']);
       captured.out.length = 0;
-      await ultragoalCommand(['steer', '--kind', 'add_subgoal', '--title', 'Extra', '--objective', 'Do the extra work.']);
+      const steering = ['--evidence', 'the blocker needs a separate story', '--rationale', 'keeps the blocked story honest'];
+      await ultragoalCommand(['steer', '--kind', 'add_subgoal', '--title', 'Extra', '--objective', 'Do the extra work.', ...steering]);
       expect(process.exitCode).toBe(0);
       expect(captured.out.join('\n')).toMatch(/ultragoal steer accepted: add_subgoal/);
-      await ultragoalCommand(['steer', '--kind', 'add_subgoal', '--title', 'Extra']);
+      await ultragoalCommand(['steer', '--kind', 'add_subgoal', '--title', 'Extra', ...steering]);
       expect(process.exitCode).toBe(1);
-      expect(captured.err.join('\n')).toMatch(/steer rejected: add_subgoal requires --objective/);
+      expect(captured.err.join('\n')).toMatch(/steer rejected: .*add_subgoal requires --objective/);
+    });
+  });
+
+  it('steer split_subgoal takes each --child as a title and an objective, and refuses a child without a title', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await ultragoalCommand(['complete-goals']);
+      captured.out.length = 0;
+      const steering = ['--goal-id', 'G002-second', '--evidence', 'the second goal is too big', '--rationale', 'split it into two stories'];
+      await ultragoalCommand(['steer', '--kind', 'split_subgoal', ...steering, '--child', 'Alpha::Do alpha.', '--child', 'Beta::Do beta.']);
+      expect(process.exitCode).toBe(0);
+      expect(captured.out.join('\n')).toMatch(/ultragoal steer accepted: split_subgoal/);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ title?: string }> };
+      expect(plan.goals.map((goal) => goal.title)).toEqual(expect.arrayContaining(['Alpha', 'Beta']));
+      await ultragoalCommand(['steer', '--kind', 'split_subgoal', ...steering, '--child', 'Lonely']);
+      expect(process.exitCode).toBe(1);
+      expect(captured.err.join('\n')).toMatch(/Replacement goals require a title and an objective/);
     });
   });
 

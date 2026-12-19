@@ -13,6 +13,7 @@ Use only when the user explicitly asks for an external review of a finished bran
 
 - Work on a feature branch (not the default branch). All changes are committed. Name the base branch.
 - `omc extragoal review` refuses with exit 2 when any of this fails. Do not work around the refusal.
+- Not supported on Windows yet: the whole prompt is one command-line argument, and the Windows limit is about 32 000 characters.
 
 ## Stage 1: review
 
@@ -22,7 +23,7 @@ Run:
 omc extragoal review --base <base> --provider <codex|gemini>
 ```
 
-The command builds the reviewer input itself (merge-base diff, shown line numbers, a control token, the reviewer role). Do not write the reviewer prompt, do not edit the input, do not pass the `--allow-*` flags unless the user asks.
+On plugin-only installs, where `omc` is not on PATH, replace the `omc` prefix with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). The command builds the reviewer input itself (merge-base diff, shown line numbers, a control token, the reviewer role). Do not write the reviewer prompt, do not edit the input, do not pass the `--allow-*` flags unless the user asks.
 
 ## Stage 2: read the exit code
 
@@ -33,7 +34,7 @@ The command builds the reviewer input itself (merge-base diff, shown line number
 | 11 | No valid verdict (format, token, citation, stale diff). The round is not used | Fix the cause (for a stale diff: the reviewer changed the tree, remove its output), rerun |
 | 12 | Secret-like text in the diff; the provider was not called | Remove the secret from the branch; the gate has no waiver |
 | 13 | Round limit reached (round 1 plus two re-signs) | Stop. Escalate to the user with `omc extragoal status` |
-| 14 | A changed file is not shown to the reviewer in full (named on stderr); the provider was not called | Not approved. Split the branch so every file fits the input budget, or review the named files by hand |
+| 14 | A changed file is not shown to the reviewer in full (named on stderr), a tracked file under `.omc/state` or `.omc/artifacts`, a binary file, a mode-only change or an empty file, or a prompt over 100000 bytes; the provider was not called | Not approved. Split the branch so every file fits the input budget, or review the named files by hand |
 | 2 | Configuration error (message on stderr) | Fix the cause; do not change the reviewer |
 
 ## Stage 3: triage every concern

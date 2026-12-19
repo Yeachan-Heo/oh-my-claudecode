@@ -7,8 +7,9 @@ import { join } from "node:path";
 
 const PLAN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
-// Ledger events after which a blocker classification no longer describes the active goal.
-const STALE_CLASSIFICATION_EVENTS = new Set([
+// Ledger events after which a blocker classification no longer describes the active goal. Mirrors CLASSIFICATION_STALE_EVENTS
+// in src/ultragoal/artifacts.ts; a parity test keeps the two lists equal.
+export const STALE_CLASSIFICATION_EVENTS = new Set([
   "goal_started",
   "goal_resumed",
   "goal_retried",
@@ -33,6 +34,26 @@ const RESUMING_AFTER_CAPPED_REFUSAL = new Set([
   "aggregate_completed",
   "steering_accepted",
 ]);
+
+export function hasPlanId(planId) {
+  return typeof planId === "string" && PLAN_ID_PATTERN.test(planId);
+}
+
+// The terminal verdict of a plan's goals.json. planAware (the switch OMC_JEV_STOP_PROGRESS=1, or a plan_id in the state): the
+// plan's own `resolved` verdict decides first, and superseded goals are not counted. Otherwise the rule the hooks had before
+// plans existed: every goal complete or review_blocked.
+export function ultragoalPlanTerminal(plan, planAware) {
+  if (!plan || typeof plan !== "object") return false;
+  if (planAware && typeof plan.resolved === "boolean") return plan.resolved;
+  if (plan.aggregateCompletion?.status === "complete") return true;
+  if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
+  return plan.goals
+    .filter((goal) => !planAware || goal?.steeringStatus !== "superseded")
+    .every((goal) => {
+      const status = typeof goal?.status === "string" ? goal.status.trim().toLowerCase() : "";
+      return status === "complete" || status === "review_blocked";
+    });
+}
 
 // Directory of the plan. A valid planId (the state's plan_id) names .omc/ultragoal/plans/<planId>. Without one, the same
 // order as resolveActivePlanId in src/ultragoal/artifacts.ts: the legacy .omc/ultragoal when its goals.json exists, else

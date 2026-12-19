@@ -123,6 +123,13 @@ ceiling is opt-in: unset means no ceiling, and so does `0`.
   `steering_accepted`). `goal_failed` and `goal_blocked` do not end the release.
   The release needs `OMC_JEV_STOP_PROGRESS=1`, like the other progress releases;
   without it the Stop block is unchanged.
+- **Several plans**: the hook reads the plan named by `plan_id` in the session
+  state. The CLI records it under `OMC_SESSION_ID`, or else under
+  `CLAUDE_CODE_SESSION_ID`, the session id Claude Code sets in Bash commands. Without
+  either, the hook reads the legacy directory, which holds no plan, so these
+  releases do not apply; pass `--plan-id` to keep the plans apart. The plan's own
+  `resolved` verdict and the superseded-goal filter of the Stop judgement apply
+  with `OMC_JEV_STOP_PROGRESS=1` or when the state names a plan.
 
 ## Limitations
 

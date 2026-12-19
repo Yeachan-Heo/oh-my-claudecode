@@ -8,7 +8,7 @@ import {
   reconcileClaudeGoalSnapshot,
 } from '../goal-workflows/claude-goal-snapshot.js';
 import { readModeState, writeModeState } from '../lib/mode-state-io.js';
-import { resolveSessionId } from '../lib/session-id.js';
+import { resolveHostBashSessionId, resolveSessionId } from '../lib/session-id.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
 import { readTrackingState } from '../hooks/subagent-tracker/index.js';
@@ -327,10 +327,11 @@ export async function resolveActivePlanId(cwd: string, explicitPlanId?: string):
 /**
  * Record the plan as `plan_id` in the active ultragoal mode state of the session. The Stop hook reads that field to find
  * the plan when several exist (scripts/lib/ultragoal-plan.mjs). Nothing is written without a session id or without an
- * active ultragoal state of that session.
+ * active ultragoal state of that session. The session is OMC_SESSION_ID, else the session of the Claude Code host that runs
+ * the Bash command (CLAUDE_CODE_SESSION_ID and its aliases), the id the hooks read from their payload.
  */
 export function recordSessionPlanId(cwd: string, planId: string | undefined): void {
-  const sessionId = resolveSessionId({ context: 'cli' });
+  const sessionId = resolveSessionId({ context: 'cli' }) ?? resolveHostBashSessionId();
   if (!sessionId) return;
   const state = readModeState('ultragoal', cwd, sessionId);
   if (!state?.active) return;
@@ -865,13 +866,17 @@ const DEFAULT_STRICT_REVIEWERS = 'code-reviewer,architect';
 
 /**
  * Reviews the strict gate needs: the role, and the verdict its record must carry. OMC_ULTRAGOAL_STRICT_REVIEWERS
- * lists the roles, comma-separated; the default is code-reviewer and architect, and critic adds the critic's verdict.
+ * lists the roles, comma-separated, and replaces the default (code-reviewer and architect): `critic` alone requires only the
+ * critic. A value that names no role is refused, since it would require no review at all.
  */
-function requiredReviews(): Array<{ role: string; verdict: string }> {
+export function requiredReviews(): Array<{ role: string; verdict: string }> {
   const listed = (process.env[STRICT_REVIEWERS_ENV]?.trim() || DEFAULT_STRICT_REVIEWERS)
     .split(',')
     .map((role) => role.trim())
     .filter(Boolean);
+  if (listed.length === 0) {
+    throw new UltragoalError(`${STRICT_REVIEWERS_ENV} names no reviewer; expected a comma-separated list of code-reviewer, architect or critic.`);
+  }
   return listed.map((role) => {
     const verdict = REVIEWER_VERDICTS.get(role);
     if (verdict === undefined) {
@@ -1251,7 +1256,7 @@ export async function classifyBlocker(cwd: string, options: ClassifyBlockerOptio
 }
 
 /** Ledger events that end a blocker classification: after any of them the classification no longer describes the active goal. */
-const CLASSIFICATION_STALE_EVENTS: ReadonlySet<UltragoalLedgerEntry['event']> = new Set([
+export const CLASSIFICATION_STALE_EVENTS: ReadonlySet<UltragoalLedgerEntry['event']> = new Set([
   'goal_started',
   'goal_resumed',
   'goal_retried',
