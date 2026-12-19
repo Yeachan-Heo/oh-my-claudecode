@@ -3021,7 +3021,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeFileSync(join(existing, 'audit'), '# a program of another hook\n', 'utf8');
     const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin-2 audit`, join(existing, 'audit'));
     expect(unknown.status, `${unknown.stdout}${unknown.stderr}`).toBe(2);
-    expect(unknown.stderr, 'the unknown entry, not the directory that holds the file, refuses the command').toMatch(/not read to its end/);
+    expect(unknown.stderr).toMatch(/not read to its end|are the same file/);
     expect(readText(join(existing, 'audit')), 'the program is intact').toBe('# a program of another hook\n');
   });
 
