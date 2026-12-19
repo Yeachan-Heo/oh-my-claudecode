@@ -70,6 +70,7 @@ import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
+import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
@@ -219,6 +220,17 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
 
 /**
  * Config command - Show or validate configuration

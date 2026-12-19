@@ -1,0 +1,194 @@
+/**
+ * `omc aside`: runs the external Aside CLI. OMC never installs it; it only finds an existing binary.
+ *
+ * Port of packages/coding-agent/src/slash-commands/helpers/aside.ts from gajae-code (MIT).
+ * Commander hands over `[args...]` as an array, so the argv is used as given instead of being
+ * split from one command string.
+ */
+import { spawn, spawnSync } from 'child_process';
+import { accessSync, constants as fsConstants, statSync } from 'fs';
+import { homedir } from 'os';
+import { delimiter, join } from 'path';
+import { isExternalLLMDisabled } from '../lib/security-config.js';
+
+export const ASIDE_INSTALL_URL = 'https://releases.aside.com/install.sh';
+export const ASIDE_INSTALL_COMMAND = `curl -fsSL ${ASIDE_INSTALL_URL} | bash`;
+
+const ASIDE_BINARY_NAME = process.platform === 'win32' ? 'aside.exe' : 'aside';
+const ASIDE_EXEC_LIMIT_MS = 570_000;
+const ASIDE_VERSION_LIMIT_MS = 15_000;
+const ASIDE_SUBCOMMANDS = new Set(['exec', 'account', 'mcp', 'repl', 'help']);
+
+const ASIDE_USAGE = [
+  'Aside CLI (external, explicit opt-in; OMC does not install it)',
+  '  omc aside                      Show CLI path, version and usage',
+  '  omc aside <prompt>             Run `aside exec <prompt>`; the words are joined into one prompt',
+  '  omc aside exec [args]          Pass argv through to `aside exec`',
+  '  omc aside account [args]       Pass argv through to `aside account`',
+  '  omc aside mcp                  Print the `claude mcp add` line for the resolved CLI',
+  '  omc aside repl                 Run `aside repl`; needs a terminal on stdin',
+  '  omc aside help                 Show this help',
+  `Install: ${ASIDE_INSTALL_COMMAND}`,
+].join('\n');
+
+export interface AsideOptions {
+  /** Limit for `exec` and prompts. Defaults to 570 s, below the 10-minute Bash ceiling of the host. */
+  timeoutMs?: number;
+}
+
+/** Candidate absolute paths for the Aside CLI, in priority order. */
+export function asideCliCandidates(home = homedir()): string[] {
+  return [
+    join(home, '.local', 'bin', ASIDE_BINARY_NAME),
+    join(home, '.aside', 'cli', 'Aside CLI.app', 'Contents', 'MacOS', 'aside'),
+  ];
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** First executable Aside CLI: the candidate paths, then PATH. Null when none exists. */
+export function findAsideCli(home = homedir(), pathEnv = process.env.PATH ?? ''): string | null {
+  for (const candidate of asideCliCandidates(home)) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, ASIDE_BINARY_NAME);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function posixQuote(value: string): string {
+  if (/^[A-Za-z0-9_./:-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function quoteForShell(value: string): string {
+  return process.platform === 'win32' ? `"${value}"` : posixQuote(value);
+}
+
+function missingCliMessage(home: string): string {
+  return [
+    '[aside] Aside CLI was not found. Looked in:',
+    ...asideCliCandidates(home).map((entry) => `  - ${entry}`),
+    '  - PATH (aside)',
+    `Install with: ${ASIDE_INSTALL_COMMAND}`,
+  ].join('\n');
+}
+
+function readVersion(binary: string): string | null {
+  const result = spawnSync(binary, ['--version'], {
+    encoding: 'utf-8',
+    timeout: ASIDE_VERSION_LIMIT_MS,
+    windowsHide: true,
+  });
+  if (result.error || result.status !== 0) return null;
+  const firstLine = (result.stdout ?? '').split('\n')[0]?.trim();
+  return firstLine || null;
+}
+
+/** Runs the binary with inherited stdio and resolves with its exit code. */
+function runBinary(binary: string, argv: string[], timeoutMs?: number): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(binary, argv, { stdio: 'inherit', windowsHide: true });
+    let timedOut = false;
+    const timer = timeoutMs === undefined
+      ? undefined
+      : setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGTERM');
+      }, timeoutMs);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      process.stderr.write(`[aside] failed to start ${binary}: ${error.message}\n`);
+      resolve(1);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        process.stderr.write('[aside] Aside CLI did not finish within the time limit and was stopped. Split the task into smaller prompts.\n');
+        resolve(124);
+        return;
+      }
+      resolve(code ?? 1);
+    });
+  });
+}
+
+function usageError(message: string): number {
+  process.stderr.write(`[aside] ${message}\n${ASIDE_USAGE}\n`);
+  return 2;
+}
+
+function blockedBySecurityPolicy(subcommand: string): number {
+  process.stderr.write(`[aside] "${subcommand}" is blocked by security policy (disableExternalLLM).\n`);
+  return 1;
+}
+
+/** `omc aside` entry point. Returns the exit code. */
+export async function asideCommand(args: readonly string[], options: AsideOptions = {}): Promise<number> {
+  const home = homedir();
+  const [first, ...rest] = args;
+
+  if (first === undefined) {
+    const binary = findAsideCli(home);
+    if (!binary) {
+      process.stderr.write(`${missingCliMessage(home)}\n`);
+      return 1;
+    }
+    const lines = [`Aside CLI: ${binary}`];
+    const version = readVersion(binary);
+    if (version) lines.push(`Version: ${version}`);
+    lines.push(ASIDE_USAGE);
+    process.stdout.write(`${lines.join('\n')}\n`);
+    return 0;
+  }
+
+  if (first === 'help') {
+    process.stdout.write(`${ASIDE_USAGE}\n`);
+    return 0;
+  }
+
+  // Anything that is not a subcommand is a prompt: the whole argv becomes one `exec` argument.
+  const isPrompt = !ASIDE_SUBCOMMANDS.has(first);
+  const subcommand = isPrompt ? 'exec' : first;
+  const argv = isPrompt ? [args.join(' ')] : rest;
+
+  if (subcommand === 'exec' && argv.join(' ').trim() === '') {
+    return usageError('Usage: omc aside exec [args] <prompt>');
+  }
+  if ((subcommand === 'mcp' || subcommand === 'repl') && rest.length > 0) {
+    return usageError(`Usage: omc aside ${subcommand}`);
+  }
+  if ((subcommand === 'exec' || subcommand === 'mcp' || subcommand === 'repl') && isExternalLLMDisabled()) {
+    return blockedBySecurityPolicy(subcommand);
+  }
+  if (subcommand === 'repl' && !process.stdin.isTTY) {
+    process.stderr.write('[aside] repl needs a terminal on stdin. Run "omc aside repl" in a terminal.\n');
+    return 2;
+  }
+
+  const binary = findAsideCli(home);
+  if (!binary) {
+    process.stderr.write(`${missingCliMessage(home)}\n`);
+    return 1;
+  }
+
+  if (subcommand === 'mcp') {
+    process.stdout.write(`claude mcp add --scope project aside -- ${quoteForShell(binary)} mcp\n`);
+    return 0;
+  }
+  if (subcommand === 'exec') {
+    return runBinary(binary, ['exec', ...argv], options.timeoutMs ?? ASIDE_EXEC_LIMIT_MS);
+  }
+  return runBinary(binary, [subcommand, ...argv]);
+}
