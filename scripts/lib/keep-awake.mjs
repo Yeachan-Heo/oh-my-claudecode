@@ -11,7 +11,7 @@ import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
-import { withStateFileLockSync } from './state-lock.mjs';
+import { processStartIdentity, withStateFileLockSync } from './state-lock.mjs';
 
 const DIR_NAME = 'keep-awake';
 const HOLDER_FILE = 'holder.json';
@@ -142,23 +142,27 @@ export function hasLiveLease(dir = keepAwakeDir(), now = Date.now()) {
   return leaseFiles(dir).some((file) => readUntil(file) > now);
 }
 
-/** The pid recorded in the holder file, or 0 when it is missing or unreadable. */
-export function readHolderPid(path = holderPath()) {
+/**
+ * The holder record: the holder's pid and the start identity of that process (null when the platform gives none). A missing or
+ * unreadable record reads as no holder.
+ */
+export function readHolder(path = holderPath()) {
   try {
-    const pid = Number(JSON.parse(readFileSync(path, 'utf8')).pid);
-    return Number.isSafeInteger(pid) ? pid : 0;
+    const record = JSON.parse(readFileSync(path, 'utf8'));
+    const pid = Number(record.pid);
+    return { pid: Number.isSafeInteger(pid) ? pid : 0, start: typeof record.start === 'string' ? record.start : null };
   } catch {
-    return 0;
+    return { pid: 0, start: null };
   }
 }
 
-/** True when a process with `pid` exists and is not a zombie. */
+/** True when a process with `pid` exists, is not a zombie and is one of this user's processes (EPERM is another user's). */
 function pidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-  } catch (error) {
-    if (error?.code !== 'EPERM') return false;
+  } catch {
+    return false;
   }
   if (process.platform !== 'linux') return true;
   try {
@@ -173,6 +177,18 @@ function commandOnPath(program, env) {
   const names = process.platform === 'win32' ? [`${program}.exe`] : [program];
   const dirs = String(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean);
   return dirs.some((dir) => names.some((name) => existsSync(join(dir, name))));
+}
+
+/**
+ * True when the recorded holder is alive and is still the process that was recorded. A pid alone is not enough: after a reboot or a
+ * SIGKILL the pid can belong to an unrelated process. An unknown identity (the probe failed) counts as the recorded process.
+ */
+function holderAlive(record) {
+  const { pid, start } = readHolder(record);
+  if (!pidAlive(pid)) return false;
+  if (start === null) return true;
+  const current = processStartIdentity(pid);
+  return current === null || current === start;
 }
 
 /**
@@ -193,13 +209,16 @@ export function ensureHolder(env = process.env) {
   rmSync(marker, { force: true });
   ensureDirSync(dir);
   const record = holderPath();
-  if (pidAlive(readHolderPid(record))) return null;
+  if (holderAlive(record)) return null;
   withStateFileLockSync(record, () => {
-    if (pidAlive(readHolderPid(record))) return;
+    if (holderAlive(record)) return;
     const child = spawn(process.execPath, [HOLDER_SCRIPT], { detached: true, stdio: 'ignore', windowsHide: true, env });
     child.on('error', () => {});
     child.unref();
-    if (child.pid) atomicWriteFileSync(record, JSON.stringify({ pid: child.pid }));
+    if (child.pid) {
+      const start = processStartIdentity(child.pid);
+      atomicWriteFileSync(record, JSON.stringify({ pid: child.pid, start: start === 'absent' ? null : start }));
+    }
   });
   return null;
 }

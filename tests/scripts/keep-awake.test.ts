@@ -323,7 +323,7 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
       ['context-guard-stop.mjs', { hook_event_name: 'Stop' }],
     ];
     for (const [script, fields] of hooks) {
-      const sid = `hook-${script}`;
+      const sid = `hook-${script.replace('.mjs', '')}`;
       expect(runHook(script, { ...fields, session_id: sid, cwd: base }).status, script).toBe(0);
       expect(existsSync(join(leaseDir(), `${sid}.json`)), script).toBe(true);
       expect(readUntil(sid) - Date.now(), script).toBeGreaterThan(60_000);

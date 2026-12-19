@@ -4,7 +4,7 @@
 // is live. Once none is, it removes its record and ends, which ends the inhibitor too. It reads no session input.
 import { spawn } from 'child_process';
 import { rmSync } from 'fs';
-import { hasLiveLease, holderPath, inhibitorCommand, keepAwakeDir, keepAwakePollMs, readHolderPid } from './lib/keep-awake.mjs';
+import { hasLiveLease, holderPath, inhibitorCommand, keepAwakeDir, keepAwakePollMs, readHolder } from './lib/keep-awake.mjs';
 import { withStateFileLockSync } from './lib/state-lock.mjs';
 
 function run() {
@@ -30,6 +30,23 @@ function run() {
     process.exit(0);
   };
 
+  // Removes this holder's record, under the same lock that ensureHolder takes before it starts a holder.
+  const releaseRecord = () => {
+    withStateFileLockSync(record, () => {
+      if (readHolder(record).pid === process.pid) rmSync(record, { force: true });
+    });
+  };
+
+  // A signalled holder removes its own record and ends, so the next touch starts a new one.
+  const stop = () => {
+    try {
+      releaseRecord();
+    } finally {
+      finish();
+    }
+  };
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, stop);
+
   const check = () => {
     try {
       if (hasLiveLease(dir, Date.now())) {
@@ -38,7 +55,7 @@ function run() {
         // The lease check repeats under the lock, so a touch that wrote a lease just before this point is seen.
         const outcome = withStateFileLockSync(record, () => {
           if (hasLiveLease(dir, Date.now())) return false;
-          if (readHolderPid(record) === process.pid) rmSync(record, { force: true });
+          if (readHolder(record).pid === process.pid) rmSync(record, { force: true });
           return true;
         });
         if (outcome.value === true) finish();
