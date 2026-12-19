@@ -80,6 +80,7 @@ import {
   type PromptOutcome,
 } from "./platforms/registry.js";
 import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./group-persona.js";
+import { runDueChannelJobs } from "./channel-cron.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -652,6 +653,18 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
+
+/** How often the scheduled chat turns are checked. */
+const SCHEDULE_TICK_MS = 60_000;
+
+/** Runs the due jobs of every active adapter that can cold-send. */
+async function runScheduledTurns(log: (message: string) => void): Promise<void> {
+  for (const adapter of platformAdapters()) {
+    const chat = chatAdapter(adapter.id);
+    if (!chat || !isAdapterActivated(chat.id)) continue;
+    await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR), log);
+  }
+}
 
 /**
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
@@ -2436,6 +2449,21 @@ async function pollLoop(): Promise<void> {
       )
       .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
     log(`${adapter.id} adapter listener started`);
+  }
+
+  // Scheduled chat turns: checked once a minute while the group persona is on. A tick that is still running is skipped.
+  if (groupPersonaEnabled()) {
+    let scheduling = false;
+    const scheduler = setInterval(() => {
+      if (scheduling) return;
+      scheduling = true;
+      runScheduledTurns(log)
+        .catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`))
+        .finally(() => {
+          scheduling = false;
+        });
+    }, SCHEDULE_TICK_MS);
+    adapterAbort.signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
   }
 
   // Graceful shutdown handlers

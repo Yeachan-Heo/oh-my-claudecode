@@ -127,8 +127,8 @@ describe("scheduled sends", () => {
   });
 
   it("sends a due job exactly once, even when the dispatcher runs again", async () => {
-    await runDueChannelJobs({ stateRoot: dir, adapter, now: clock.now, runTurn: options.runTurn });
-    await runDueChannelJobs({ stateRoot: dir, adapter, now: clock.now, runTurn: options.runTurn });
+    await runDueChannelJobs(options);
+    await runDueChannelJobs(options);
 
     expect(turns).toHaveLength(1);
     expect(turns[0].prompt).toBe("daily summary");
@@ -139,7 +139,7 @@ describe("scheduled sends", () => {
     const job = jobs()[0];
     claimDelivery(openClaimStore(dir, "dummy", "default"), jobClaimKey(job));
 
-    await runDueChannelJobs({ stateRoot: dir, adapter, now: clock.now, runTurn: options.runTurn });
+    await runDueChannelJobs(options);
 
     expect(sent).toHaveLength(1);
   });
@@ -150,7 +150,7 @@ describe("scheduled sends", () => {
     claimDelivery(store, jobClaimKey(job));
     markSending(store, jobClaimKey(job));
 
-    await runDueChannelJobs({ stateRoot: dir, adapter, now: clock.now, runTurn: options.runTurn });
+    await runDueChannelJobs(options);
 
     expect(sent).toHaveLength(0);
     expect(turns).toHaveLength(0);
@@ -160,7 +160,7 @@ describe("scheduled sends", () => {
   it("sends nothing while the adapter cannot cold-send", async () => {
     adapter.canColdSend = false;
 
-    await runDueChannelJobs({ stateRoot: dir, adapter, now: clock.now, runTurn: options.runTurn });
+    await runDueChannelJobs(options);
 
     expect(turns).toHaveLength(0);
     expect(sent).toHaveLength(0);

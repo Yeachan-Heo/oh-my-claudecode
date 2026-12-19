@@ -13,6 +13,7 @@ import {
   appendAudit,
   appendChannelMemory,
   chatDir,
+  consumeRun,
   readAudit,
   readChannelMemory,
   readChatState,
@@ -23,6 +24,7 @@ import {
 import { runHeadlessTurn } from "./headless-runner.js";
 import type { InboundMessage } from "./inbound-router.js";
 import { redactTokens } from "./redact.js";
+import { addChatJob, type ChatJob } from "./channel-cron.js";
 import type { ChatAdapter } from "./platforms/registry.js";
 import type { NotificationResult } from "./types.js";
 
@@ -111,6 +113,26 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     appendChannelMemory(dir, `[${who}] ${line}`);
     return reply("remembered");
   }
+  if (text === "/schedule" || text.startsWith("/schedule ")) {
+    const args = parseScheduleArgs(text.slice("/schedule".length).trim());
+    if (!admin) {
+      appendAudit(dir, { sender: who, kind: "schedule", outcome: "refused", detail: "not an admin" }, now);
+      return refuse("not allowed: /schedule needs an admin login");
+    }
+    if (options.adapter.canColdSend !== true) {
+      appendAudit(dir, { sender: who, kind: "schedule", outcome: "refused", detail: "adapter cannot cold-send" }, now);
+      return refuse("scheduling needs an adapter that can start a conversation");
+    }
+    if (args === null) return refuse("usage: /schedule <cron> <prompt>");
+    let job: ChatJob;
+    try {
+      job = addChatJob(dir, message.chat, args.cron, args.prompt, now);
+    } catch (error) {
+      return refuse(`invalid cron: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    appendAudit(dir, { sender: who, kind: "schedule", outcome: "added", detail: job.cron }, now);
+    return reply(`scheduled ${job.id}, next run ${job.nextRun}`);
+  }
   if (text === "/audit") {
     const lines = readAudit(dir, AUDIT_SHOWN).map((entry) => {
       const detail = entry.detail === "" ? "" : ` ${entry.detail}`;
@@ -119,13 +141,10 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     return reply(lines.length > 0 ? lines.join("\n") : "no entries");
   }
 
-  const day = localDay(now);
-  const runsToday = state.runs[day] ?? 0;
-  if (runsToday >= options.maxRunsPerDay) {
+  if (!consumeRun(dir, now, options.maxRunsPerDay)) {
     appendAudit(dir, { sender: who, kind: "turn", outcome: "budget-exceeded", detail: `limit ${options.maxRunsPerDay} per day` }, now);
     return refuse("daily run limit for this chat is reached");
   }
-  writeChatState(dir, withRuns(state, day, runsToday + 1));
 
   const prompt = message.group === true ? `[${who}] ${message.text}` : message.text;
   let answer: string;
@@ -191,19 +210,14 @@ async function sendReply(adapter: ChatAdapter, chat: string, body: string): Prom
   return result.success ? "delivered" : "dropped";
 }
 
-function withRuns(state: ChatState, day: string, runs: number): ChatState {
-  return { ...state, runs: { [day]: runs } };
+/** Splits `<cron> <prompt>`: the first five fields are the cron expression, the rest is the prompt. Null when either is missing. */
+function parseScheduleArgs(args: string): { cron: string; prompt: string } | null {
+  const match = /^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+([\s\S]*\S)$/.exec(args);
+  return match ? { cron: match[1].replace(/\s+/g, " "), prompt: match[2] } : null;
 }
 
 /** The senders with this one added at the end when it is new. Returns the same array when nothing changed. */
 function withMember(members: ChatState["members"], id: string, name: string): ChatState["members"] {
   if (members.some((member) => member.id === id)) return members;
   return [...members, { id, name }];
-}
-
-/** The local calendar day, so the budget resets at local midnight. */
-function localDay(now: Date): string {
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${now.getFullYear()}-${month}-${day}`;
 }

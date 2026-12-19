@@ -65,6 +65,35 @@ export function writeChatState(dir: string, state: ChatState): void {
   atomicWriteJsonSync(join(dir, STATE_FILE), state);
 }
 
+/** Runs of the chat on the local day of `now`. */
+export function runsToday(dir: string, now: Date): number {
+  return readChatState(dir).runs[localDay(now)] ?? 0;
+}
+
+/** Counts one run of the chat on the local day of `now`. */
+export function recordRun(dir: string, now: Date): void {
+  const state = readChatState(dir);
+  const day = localDay(now);
+  writeChatState(dir, { ...state, runs: { [day]: (state.runs[day] ?? 0) + 1 } });
+}
+
+/**
+ * Counts one run against the chat's budget for the local day. Returns false, and counts nothing, when the day's runs
+ * already reached the limit.
+ */
+export function consumeRun(dir: string, now: Date, maxRunsPerDay: number): boolean {
+  if (runsToday(dir, now) >= maxRunsPerDay) return false;
+  recordRun(dir, now);
+  return true;
+}
+
+/** The local calendar day, so the budget resets at local midnight. */
+function localDay(now: Date): string {
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${now.getFullYear()}-${month}-${day}`;
+}
+
 /** The session of a chat: one per chat and generation, the same for every sender in it. */
 export function sessionKeyFor(adapterId: string, chat: string, generation: number): string {
   return `${adapterId}:${chat}#${generation}`;

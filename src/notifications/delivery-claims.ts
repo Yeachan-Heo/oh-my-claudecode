@@ -63,17 +63,8 @@ export function markSent(store: ClaimStore, key: string): void {
  * but not confirmed, or whose effect threw, is marked unknown and is not sent again.
  */
 export function deliver(store: ClaimStore, key: string, effect: () => void): DeliveryResult {
-  checkKey(key);
-  const status = claimStatus(store, key);
-  if (status === "sent") return { outcome: "already-sent" };
-  if (status === "unknown") return { outcome: "unknown" };
-  if (status === "sending") {
-    setStatus(store, key, "sending", "unknown");
-    return { outcome: "unknown" };
-  }
-
-  claimDelivery(store, key);
-  markSending(store, key);
+  const early = startDelivery(store, key);
+  if (early) return early;
   try {
     effect();
   } catch (error) {
@@ -82,6 +73,38 @@ export function deliver(store: ClaimStore, key: string, effect: () => void): Del
   }
   markSent(store, key);
   return { outcome: "sent" };
+}
+
+/** `deliver` for an effect that returns a promise, such as a network send. Same states and same guarantees. */
+export async function deliverAsync(store: ClaimStore, key: string, effect: () => Promise<void>): Promise<DeliveryResult> {
+  const early = startDelivery(store, key);
+  if (early) return early;
+  try {
+    await effect();
+  } catch (error) {
+    setStatus(store, key, "sending", "unknown");
+    return { outcome: "unknown", error: error instanceof Error ? error.message : String(error) };
+  }
+  markSent(store, key);
+  return { outcome: "sent" };
+}
+
+/**
+ * The first step of a delivery. Returns the outcome when the effect must not run: the key was sent, or its send was
+ * started and not confirmed (marked unknown). Otherwise the key is claimed and marked sending, and the caller runs it.
+ */
+function startDelivery(store: ClaimStore, key: string): DeliveryResult | undefined {
+  checkKey(key);
+  const status = claimStatus(store, key);
+  if (status === "sent") return { outcome: "already-sent" };
+  if (status === "unknown") return { outcome: "unknown" };
+  if (status === "sending") {
+    setStatus(store, key, "sending", "unknown");
+    return { outcome: "unknown" };
+  }
+  claimDelivery(store, key);
+  markSending(store, key);
+  return undefined;
 }
 
 function checkKey(key: string): void {
