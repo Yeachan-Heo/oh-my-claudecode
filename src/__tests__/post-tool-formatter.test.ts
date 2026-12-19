@@ -280,6 +280,20 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('rewritten\n');
   });
 
+  // uv format runs ruff with its defaults, so the uv entry runs only where the project configures ruff, as the ruff entry does.
+  // latexindent is not built in: its -w writes numbered backup files next to the source.
+  it('gates the uv entry on the project ruff configuration, and has no latexindent entry', () => {
+    const builtins = JSON.parse(readFileSync(resolve(__dirname, '..', '..', 'scripts', 'lib', 'formatters.json'), 'utf8')) as Array<{
+      name: string;
+      requires?: unknown[];
+    }>;
+    const entry = (name: string) => builtins.find((builtin) => builtin.name === name);
+    const ruffGate = entry('ruff')?.requires?.find((requirement) => 'anyOf' in (requirement as object));
+    expect(ruffGate).toBeDefined();
+    expect(entry('uv')?.requires).toContainEqual(ruffGate);
+    expect(entry('latexindent')).toBeUndefined();
+  });
+
   // Two formatters that hang must not run past the time budget of the hook: the first is cut at the budget and the second is not started.
   it('stops trying formatters once the time budget is used up', () => {
     const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
