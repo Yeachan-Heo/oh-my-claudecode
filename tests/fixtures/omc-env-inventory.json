@@ -10,6 +10,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_RESULT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ALIAS_NO_WARNING",
       "class": "internal"
     },
@@ -40,6 +48,34 @@
     {
       "name": "OMC_APPROVAL_MODE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_ARTIFACT_CF_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_BUCKET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_ENDPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PUBLIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_REGION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_VERCEL_API",
+      "class": "public"
     },
     {
       "name": "OMC_ASK_ADVISOR_SCRIPT",
@@ -155,6 +191,30 @@
     },
     {
       "name": "OMC_FACTORY_HMAC_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
     },
     {
@@ -662,11 +722,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_SUBAGENT_STOP_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_TOKEN_LIMIT",
       "class": "public"
     },
     {
       "name": "OMC_TASK_LIST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_LIST_STOP",
       "class": "public"
     },
     {
@@ -891,6 +959,10 @@
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_GATE",
       "class": "internal"
     },
     {

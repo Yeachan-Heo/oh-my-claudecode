@@ -21,6 +21,8 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -106,6 +108,10 @@ const PREEMPTIVE_COOLDOWN_MS = readPositiveIntegerEnv(
 const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'agent', 'taskcreate', 'taskupdate', 'taskoutput']);
 const QUIET_LEVEL = getQuietLevel();
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+// The successful `omc ultragoal record-user-blocker` call, and the session mark it leaves for the AskUserQuestion guard
+// (pre-tool-enforcer.mjs, OMC_ULTRAGOAL_ASK_GUARD=1). The mark is read and consumed there.
+const ULTRAGOAL_RECORD_BLOCKER_PATTERN = /^ultragoal\s+record-user-blocker(?:\s|$)/;
+const ULTRAGOAL_ASK_GUARD_MARK = 'ultragoal-ask-guard.json';
 
 function getQuietLevel() {
   const parsed = Number.parseInt(process.env.OMC_QUIET || '0', 10);
@@ -1194,6 +1200,11 @@ function combineMessages(...messages) {
   return messages.filter(Boolean).join(' | ');
 }
 
+// The answer of the task list tool: updatedToolOutput replaces the output the model reads. This is the one place that picks the field.
+function listReplyOutput(text) {
+  return { updatedToolOutput: [{ type: 'text', text }] };
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
@@ -1272,12 +1283,35 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
 
+    // Opt-in ultragoal question guard (OMC_ULTRAGOAL_ASK_GUARD=1): only a successful call leaves the mark (PostToolUse does not
+    // fire for a failed call). The mark is written atomically; a write that fails leaves no mark, so the next question is refused.
+    const markSessionId = data.session_id || data.sessionId || '';
+    if (toolName === 'Bash' && String(process.env.OMC_ULTRAGOAL_ASK_GUARD ?? '').trim() === '1' && SESSION_ID_ALLOWLIST.test(markSessionId)
+      && matchesOmcCliSubcommand(toolInput.command, ULTRAGOAL_RECORD_BLOCKER_PATTERN)) {
+      try {
+        const markDir = join(await resolveOmcStateRoot(directory), 'state', 'sessions', markSessionId);
+        mkdirSync(markDir, { recursive: true });
+        atomicWriteFileSync(join(markDir, ULTRAGOAL_ASK_GUARD_MARK), JSON.stringify({ pending: new Date().toISOString() }));
+      } catch { /* best-effort: the mark is missing, so the next question is refused */ }
+    }
     // Opt-in task list (OMC_TASK_LIST=1): this hook saves the list call, so the list needs no hook of its own (see jev-task-list.mjs).
+    // Only the task list tool answers with the list; the host's own list tools keep their output.
     let listRecord = null;
+    let listOutput = null;
     if (process.env.OMC_TASK_LIST === '1') {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
-        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) listRecord = await lib.recordListCall(data, await lib.hookEnv(data));
+        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
+          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          if (lib.LIST_TOOL_RE.test(toolName)) {
+            // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
+            // and was not saved keeps the host's output.
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const listText = listRecord ? lib.renderList(listRecord) : null;
+            const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
+            if (text) listOutput = listReplyOutput(text);
+          }
+        }
       } catch { /* never breaks the hook */ }
     }
 
@@ -1296,6 +1330,20 @@ async function main() {
           sessionId: data.session_id || data.sessionId || '',
           directory,
           filePath: toolInput.file_path || toolInput.path || '',
+        });
+      } catch { /* best-effort: never breaks the hook */ }
+    }
+
+    // Plan pointer (opt-in OMC_PLAN_REMINDER=1): the plan that ExitPlanMode names, or a Write or Edit of a plan file, is tied to this project.
+    if (process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { recordPlanPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        recordPlanPointer(await resolveOmcStateRoot(directory), {
+          directory,
+          sessionId: data.session_id || data.sessionId || '',
+          toolName,
+          toolInput,
+          toolResponse: rawResponse,
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
@@ -1362,8 +1410,13 @@ async function main() {
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
     const hookOutput = {};
-    if (composed.message) hookOutput.additionalContext = composed.message;
+    const additionalContext = combineMessages(composed.message, listOutput?.additionalContext);
+    if (additionalContext) hookOutput.additionalContext = additionalContext;
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
+    if (listOutput) {
+      const { additionalContext: _additionalContext, ...listFields } = listOutput;
+      Object.assign(hookOutput, listFields);
+    }
     if (Object.keys(hookOutput).length > 0) {
       response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
     }

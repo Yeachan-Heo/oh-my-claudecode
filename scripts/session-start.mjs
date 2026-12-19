@@ -16,7 +16,7 @@ import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mj
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
-import { isModelOverlayEnabled, prepareOverlay, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
+import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -141,6 +141,7 @@ const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
 const ABSORBED_STEP_BUDGET_MS = 1000;
+const WORKSPACE_TREE_BUDGET_MS = 400;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
 const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
@@ -718,6 +719,9 @@ async function loadProjectMemoryModules() {
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'formatter.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'finder.js')).href),
     ]);
+    // Only the workspace tree uses the hot-path tracker, so a build without it keeps the memory summary.
+    const hotPathTracker = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'hot-path-tracker.js')).href)
+      .catch(() => null);
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
@@ -727,6 +731,7 @@ async function loadProjectMemoryModules() {
         ? projectMemoryFormatter.formatContextSummaryWithFrame
         : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
+      getTopHotPaths: hotPathTracker?.getTopHotPaths,
     };
   } catch {
     return null;
@@ -1662,14 +1667,44 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
+// The workspace layout block (opt-in, see workspaceTreeBlock) is returned apart: the main path fits it after the advisories.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
-  const [wiki, summary] = await Promise.all([
+  const treeEnabled = workspaceTreeEnabled(data.source);
+  const [wiki, summary, tree] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+    treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
   ]);
-  return [wiki, summary, ...(await runs)].filter(Boolean);
+  return { advisories: [wiki, summary, ...(await runs)].filter(Boolean), tree };
+}
+
+// Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
+function workspaceTreeEnabled(source) {
+  const enabled = ['1', 'true'].includes(String(process.env.OMC_WORKSPACE_TREE ?? '').trim().toLowerCase());
+  return enabled && (source === 'startup' || source === 'clear');
+}
+
+// The Hot Paths the memory summary lists (the same top entries); the tree leaves them out so it does not repeat them.
+async function hotPathSkipPaths(directory, projectMemoryModules) {
+  if (!projectMemoryModules) return [];
+  try {
+    const projectRoot = projectMemoryModules.findProjectRoot?.(directory);
+    if (!projectRoot) return [];
+    const memory = await projectMemoryModules.loadProjectMemory?.(projectRoot);
+    const shown = projectMemoryModules.getTopHotPaths?.(memory?.hotPaths, 3) ?? [];
+    return shown.map((hotPath) => resolve(projectRoot, hotPath.path));
+  } catch {
+    return [];
+  }
+}
+
+// One bounded child step with the tree budget. A step that fails or runs past the process budget adds no block.
+async function workspaceTreeBlock(directory, projectMemoryModules) {
+  const skipPaths = await hotPathSkipPaths(directory, projectMemoryModules);
+  const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
+  return tree?.full ? tree : null;
 }
 
 function settledStep(step) {
@@ -2216,18 +2251,36 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
+    // is fitted after the handoff block and before the advisories. It is claimed once the final context carries it.
+    let planClaim = null;
+    if ((data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { preparePlanReminder } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        planClaim = preparePlanReminder({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The plan reminder is advisory: never break session start on a plan error.
+      }
+    }
+    const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
+    if (planDelivered.length > 0) {
+      messages = [...messages, ...planDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
-    // blocks, once the final context carries it (see below).
+    // blocks, once the final context carries it (see below). The session model record is written also for the task-list
+    // start notice (OMC_TASK_LIST_EAGER=native), which has no block.
     let overlayBlock = null;
     const overlaySessionDir = sessionDirFor(omcRoot, sessionId);
-    if (isModelOverlayEnabled() && overlaySessionDir) {
+    if (recordsSessionModel() && overlaySessionDir) {
       const overlayStateDir = join(omcRoot, 'state');
       const overlayModel = resolveStartModel(data, overlayStateDir, getSessionModelId());
       if (typeof data.model === 'string' && data.model.trim()) {
         writeHostModel(overlayStateDir, resolveSessionOwnerPid(), data.model.trim());
       }
       if (overlayModel) writeSessionModel(overlaySessionDir, overlayModel);
-      overlayBlock = overlayModel
+      overlayBlock = isModelOverlayEnabled() && overlayModel
         ? prepareOverlay({ sessionDir: overlaySessionDir, source: data.source, model: overlayModel, role: 'main' })
         : null;
     }
@@ -2241,7 +2294,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const advisories = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
@@ -2252,9 +2305,20 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+    // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when
+    // the final context, advisories included, still fits. It carries no claim, so there is nothing to commit.
+    const treeDelivered = tree ? fitStartBlocks(messages, [tree], resolveSessionStartContextBudget()) : [];
+    if (treeDelivered.length > 0) {
+      messages = [...messages, ...treeDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
+    }
+    if (planDelivered.length > 0) {
+      commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);

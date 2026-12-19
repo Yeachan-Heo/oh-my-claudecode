@@ -1,10 +1,13 @@
 'use strict';
 // Account pool core: the state of the provider accounts of a profile and the rules that pick an account for a session.
 // The state lives in <stateDir>/accounts/ (directory mode 0700):
-//   state.json        session -> account and soft pin, benches per account and per model, last usage, throttle and 403
-//                     counters, worker leases
-//   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
-//   agents/<session>/ per-agent files of a session, removed with the session
+//   state.json        session -> account, own pin (soft or strict) and away flag, a global pin, benches per account and per
+//                     model, last usage, throttle and 403 counters, worker leases
+//   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease, and one row per session
+//                     whose request went to the fallback profile; rotated at journalMaxBytes
+//   agents/<session>/<agent>.json  role of a subagent, written by its start hook (agent-role.cjs), removed with the session
+//   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
+//                     that a pool with no free account gives to its clients
 // Every change runs under the slot lock (underSlotLock, slots.cjs): the state is reread under the lock, changed, and written
 // atomically (temporary file, then rename). An operation that leaves the state as it was writes nothing. Reads reuse the
 // parsed state while state.json keeps its inode, size and mtime, so a change made by another process is seen by the next call.
@@ -13,12 +16,21 @@
 const { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { accountsOf, statePath } = require('./profile.cjs');
+const { readAgentRole } = require('./agent-role.cjs');
 const { POLL_MS, underSlotLock } = require('./slots.cjs');
+const { ACCOUNT_REASONS } = require('./vocab.cjs');
 
 const STATE_FILE = 'state.json';
 const JOURNAL_FILE = 'journal.jsonl';
 const LOCK_WAIT_MS = 10_000;
 const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+// Throttle benches of an account step through these lengths; a success of the account starts the ladder again.
+const THROTTLE_BENCH_MS = [30_000, 2 * MINUTE_MS, 5 * MINUTE_MS];
+const FORBIDDEN_AFTER = 3;
+const FORBIDDEN_BENCH_MS = 10 * MINUTE_MS;
+// Per-account counters in a row; a success of the account clears them all.
+const COUNTER_FIELDS = ['throttle', 'forbidden', 'bodyPattern', 'throttleBenches'];
 // lastSeen is refreshed at most once a day; the refresh is the only write an otherwise unchanged session causes.
 const SESSION_TOUCH_MS = DAY_MS;
 // A state file written this recently is reread on every call: two writes of one size inside one clock tick can share a key.
@@ -39,7 +51,7 @@ const plainOr = (v) => (isPlain(v) ? v : {});
 const own = (object, key) => (object && Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined);
 
 function emptyState() {
-  return { version: 1, sessions: {}, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
+  return { version: 1, sessions: {}, globalPin: null, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
 }
 
 function normalize(raw) {
@@ -48,6 +60,7 @@ function normalize(raw) {
   return {
     version: 1,
     sessions: plainOr(s.sessions),
+    globalPin: isPlain(s.globalPin) ? s.globalPin : null,
     bench: { accounts: plainOr(bench.accounts), models: plainOr(bench.models) },
     usage: plainOr(s.usage),
     counters: plainOr(s.counters),
@@ -126,7 +139,11 @@ function pidAlive(pid) {
 const accountsDir = (profile, env) => statePath(profile, env, 'accounts');
 
 function poolOf(profile) {
-  return { sessionTtlMs: profile.accountPool.sessionTtlDays * DAY_MS, journalMaxBytes: profile.accountPool.journalMaxBytes };
+  return {
+    sessionTtlMs: profile.accountPool.sessionTtlDays * DAY_MS,
+    journalMaxBytes: profile.accountPool.journalMaxBytes,
+    throttleBenchAfter: profile.accountPool.throttleBenchAfter,
+  };
 }
 
 function checkName(value, what) {
@@ -134,6 +151,11 @@ function checkName(value, what) {
     throw new AccountsError('bad_argument', `${what} must be a plain name of 1 to 128 letters, digits, _, . or -`);
   }
   return value;
+}
+
+// A session name from a client header: the name itself when it is a valid session name, null otherwise (no stickiness).
+function sessionName(value) {
+  return typeof value === 'string' && SESSION_RE.test(value) ? value : null;
 }
 
 function checkAccount(profile, id) {
@@ -180,31 +202,42 @@ function blockOf(state, id, model, now) {
   return found.length === 0 ? null : found.reduce((a, b) => (b.until > a.until ? b : a));
 }
 
-function nearestReset(profile, state, model, now) {
+// The benched account whose bench ends first: { account, until }, or null when no account is benched.
+function nearestReset(profile, state, model, now, only = null) {
   let nearest = null;
   for (const id of accountOrder(profile)) {
+    if (only !== null && !only.includes(id)) continue;
     const block = blockOf(state, id, model, now);
-    if (block && (nearest === null || block.until < nearest)) nearest = block.until;
+    if (block && (nearest === null || block.until < nearest.until)) nearest = { account: id, until: block.until };
   }
   return nearest;
 }
 
-// The account a session should use now. A soft pin keeps the pinned account while it is free; when it is benched the
-// session moves on (reason pinned_benched) and returns to the pin after the reset. Without a pin the session keeps its
-// account while it is free (sticky); a session with no account, or with a benched one, takes the first free account.
-function choose(profile, state, { session, model, now }) {
-  const order = accountOrder(profile);
-  const entry = own(state.sessions, session);
+// The account a session should use now. The pin that applies is the session's own, else the global one. A soft pin keeps
+// the pinned account while it is free; when it is benched the session moves on (reason pinned_benched), and it goes back
+// to the pin after the reset (reason returned, when the session is away from its pin). A strict pin never moves: while its
+// account is benched the choice is exhausted, with that account's reset and the flag strict on the result. Without a pin
+// the session keeps its account while it is free (sticky); a session with no account, or with a benched one, takes the
+// first free account. Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
+// `only` limits the choice to the listed accounts (a role pick, which has no session and no pin).
+function choose(profile, state, { session, model, now, avoid = [], only = null }) {
+  const order = accountOrder(profile).filter((id) => only === null || only.includes(id));
+  const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
-  const pinned = entry?.pin?.account ?? null;
-  const free = (id) => blockOf(state, id, model, now) === null;
+  const holder = entry?.pin ?? state.globalPin ?? null;
+  const pinned = holder ? holder.account : null;
+  // An account that left the profile is never chosen, even when the session still points at it.
+  const free = (id) => order.includes(id) && !avoid.includes(id) && blockOf(state, id, model, now) === null;
   const firstFree = (skip) => order.find((id) => id !== skip && free(id)) ?? null;
   let account;
   let reason;
   if (pinned !== null) {
     if (free(pinned)) {
       account = pinned;
-      reason = 'pinned';
+      reason = entry?.away === true ? 'returned' : 'pinned';
+    } else if (holder.strict === true) {
+      const block = blockOf(state, pinned, model, now);
+      return { account: null, resetAt: block ? block.until : null, nearest: pinned, strict: true, holder };
     } else {
       account = current !== null && current !== pinned && free(current) ? current : firstFree(pinned);
       reason = 'pinned_benched';
@@ -217,7 +250,8 @@ function choose(profile, state, { session, model, now }) {
     reason = current === null ? 'first' : 'benched';
   }
   if (account !== null) return { account, reason };
-  return { account: null, resetAt: nearestReset(profile, state, model, now) };
+  const nearest = nearestReset(profile, state, model, now, only);
+  return { account: null, resetAt: nearest ? nearest.until : null, nearest: nearest ? nearest.account : null };
 }
 
 function ensureSession(state, session, at) {
@@ -236,7 +270,7 @@ function touch(entry, at) {
 function counterOf(state, id) {
   let counter = own(state.counters, id);
   if (!counter) {
-    counter = { throttle: 0, forbidden: 0 };
+    counter = Object.fromEntries(COUNTER_FIELDS.map((field) => [field, 0]));
     state.counters[id] = counter;
   }
   return counter;
@@ -274,7 +308,7 @@ function transact(profile, env, at, apply) {
   const attempt = (state) => {
     const draft = structuredClone(state);
     const out = apply(draft, at);
-    return { draft, out, changed: JSON.stringify(draft) !== JSON.stringify(state) };
+    return { draft, out, changed: out.rows.length > 0 || JSON.stringify(draft) !== JSON.stringify(state) };
   };
   const first = attempt(readState(dir));
   if (!first.changed) return first.out.result;
@@ -290,59 +324,168 @@ function transact(profile, env, at, apply) {
   });
 }
 
-// The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt }.
-function select(profile, env, { session, model = null, now = Date.now() } = {}) {
-  checkName(session, 'session');
+const exhaustedOf = (pick) => ({ ok: false, reason: pick.strict ? 'pinned_exhausted' : 'exhausted', resetAt: pick.resetAt, account: pick.nearest });
+
+// A strict pin with no free account writes one pinned_exhausted row per reset of its account: the repeats of the same reset
+// find the mark on the pin and write nothing, so 13 parallel requests leave one row.
+function strictExhaustion(at, { session, model, pick }) {
+  // No reset means no bench: the pin's account was only avoided after an infra failure, so there is nothing to journal.
+  if (pick.strict !== true || pick.resetAt === null || pick.holder.exhausted === pick.resetAt) return [];
+  pick.holder.exhausted = pick.resetAt;
+  return [journalRow(at, { session, from: pick.nearest, to: null, model, reason: 'pinned_exhausted', reset: pick.resetAt, source: 'select' })];
+}
+
+// The account of a role pick: the first free account that declares the role. Nothing is written. A session with a pin of its
+// own, or a global pin, keeps the pin for its subagents too, so there the answer is { ok: false, reason: 'pinned' }.
+function pickByRole(profile, env, { session, model, skip, now, role }) {
+  if (typeof role !== 'string' || role === '') throw new AccountsError('bad_argument', 'role must be a non-empty name');
+  const state = readState(accountsDir(profile, env));
+  const entry = session === null ? undefined : own(state.sessions, session);
+  if ((entry?.pin ?? state.globalPin ?? null) !== null) return { ok: false, reason: 'pinned' };
+  const only = accountsOf(profile).filter((account) => Array.isArray(account.roles) && account.roles.includes(role)).map((account) => account.id);
+  const pick = choose(profile, state, { session: null, model, now, avoid: skip, only });
+  return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
+}
+
+// The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
+// account is the one whose bench ends first; a strict pin gives reason pinned_exhausted and its own account. A null session
+// asks for the first free account and writes no session entry. `avoid` lists accounts that the caller has just seen fail
+// without a bench; they are skipped for this choice only.
+// A role pick (`role` set) takes the first free account that declares the role (accounts[].roles) and writes nothing. A
+// pinned session (its own pin, or the global one) is not role-picked: the answer is { ok: false, reason: 'pinned' } and the
+// caller picks for the session instead. ok: false otherwise means no account of the role is free.
+function select(profile, env, { session = null, model = null, avoid = [], now = Date.now(), role = null } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
+  const skip = avoid.map((id) => checkAccount(profile, id));
+  if (role !== null) return pickByRole(profile, env, { session: name, model, skip, now, role });
   return transact(profile, env, now, (state, at) => {
-    const pick = choose(profile, state, { session, model, now: at });
-    if (pick.account === null) return { result: { ok: false, reason: 'exhausted', resetAt: pick.resetAt }, rows: [] };
-    const entry = ensureSession(state, session, at);
+    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
+    if (pick.account === null) return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
+    if (name === null) return { result: { ok: true, account: pick.account, reason: pick.reason }, rows: [] };
+    const entry = ensureSession(state, name, at);
     const rows = [];
     if (entry.account !== pick.account) {
-      rows.push(journalRow(at, { session, from: entry.account, to: pick.account, model, reason: pick.reason, source: 'select' }));
+      rows.push(journalRow(at, { session: name, from: entry.account, to: pick.account, model, reason: pick.reason, source: 'select' }));
       entry.account = pick.account;
     }
+    if (pick.reason === 'pinned_benched') entry.away = true;
+    else delete entry.away;
     touch(entry, at);
     return { result: { ok: true, account: pick.account, reason: pick.reason }, rows };
   });
 }
 
-// Benches an account (or one of its models) until resetAt. A repeat with the same reason and reset writes nothing.
-// throttle and forbidden also count up, until a success clears the counters.
-function markFailure(profile, env, { session, account, model = null, reason, resetAt, now = Date.now() } = {}) {
-  checkName(session, 'session');
+// The account a selection would give now, as select does, but nothing is written (a session keeps its account only when
+// select writes it). Same result shape as select.
+function next(profile, env, { session = null, model = null, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkModel(model);
+  checkNow(now);
+  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: [] });
+  return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
+}
+
+// Writes one bench of an account (or of one of its models) and returns its journal rows. While a bench with the same
+// reason still stands, nothing is written: the first reset holds until it ends.
+function benchAccount(state, at, { session, account, model, reason, until, source }) {
+  const holder = model === null ? own(state.bench.accounts, account) : own(own(state.bench.models, account), model);
+  if (holder && holder.until > at && holder.reason === reason) return [];
+  const bench = { until, reason, reset: until };
+  if (model === null) {
+    state.bench.accounts[account] = bench;
+  } else {
+    if (!own(state.bench.models, account)) state.bench.models[account] = {};
+    state.bench.models[account][model] = bench;
+  }
+  return [journalRow(at, { session, from: account, to: null, model, reason, reset: until, source })];
+}
+
+// Benches an account (or one of its models) until resetAt, for a reason (a lowercase word).
+function markFailure(profile, env, { session = null, account, model = null, reason, resetAt, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
   checkAccount(profile, account);
   checkModel(model);
   checkNow(now);
   if (typeof reason !== 'string' || !REASON_RE.test(reason)) throw new AccountsError('bad_argument', 'reason must be a lowercase word');
   if (!Number.isFinite(resetAt) || resetAt <= now) throw new AccountsError('bad_argument', 'resetAt must be a time after now');
   transact(profile, env, now, (state, at) => {
-    const rows = [];
-    const bench = { until: resetAt, reason, reset: resetAt };
-    const same = (entry) => entry !== undefined && entry.reason === reason && entry.reset === resetAt && entry.until === resetAt;
-    if (model === null) {
-      if (!same(own(state.bench.accounts, account))) {
-        state.bench.accounts[account] = bench;
-        rows.push(journalRow(at, { session, from: account, to: null, reason, reset: resetAt, source: 'markFailure' }));
-      }
-    } else {
-      if (!own(state.bench.models, account)) state.bench.models[account] = {};
-      if (!same(own(state.bench.models[account], model))) {
-        state.bench.models[account][model] = bench;
-        rows.push(journalRow(at, { session, from: account, to: null, model, reason, reset: resetAt, source: 'markFailure' }));
-      }
-    }
-    if (reason === 'throttle' || reason === 'forbidden') counterOf(state, account)[reason] += 1;
+    const rows = benchAccount(state, at, { session: name, account, model, reason, until: resetAt, source: 'markFailure' });
+    if (reason === 'body_pattern' && rows.length > 0) counterOf(state, account).bodyPattern += 1;
     return { result: null, rows };
   });
 }
 
+// One refusal of an account that the gateway answered by itself: throttle (a 429 without a quota text) or forbidden
+// (a 403). Refusals count up in a row until the account is benched: throttleBenchAfter throttles (the ladder
+// THROTTLE_BENCH_MS, reason throttle_limit) or FORBIDDEN_AFTER forbidden answers (FORBIDDEN_BENCH_MS, reason forbidden).
+// A refusal while the account is already benched for that reason changes nothing. Returns { benched, until }.
+function refuse(profile, env, { session = null, account, reason, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkAccount(profile, account);
+  checkNow(now);
+  if (reason !== 'throttle' && reason !== 'forbidden') throw new AccountsError('bad_argument', 'refusal reason must be throttle or forbidden');
+  const benchReason = reason === 'throttle' ? ACCOUNT_REASONS.THROTTLE_LIMIT : ACCOUNT_REASONS.FORBIDDEN;
+  return transact(profile, env, now, (state, at) => {
+    const active = blockOf(state, account, null, at);
+    if (active && active.reason === benchReason) return { result: { benched: true, until: active.until }, rows: [] };
+    const counter = counterOf(state, account);
+    counter[reason] += 1;
+    const limit = reason === 'throttle' ? poolOf(profile).throttleBenchAfter : FORBIDDEN_AFTER;
+    if (counter[reason] < limit) return { result: { benched: false, until: null }, rows: [] };
+    const step = Math.min(counter.throttleBenches, THROTTLE_BENCH_MS.length - 1);
+    const until = at + (reason === 'throttle' ? THROTTLE_BENCH_MS[step] : FORBIDDEN_BENCH_MS);
+    if (reason === 'throttle') counter.throttleBenches += 1;
+    counter[reason] = 0;
+    const rows = benchAccount(state, at, { session: name, account, model: null, reason: benchReason, until, source: 'refuse' });
+    return { result: { benched: true, until }, rows };
+  });
+}
+
+// A request of a session went to the fallback profile because no account of this pool was free: one journal row. The
+// session keeps its account; the caller records only the first such request of a session.
+function recordFallback(profile, env, { session = null, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkNow(now);
+  transact(profile, env, now, (state, at) => ({
+    result: null,
+    rows: [journalRow(at, { session: name, reason: ACCOUNT_REASONS.FALLBACK_PROFILE, source: 'fallback' })],
+  }));
+}
+
+// Body-pattern quota answers of an account since its last success (they lengthen the next quota bench).
+function bodyPatternHits(profile, env, account) {
+  checkAccount(profile, account);
+  const counter = own(readState(accountsDir(profile, env)).counters, account);
+  return counter ? counter.bodyPattern : 0;
+}
+
+const lastQuotaFile = (profile, env, account) => join(accountsDir(profile, env), 'last-quota', `${checkAccount(profile, account)}.json`);
+
+// Keeps the last quota answer of an account: { status, headers: [name, value, ...], body, resetAt }. The file is 0600 and
+// is replaced whole, so a reader never sees half of it.
+function saveLastQuota(profile, env, account, record) {
+  const file = lastQuotaFile(profile, env, account);
+  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+// The last quota answer of an account, or null when there is none or it cannot be read.
+function lastQuota(profile, env, account) {
+  try {
+    return JSON.parse(readFileSync(lastQuotaFile(profile, env, account), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 // A request of a session succeeded. The session gets its first account, the counters are cleared, and usage is kept
 // when it moved by at least one point.
-function markSuccess(profile, env, { session, account, usedPercent, now = Date.now() } = {}) {
-  checkName(session, 'session');
+function markSuccess(profile, env, { session = null, account, usedPercent, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
   checkAccount(profile, account);
   checkNow(now);
   if (usedPercent !== undefined && !(Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100)) {
@@ -350,17 +493,16 @@ function markSuccess(profile, env, { session, account, usedPercent, now = Date.n
   }
   transact(profile, env, now, (state, at) => {
     const rows = [];
-    const entry = ensureSession(state, session, at);
-    if (entry.account === null) {
-      entry.account = account;
-      rows.push(journalRow(at, { session, from: null, to: account, reason: 'first', source: 'markSuccess' }));
+    if (name !== null) {
+      const entry = ensureSession(state, name, at);
+      if (entry.account === null) {
+        entry.account = account;
+        rows.push(journalRow(at, { session: name, from: null, to: account, reason: 'first', source: 'markSuccess' }));
+      }
+      touch(entry, at);
     }
-    touch(entry, at);
     const counter = own(state.counters, account);
-    if (counter && (counter.throttle > 0 || counter.forbidden > 0)) {
-      counter.throttle = 0;
-      counter.forbidden = 0;
-    }
+    if (counter) for (const field of COUNTER_FIELDS) counter[field] = 0;
     if (usedPercent !== undefined) {
       const previous = own(state.usage, account);
       if (!previous || Math.abs(previous.percent - usedPercent) >= 1) state.usage[account] = { percent: usedPercent, at };
@@ -369,11 +511,44 @@ function markSuccess(profile, env, { session, account, usedPercent, now = Date.n
   });
 }
 
+// Reasons that name no account: pins and leases are session and worker bookkeeping, a release is not an account's reason.
+const NOT_ACCOUNT_REASONS = new Set(['pin', 'unpin', 'lease', 'release']);
+
+// The last reason of each account, read from the journal, newest row first (the rotated file is the older one). A row names
+// its account in `to`, and a bench row, which has no `to`, names it in `from`.
+function lastReasons(dir) {
+  const found = new Map();
+  for (const name of [JOURNAL_FILE, `${JOURNAL_FILE}.1`]) {
+    let text;
+    try {
+      text = readFileSync(join(dir, name), 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') continue;
+      throw error;
+    }
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (!lines[i]) continue;
+      let row;
+      try {
+        row = JSON.parse(lines[i]);
+      } catch {
+        continue; // a partly written last line
+      }
+      if (!row || NOT_ACCOUNT_REASONS.has(row.reason)) continue;
+      const id = row.to ?? row.from;
+      if (typeof id === 'string' && !found.has(id)) found.set(id, row.reason);
+    }
+  }
+  return found;
+}
+
 // The state of the pool for the status command: benches still in force, usage, counters, leases per account, and the pins.
 // Ids and reasons only.
 function status(profile, env, { now = Date.now() } = {}) {
   checkNow(now);
   const state = readState(accountsDir(profile, env));
+  const last = lastReasons(accountsDir(profile, env));
   const accounts = accountOrder(profile).map((id) => {
     const benched = [];
     const accountBench = own(state.bench.accounts, id);
@@ -385,6 +560,7 @@ function status(profile, env, { now = Date.now() } = {}) {
     const counter = own(state.counters, id);
     return {
       id,
+      last: last.get(id) ?? null,
       benched,
       usedPercent: usage ? usage.percent : null,
       usedAt: usage ? usage.at : null,
@@ -395,48 +571,64 @@ function status(profile, env, { now = Date.now() } = {}) {
   });
   const pins = Object.entries(state.sessions)
     .filter(([, entry]) => entry.pin)
-    .map(([session, entry]) => ({ session, account: entry.pin.account }));
-  return { accounts, pins, sessions: Object.keys(state.sessions).length };
+    .map(([session, entry]) => ({ session, account: entry.pin.account, strict: entry.pin.strict === true }));
+  const globalPin = state.globalPin ? { account: state.globalPin.account, strict: state.globalPin.strict === true } : null;
+  return { accounts, pins, globalPin, sessions: Object.keys(state.sessions).length };
 }
 
-// Pins a session to an account. Only the soft pin exists here: strict pinning comes later and is refused.
-function pin(profile, env, { session, account, strict = false, now = Date.now() } = {}) {
-  checkName(session, 'session');
+// Journal source of a change: the operation's name (markFailure, clearBench, ...), or 'session' when a session runs it.
+const SOURCE_RE = /^[A-Za-z_]{1,32}$/;
+function checkSource(source) {
+  if (typeof source !== 'string' || !SOURCE_RE.test(source)) throw new AccountsError('bad_argument', 'source must be a word of letters and _');
+  return source;
+}
+
+// Pins a session to an account, or every session without a pin of its own when session is null (the global pin). A soft
+// pin (strict false) moves the session when its account is benched; a strict pin does not. Pinning again to the same
+// account with the same strictness writes nothing.
+function pin(profile, env, { session = null, account, strict = false, source = 'pin', now = Date.now() } = {}) {
+  if (session !== null) checkName(session, 'session');
   checkAccount(profile, account);
+  checkSource(source);
   checkNow(now);
-  if (strict === true) throw new AccountsError('bad_argument', 'strict pinning is not available yet; pin with strict false');
-  if (strict !== false) throw new AccountsError('bad_argument', 'strict must be false');
+  if (typeof strict !== 'boolean') throw new AccountsError('bad_argument', 'strict must be true or false');
   transact(profile, env, now, (state, at) => {
-    const entry = ensureSession(state, session, at);
-    const previous = entry.pin ? entry.pin.account : null;
-    if (previous === account) return { result: null, rows: [] };
-    entry.pin = { account, strict: false };
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: account, reason: 'pin', source: 'pin' })] };
+    const holder = session === null ? state : ensureSession(state, session, at);
+    const key = session === null ? 'globalPin' : 'pin';
+    const previous = holder[key] ?? null;
+    if (previous !== null && previous.account === account && previous.strict === strict) return { result: null, rows: [] };
+    holder[key] = { account, strict };
+    return { result: null, rows: [journalRow(at, { session, from: previous ? previous.account : null, to: account, reason: 'pin', source })] };
   });
 }
 
-// Removes the pin of a session. The journal row's from and to are the pinned account before and after (null after).
-function unpin(profile, env, { session, now = Date.now() } = {}) {
-  checkName(session, 'session');
+// Removes the pin of a session, or the global pin when session is null. The journal row's from and to are the pinned account
+// before and after (null after).
+function unpin(profile, env, { session = null, source = 'unpin', now = Date.now() } = {}) {
+  if (session !== null) checkName(session, 'session');
+  checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
-    const entry = own(state.sessions, session);
-    if (!entry || !entry.pin) return { result: null, rows: [] };
-    const previous = entry.pin.account;
-    delete entry.pin;
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source: 'unpin' })] };
+    const holder = session === null ? state : own(state.sessions, session);
+    const key = session === null ? 'globalPin' : 'pin';
+    if (!holder || !holder[key]) return { result: null, rows: [] };
+    const previous = holder[key].account;
+    delete holder[key];
+    if (session !== null) delete holder.away;
+    return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source })] };
   });
 }
 
 // Clears benches: of one account (its account bench and every model bench), of one model of one account, or of all
 // accounts when no account is given. Each cleared bench is a journal row with the account in `to`.
-function clearBench(profile, env, { account = null, model = null, now = Date.now() } = {}) {
+function clearBench(profile, env, { account = null, model = null, source = 'clearBench', now = Date.now() } = {}) {
   if (account !== null) checkAccount(profile, account);
   checkModel(model);
+  checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
     const rows = [];
-    const cleared = (id, name, entry) => journalRow(at, { to: id, model: name, reason: 'bench_cleared', reset: entry.reset, source: 'clearBench' });
+    const cleared = (id, name, entry) => journalRow(at, { to: id, model: name, reason: 'bench_cleared', reset: entry.reset, source });
     const ids = account !== null
       ? [account]
       : [...new Set([...Object.keys(state.bench.accounts), ...Object.keys(state.bench.models)])];
@@ -492,15 +684,28 @@ function releaseLease(profile, env, { owner, now = Date.now() } = {}) {
   });
 }
 
+// The role of a subagent of a session, from the file its start hook wrote; null when there is none.
+function agentRole(profile, env, session, agent) {
+  return readAgentRole(accountsDir(profile, env), session, agent);
+}
+
 module.exports = {
   AccountsError,
+  sessionName,
   select,
+  next,
+  agentRole,
   markFailure,
+  refuse,
+  bodyPatternHits,
+  saveLastQuota,
+  lastQuota,
   markSuccess,
   status,
   pin,
   unpin,
   clearBench,
+  recordFallback,
   lease,
   releaseLease,
   withAccountsLock,
