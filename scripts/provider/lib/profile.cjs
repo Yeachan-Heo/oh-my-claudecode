@@ -19,7 +19,7 @@ class ProfileError extends Error {
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -543,6 +543,11 @@ function accountsOf(profile) {
   return profile.accounts;
 }
 
+// True when the profile has a subscription account (type oauth-token): its token must never be copied into a settings file.
+function hasSubscriptionAccount(profile) {
+  return accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
 function testBaseUrl(env = process.env) {
@@ -592,6 +597,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  hasSubscriptionAccount,
   profilesFilePath,
   stateDirOf,
   statePath,
