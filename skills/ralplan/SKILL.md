@@ -84,6 +84,17 @@ Follow the Plan skill's full documentation for consensus mode details.
 
 ## Pre-Execution Gate
 
+### Where the Gate Runs
+
+The gate is a hook behavior, not part of this skill's own workflow, and what it covers depends on the hook path:
+
+| Hook path | Implementation | Modes gated |
+|---|---|---|
+| TypeScript hook bridge | `applyRalplanGate()` in `src/hooks/keyword-detector/index.ts`, called from `src/hooks/bridge.ts` | `ralph`, `autopilot`, `team` |
+| Plugin `UserPromptSubmit` hook | `scripts/keyword-detector.mjs` (`applyRalphRalplanGate()`) | `ralph` only (including any co-occurring execution keywords) |
+
+The full `applyRalplanGate()` runs only on the TypeScript hook bridge path. On plugin installs, `scripts/keyword-detector.mjs` does not call it and activates modes directly; since #5506 that script applies the same underspecification predicate for prompts containing `ralph`, so vague `ralph` prompts are redirected. Vague plain-text `autopilot` and `team` prompts are not redirected on plugin installs. Well-specified prompts pass on both paths.
+
 ### Why the Gate Exists
 
 Execution modes (ralph, autopilot, team, ultrapilot) spin up heavy multi-agent orchestration. When launched on a vague request like "ralph improve the app", agents have no clear target — they waste cycles on scope discovery that should happen during planning, often delivering partial or misaligned work that requires rework.
@@ -96,25 +107,27 @@ The ralplan-first gate intercepts underspecified execution requests and redirect
 
 ### Good vs Bad Prompts
 
-**Passes the gate** (specific enough for direct execution):
+**Passes the gate** (specific enough for direct execution; both paths):
 - `ralph fix the null check in src/hooks/bridge.ts:326`
 - `autopilot implement issue #42`
-- `team add validation to function processKeywordDetector`
+- `/team add validation to function processKeywordDetector`
 - `ralph do:\n1. Add input validation\n2. Write tests\n3. Update README`
 
-**Gated — redirected to ralplan** (needs scoping first):
+**Gated — redirected to ralplan** (needs scoping first; TypeScript hook bridge behavior):
 - `ralph fix this`
 - `autopilot build the app`
-- `team improve performance`
+- `/team improve performance`
 - `ralph add authentication`
 
-**Bypass the gate** (when you know what you want):
+On plugin installs, only the `ralph` examples in this list are redirected; vague `autopilot` prompts are activated directly without the gate, and `team` is explicit-only via `/team` and is not keyword-activated by the plugin script.
+
+**Bypass the gate** (when you know what you want; both paths):
 - `force: ralph refactor the auth module`
 - `! autopilot optimize everything`
 
 ### When the Gate Does NOT Trigger
 
-The gate auto-passes when it detects **any** concrete signal. You do not need all of them — one is enough:
+Where the gate is applied, it auto-passes when it detects **any** concrete signal. You do not need all of them — one is enough:
 
 | Signal Type | Example prompt | Why it passes |
 |---|---|---|
@@ -122,7 +135,7 @@ The gate auto-passes when it detects **any** concrete signal. You do not need al
 | Issue/PR number | `ralph implement #42` | Has a concrete work item |
 | camelCase symbol | `ralph fix processKeywordDetector` | Names a specific function |
 | PascalCase symbol | `ralph update UserModel` | Names a specific class |
-| snake_case symbol | `team fix user_model` | Names a specific identifier |
+| snake_case symbol | `/team fix user_model` | Names a specific identifier |
 | Test runner | `ralph npm test && fix failures` | Has an explicit test target |
 | Numbered steps | `ralph do:\n1. Add X\n2. Test Y` | Structured deliverables |
 | Acceptance criteria | `ralph add login - acceptance criteria: ...` | Explicit success definition |
@@ -130,7 +143,9 @@ The gate auto-passes when it detects **any** concrete signal. You do not need al
 | Code block | `ralph add: \`\`\`ts ... \`\`\`` | Concrete code provided |
 | Escape prefix | `force: ralph do it` or `! ralph do it` | Explicit user override |
 
-### End-to-End Flow Example
+### End-to-End Flow Example (TypeScript hook bridge path)
+
+On plugin installs this flow applies to `ralph` prompts only.
 
 1. User types: `ralph add user authentication`
 2. Gate detects: execution keyword (`ralph`) + underspecified prompt (no files, functions, or test spec)
@@ -151,4 +166,6 @@ The gate auto-passes when it detects **any** concrete signal. You do not need al
 | Gate fires on a well-specified prompt | Add a file reference, function name, or issue number to anchor the request |
 | Want to bypass the gate | Prefix with `force:` or `!` (e.g., `force: ralph fix it`) |
 | Gate does not fire on a vague prompt | The gate only catches prompts with <=15 effective words and no concrete anchors; add more detail or use `/ralplan` explicitly |
+| Vague `autopilot` prompt is not redirected on a plugin install | The plugin hook gates `ralph` only; use `/ralplan` explicitly or run through the TypeScript hook bridge |
+| An explicit `/ralph` slash prompt is redirected | Slash invocations with short, anchor-free prompts are gated too; add a concrete file, symbol, or issue anchor |
 | Redirected to ralplan but want execution | Use the structured approval option or explicitly say which execution skill should proceed; `just do it` / `skip planning` alone only ends planning with a `pending approval` artifact |
