@@ -17,8 +17,8 @@ function readJson(path) {
 }
 
 /** Names of the teams whose manifest makes this session the leader. */
-function leaderTeams(directory, sessionId) {
-  const teamRoot = join(directory, ".omc", "state", "team");
+function leaderTeams(omcRoot, sessionId) {
+  const teamRoot = join(omcRoot, "state", "team");
   if (!sessionId || !existsSync(teamRoot)) return [];
   return readdirSync(teamRoot).filter((name) => {
     if (!TEAM_NAME.test(name)) return false;
@@ -30,10 +30,10 @@ function leaderTeams(directory, sessionId) {
  * Waiters of the leader of this session: one entry per sender of an undelivered message addressed to the leader,
  * oldest request first, with the age of that request in milliseconds.
  */
-export function stalledWaiters(directory, sessionId, now = Date.now()) {
+export function stalledWaiters(omcRoot, sessionId, now = Date.now()) {
   const oldest = new Map();
-  for (const team of leaderTeams(directory, sessionId)) {
-    const mailbox = readJson(join(directory, ".omc", "state", "team", team, "mailbox", `${LEADER_WORKER}.json`));
+  for (const team of leaderTeams(omcRoot, sessionId)) {
+    const mailbox = readJson(join(omcRoot, "state", "team", team, "mailbox", `${LEADER_WORKER}.json`));
     const messages = Array.isArray(mailbox?.messages) ? mailbox.messages : [];
     for (const message of messages) {
       if (!message || typeof message !== "object") continue;

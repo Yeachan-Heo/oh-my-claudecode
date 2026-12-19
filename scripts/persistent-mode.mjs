@@ -846,9 +846,9 @@ function hostListsPendingWork(data) {
 }
 
 // Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.
-function teamWaitersNote(directory, sessionId) {
+function teamWaitersNote(omcRoot, sessionId) {
   if (process.env.OMC_BG_JOBS_GATE !== "1") return "";
-  const notice = stalledWaitersNotice(stalledWaiters(directory, sessionId));
+  const notice = stalledWaitersNotice(stalledWaiters(omcRoot, sessionId));
   return notice ? `\n\n${notice}` : "";
 }
 
@@ -2749,7 +2749,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
-            reason += teamWaitersNote(directory, sessionIdRaw);
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({
               decision: "block",
@@ -2786,7 +2786,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
-            reason += teamWaitersNote(directory, sessionIdRaw);
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({ decision: "block", reason });
             return;
