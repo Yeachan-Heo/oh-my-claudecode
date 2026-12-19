@@ -12,7 +12,7 @@
  * scripts/lib/browser-profiles.mjs).
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -145,6 +145,15 @@ async function deepCheck({ profile, env, out, npx }) {
   }
 }
 
+function lockPresent(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function doctor({ profile, deep, env, out }) {
   let failed = false;
   const report = (level, name, detail) => {
@@ -155,7 +164,8 @@ async function doctor({ profile, deep, env, out }) {
   if (profile.mode === 'managed') {
     const chrome = resolveExecutable({ env });
     if (chrome) report('ok', 'chrome', chrome);
-    else report('fail', 'chrome', 'not found (CHROME_PATH unset; tried google-chrome, chromium, chromium-browser)');
+    else if (env.CHROME_PATH) report('fail', 'chrome', `CHROME_PATH is set but is not an executable file: ${env.CHROME_PATH}`);
+    else report('fail', 'chrome', 'not found (CHROME_PATH unset; tried google-chrome, chromium, chromium-browser, and on macOS the Chrome and Chromium apps)');
   } else {
     report('ok', 'chrome', 'not needed: profile attaches to a running browser');
   }
@@ -175,9 +185,14 @@ async function doctor({ profile, deep, env, out }) {
     const state = managedState(profile.name);
     if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
     else report('ok', 'cdp', 'started on demand in ports 18800-18899');
+    // lstat, not existsSync: a SingletonLock is a symlink to `<host>-<pid>`, and existsSync reads through it to a pid that
+    // may be gone. The lock of the managed Chrome that the state file records as running is this launcher's own.
     const dataDir = browserDataDir(profile.name);
-    if (existsSync(join(dataDir, 'SingletonLock'))) report('warn', 'profile', `${dataDir} is locked by a running Chrome`);
-    else report('ok', 'profile', dataDir);
+    if (lockPresent(join(dataDir, 'SingletonLock')) && !state?.running) {
+      report('warn', 'profile', `${dataDir} has a SingletonLock: a Chrome may be running on it outside this launcher`);
+    } else {
+      report('ok', 'profile', dataDir);
+    }
   }
 
   for (const warning of profileWarnings({ env, profile })) report('warn', 'display', warning);
@@ -197,10 +212,13 @@ export async function main(argv, { env = process.env, cwd = process.cwd(), out =
   if (options.command === 'enable') {
     const result = registerServer(env, options.profile);
     if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
-    // The server registers even without npm packages, but a run needs ws and jsonc-parser: say so now, not on every start.
-    const missing = await missingPackages(['ws', 'jsonc-parser']);
-    if (missing.length > 0) {
-      console.error(`omc-browser: npm packages ${missing.join(', ')} are not installed here; run and doctor need them`);
+    // The server registers even without ws. Node.js 22 has a global WebSocket, so only older Node.js needs the package for
+    // the dialog guard. Say so now, not on every start.
+    if (typeof globalThis.WebSocket !== 'function') {
+      const missing = await missingPackages(['ws']);
+      if (missing.length > 0) {
+        console.error('omc-browser: npm package ws is not installed here; the dialog guard stays off on Node.js below 22');
+      }
     }
     return result.status ?? 1;
   }

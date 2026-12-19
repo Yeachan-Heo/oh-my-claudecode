@@ -10,6 +10,8 @@
 import { loadBrowserPackage } from './browser-packages.mjs';
 
 export const DIALOG_TIMEOUT_MS = 300_000;
+// A browser that does not answer the attach within this time is not guarded: the launcher must not wait on it forever.
+export const ATTACH_TIMEOUT_MS = 10_000;
 
 function defaultSchedule(fn, ms) {
   const timer = setTimeout(fn, ms);
@@ -17,19 +19,28 @@ function defaultSchedule(fn, ms) {
 }
 
 /**
- * Connect to the browser WebSocket and attach to its pages. Resolves with `{ close }` once attached.
- * `schedule(fn, ms)` returns a cancel function; tests inject a fake clock through it. The ws package is loaded here,
- * not at import, so a launcher that never starts a guard (enable, disable) needs no npm packages.
+ * The WebSocket class: the global one where the runtime has it (Node.js 22 and later, so a plugin install needs no npm
+ * package there), else the ws package.
+ */
+async function socketClass() {
+  return globalThis.WebSocket ?? (await loadBrowserPackage('ws')).default;
+}
+
+/**
+ * Connect to the browser WebSocket and attach to its pages. Resolves with `{ close }` once attached, and rejects when the
+ * attach fails or does not answer within `attachTimeoutMs`.
+ * `schedule(fn, ms)` returns a cancel function; tests inject a fake clock through it.
  */
 export async function startDialogGuard({
   wsUrl,
   policy = 'must_respond',
   timeoutMs = DIALOG_TIMEOUT_MS,
+  attachTimeoutMs = ATTACH_TIMEOUT_MS,
   schedule = defaultSchedule,
   WebSocketImpl,
   onFailure = () => {},
 }) {
-  const Socket = WebSocketImpl ?? (await loadBrowserPackage('ws')).default;
+  const Socket = WebSocketImpl ?? (await socketClass());
   return new Promise((resolveStart, rejectStart) => {
     const socket = new Socket(wsUrl);
     const timers = new Map();
@@ -37,6 +48,15 @@ export async function startDialogGuard({
     let attachId = null;
     let attached = false;
     let closing = false;
+    let onClosed = null;
+    const attachTimer = setTimeout(() => {
+      failStart(new Error(`dialog guard did not attach within ${attachTimeoutMs} ms`));
+      socket.close();
+    }, attachTimeoutMs);
+    const failStart = (error) => {
+      clearTimeout(attachTimer);
+      rejectStart(error);
+    };
 
     const send = (method, params, sessionId) => {
       const message = { id: nextId++, method, params };
@@ -53,42 +73,48 @@ export async function startDialogGuard({
         resolveClose();
         return;
       }
-      socket.once('close', () => resolveClose());
+      onClosed = () => resolveClose();
       socket.close();
     });
 
-    socket.on('open', () => {
+    // addEventListener on both classes: the global WebSocket and the ws package deliver the same events, and the data
+    // of a message is a string or a Buffer, which String() reads alike.
+    socket.addEventListener('open', () => {
       attachId = nextId;
       send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
     });
 
-    socket.on('error', (error) => {
-      if (!attached) rejectStart(error);
+    socket.addEventListener('error', (event) => {
+      const error = event?.error ?? new Error(event?.message ?? 'WebSocket error');
+      if (!attached) failStart(error);
       else if (!closing) onFailure(error);
     });
 
-    socket.on('close', () => {
+    socket.addEventListener('close', () => {
       for (const cancel of timers.values()) cancel();
       timers.clear();
-      if (!attached) rejectStart(new Error('dialog guard connection closed before attaching'));
+      clearTimeout(attachTimer);
+      if (!attached) failStart(new Error('dialog guard connection closed before attaching'));
       else if (!closing) onFailure(new Error('dialog guard connection closed'));
+      onClosed?.();
     });
 
-    socket.on('message', (raw) => {
+    socket.addEventListener('message', (event) => {
       let message;
       try {
-        message = JSON.parse(raw.toString());
+        message = JSON.parse(String(event.data));
       } catch {
         return;
       }
       if (message.id !== undefined) {
         if (message.id === attachId) {
           if (message.error) {
-            rejectStart(new Error(`Target.setAutoAttach failed: ${message.error.message}`));
+            failStart(new Error(`Target.setAutoAttach failed: ${message.error.message}`));
             socket.close();
             return;
           }
           attached = true;
+          clearTimeout(attachTimer);
           resolveStart({ close });
         }
         return;

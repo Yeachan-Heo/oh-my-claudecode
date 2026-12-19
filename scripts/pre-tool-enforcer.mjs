@@ -3063,8 +3063,8 @@ function emitPreToolUseOutput(output, input, space = 0) {
 let contextText = null;
 // Texts that a refusal asks the model to give back exactly (the expected /goal objective): cleanHookOutput does not cut them.
 const wholeTexts = [];
-// Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit or NotebookEdit call made inside a
-// subagent whose agent_type is in the guarded list is denied unless the target is a Markdown file under <cwd>/.omc/plans/.
+// Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit, NotebookEdit, apply_patch or text_edit
+// call made inside a subagent whose agent_type is in the guarded list is denied unless the target is a Markdown file under <cwd>/.omc/plans/.
 // The list comes from OMC_PLANNER_WRITE_GUARD_TYPES (comma separated, exact match after trimming; default:
 // oh-my-claudecode:planner). Calls without agent_type and calls of other agent types pass. The path is normalized
 // lexically first. The raw path and the normalized path are then walked from the working directory the way the kernel
@@ -3080,7 +3080,13 @@ const wholeTexts = [];
 const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
 const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm;
+// The headers the patch parser reads (src/tools/patch/parser.ts): the path follows the colon, and a space after it is optional.
+const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)$/gm;
+
+/** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
+function isWriteTool(toolName) {
+  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
+}
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
 const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
@@ -3200,13 +3206,9 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !isWriteTool(toolName)) return null;
   const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  const filePaths = [data.tool_input, data.toolInput]
-    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
-    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
-    .filter((value) => typeof value === 'string' && value.trim() !== '');
-  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  const recordsPath = writeToolTargets(data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
   return {
@@ -3219,38 +3221,32 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   };
 }
 
-// The absolute target of a write tool call: the first non-blank path field (PLAN_WRITE_PATH_FIELDS) of tool_input or
-// toolInput, resolved against the call's cwd. Null for any other tool and when no field names a path.
-function writeTargetPath(toolName, data, directory) {
-  if (!PLAN_WRITE_TOOLS.has(toolName)) return null;
+// The absolute targets of a write tool call (writeToolTargets), resolved against the call's cwd. Empty for any other tool.
+function writeTargetPaths(toolName, data, directory) {
+  if (!isWriteTool(toolName)) return [];
   const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  for (const input of [data?.tool_input, data?.toolInput]) {
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of PLAN_WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') return resolve(cwd, value);
-    }
-  }
-  return null;
+  return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
-// into the generator's source. Only the write tools are checked, and Bash writes are not. Fail-open: an error gives no denial.
+// into the generator's source. Every target of a write tool call is checked, and Bash writes are not. Fail-open: an error
+// gives no denial.
 function evaluateGeneratedFileGuard(toolName, data, directory) {
   if (process.env.OMC_GENERATED_FILE_GUARD !== '1') return null;
   try {
-    const target = writeTargetPath(toolName, data, directory);
-    if (target === null) return null;
-    const marker = generatedFileMarker(target);
-    if (marker === undefined) return null;
-    return {
-      continue: true,
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: `[GENERATED FILE GUARD] Cannot modify auto-generated file "${target.slice(0, 300)}" (${marker}). Change the generator's source and regenerate the file instead.`,
-      },
-    };
+    for (const target of writeTargetPaths(toolName, data, directory)) {
+      const marker = generatedFileMarker(target);
+      if (marker === undefined) continue;
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[GENERATED FILE GUARD] Cannot modify auto-generated file "${target.slice(0, 300)}" (${marker}). Change the generator's source and regenerate the file instead.`,
+        },
+      };
+    }
+    return null;
   } catch { return null; }
 }
 
@@ -3261,15 +3257,27 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
-// Every file a patch names in its `input` text (Add, Update, Delete and Move to lines). A patch with no such line names none.
-function patchWriteTargets(data) {
+// The `input` text of a patch tool call (apply_patch). Empty when the call carries none.
+function patchInputs(data) {
   return [data.tool_input, data.toolInput]
     .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.input === 'string')
-    .flatMap((input) => [...input.input.matchAll(PATCH_PATH_LINE)].map((match) => match[1]));
+    .map((input) => input.input);
+}
+
+// Every file a patch names in its Add, Update, Delete and Move to headers, read as the parser reads them (trimmed).
+function patchWriteTargets(data) {
+  return patchInputs(data)
+    .flatMap((text) => [...text.matchAll(PATCH_PATH_LINE)].map((match) => match[1].trim()))
+    .filter((path) => path !== '');
+}
+
+// Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
+function writeToolTargets(data) {
+  return [...planWriteTargets(data), ...patchWriteTargets(data)];
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !(PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName))) return null;
+  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !isWriteTool(toolName)) return null;
   try {
     const guardedTypes = planWriteGuardTypes();
     const agentTypes = [data?.agent_type, data?.agentType].filter((value) => typeof value === 'string').map((value) => value.trim()).filter(Boolean);
@@ -3282,24 +3290,29 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
-    const filePaths = [...planWriteTargets(data), ...patchWriteTargets(data)];
-    if (filePaths.length === 0) return null;
+    const filePaths = writeToolTargets(data);
+    // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
+    const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
+    if (filePaths.length === 0 && !unnamedPatch) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
-    const allowed = deniedPath === undefined;
-    const filePath = deniedPath ?? filePaths[0];
+    const allowed = deniedPath === undefined && !unnamedPatch;
+    const filePath = deniedPath ?? filePaths[0] ?? '';
     appendPlanWriteGuardRow(data, toolName, stateDir, {
       agent_type: agentType.slice(0, 200),
       path: filePath.slice(0, 300),
       decision: allowed ? 'allow' : 'deny',
     });
     if (allowed) return null;
+    const reason = unnamedPatch
+      ? `[PLAN WRITE GUARD] The patch names no file this guard can read, so it is refused. The planner may write only Markdown files under ${PLAN_WRITE_DIR}/.`
+      : `[PLAN WRITE GUARD] The planner may write only Markdown files under ${PLAN_WRITE_DIR}/ (denied: "${filePath.slice(0, 200)}"). Write the plan to ${PLAN_WRITE_DIR}/<name>${PLAN_WRITE_EXT} instead.`;
     return {
       continue: true,
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: `[PLAN WRITE GUARD] The planner may write only Markdown files under ${PLAN_WRITE_DIR}/ (denied: "${filePath.slice(0, 200)}"). Write the plan to ${PLAN_WRITE_DIR}/<name>${PLAN_WRITE_EXT} instead.`,
+        permissionDecisionReason: reason,
       },
     };
   } catch { return null; }
@@ -3343,7 +3356,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
 // is live for the session, a call without agent_type (the main session) may write only inside the OMC state root, the plan
 // directories of planDirectories and the project memory directories under the Claude config directory. Live means active,
 // not stale (see isStaleModeState) and not awaiting confirmation. A live state of any other mode in MODE_STATE_FILES or of
-// autoresearch silences the guard: that mode is the work the planning hands to. Only the four write tools are checked.
+// autoresearch silences the guard: that mode is the work the planning hands to. Only the write tools (isWriteTool) are checked.
 const PLAN_PHASE_MODES = [
   { mode: 'ralplan', phase: null },
   { mode: 'deep-interview', phase: 'deep-interview' },
@@ -3402,13 +3415,13 @@ function omcWritePathAllowed(filePath, roots, cwd) {
 }
 
 function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessionId) {
-  if (process.env.OMC_PLAN_PHASE_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  if (process.env.OMC_PLAN_PHASE_WRITE_GUARD !== '1' || !isWriteTool(toolName)) return null;
   try {
     const hasAgentType = [data?.agent_type, data?.agentType].some((value) => typeof value === 'string' && value.trim() !== '');
     if (hasAgentType) return null;
     const mode = activePlanPhaseMode(stateDir, sessionId);
     if (mode === null || otherModeLive(stateDir, sessionId)) return null;
-    const filePaths = planWriteTargets(data);
+    const filePaths = writeToolTargets(data);
     if (filePaths.length === 0) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const roots = planPhaseWriteRoots(stateDir, cwd);
@@ -3479,7 +3492,7 @@ async function main() {
           : '';
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
-    if (PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName)) {
+    if (isWriteTool(toolName)) {
       const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
       if (reviewRecordsDeny) {
         reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
@@ -3505,7 +3518,7 @@ async function main() {
 
     // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state
     // roots while ralplan or deep-interview planning is live. See evaluatePlanPhaseWriteGuard.
-    if (PLAN_WRITE_TOOLS.has(toolName)) {
+    if (isWriteTool(toolName)) {
       const planPhaseDeny = evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessionId);
       if (planPhaseDeny) {
         planPhaseDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-phase-write-guard', planPhaseDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);

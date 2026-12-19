@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join, relative } from 'path';
 import { PatchError } from './parser.js';
 import type { PatchTargetResolver, PlannedChange } from './plan.js';
@@ -15,6 +15,8 @@ const MANIFEST = 'manifest.json';
 const RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const COPY_NAME = /^\d+\.bin$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+/** The undo records a project keeps. Saving one more removes the oldest, so the copies stay bounded by this many patches. */
+export const MAX_UNDO_RECORDS = 50;
 
 /**
  * `copy` names the original bytes in the record directory, null when the file did not exist before the patch. `mode`
@@ -55,6 +57,26 @@ export function saveUndoRecord(undoDir: string, id: string, root: string, change
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
+  pruneUndoRecords(undoDir, id);
+}
+
+/** Modification time of a record's manifest, 0 when it has none (such a record is the first to go). */
+function savedAt(undoDir: string, id: string): number {
+  try {
+    return statSync(join(undoDir, id, MANIFEST)).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Removes the oldest records beyond MAX_UNDO_RECORDS. The record `keep` (the one just saved) is never removed. */
+function pruneUndoRecords(undoDir: string, keep: string): void {
+  const ids = readdirSync(undoDir).filter((name) => RECORD_ID.test(name));
+  if (ids.length <= MAX_UNDO_RECORDS) return;
+  const newestFirst = ids
+    .map((id) => ({ id, time: id === keep ? Number.POSITIVE_INFINITY : savedAt(undoDir, id) }))
+    .sort((a, b) => b.time - a.time || (a.id < b.id ? -1 : 1));
+  for (const { id } of newestFirst.slice(MAX_UNDO_RECORDS)) removeUndoRecord(undoDir, id);
 }
 
 /** Deletes the record of `id`. */
