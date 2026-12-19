@@ -199,7 +199,7 @@ describe('desktop_act sends each action to the backend', () => {
   it('sends key with its keys, and refuses blank keys before the backend is called', async () => {
     const t = setup();
     const token = await nameToken(t);
-    expect(t.parse(await t.act({ token, action: 'key', keys: 'ctrl+s' }))).toEqual({ ok: true, action: 'key' });
+    expect(t.parse(await t.act({ token, action: 'key', keys: 'ctrl+s' }))).toMatchObject({ ok: true, action: 'key' });
     expect(t.acts[0].action).toEqual({ kind: 'key', keys: 'ctrl+s' });
     const blank = await t.act({ token, action: 'key', keys: '   ' });
     expect(t.parse(blank)).toMatchObject({ error: 'invalid_arguments' });
@@ -219,6 +219,31 @@ describe('desktop_act sends each action to the backend', () => {
     await t.act({ token: await nameToken(t), action: 'focus', foreground: true });
     expect(t.acts[0].foreground).toBe(true);
   });
+
+  it('raises the window for click and key when foreground is not given, and not for focus', async () => {
+    const t = setup();
+    const token = await nameToken(t);
+    await t.act({ token, action: 'click' });
+    await t.act({ token, action: 'key', keys: 'ctrl+s' });
+    await t.act({ token, action: 'focus' });
+    expect(t.acts.map((request) => request.foreground)).toEqual([true, true, false]);
+  });
+
+  it('does not let foreground: false turn off the note on click and key, which act on the screen', async () => {
+    const t = setup();
+    const token = await nameToken(t);
+    const clicked = t.parse(await t.act({ token, action: 'click', foreground: false }));
+    expect(clicked).toMatchObject({ ok: true, note: expect.stringContaining('not on the element') });
+    expect(t.acts[0].foreground).toBe(false);
+    expect(t.parse(await t.act({ token, action: 'focus' }))).toEqual({ ok: true, action: 'focus' });
+  });
+
+  it('passes action_unknown from the backend through, so the caller observes before it repeats the action', async () => {
+    const t = setup();
+    const token = await nameToken(t);
+    t.fake.fail(new DesktopError('action_unknown', 'The action did not finish in 10 s and may have been applied.'));
+    expect(t.parse(await t.act({ token, action: 'invoke' }))).toMatchObject({ error: 'action_unknown' });
+  });
 });
 
 describe('desktop_observe size and description', () => {
@@ -237,5 +262,20 @@ describe('desktop_observe size and description', () => {
     const [observe] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
     expect(observe.description).toContain('complete:false');
     expect(observe.description).toContain('focusable');
+  });
+
+  it('says that a helper which did not finish is an error, not a tree with complete:false', () => {
+    const [observe] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
+    expect(observe.description).toContain('did not finish');
+    expect(observe.description).toContain('backend_unavailable');
+    expect(observe.description).not.toContain('or a helper that did not finish');
+  });
+
+  it('returns a window of 2000 short nodes, the most the helper sends, under the size cap', async () => {
+    const many = Array.from({ length: 2000 }, (_, index) => node(`/x${index}`, `Item ${index}`, { states: ['showing', 'focusable'] }));
+    const t = setup(many);
+    const result = await t.observe({ window: 'W' });
+    expect(result.isError).toBeUndefined();
+    expect(t.parse(result)).toMatchObject({ mode: 'full', complete: true });
   });
 });

@@ -40,4 +40,16 @@ describe('OMC_DESKTOP switch', () => {
     expect(server.getOmcToolNames({ includeDesktop: false })).not.toContain('mcp__t__desktop_observe');
     expect(server.getOmcToolNames()).toContain('mcp__t__desktop_act');
   });
+
+  it('does not pre-approve the desktop tools in an SDK session, even with OMC_DESKTOP=1', async () => {
+    process.env.OMC_DESKTOP = '1';
+    vi.resetModules();
+    const { createOmcSession } = await import('../../../index.js');
+    const session = createOmcSession({ skipConfigLoad: true, skipContextInjection: true });
+    const allowed = session.queryOptions.options.allowedTools;
+    // The session does list the other OMC tools, so the list was built; the desktop tools are missing from it.
+    expect(allowed.some((name) => name.startsWith('mcp__t__lsp_'))).toBe(true);
+    expect(allowed).not.toContain('mcp__t__desktop_act');
+    expect(allowed).not.toContain('mcp__t__desktop_observe');
+  });
 });

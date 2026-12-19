@@ -93,11 +93,13 @@ describe('DesktopRevisionEngine', () => {
     expect(errorCode(() => engine.resolveToken(saveToken))).toBe('element_stale');
   });
 
-  it('gives a recreated element a new id, so the token of the old one is stale', () => {
+  it('gives an element at a new position a new id, so the token of the old position is stale', () => {
     const engine = new DesktopRevisionEngine();
-    const oldToken = tokenOf(engine.observe('W', snapshot(tree())), 'b1');
-    const result = engine.observe('W', snapshot([node('/n1-again', 'Save'), ...nameOnly()]));
-    expect(result).toMatchObject({ mode: 'diff', order: ['b3', 'b2'], remove: ['b1'] });
+    const field = node('0/0/1', 'Name', { role: 'text', states: ['showing', 'focusable'] });
+    const oldToken = tokenOf(engine.observe('W', snapshot([node('0/0/0', 'Save'), field])), 'b1');
+    // The Save button is rebuilt one place lower: its path is new, so its id is new.
+    const result = engine.observe('W', snapshot([field, node('0/0/2', 'Save')]));
+    expect(result).toMatchObject({ mode: 'diff', order: ['b2', 'b3'], remove: ['b1'] });
     expect(errorCode(() => engine.resolveToken(oldToken))).toBe('element_stale');
   });
 
@@ -166,6 +168,15 @@ describe('DesktopRevisionEngine', () => {
     expect(result.nodes[0]).not.toHaveProperty('textTruncated');
   });
 
+  it('reports a change past the helper name cut, because the digest of the whole name changed', () => {
+    const engine = new DesktopRevisionEngine();
+    const cut = (digest: string) => node('/h1', 'h'.repeat(200), { role: 'heading', nameTruncated: true, nameDigest: digest });
+    engine.observe('W', snapshot([cut('d1')]));
+    const changed = engine.observe('W', snapshot([cut('d2')]));
+    expect(changed.mode).not.toBe('no_change');
+    expect(engine.observe('W', snapshot([cut('d2')]))).toEqual({ mode: 'no_change', revision: changed.revision });
+  });
+
   it('sees a change of the cut flag alone, when the first 1000 characters did not change', () => {
     const engine = new DesktopRevisionEngine();
     engine.observe('W', snapshot([node('/n1', 'Save'), node('/n2', 'Body', { role: 'text', text: 'a'.repeat(1000) })]));
@@ -216,14 +227,17 @@ describe('revision engine: tokens only for actionable nodes, and text past the c
     expect(engine.observe('W', snapshot([cut('d2')]))).toEqual({ mode: 'no_change', revision: changed.revision });
   });
 
-  it('keeps a token on a position whose content did not change, even when another element moved into it', () => {
-    // Identity is the path from the desktop: after the first row is removed, the path /r2 names the row that was /r3.
-    // The content is the same, so the token issued for /r2 stays valid. desktop_act re-checks only role and name.
+  it('keeps the token of a position whose content did not change when another element moved into it, and refuses the token of the removed one', () => {
+    // Identity is the index path. Three identical rows, and the first one is removed: the row now at 0/0/0/1 has the
+    // content the token of that position was issued for, so the token stays valid. desktop_act re-checks only role and
+    // name, so it acts on the row that moved in. The token of the removed row (0/0/0/2) is stale.
     const rows = (paths: string[]) => paths.map((path) => node(path, 'Delete'));
     const engine = new DesktopRevisionEngine();
-    const first = engine.observe('W', snapshot(rows(['/r1', '/r2', '/r3'])));
-    const tokenOfSecond = (first as Extract<ObservationResult, { mode: 'full' }>).nodes[1].token!;
-    engine.observe('W', snapshot(rows(['/r2', '/r3'])));
-    expect(engine.resolveToken(tokenOfSecond)).toMatchObject({ identity: { path: '/r2' }, role: 'push button', name: 'Delete' });
+    const first = engine.observe('W', snapshot(rows(['0/0/0/0', '0/0/0/1', '0/0/0/2']))) as Extract<ObservationResult, { mode: 'full' }>;
+    const tokenOfSecond = first.nodes[1].token!;
+    const tokenOfThird = first.nodes[2].token!;
+    engine.observe('W', snapshot(rows(['0/0/0/0', '0/0/0/1'])));
+    expect(engine.resolveToken(tokenOfSecond)).toMatchObject({ identity: { path: '0/0/0/1' }, role: 'push button', name: 'Delete' });
+    expect(errorCode(() => engine.resolveToken(tokenOfThird))).toBe('element_stale');
   });
 });

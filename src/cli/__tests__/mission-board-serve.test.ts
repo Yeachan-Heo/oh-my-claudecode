@@ -1,4 +1,19 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import type { MissionBoardServer } from "../../hud/mission-board-serve.js";
+
+// The servers the command starts, kept so that the test can answer requests and close them.
+const startedServers = vi.hoisted(() => [] as MissionBoardServer[]);
+vi.mock("../../hud/mission-board-serve.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../hud/mission-board-serve.js")>();
+  return {
+    ...actual,
+    startMissionBoardServer: async (...args: Parameters<typeof actual.startMissionBoardServer>) => {
+      const board = await actual.startMissionBoardServer(...args);
+      startedServers.push(board);
+      return board;
+    },
+  };
+});
 
 // The CLI program is one shared object, so parsed option values persist between parses.
 // The --serve checks live in their own file, which vitest loads in a fresh module graph.
@@ -50,5 +65,23 @@ describe("mission-board --serve", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.errors.join("\n")).toContain("token");
+  });
+
+  it("serves with the --token it was given: a request without it is refused, one with it is answered", async () => {
+    process.env.OMC_MISSION_BOARD_SERVE = "1";
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const result = await runMissionBoardServe(["--serve", "--port", "0", "--token", "t-secret"]);
+      expect(result.exitCode).toBeUndefined();
+      const board = startedServers[0] as MissionBoardServer | undefined;
+      expect(board).toBeDefined();
+      if (board === undefined) return;
+      expect(log.mock.calls.map((call) => String(call[0]))).toEqual([`Mission board: ${board.url}`]);
+      expect((await fetch(`${board.url}snapshot`)).status).toBe(401);
+      expect((await fetch(`${board.url}snapshot`, { headers: { authorization: "Bearer t-secret" } })).status).toBe(200);
+    } finally {
+      log.mockRestore();
+      await Promise.all(startedServers.splice(0).map((server) => server.close()));
+    }
   });
 });

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,7 +71,9 @@ class _Component:
             self._acc.focused = True
         return self._acc.takes_focus
     def get_extents(self, coord_type):
-        return types.SimpleNamespace(x=10, y=20, width=100, height=40)
+        # x,y,width,height; the default is 10,20 and 100 by 40, so the centre is (60, 40).
+        x, y, width, height = (int(part) for part in os.environ.get('OMC_FAKE_EXTENTS', '10,20,100,40').split(','))
+        return types.SimpleNamespace(x=x, y=y, width=width, height=height)
 
 class Accessible:
     def __init__(self, role, name, children=(), text=None, editable=False, component=False, takes_focus=False, accepts_text=True):
@@ -118,9 +120,11 @@ def _field(variant):
                       takes_focus=variant != 'no-focus', accepts_text=variant != 'rejects-text')
 
 def _documents():
-    # OMC_FAKE_TEXT_NODES text nodes of 1000 non-ASCII characters each, after the field.
+    # OMC_FAKE_TEXT_NODES text nodes of 1000 non-ASCII characters each, after the field. OMC_FAKE_NAME_NODES headings
+    # whose name is 1000 characters long, after the text nodes.
     count = int(os.environ.get('OMC_FAKE_TEXT_NODES', '0') or '0')
-    return [Accessible('text', 'Doc', [], '\u017c' * 1000) for _ in range(count)]
+    names = int(os.environ.get('OMC_FAKE_NAME_NODES', '0') or '0')
+    return [Accessible('text', 'Doc', [], '\u017c' * 1000) for _ in range(count)] + [Accessible('heading', 'h' * 1000) for _ in range(names)]
 
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
@@ -138,7 +142,7 @@ def get_desktop(index):
 const root = { owner: ':1.1', path: '/window' };
 const save = {
   identity: { owner: ':1.1', path: '/n1' },
-  parent: { owner: ':1.1', path: '/window' },
+  parent: '/window',
   role: 'push button',
   name: 'Save',
   actions: ['click'],
@@ -257,10 +261,11 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     expect(body.root).toEqual({ owner: 'Notes', path: '0/0' });
     expect(body.complete).toBe(true);
     const nodes = body.nodes as Array<{ role: string; name: string; identity: unknown; parent: unknown }>;
+    // A node names its parent by path: the owner is the one of the window.
     expect(nodes.map((node) => [node.role, node.name, node.identity, node.parent])).toEqual([
       ['frame', 'Notes window', { owner: 'Notes', path: '0/0' }, null],
-      ['push button', 'Save', { owner: 'Notes', path: '0/0/0' }, { owner: 'Notes', path: '0/0' }],
-      ['text', 'Log', { owner: 'Notes', path: '0/0/1' }, { owner: 'Notes', path: '0/0' }],
+      ['push button', 'Save', { owner: 'Notes', path: '0/0/0' }, '0/0'],
+      ['text', 'Log', { owner: 'Notes', path: '0/0/1' }, '0/0'],
     ]);
     // The push button has no text interface, so the helper omits the field; the long text is cut to 1000 characters.
     expect(nodes[1]).not.toHaveProperty('text');
@@ -308,6 +313,38 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     expect(focused.body).toEqual({ ok: true });
     const refused = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' } }, 'no-focus');
     expect(refused.body).toMatchObject({ error: 'write_not_applied' });
+  });
+
+  it.skipIf(process.platform === 'win32')('cuts a name at 200 characters and gives the digest of the whole name', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_NAME_NODES: '1' });
+    expect(status).toBe(0);
+    const nodes = body.nodes as Array<Record<string, unknown>>;
+    expect(nodes.find((node) => node.role === 'heading')).toMatchObject({
+      name: 'h'.repeat(200),
+      name_truncated: true,
+      name_digest: createHash('sha256').update('h'.repeat(1000), 'utf8').digest('hex').slice(0, 16),
+    });
+    expect(nodes[1]).not.toHaveProperty('name_truncated');
+  });
+
+  it.skipIf(process.platform === 'win32')('compares a cut name in act through the digest of the whole name', () => {
+    const heading = { owner: 'Notes', path: '0/0/2' };
+    const digest = createHash('sha256').update('h'.repeat(1000), 'utf8').digest('hex').slice(0, 16);
+    const env = { OMC_FAKE_NAME_NODES: '1' };
+    const same = runHelper('act', { identity: heading, role: 'heading', name: 'h'.repeat(200), nameDigest: digest, action: { kind: 'invoke' }, foreground: false }, '', env);
+    // The heading has no action, so the helper gets past the name check and refuses the invoke.
+    expect(same.body).toMatchObject({ error: 'write_not_applied' });
+    const changed = runHelper('act', { identity: heading, role: 'heading', name: 'h'.repeat(200), nameDigest: '0'.repeat(16), action: { kind: 'invoke' }, foreground: false }, '', env);
+    expect(changed.body).toMatchObject({ error: 'element_stale', message: 'The element changed.' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a click on an element with no size, or a centre off the screen, before xdotool runs', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const empty = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' } }, '', { OMC_FAKE_EXTENTS: '0,0,0,0' });
+    expect(empty.body).toMatchObject({ error: 'write_not_applied' });
+    const offScreen = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' } }, '', { OMC_FAKE_EXTENTS: '-200,20,100,40' });
+    expect(offScreen.body).toMatchObject({ error: 'write_not_applied' });
+    expect(existsSync(xdotoolLog())).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('clicks the centre of the element through xdotool', () => {
@@ -391,6 +428,14 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
       message: 'The AT-SPI helper returned output that is not JSON.',
     });
   });
+
+  it.skipIf(process.platform === 'win32')('reports an action that outlives its limit as action_unknown, which says it may have been applied', async () => {
+    await expect(
+      withStandIn({ OMC_FAKE_SLEEP: '1' }, () =>
+        createAtspiBackend({ actTimeoutMs: 300 }).act({ identity: field, role: 'text', name: 'Log', action: { kind: 'focus' }, foreground: false }),
+      ),
+    ).rejects.toMatchObject({ code: 'action_unknown', message: expect.stringContaining('may have been applied') });
+  }, 30_000);
 
   it.skipIf(process.platform === 'win32')('kills a helper that writes more than 8 MiB, with backend_unavailable', async () => {
     await expect(withStandIn({ OMC_FAKE_BIG: '1' }, () => createAtspiBackend().snapshot('Notes window'))).rejects.toMatchObject({

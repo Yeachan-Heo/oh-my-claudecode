@@ -35,6 +35,34 @@ describe('loadMcpPayloadFilterMatcher', () => {
     expect(loadMcpPayloadFilterMatcher({ candidates: [configPath], env: ON })).toBeNull();
   });
 
+  it('tells the caller that an existing config does not filter when the switch is off', () => {
+    writeFileSync(configPath, JSON.stringify({ terms: ['acme'] }));
+    const notices: string[] = [];
+    expect(loadMcpPayloadFilterMatcher({ candidates: [configPath], env: {}, onNotice: (m) => notices.push(m) })).toBeNull();
+    expect(notices).toEqual([expect.stringContaining('OMC_MCP_PAYLOAD_FILTER is not 1')]);
+  });
+
+  it('tells the caller that the term list is empty, so nothing is filtered', () => {
+    writeFileSync(configPath, JSON.stringify({ terms: [] }));
+    const notices: string[] = [];
+    expect(loadMcpPayloadFilterMatcher({ candidates: [configPath], env: ON, onNotice: (m) => notices.push(m) })).toBeNull();
+    expect(notices).toEqual([expect.stringContaining('has no terms')]);
+  });
+
+  it('names a term that is inside an MCP word, and still filters with it', () => {
+    writeFileSync(configPath, JSON.stringify({ terms: ['tool', 'acme'] }));
+    const notices: string[] = [];
+    expect(loadMcpPayloadFilterMatcher({ candidates: [configPath], env: ON, onNotice: (m) => notices.push(m) })).not.toBeNull();
+    expect(notices).toEqual([expect.stringContaining('the term "tool" is inside the MCP word "tools"')]);
+  });
+
+  it('says nothing about a term that overlaps no MCP word', () => {
+    writeFileSync(configPath, JSON.stringify({ terms: ['acme'] }));
+    const notices: string[] = [];
+    loadMcpPayloadFilterMatcher({ candidates: [configPath], env: ON, onNotice: (m) => notices.push(m) });
+    expect(notices).toEqual([]);
+  });
+
   it('builds a matcher from the first existing candidate', () => {
     writeFileSync(configPath, JSON.stringify({ terms: ['acme', ['q', 'wen']] }));
     const matcher = loadMcpPayloadFilterMatcher({ candidates: [join(dir, 'missing.json'), configPath], env: ON });

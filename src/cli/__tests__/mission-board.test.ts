@@ -3,7 +3,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -92,6 +94,20 @@ async function runMissionBoard(
     log.mockRestore();
     process.chdir(originalCwd);
   }
+}
+
+/** The content and the modification time of every file under a directory, by path. */
+function fingerprint(directory: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else files[path] = `${readFileSync(path, "utf8")}\n${statSync(path).mtimeMs}`;
+    }
+  };
+  walk(directory);
+  return files;
 }
 
 function expectNoProcessScopedSessionDirectories(workspace: string): void {
@@ -227,7 +243,51 @@ describe("mission-board CLI", () => {
     }
   });
 
-  // The plain command prints the snapshot with every string redacted.
+  // The plain command reads the snapshot only: the persisted mission state of a session is not refreshed, so no file changes.
+  it("writes nothing to the workspace, the persisted mission state of a session included", async () => {
+    const workspace = createWorkspace();
+    try {
+      useWorkspace(workspace);
+      addTeam(workspace, "team-read-only");
+      recordMissionAgentStart(
+        workspace,
+        {
+          sessionId: "session-read-only",
+          agentId: "worker-4",
+          agentType: "oh-my-claudecode:executor",
+          parentMode: "reading",
+          taskDescription: "Read without writing",
+          at: "2026-10-29T18:05:00.000Z",
+        },
+        "session-read-only",
+      );
+      const before = fingerprint(workspace);
+      expect(Object.keys(before).some((path) => path.endsWith("mission-state.json"))).toBe(true);
+
+      await runMissionBoard(workspace);
+
+      expect(fingerprint(workspace)).toEqual(before);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // Bearer and Bot match ordinary prose, so the snapshot does not mask them: the mission text prints as it is.
+  it("prints mission text that mentions a bot or a bearer unchanged", async () => {
+    const workspace = createWorkspace();
+    try {
+      useWorkspace(workspace);
+      const task = "Fix robot arm calibration; Slack bot handler; Bearer token refactor";
+      addTeam(workspace, "team-prose", task);
+
+      const state = await runMissionBoard(workspace);
+      expect(JSON.stringify(state)).toContain(task);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // The plain command prints the snapshot with every token-shaped string redacted.
   it("prints a redacted snapshot", async () => {
     const workspace = createWorkspace();
     try {

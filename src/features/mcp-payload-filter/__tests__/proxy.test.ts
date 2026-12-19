@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { PassThrough, Writable } from 'stream';
 import { createTermMatcher, type Term, type TermMatcher } from '../codec.js';
-import { runMcpPayloadFilterProxy } from '../proxy.js';
+import { runMcpPayloadFilterProxy, startFailureNotice } from '../proxy.js';
 
 // Fake MCP stdio server. It appends every received line to the log file given
 // as argv[2] and answers by method:
@@ -288,5 +288,19 @@ describe('runMcpPayloadFilterProxy process handling', () => {
 
     expect(code).toBe(127);
     expect(errors.join('')).toContain('cannot start');
+  });
+});
+
+describe('startFailureNotice', () => {
+  const missing = Object.assign(new Error('spawn npx ENOENT'), { code: 'ENOENT' }) as NodeJS.ErrnoException;
+
+  it('says on Windows how to start a command shim such as npx, which Node does not start without cmd.exe', () => {
+    expect(startFailureNotice('npx', missing, 'win32')).toContain('cmd /c');
+    expect(startFailureNotice('npx', missing, 'win32')).toContain('cannot start npx');
+  });
+
+  it('gives the plain notice off Windows, and for an executable with an .exe name', () => {
+    expect(startFailureNotice('npx', missing, 'linux')).not.toContain('cmd /c');
+    expect(startFailureNotice('C:\\tools\\server.exe', missing, 'win32')).not.toContain('cmd /c');
   });
 });
