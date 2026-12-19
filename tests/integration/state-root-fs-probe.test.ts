@@ -89,4 +89,17 @@ describe('state-root resolver git probe', () => {
     expect(anchor.ino).toBe(fixture.ino);
     expect(basename(a)).toBe('.omc');
   });
+
+  it('getProjectOmcDir is exactly <dir>/.omc and ignores OMC_STATE_DIR', async () => {
+    const { getProjectOmcDir } = await import('../../scripts/lib/state-root.mjs');
+    const dir = freshGitRepo();
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(longTmp, 'omc-state-dir-should-not-be-used');
+    try {
+      expect(getProjectOmcDir(dir)).toBe(join(dir, '.omc'));
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
 });

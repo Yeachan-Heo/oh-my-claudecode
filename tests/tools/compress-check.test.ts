@@ -147,6 +147,29 @@ describe('compress-check fenced code blocks', () => {
   });
 });
 
+describe('compress-check CRLF text', () => {
+  it('finds a fenced block in CRLF text and reports a changed command inside it', () => {
+    const original = '- step\r\n\r\n  ```bash\r\n  --deslop completed\r\n  ```\r\n';
+    const compressed = '- step\r\n\r\n  ```bash\r\n  --deslop done\r\n  ```\r\n';
+    const result = check(original, compressed);
+    expect(result.violations).toContain('code block #1 changed');
+  });
+});
+
+describe('compress-file frames', () => {
+  // Every frame row of reference.md must pass the checker it teaches: a frame the checker rejects wastes a repair round.
+  const rows = readFileSync(join(SKILL_DIR, 'reference.md'), 'utf8')
+    .split('\n')
+    .map((line) => line.match(/^\| (.+?) \| `(.+)` \|$/))
+    .filter((match) => match !== null);
+  it('has frame rows to check', () => {
+    expect(rows.length).toBeGreaterThan(0);
+  });
+  it.each(rows.map((match) => [match[1], match[2]]))('passes check() for %s', (english, compressed) => {
+    expect(check(`${english}\n`, `${compressed}\n`).violations).toEqual([]);
+  });
+});
+
 describe('compress-check apply', () => {
   it('refuses to replace the file after a failed check and makes no backup', () => {
     const dir = tempDir();
