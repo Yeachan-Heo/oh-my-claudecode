@@ -179,4 +179,81 @@ describe('plan attest selectors', () => {
     expect(runPlanAttest({}, project).exitCode).toBe(0);
     expect(checkPlanAttestation(prd, project)).toBe('match');
   });
+
+  it.each(['../x', 'a/b', '.hidden'])('--target %s is refused as an invalid plan id: exit 2, registry and plan unchanged', (id) => {
+    const project = makeProject();
+    const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n');
+    // A brief at the path `../x` would reach: without the id check the attest would succeed.
+    write(join(project, '.omc', 'ultragoal', 'x', 'brief.md'), '# x\n');
+    runPlanAttest({}, project);
+    const before = JSON.stringify(registryPlans(project));
+
+    const run = runPlanAttest({ target: id }, project);
+
+    expect(run.exitCode).toBe(2);
+    expect(run.output).toContain(`invalid plan id: ${id}`);
+    expect(JSON.stringify(registryPlans(project))).toBe(before);
+    expect(checkPlanAttestation(prd, project)).toBe('match');
+  });
+
+  it('a file together with --target fails with code 2 and attests nothing', () => {
+    const project = makeProject();
+    const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n');
+    write(join(project, '.omc', 'ultragoal', 'plans', 'p1', 'brief.md'), '# p1\n');
+
+    const run = runPlanAttest({ file: prd, target: 'p1' }, project);
+
+    expect(run.exitCode).toBe(2);
+    expect(run.output).toContain('give a file or --target, not both');
+    expect(registryPlans(project)).toEqual({});
+  });
+
+  it.each([{ show: true }, { clear: true }])('--checkbox-only with %o fails with code 2', (operation) => {
+    const project = makeProject();
+    const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n- [ ] A\n');
+    runPlanAttest({}, project);
+
+    const run = runPlanAttest({ ...operation, checkboxOnly: true }, project);
+
+    expect(run.exitCode).toBe(2);
+    expect(run.output).toContain('--checkbox-only applies to attest only');
+    expect(checkPlanAttestation(prd, project)).toBe('match');
+  });
+
+  it('no PRD and no --target fails with code 2 and changes nothing', () => {
+    const project = makeProject();
+
+    const run = runPlanAttest({}, project);
+
+    expect(run.exitCode).toBe(2);
+    expect(run.output).toContain('no PRD found in the plans directories');
+    expect(registryPlans(project)).toEqual({});
+  });
+
+  it('--show and --clear accept an explicit relative file, resolved against the working directory', () => {
+    const project = makeProject();
+    const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n- [ ] A\n');
+    runPlanAttest({}, project);
+    const relative = join('.omc', 'plans', 'prd-a.md');
+
+    const shown = runPlanAttest({ file: relative, show: true }, project);
+    expect(shown.exitCode).toBe(0);
+    expect(shown.output).toContain(`${prd}: match`);
+
+    expect(runPlanAttest({ file: relative, clear: true }, project).exitCode).toBe(0);
+    expect(checkPlanAttestation(prd, project)).toBe('none');
+  });
+
+  it('--clear on a plan without an attested version exits 0, says so and leaves other plans attested', () => {
+    const project = makeProject();
+    const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n');
+    const p1Brief = write(join(project, '.omc', 'ultragoal', 'plans', 'p1', 'brief.md'), '# p1\n');
+    runPlanAttest({ target: 'p1' }, project);
+
+    const cleared = runPlanAttest({ clear: true }, project);
+
+    expect(cleared.exitCode).toBe(0);
+    expect(cleared.output).toContain(`no attested version of ${prd}`);
+    expect(checkPlanAttestation(p1Brief, project)).toBe('match');
+  });
 });
