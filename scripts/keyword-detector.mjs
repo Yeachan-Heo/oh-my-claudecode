@@ -35,6 +35,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -2514,6 +2515,11 @@ async function main() {
       });
       const workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
       if (workContextNote) taskSizeNotes.push(workContextNote);
+    }
+
+    if (process.env.OMC_VOICE === '1') {
+      const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
+      if (spokenRequestNote) taskSizeNotes.push(spokenRequestNote);
     }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
