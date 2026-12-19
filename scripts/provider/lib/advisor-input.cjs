@@ -158,6 +158,16 @@ function gitPathName(raw) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+// The `diff --git a/<old> b/<new>` header. Git C-quotes each side on its own, so a side is either quoted or a plain path
+// with its a/ or b/ prefix; a plain path with a space is matched greedily here, and the `rename to` row or the `---` and `+++`
+// rows name it exactly. Returns the new name (the b side, prefix removed) or '' when the header does not match.
+const DIFF_QUOTED = '"(?:[^"\\\\]|\\\\.)*"';
+const DIFF_HEADER = new RegExp(`^diff --git (${DIFF_QUOTED}|a\\/.*) (${DIFF_QUOTED}|b\\/.*)$`);
+function diffHeaderName(line) {
+  const header = DIFF_HEADER.exec(line);
+  return header ? gitPathName(header[2]).replace(/^b\//, '') : '';
+}
+
 // Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
 // The `+++` headers are recognised only outside a hunk (a diff row `+++ ...` as the content of an added line does not
 // replace the file name and does not vanish from the hunk), and lines starting with `\` (the no-newline marker) are
@@ -169,8 +179,7 @@ function parseDiff(text) {
   for (const line of String(text).split('\n')) {
     // The header names the file too, so a deletion (`+++ /dev/null`) and a rename without hunks keep their name.
     if (line.startsWith('diff --git ')) {
-      const header = /^diff --git a\/(.*) b\/(.*)$/.exec(line);
-      current = { file: header ? header[2] : '', deleted: false, binary: false, hunks: [] };
+      current = { file: diffHeaderName(line), deleted: false, binary: false, hunks: [] };
       files.push(current);
       hunk = null;
       continue;
@@ -180,6 +189,8 @@ function parseDiff(text) {
     if (hunk === null && line.startsWith('--- ') && line !== '--- /dev/null' && !current.file) { current.file = gitPathName(line.slice(4)).replace(/^a\//, ''); continue; }
     if (hunk === null && line.startsWith('+++ b/')) { current.file = gitPathName(line.slice(6)); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
+    const renamed = hunk === null ? /^(?:rename|copy) to (.*)$/.exec(line) : null;
+    if (renamed) { current.file = gitPathName(renamed[1]); continue; }
     if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)).replace(/^b\//, ''); continue; }
     if (line.startsWith('Binary files ') && line.endsWith(' differ')) { current.binary = true; continue; }
     const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);

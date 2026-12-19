@@ -7,6 +7,7 @@ import * as path from "path";
 import { pathToFileURL } from "url";
 // @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
+import { recordSessionPlanId } from "../ultragoal/artifacts.js";
 
 const WORKTREE = process.cwd();
 
@@ -68,6 +69,13 @@ async function writeState(sid: string, extra: Record<string, unknown> = {}): Pro
   const state: Record<string, unknown> = { active: true, session_id: sid, project_path: PROJECT, claude_goal_objective: "test objective for the stop progress release", started_at: now, updated_at: now, current_phase: "executing", ...extra };
   fs.writeFileSync(path.join(dir, "ultragoal-state.json"), JSON.stringify(state));
   return root;
+}
+
+// Records the plan the way `omc ultragoal` does, in the ultragoal state of the session (recordSessionPlanId).
+async function recordPlanId(sid: string, planId: string): Promise<void> {
+  process.env.OMC_STATE_DIR = STATE_DIR;
+  process.env.OMC_SESSION_ID = sid;
+  try { recordSessionPlanId(PROJECT, planId); } finally { delete process.env.OMC_STATE_DIR; delete process.env.OMC_SESSION_ID; }
 }
 
 async function writeToolError(sid: string, toolError: Record<string, unknown>): Promise<void> {
@@ -570,11 +578,13 @@ describe("persistent-mode Stop with a blocker classification", () => {
     expect(journalRows(sid).some((row) => row.action === "stop-acknowledged-exit")).toBe(true);
   });
 
-  it("reads the plan named by plan_id in the state when several plans exist", async () => {
+  it("reads the plan named by plan_id that the CLI recorded in the state when several plans exist", async () => {
     const sid = "classified-plan-id";
-    await writeState(sid, { plan_id: "p1" });
+    await writeState(sid);
     await writePlanWithLedger([started, humanBlocked], "p1");
     await writePlanWithLedger([started], "p2");
+    await recordPlanId(sid, "p1");
+    expect(readState(await stateRoot(), sid).plan_id).toBe("p1");
     const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
     expect(o.decision).toBeUndefined();
     expect(o.continue).toBe(true);

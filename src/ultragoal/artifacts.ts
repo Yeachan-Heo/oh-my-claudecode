@@ -7,6 +7,8 @@ import {
   parseClaudeGoalSnapshot,
   reconcileClaudeGoalSnapshot,
 } from '../goal-workflows/claude-goal-snapshot.js';
+import { readModeState, writeModeState } from '../lib/mode-state-io.js';
+import { resolveSessionId } from '../lib/session-id.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
 import { readTrackingState } from '../hooks/subagent-tracker/index.js';
@@ -320,6 +322,26 @@ export async function resolveActivePlanId(cwd: string, explicitPlanId?: string):
   throw new UltragoalError(
     `Multiple ultragoal plans exist; pass --plan-id <id>. Available plans: ${plans.join(', ')}`,
   );
+}
+
+/**
+ * Record the plan as `plan_id` in the active ultragoal mode state of the session. The Stop hook reads that field to find
+ * the plan when several exist (scripts/lib/ultragoal-plan.mjs). Nothing is written without a session id or without an
+ * active ultragoal state of that session.
+ */
+export function recordSessionPlanId(cwd: string, planId: string): void {
+  const sessionId = resolveSessionId({ context: 'cli' });
+  if (!sessionId) return;
+  const state = readModeState('ultragoal', cwd, sessionId);
+  if (!state?.active || state.plan_id === planId) return;
+  writeModeState('ultragoal', { ...state, plan_id: planId }, cwd, sessionId);
+}
+
+/** resolveActivePlanId that also records the resolved plan in the session's state (see recordSessionPlanId). */
+export async function resolveSessionPlanId(cwd: string, explicitPlanId?: string): Promise<string | undefined> {
+  const planId = await resolveActivePlanId(cwd, explicitPlanId);
+  if (planId) recordSessionPlanId(cwd, planId);
+  return planId;
 }
 
 function makePlanId(brief: string, now: Date): string {
