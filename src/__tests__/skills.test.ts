@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (92 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (93 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 94 entries: 92 canonical skills (88 + co-change + blue-green-deploy + pr-program + guard) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(94);
+      // 95 entries: 93 canonical skills (88 + guard + session-audit + co-change + blue-green-deploy + pr-program) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(95);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -198,6 +198,7 @@ describe('Builtin Skills', () => {
         'research',
         'sdd',
         'self-improve',
+        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
@@ -963,7 +964,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(92); // 88 + co-change + blue-green-deploy + pr-program + guard
+      expect(names).toHaveLength(93); // 88 + guard + session-audit + co-change + blue-green-deploy + pr-program
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -978,6 +979,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('configure-notifications');
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
+      expect(names).toContain('session-audit');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');
@@ -1005,7 +1007,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(94); // 92 canonical + 2 aliases
+      expect(names).toHaveLength(95); // 93 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
