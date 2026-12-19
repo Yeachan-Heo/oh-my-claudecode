@@ -154,6 +154,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -216,6 +224,18 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
+      "class": "public"
     },
     {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
@@ -666,6 +686,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
@@ -976,6 +1000,10 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

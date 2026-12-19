@@ -205,6 +205,13 @@ describe('global recovery request store', () => {
     expect(readRecoveryResult(cwd, 'succeeded')).toMatchObject({ outcome: 'already_running', recoveryId: 'r2' });
   });
 
+  it('publishes a final failure with worker_binary_attestation_failed, the code a recovery reports when the worker binary changed', () => {
+    reserveForFinal('binary-changed', 'recovery-binary');
+    const result = { ...failureResult('binary-changed', 'recovery-binary'), error: 'worker_binary_attestation_failed' as const };
+    writeRecoveryFinal(cwd, { schema_version: 1, kind: 'final', request_id: 'binary-changed', recovery_id: 'recovery-binary', team_name: 'deleted-team', worker_name: 'worker-a', outcome: 'failed', result, error: { code: 'worker_binary_attestation_failed', commit_uncertain: false }, continuation: 'none', adoption: 'not_started', services: 'terminal_degraded', manifest: 'repair_required', completed_at: new Date().toISOString(), expires_at: '2099-01-01T00:00:00.000Z' });
+    expect(readRecoveryFinalState(cwd, 'binary-changed')).toMatchObject({ kind: 'valid', final: { result: { error: 'worker_binary_attestation_failed' } } });
+  });
+
   it('rejects a durable final whose outer and embedded identity tuples disagree', () => {
     reserveForFinal('mismatch', 'outer-recovery');
     writeRawFinal('mismatch', { schema_version: 1, kind: 'final', request_id: 'mismatch', recovery_id: 'outer-recovery',

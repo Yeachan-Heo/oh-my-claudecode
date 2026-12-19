@@ -720,6 +720,40 @@ omc checkpoint rollback <id> --force
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
 
+### `omc sandbox`
+
+Snapshot the working tree and fork it into isolated branches. Off unless `OMC_SANDBOX=1` is set.
+
+```bash
+OMC_SANDBOX=1 omc sandbox snapshot
+OMC_SANDBOX=1 omc sandbox fork <snapshot-id>
+OMC_SANDBOX=1 omc sandbox list
+OMC_SANDBOX=1 omc sandbox destroy <branch-id>
+OMC_SANDBOX=1 omc sandbox release <snapshot-id>
+```
+
+- `snapshot` is an OMC checkpoint of the working tree (tracked and untracked files); `fork` adds a detached worktree under `.omc/sandboxes/` with those files, and the parent tree is not changed
+- A branch holds its snapshot; `destroy` releases only that hold, so a snapshot another branch still uses stays. `destroy` of a removed branch exits 0. A branch recorded outside `.omc/sandboxes/` is refused with `unsafe_branch_location`
+- `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it. Repeating it is a no-op. Until it is released, a snapshot stays under `refs/omc/checkpoints/`
+- Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/registry.json`
+- An unknown snapshot id fails with `snapshot_not_found` and exit code 1
+
+### `omc fleet`
+
+Registry of PRs under babysit. A PR that babysit stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
+
+```bash
+OMC_FLEET=1 omc fleet record --repo owner/repo --pr 123 --round 3 --verdict progress
+OMC_FLEET=1 omc fleet list [--repo owner/repo] [--json]
+OMC_FLEET=1 omc fleet sweep [--repo owner/repo]
+OMC_FLEET=1 omc fleet rearm --repo owner/repo --pr 123
+```
+
+- `record` takes the PR over (`omc:takeover`). After `OMC_FLEET_MAX_ROUNDS` rounds (default 8), or three failed rounds in a row, the PR gets `omc:needs-human` and one comment
+- `sweep` releases takeovers of PRs stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3), at most three per run; `omc:needs-human` stays
+- `rearm` clears an escalation after a person has looked at the PR
+- The registry is `pr-fleet.json` in the OMC state directory; a corrupt file is an error, not a reset
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.

@@ -101,6 +101,11 @@ import {
 } from "./model-contract.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
+  assertWorkerBinaryAttested,
+  attestWorkerBinary,
+  type WorkerBinaryAttestation,
+} from "./binary-attestation.js";
+import {
   createTeamSession,
   spawnOwnedWorkerInPane,
   deliverStartupInbox,
@@ -2291,6 +2296,7 @@ async function spawnV2Worker(
   };
   let startupContext: StartupPaneContext;
   try {
+    assertWorkerBinaryAttested(opts.agentType, launchDescriptor.binary_attestation);
     startupContext = await spawnOwnedWorkerInPane(
       opts.sessionName,
       ownership,
@@ -2821,6 +2827,52 @@ async function cleanupRecoveryPaneAttempt(
     liveness,
   );
   return false;
+}
+
+function recoveryDescriptorError(
+  error: unknown,
+): RecoverDeadWorkerV2Error {
+  return error instanceof Error &&
+    error.message.startsWith("worker_binary_attestation_failed:")
+    ? "worker_binary_attestation_failed"
+    : "launch_descriptor_unresolvable";
+}
+
+/**
+ * Stops a recovery pane that this attempt split or adopted but cannot give a context. The split marker is cleared only
+ * when the pane is proven dead; otherwise it stays, so the unverified pane remains recorded.
+ */
+async function discardRecoveryPane(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+): Promise<void> {
+  await killOwnedWorkerPane(ownership).catch(() => undefined);
+  const liveness = await getOwnedWorkerLiveness(ownership).catch(
+    () => "unknown" as const,
+  );
+  if (liveness === "dead")
+    await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+}
+
+/**
+ * Ends an adopted recovery pane whose binary fails attestation: no context will reach it, so it is stopped instead of
+ * being left without an owner. Only this refusal stops a pane; every other descriptor failure leaves it as it was.
+ */
+async function refuseAdoptedRecoveryPane(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+  error: unknown,
+): Promise<RecoverDeadWorkerV2Error> {
+  await withTeamInstanceLifecycleLock(instance.cwd, instance.team_name, async () => {
+    await assertTeamInstanceUnderLock(instance);
+    await discardRecoveryPane(input, recoveryId, ownership, paneAttemptId);
+  });
+  return recoveryDescriptorError(error);
 }
 
 async function buildRecoveryPaneContext(
@@ -5104,6 +5156,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               if (!adopted.ok)
                 return { ok: false, error: "worker_activation_failed" };
               try {
+                assertWorkerBinaryAttested(
+                  launchDescriptor.provider,
+                  launchDescriptor.binary_attestation,
+                );
+              } catch (error) {
+                return {
+                  ok: false,
+                  error: await refuseAdoptedRecoveryPane(
+                    instance,
+                    input,
+                    sagaInput.recoveryId,
+                    adopted.ownership,
+                    committedPane.paneAttemptId,
+                    error,
+                  ),
+                };
+              }
+              try {
                 pending = await buildRecoveryPaneContext(
                   input,
                   sagaInput,
@@ -5210,6 +5280,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             });
             if (!adopted.ok)
               return { ok: false, error: "worker_activation_failed" };
+            try {
+              assertWorkerBinaryAttested(
+                launchDescriptor.provider,
+                launchDescriptor.binary_attestation,
+              );
+            } catch (error) {
+              return {
+                ok: false,
+                error: await refuseAdoptedRecoveryPane(
+                  instance,
+                  input,
+                  sagaInput.recoveryId,
+                  adopted.ownership,
+                  context.pane_attempt_id,
+                  error,
+                ),
+              };
+            }
             const resumed = await buildRecoveryPaneContext(
               input,
               sagaInput,
@@ -5361,6 +5449,14 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         } catch {
           return { ok: false, error: "launch_descriptor_unresolvable" };
         }
+        try {
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
+        } catch (error) {
+          return { ok: false, error: recoveryDescriptorError(error) };
+        }
 
         const paneAttemptId = randomUUID();
         const livePaneIds: string[] = [];
@@ -5497,6 +5593,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
         pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
         try {
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -6721,6 +6821,9 @@ export async function startTeamV2(
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
   const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
+  const resolvedBinaryAttestations: Partial<
+    Record<CliAgentType, WorkerBinaryAttestation>
+  > = {};
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
@@ -6781,6 +6884,13 @@ export async function startTeamV2(
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
+  for (const agentType of effectiveAgentTypes) {
+    const attestation = attestWorkerBinary(
+      agentType,
+      resolvedBinaryPaths[agentType]!,
+    );
+    if (attestation) resolvedBinaryAttestations[agentType] = attestation;
+  }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
@@ -6791,6 +6901,10 @@ export async function startTeamV2(
   }
 
   return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+    // A binary swapped after preflight is refused before any state exists.
+    for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
+      assertWorkerBinaryAttested(agentType, attestation);
+    }
     // Reserve the name before creating any state, worktree, pane, or provider
     // effect.  The reservation remains external and blocks same-name startup
     // until this incarnation is either fully activated or safely released.
@@ -6962,7 +7076,7 @@ export async function startTeamV2(
         const promptArgs = transportPrompt
           ? getPromptModeArgs(assignment.agentType, transportPrompt)
           : [];
-        const descriptor = buildValidatedWorkerLaunchDescriptor(
+        const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
           assignment.agentType,
           {
             teamName: sanitized,
@@ -6974,6 +7088,10 @@ export async function startTeamV2(
           },
           promptArgs,
         );
+        const attestation = resolvedBinaryAttestations[assignment.agentType];
+        const descriptor: WorkerLaunchDescriptor = attestation
+          ? { ...builtDescriptor, binary_attestation: attestation }
+          : builtDescriptor;
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),

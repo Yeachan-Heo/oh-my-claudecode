@@ -58,6 +58,8 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { effectResolveCommand } from './commands/effect.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
@@ -73,8 +75,10 @@ import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
+import { fleetCommand } from './commands/fleet.js';
 import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -1666,6 +1670,28 @@ program
   });
 
 /**
+ * Provider effects: the owner settles an effect that the provider did not confirm (outcome_unknown).
+ */
+const effectCmd = program
+  .command('effect')
+  .description('Settle provider effects that the provider did not confirm');
+
+effectCmd
+  .command('resolve <effect_id>')
+  .description('Record the owner decision for an unconfirmed effect; run from a terminal')
+  .option('--accepted', 'The effect was performed')
+  .option('--rejected', 'The effect was not performed')
+  .action((effectId: string, options: { accepted?: boolean; rejected?: boolean }) => {
+    const flags = [options.accepted ? '--accepted' : '', options.rejected ? '--rejected' : ''].filter(Boolean);
+    const result = effectResolveCommand([effectId, ...flags], {
+      stateDir: join(getOmcRoot(process.cwd()), 'state'),
+      stdinIsTTY: process.stdin.isTTY === true,
+    });
+    console.log(result.message);
+    process.exitCode = result.exitCode;
+  });
+
+/**
  * Alias retirement verifier — Issue #3711
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
@@ -1686,8 +1712,10 @@ program
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
+program.addCommand(fleetCommand());
 program.addCommand(factoryCommand());
 
 /**

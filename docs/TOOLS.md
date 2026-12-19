@@ -886,6 +886,46 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Provider Effects
+
+`effect_commit` sends one protected external effect (for example a release or a merge) to a provider command. The provider checks its current policy, then performs the effect or refuses it, and returns a receipt. The journal in `.omc/state/effects/` keeps one record per effect id. It holds the provider's receipt and hashes only, never the arguments.
+
+Set `OMC_ENABLE_TOOLS=effect`, `OMC_EFFECT_ACCEPT=1` and `OMC_EFFECT_PROVIDER_CMD` to the provider command. The command reads one JSON request on stdin: `{"op":"describe"}`, `{"op":"accept","effect_id","binding"}` or `{"op":"query","effect_id","binding"}`. It writes one JSON answer on stdout. Its standard error is not read.
+
+#### `effect_commit`
+
+Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique per effect) and `args` (the effect's arguments, bound to the id and the session). A repeated call with the same id and arguments returns the stored decision without calling the provider. The same id with other arguments is refused as `binding_conflict`. The binding includes the session, so a retry from another session is refused as `binding_conflict` without asking the provider; an effect that a lost session left `outcome_unknown` is then settled only with `omc effect resolve`. When the provider does not confirm a call, the record stays `outcome_unknown`: a retry asks the provider with `query` and never sends `accept` again.
+
+The owner settles an unconfirmed effect from a terminal with `omc effect resolve <effect_id> --accepted` or `--rejected`. The command refuses to run without a terminal.
+
+With `OMC_EFFECT_ACCEPT=1`, the PreToolUse hook refuses a direct call that performs a protected effect. The rules are in `.omc/effect-accept.json`, a JSON array of `{"tool", "match", "effect_kind", "require"}` objects. A call is covered when its tool name equals `tool` and `match` occurs in one of its string values; `*` covers every input of the tool. `require` is `strict` (the provider must declare `strict_provider_acceptance_v0`) or `explicit_no_blind_retry` (the rule also needs `owner_authorization_ref`, and the provider must declare `explicit_no_blind_retry_v0`). Without the declared guarantee the effect is refused before it is sent. Write, Edit and Bash calls that name the rules file by its base name are refused. This is a best-effort tripwire for ordinary tool calls, not a security boundary. It does not stop a shell command that builds the file name at run time (a glob, a variable, or a script run by an interpreter), a write through another MCP tool, a rule `match` that the command spells differently (`gh  release create` with two spaces, or `gh -R owner/repo release create` for a rule matching `gh release create`), or a pseudo-terminal wrapper such as `script` around `omc effect resolve`. An invalid rules file refuses shell and MCP calls until it is fixed.
+
+## Sandbox
+
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent working tree is not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them; the `omc sandbox` commands are described in [REFERENCE.md](REFERENCE.md#omc-sandbox).
+
+#### `sandbox_snapshot`
+
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. Nothing releases a snapshot yet: no tool or command drops the parent hold, so snapshots stay in the repository's checkpoint refs.
+
+#### `sandbox_fork`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files and returns the branch id and its location.
+
+#### `sandbox_destroy`
+
+Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/` is refused as `unsafe_branch_location` and nothing is removed.
+
+#### `sandbox_release`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it; a repeated call is a no-op.
+
+#### `sandbox_list`
+
+Lists the snapshots and branches of this repository.
+
+---
+
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
@@ -965,6 +1005,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 
 ## Disabling Tool Groups
@@ -992,6 +1034,8 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `agent-result` | `agent_result` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `effect` | `effect_commit` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

@@ -80,6 +80,16 @@ are in scope.
    - mergeability unknown → wait one interval and re-read; it is never an
      error
    - draft or missing review → report what is missing; do not self-approve
+   - when `OMC_FLEET=1`, record the round after the lane ran or the wait ended:
+     `omc fleet record --repo <owner/repo> --pr <N> --round <K> --verdict <verdict>`.
+     Verdicts: `progress` (a fix lane pushed), `waiting`, `ready`, `blocked` (still
+     blocked and nothing pushed), `failed` (a lane errored). Three failed rounds in a
+     row, or `OMC_FLEET_MAX_ROUNDS` records (default 8), escalate the PR with
+     `omc:needs-human` and a comment. When the record reports the escalation, stop the
+     loop and report it. A person clears the escalation with
+     `omc fleet rearm --repo <owner/repo> --pr <N>`. `omc fleet list` shows the PRs under
+     takeover and `omc fleet sweep` releases takeovers stopped longer than
+     `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record.
 4. **Ledger discipline**: watch verdicts (`ready`/`waiting`/`blocked`/`gone`)
    are gate states, not verification — never write them into the
    verification ledger, whose vocabulary is separate. Append a verification
