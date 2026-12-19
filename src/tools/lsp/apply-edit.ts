@@ -142,15 +142,15 @@ function applyTextEdits(content: string, edits: TextEdit[], path: string): strin
   return out + content.slice(cursor);
 }
 
+/** The real path decides: a link inside the root is allowed only when its target is inside the root too. */
 function planFile(path: string, edits: TextEdit[], rootReal: string, serverText: string | undefined): PlannedFile {
-  if (!isInside(rootReal, resolve(path))) refuse(`outside workspace root: ${path}`);
   let real: string;
   try {
     real = realpathSync(path);
   } catch {
     refuse(`file not found: ${path}`);
   }
-  if (!isInside(rootReal, real)) refuse(`outside workspace root (through a link): ${path}`);
+  if (!isInside(rootReal, real)) refuse(`outside workspace root: ${path}`);
 
   const stat = statSync(real);
   if (!stat.isFile()) refuse(`not a regular file: ${path}`);

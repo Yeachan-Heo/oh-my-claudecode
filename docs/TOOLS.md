@@ -980,6 +980,8 @@ Analyze a binary with Ghidra and make it the current binary.
 binary_open(path="firmware.bin")
 ```
 
+The project id is made from the file name, the path and the content of the binary. Opening the same unchanged file again reuses its project. Opening a rebuilt file at the same path starts a new project, which Ghidra analyzes again, and removes the project files of the old content. Ghidra never answers from the analysis of a file that has changed.
+
 #### `binary_list`
 
 List the functions, strings, imports or xrefs of the current binary.

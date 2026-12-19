@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { ensureDirSync } from '../../lib/atomic-write.js';
 import { capToolText, frameUntrusted, resolveToolFile } from '../tool-output.js';
 import { GhidraWorker } from './worker.js';
-import { currentProject, projectOf, setCurrentProject, type BinaryProject } from './project.js';
+import { currentProject, projectOf, removeProjectFiles, setCurrentProject, type BinaryProject } from './project.js';
 
 /** The bytes of one tool answer, the untrusted frame included. */
 export const BINARY_OUTPUT_MAX = 8000;
@@ -75,11 +75,14 @@ export function createBinaryTools(worker: GhidraWorker) {
       try {
         const binary = resolveToolFile(path, { insideProject: false });
         if (!existsSync(binary) || !statSync(binary).isFile()) return fail(`Binary not found: ${path}`);
-        const project = projectOf(binary);
+        const project = await projectOf(binary);
         // The worker writes the project files into the location, so the directory exists before the request.
         ensureDirSync(project.projectLocation);
+        const previous = await currentProject();
         const value = (await worker.request('open', projectFields(project), OPEN_TIMEOUT_MS)) as OpenValue;
         await setCurrentProject(project);
+        // The binary was rebuilt at its path: the project of the old content is no longer used.
+        if (previous && previous.binary === project.binary && previous.id !== project.id) removeProjectFiles(previous);
         return ok(binaryText(`Opened ${value.program}: ${value.functions} functions (project ${project.id}).`, 'binary_open'));
       } catch (error) {
         return fail(errorText(error));
