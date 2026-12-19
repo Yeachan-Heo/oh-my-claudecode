@@ -1,0 +1,480 @@
+// Tests of skills/release-watch/scripts/release-watch.mjs. The script runs in a child process whose PATH holds only fake
+// git, gh and npm scripts, so no network and no account is used. nextDelay is a pure function and is imported directly.
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { nextDelay } from '../../skills/release-watch/scripts/release-watch.mjs';
+
+const SCRIPT = join(import.meta.dirname, '..', '..', 'skills', 'release-watch', 'scripts', 'release-watch.mjs');
+const GATE = join(import.meta.dirname, '..', '..', 'scripts', 'ci', 'check-multirepo-paths.mjs');
+const SHA = 'a'.repeat(40);
+const TAG = 'v1.2.3';
+const HOUR_MS = 3_600_000;
+const POSIX = process.platform !== 'win32';
+const GREEN_RUNS = JSON.stringify([{ name: 'CI', status: 'completed', conclusion: 'success' }]);
+
+interface Surface {
+  name: string;
+  status: string;
+  evidence: string;
+}
+
+interface SweepOutput {
+  tag: string;
+  surfaces: Surface[];
+  coverage_gaps: string[];
+  next_delay_seconds: number;
+  next_check_at: string | null;
+  window_open_until: string;
+  done: boolean;
+  missed_checks: number;
+}
+
+let work: string;
+let bin: string;
+
+beforeEach(() => {
+  work = mkdtempSync(join(tmpdir(), 'release-watch-test-'));
+  bin = join(work, 'bin');
+  mkdirSync(bin);
+});
+
+afterEach(() => {
+  rmSync(work, { recursive: true, force: true });
+});
+
+function hoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * HOUR_MS).toISOString();
+}
+
+function quote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+function fakeBin(name: string, lines: string[]): void {
+  const path = join(bin, name);
+  writeFileSync(path, ['#!/bin/sh', ...lines, ''].join('\n'));
+  chmodSync(path, 0o755);
+}
+
+interface FakeGh {
+  runs?: string;
+  runsError?: string;
+  issues?: string;
+  // The answer of `gh api repos/o/r/git/ref/tags/<tag>`: a commit reference by default.
+  tagRef?: string;
+  tagRefError?: string;
+  // The answer of `gh api repos/o/r/git/tags/<sha>`, read for an annotated tag.
+  tagObject?: string;
+}
+
+function fakeGh(opts: FakeGh): void {
+  const runs = opts.runsError
+    ? `printf '%s\\n' ${quote(opts.runsError)} >&2\nexit 1`
+    : `printf '%s' ${quote(opts.runs ?? '[]')}`;
+  const tagRef = opts.tagRefError
+    ? `printf '%s\\n' ${quote(opts.tagRefError)} >&2\nexit 1`
+    : `printf '%s' ${quote(opts.tagRef ?? JSON.stringify({ object: { type: 'commit', sha: SHA } }))}`;
+  fakeBin('gh', [
+    `printf '%s\\n' "$*" >> ${quote(join(work, 'gh.log'))}`,
+    'case "$1 $2" in',
+    `  "run list") ${runs} ;;`,
+    `  "issue list") printf '%s' ${quote(opts.issues ?? '[]')} ;;`,
+    `  "api repos/o/r/git/ref/tags/${TAG}") ${tagRef} ;;`,
+    `  "api repos/o/r/git/tags/"*) printf '%s' ${quote(opts.tagObject ?? '{}')} ;;`,
+    '  *) echo "unexpected gh $*" >&2; exit 9 ;;',
+    'esac',
+  ]);
+}
+
+interface FakeNpm {
+  version?: string;
+  tags?: string;
+  error?: string;
+}
+
+function fakeNpm(opts: FakeNpm): void {
+  const body = opts.error
+    ? [`printf '%s\\n' ${quote(opts.error)} >&2`, 'exit 1']
+    : [
+        'case "$*" in',
+        `  *dist-tags*) printf '%s' ${quote(opts.tags ?? '{}')} ;;`,
+        `  *) printf '%s' ${quote(opts.version ?? '{}')} ;;`,
+        'esac',
+      ];
+  fakeBin('npm', body);
+}
+
+// The state root is OMC_STATE_DIR/non-git: the test directory is not a git repository (see runScript).
+function statePathOf(tag: string): string {
+  return join(work, 'omc-state', 'non-git', 'release-watch', `${tag}.json`);
+}
+
+function writeState(overrides: Record<string, unknown>): void {
+  const state = {
+    schema_version: 1,
+    repo: 'o/r',
+    tag: TAG,
+    version: '1.2.3',
+    package: null,
+    window_hours: 24,
+    probes: [],
+    started_at: hoursAgo(0),
+    commit: SHA,
+    next_check_at: null,
+    last_delay_seconds: 45,
+    missed_checks: 0,
+    unsettled: false,
+    done: false,
+    history: [],
+    triaged_issues: [],
+    ...overrides,
+  };
+  mkdirSync(join(work, 'omc-state', 'non-git', 'release-watch'), { recursive: true });
+  writeFileSync(statePathOf(TAG), JSON.stringify(state));
+}
+
+function runScript(args: string[]) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], {
+    cwd: work,
+    encoding: 'utf8',
+    env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
+    timeout: 60_000,
+  });
+}
+
+function surfaceOf(out: SweepOutput, name: string): Surface {
+  const found = out.surfaces.find((item) => item.name === name);
+  if (!found) throw new Error(`no surface named ${name}`);
+  return found;
+}
+
+describe('nextDelay', () => {
+  it('checks a steady first hour every 180 s and an unsettled one every 45 s', () => {
+    expect(nextDelay(600, { unsettled: false })).toBe(180);
+    expect(nextDelay(600, { unsettled: true })).toBe(45);
+  });
+
+  it('checks hours 1 to 6 every 1800 s and hours 6 to 24 every 7200 s', () => {
+    expect(nextDelay(7200, { unsettled: false })).toBe(1800);
+    expect(nextDelay(25_200, { unsettled: false })).toBe(7200);
+  });
+
+  it('returns the cadence to 45 s for a finding seven hours after the release', () => {
+    expect(nextDelay(7 * 3600, { unsettled: true })).toBe(45);
+  });
+});
+
+describe('start', () => {
+  it('writes the state file once and refuses a second start', () => {
+    fakeGh({});
+    const first = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(first.status, first.stderr).toBe(0);
+    const state = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as Record<string, unknown>;
+    expect(state).toMatchObject({
+      schema_version: 1,
+      repo: 'o/r',
+      tag: TAG,
+      version: '1.2.3',
+      package: null,
+      window_hours: 24,
+      probes: [],
+      missed_checks: 0,
+      done: false,
+      commit: SHA,
+      triaged_issues: [],
+    });
+    expect(state.next_check_at).not.toBeNull();
+
+    const second = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(second.status).toBe(1);
+    expect(second.stderr).toContain('already exists');
+  });
+
+  it('refuses a package with a tag that is not a semver version, and malformed options', () => {
+    expect(runScript(['start', '--repo', 'o/r', '--tag', 'release-1', '--package', 'example-pkg']).status).toBe(2);
+    expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--probe-json', '"not-an-array"']).status).toBe(2);
+    expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--bogus']).status).toBe(2);
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+  });
+
+  it('pins the commit the tag resolves to, and writes under the OMC state root, not the working directory', () => {
+    fakeGh({});
+    expect(runScript(['start', '--repo', 'o/r', '--tag', TAG]).status).toBe(0);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8'))).toMatchObject({ commit: SHA });
+    expect(existsSync(join(work, '.omc'))).toBe(false);
+  });
+
+  it('refuses a tag that does not resolve to a commit and writes no state', () => {
+    fakeGh({ tagRefError: 'gh: Not Found (HTTP 404)' });
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('does not resolve to a commit');
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+  });
+});
+
+describe.skipIf(!POSIX)('sweep', () => {
+  it('a clean release past the 24-hour window is done, and CI is queried for the commit of the tag', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(out).toMatchObject({ done: true, next_check_at: null, next_delay_seconds: 0, missed_checks: 0 });
+    expect(out.surfaces.map((item) => [item.name, item.status])).toEqual([
+      ['source-ci', 'ok'],
+      ['new-issues', 'ok'],
+    ]);
+    expect(readFileSync(join(work, 'gh.log'), 'utf8')).toContain(`--commit ${SHA}`);
+  });
+
+  it('--acknowledge-gaps records the missed checks, clears the count, and lets a finished window be done', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(25), next_check_at: hoursAgo(3), last_delay_seconds: 1800, missed_checks: 2 });
+
+    const r = runScript(['sweep', TAG, '--acknowledge-gaps']);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(out).toMatchObject({ done: true, missed_checks: 0 });
+    const stored = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as {
+      missed_checks: number;
+      history: Array<{ acknowledged_gaps?: number }>;
+    };
+    expect(stored.missed_checks).toBe(0);
+    expect(stored.history.at(-1)?.acknowledged_gaps).toBeGreaterThanOrEqual(2);
+  });
+
+  it('a release watched for a few minutes stays open and checks again in 180 s', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    expect(runScript(['start', '--repo', 'o/r', '--tag', TAG]).status).toBe(0);
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(out.done).toBe(false);
+    expect(out.next_delay_seconds).toBe(180);
+    expect(out.next_check_at).not.toBeNull();
+    const state = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as { started_at: string };
+    expect(out.window_open_until).toBe(new Date(Date.parse(state.started_at) + 24 * HOUR_MS).toISOString());
+  });
+
+  it('a failed CI run is a failure: the sweep exits 1 and the cadence returns to 45 s', () => {
+    fakeGh({ runs: JSON.stringify([{ name: 'CI', status: 'completed', conclusion: 'failure' }]) });
+    writeState({ started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'source-ci').status).toBe('fail');
+    expect(out.next_delay_seconds).toBe(45);
+    expect(out.done).toBe(false);
+  });
+
+  it('a failing gh is unavailable, never healthy: the window stays open and the gap is named', () => {
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'source-ci').status).toBe('unavailable');
+    expect(out.coverage_gaps).toEqual(['source-ci', 'new-issues']);
+    expect(out.done).toBe(false);
+  });
+
+  it('an npm E404 is pending, not a failure', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    fakeNpm({ error: 'npm ERR! code E404' });
+    writeState({ package: 'example-pkg' });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'npm').status).toBe('pending');
+    expect(out.done).toBe(false);
+  });
+
+  it('an npm network error is unavailable and keeps the window open even past 24 hours', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    fakeNpm({ error: 'npm ERR! code ENOTFOUND' });
+    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'npm').status).toBe('unavailable');
+    expect(out.coverage_gaps).toEqual(['npm']);
+    expect(out.done).toBe(false);
+  });
+
+  it('a custom probe that exits with code 3 is a failure with its exit code as evidence', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ probes: [[process.execPath, '-e', 'process.exit(3)']] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'fail', evidence: 'exit:3' });
+  });
+
+  it('a latest dist-tag that points elsewhere is pending', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    fakeNpm({
+      version: JSON.stringify({ version: '1.2.3', 'dist.integrity': 'sha512-example' }),
+      tags: JSON.stringify({ latest: '1.2.2' }),
+    });
+    writeState({ package: 'example-pkg' });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'npm')).toMatchObject({ status: 'pending' });
+    expect(surfaceOf(out, 'npm').evidence).toContain('1.2.2');
+  });
+
+  it('a check due three hours ago at a 1800 s interval is counted as missed and the window is not clean', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(25), next_check_at: hoursAgo(3), last_delay_seconds: 1800 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(out.missed_checks).toBeGreaterThanOrEqual(1);
+    expect(out.done).toBe(false);
+    const stored = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as { missed_checks: number };
+    expect(stored.missed_checks).toBe(out.missed_checks);
+  });
+
+  it('a window that missed checks stays open after the next on-time sweep, and the gap count is kept', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(30), next_check_at: hoursAgo(28), last_delay_seconds: 7200 });
+
+    const first = runScript(['sweep', TAG]);
+    expect(first.status, first.stderr).toBe(0);
+    const late = JSON.parse(first.stdout) as SweepOutput;
+    expect(late.missed_checks).toBeGreaterThanOrEqual(1);
+    expect(late.done).toBe(false);
+
+    // The next check is not due yet, so this sweep finds no missed check of its own.
+    const second = runScript(['sweep', TAG]);
+    expect(second.status, second.stderr).toBe(0);
+    const onTime = JSON.parse(second.stdout) as SweepOutput;
+    expect(onTime.missed_checks).toBe(late.missed_checks);
+    expect(onTime.done).toBe(false);
+    expect(onTime.next_check_at).not.toBeNull();
+  });
+
+  it('an issue opened after the start is a pending finding that returns the cadence to 45 s', () => {
+    fakeGh({ runs: GREEN_RUNS, issues: JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]) });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'new-issues')).toMatchObject({ status: 'pending' });
+    expect(surfaceOf(out, 'new-issues').evidence).toContain('#7');
+    expect(out.next_delay_seconds).toBe(45);
+    expect(out.done).toBe(false);
+    expect(readFileSync(join(work, 'gh.log'), 'utf8')).toContain('created:>=');
+  });
+
+  it('a tag moved on the remote fails source-ci even when the local tag still points to the pinned commit', () => {
+    // The local clone still resolves the tag to the pinned commit; the remote has moved it. Only the remote is read.
+    fakeBin('git', [`printf '%s\\n' ${quote(SHA)}`]);
+    fakeGh({ runs: GREEN_RUNS, tagRef: JSON.stringify({ object: { type: 'commit', sha: 'b'.repeat(40) } }) });
+    writeState({ started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const ci = surfaceOf(out, 'source-ci');
+    expect(ci.status).toBe('fail');
+    expect(ci.evidence).toContain('b'.repeat(40));
+    expect(ci.evidence).toContain(SHA);
+    expect(out.done).toBe(false);
+  });
+
+  it('an annotated tag is peeled to the commit it points to, so a clean release stays clean', () => {
+    fakeGh({
+      runs: GREEN_RUNS,
+      tagRef: JSON.stringify({ object: { type: 'tag', sha: 'c'.repeat(40) } }),
+      tagObject: JSON.stringify({ object: { type: 'commit', sha: SHA } }),
+    });
+    writeState({ started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(surfaceOf(JSON.parse(r.stdout) as SweepOutput, 'source-ci').status).toBe('ok');
+  });
+
+  it('a tag moved after start is a failed source-ci that names both commits', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ commit: 'b'.repeat(40), started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const ci = surfaceOf(out, 'source-ci');
+    expect(ci.status).toBe('fail');
+    expect(ci.evidence).toContain('b'.repeat(40));
+    expect(ci.evidence).toContain(SHA);
+    expect(out.done).toBe(false);
+  });
+
+  it('an untriaged issue stays pending; triage settles the surface and the window can close', () => {
+    fakeGh({ runs: GREEN_RUNS, issues: JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]) });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const first = JSON.parse(runScript(['sweep', TAG]).stdout) as SweepOutput;
+    expect(surfaceOf(first, 'new-issues').status).toBe('pending');
+    expect(first.done).toBe(false);
+
+    const triaged = runScript(['triage', TAG, '7']);
+    expect(triaged.status, triaged.stderr).toBe(0);
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const second = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(second, 'new-issues').status).toBe('ok');
+    expect(second.done).toBe(true);
+  });
+
+  it('triage takes a tag and positive issue numbers, and writes nothing when one is malformed', () => {
+    writeState({});
+    const r = runScript(['triage', TAG, 'seven']);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('ISSUE must be a positive issue number');
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([]);
+  });
+});
+
+describe('release-watch SKILL.md', () => {
+  const skill = readFileSync(join(import.meta.dirname, '..', '..', 'skills', 'release-watch', 'SKILL.md'), 'utf8');
+  const bashBlocks = [...skill.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+
+  // Each bash call runs in a fresh shell, so a block that runs the script must set $H itself.
+  it('starts every bash block that runs the script with the locator line', () => {
+    const calls = bashBlocks.filter((block) => block.includes('node "$H/scripts/release-watch.mjs"'));
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    for (const block of calls) expect(block).toContain('for H in');
+  });
+
+  // A probe runs in a fresh temporary directory, so a relative script path never resolves there.
+  it('documents a probe example whose script path is absolute', () => {
+    const example = /for example `(\[[^`]*\])`/.exec(skill)?.[1];
+    expect(example).toBeDefined();
+    const argv = JSON.parse(example!) as string[];
+    expect(argv[1].startsWith('/')).toBe(true);
+  });
+});
+
+describe('multirepo-paths gate', () => {
+  it('finds no raw .omc construction in release-watch.mjs', () => {
+    const dir = join(import.meta.dirname, '..', '..', 'skills', 'release-watch', 'scripts');
+    const r = spawnSync(process.execPath, [GATE, '--root', dir], { encoding: 'utf8', timeout: 120_000 });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+  });
+});
