@@ -56,6 +56,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { parsePrNumberOption, prBindCommand, prListCommand, prUnbindCommand } from './commands/pr.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
@@ -1264,6 +1265,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
   .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
+  .option('--pr <number>', 'Only sessions bound to this pull request (needs OMC_SESSION_PR=1)', parsePrNumberOption)
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1271,6 +1273,7 @@ sessionCmd
     await sessionSearchCommand(query, {
       limit: options.limit,
       session: options.session,
+      pr: options.pr,
       since: options.since,
       project: options.project,
       json: options.json,
@@ -1685,6 +1688,38 @@ program
     } else {
       await hudMain();
     }
+  });
+
+const prCmd = program
+  .command('pr')
+  .description('Bind pull requests to sessions by hand (needs OMC_SESSION_PR=1)');
+
+prCmd
+  .command('bind <reference>')
+  .description('Bind a pull request (number, #number or URL) to a session')
+  .option('-s, --session <id>', 'Session id (default: the current Claude Code session)')
+  .action((reference: string, options) => {
+    const exitCode = prBindCommand(reference, { session: options.session });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+prCmd
+  .command('list')
+  .description('List pull request bindings, optionally for one session or pull request')
+  .option('-s, --session <id>', 'Only bindings of this session id')
+  .option('--pr <number>', 'Only bindings of this pull request number')
+  .action((options) => {
+    const exitCode = prListCommand({ session: options.session, pr: options.pr });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+prCmd
+  .command('unbind <number>')
+  .description('Remove a pull request binding from a session')
+  .option('-s, --session <id>', 'Session id (default: the current Claude Code session)')
+  .action((reference: string, options) => {
+    const exitCode = prUnbindCommand(reference, { session: options.session });
+    if (exitCode !== 0) process.exit(exitCode);
   });
 
 program

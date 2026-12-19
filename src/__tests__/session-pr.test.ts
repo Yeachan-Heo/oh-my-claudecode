@@ -199,11 +199,11 @@ describe('omc pr command', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     prBindCommand('123', { session: 'S1', cwd: root, gh: ghStub() });
 
-    expect(prListCommand({ cwd: root, prNumber: 123 })).toBe(0);
+    expect(prListCommand({ cwd: root, pr: '123' })).toBe(0);
     expect(log.mock.calls.join('\n')).toContain('S1');
 
-    log.mockClear();
     expect(prUnbindCommand('123', { session: 'S1', cwd: root })).toBe(0);
+    log.mockClear();
     expect(prListCommand({ cwd: root, session: 'S1' })).toBe(0);
     expect(log).not.toHaveBeenCalled();
   });
