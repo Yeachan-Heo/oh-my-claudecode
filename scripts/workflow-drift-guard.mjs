@@ -15,6 +15,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
 import { claimsCompletion } from './lib/completion-claim.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 hardenWindowsExeSearch();
 
@@ -1002,6 +1003,7 @@ function makeBlock(reason) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   if (skippedByEnv()) {
     console.log(JSON.stringify({ suppressOutput: true }));
     return;
