@@ -235,6 +235,7 @@ describe("mission-board CLI", () => {
     const workspace = createWorkspace();
     try {
       useWorkspace(workspace);
+      addTeam(workspace, "team-for-redaction");
       const sessionId = "session-redacted";
       recordMissionAgentStart(
         workspace,
@@ -251,7 +252,7 @@ describe("mission-board CLI", () => {
       const file = join(getOmcRoot(workspace), "state", "sessions", sessionId, "mission-state.json");
 
       const state = await runMissionBoard(workspace);
-      expect(state.missions.map((mission) => mission.id)).toEqual([`session:${sessionId}:verification`]);
+      expect(state.missions.map((mission) => mission.id).sort()).toEqual(["session:session-redacted:verification", "team:team-for-redaction"]);
       expect(JSON.stringify(state)).toContain("aggregation with xoxb-****");
       expect(JSON.stringify(state)).not.toContain("123456789012-abcDEF");
 
