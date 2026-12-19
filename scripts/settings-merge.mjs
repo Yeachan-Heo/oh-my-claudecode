@@ -11,7 +11,8 @@
  *
  * Prints the change list on stdout (path, before -> after). Values whose key
  * looks secret-like or whose JSON form is longer than 200 characters are
- * printed as <redacted>.
+ * printed as <redacted>. The template takes the OMC_* env keys that are not in
+ * its machineEnv list, except secret-named ones (same pattern as the redaction).
  *
  * Usage:
  *   node scripts/settings-merge.mjs --settings <file> --output <file> \
@@ -42,11 +43,14 @@ const readJsonFile = (file) => {
 
 const isPlainObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 
+// Names of settings that carry a credential or a webhook URL. Used for stdout redaction and to keep such keys out of the template.
+const SECRET_KEY = /key|token|secret|pass|auth|credential|webhook/i;
+
 const hasSecretKey = (value) => {
   if (Array.isArray(value)) return value.some(hasSecretKey);
   if (!isPlainObject(value)) return false;
   for (const key of Object.keys(value)) {
-    if (/key|token|secret|pass|auth|credential/i.test(key)) return true;
+    if (SECRET_KEY.test(key)) return true;
     if (hasSecretKey(value[key])) return true;
   }
   return false;
@@ -54,7 +58,7 @@ const hasSecretKey = (value) => {
 
 const mask = (path, value) => {
   const text = JSON.stringify(value);
-  if (/key|token|secret|pass|auth|credential/i.test(path) || text === undefined || text.length > 200 || hasSecretKey(value)) return '<redacted>';
+  if (SECRET_KEY.test(path) || text === undefined || text.length > 200 || hasSecretKey(value)) return '<redacted>';
   return text;
 };
 
@@ -135,7 +139,7 @@ if (args.templateOut) {
   const machineEnv = new Set(template.machineEnv || []);
   const env = {};
   for (const [key, value] of Object.entries(result.env || {})) {
-    if (/^OMC_/.test(key) && !machineEnv.has(key) && typeof value === 'string') env[key] = value;
+    if (/^OMC_/.test(key) && !machineEnv.has(key) && !SECRET_KEY.test(key) && typeof value === 'string') env[key] = value;
   }
   const modelSettings = {};
   for (const [model, config] of Object.entries(result.modelSettings || {})) {
