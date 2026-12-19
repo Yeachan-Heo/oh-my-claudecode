@@ -148,6 +148,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
   ['context-guard-stop.mjs', { event: 'Stop' }],
+  ['text-toolcall-guard.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
   ['computer-guard.mjs', { event: 'PreToolUse' }],
