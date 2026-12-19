@@ -164,6 +164,7 @@ describe('Builtin Skills', () => {
         'how',
         'hud',
         'in-your-own-words',
+        'instructions-promote',
         'intent',
         'interrogate',
         'ketchup',
