@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -331,5 +331,63 @@ describe('edit_file', () => {
     expect(result.text).toContain('hard links');
     expect(readFileSync(file('a.txt'), 'utf8')).toBe(text);
     expect(readFileSync(file('alias.txt'), 'utf8')).toBe(text);
+  });
+});
+
+describe('edit_file reply and write guards', () => {
+  it('ends a markdown heading block only at a heading outside a code fence', async () => {
+    const text = '# Title\n## Install\n```bash\n# install deps\nnpm i\n```\n## Next\nbody\n';
+    writeFileSync(file('README.md'), text);
+    const cut = await edit(`[README.md#${snapshotTag(text)}]\nCUT 2*`);
+    expect(cut.isError, cut.text).toBe(false);
+    expect(readFileSync(file('README.md'), 'utf8')).toBe('# Title\n## Next\nbody\n');
+    writeFileSync(file('README.md'), text);
+    const put = await edit(`[README.md#${snapshotTag(text)}]\nPUT 2*:\n+## New`);
+    expect(put.isError, put.text).toBe(false);
+    expect(readFileSync(file('README.md'), 'utf8')).toBe('# Title\n## New\n## Next\nbody\n');
+  });
+
+  it('bounds the stale_tag reply for a long range and a minified line', async () => {
+    const lines = Array.from({ length: 4000 }, (_, i) => `row ${i + 1}`);
+    lines[5] = 'x'.repeat(1_000_000);
+    writeFileSync(file('big.txt'), `${lines.join('\n')}\n`);
+    const stale = await edit('[big.txt#0000]\nCUT 1.=4000');
+    expect(stale.isError).toBe(true);
+    expect(stale.text).toContain('stale_tag');
+    expect(stale.text.length).toBeLessThan(10_000);
+  });
+
+  it('refuses a file with mixed line endings, and writes a CRLF file back with CRLF', async () => {
+    writeFileSync(file('mixed.txt'), '1\r\n2\n3\r\n');
+    const mixed = await edit(`[mixed.txt#${snapshotTag('1\n2\n3\n')}]\nPUT 1.=1:\n+x`);
+    expect(mixed.isError).toBe(true);
+    expect(mixed.text).toContain('mixed line endings');
+    writeFileSync(file('crlf.txt'), '1\r\n2\r\n3\r\n');
+    const ok = await edit(`[crlf.txt#${snapshotTag('1\n2\n3\n')}]\nPUT 2.=2:\n+dwa`);
+    expect(ok.isError, ok.text).toBe(false);
+    expect(readFileSync(file('crlf.txt'), 'utf8')).toBe('1\r\ndwa\r\n3\r\n');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('names the files already written when a later write fails', async () => {
+    writeFileSync(file('a.txt'), '1\n2\n');
+    mkdirSync(file('locked'));
+    writeFileSync(file('locked/b.txt'), '1\n2\n');
+    chmodSync(file('locked'), 0o555);
+    try {
+      const result = await edit(`[a.txt#${snapshotTag('1\n2\n')}]\nPUT 1.=1:\n+x\n[locked/b.txt#${snapshotTag('1\n2\n')}]\nPUT 1.=1:\n+y`);
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('written before the failure: a.txt');
+    } finally {
+      chmodSync(file('locked'), 0o755);
+    }
+  });
+
+  it('refuses two MV targets that differ only in case', async () => {
+    writeFileSync(file('a.txt'), '1\n');
+    writeFileSync(file('b.txt'), '2\n');
+    const result = await edit(`[a.txt#${snapshotTag('1\n')}]\nMV C.txt\n[b.txt#${snapshotTag('2\n')}]\nMV c.txt`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('path: MV target');
+    expect(existsSync(file('a.txt'))).toBe(true);
   });
 });
