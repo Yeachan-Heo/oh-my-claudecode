@@ -1,14 +1,16 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
+import { homedir } from 'os';
+import { createReadStream, existsSync, lstatSync, readdirSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import {
+  OmcPaths,
   probeGitTopLevel,
   resolveToWorktreeRoot,
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
@@ -116,7 +118,7 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
 }
 
 function pathKey(value: string): string {
-  const normalized = normalize(value).replace(/\\/g, '/');
+  const normalized = normalize(value);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
@@ -200,6 +202,20 @@ function resolveWorkspaceScope(workingDirectory?: string): WorkspaceScope {
   };
 }
 
+// Native writers in submodules can store events in the superproject's state root.
+// Without a reliable index, only an explicit row cwd establishes ownership.
+function canInferArtifactOwner(projectRoot: string): boolean {
+  try {
+    const modes = execFileSync('git', ['ls-files', '-z', '--format=%(objectmode)'], {
+      cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+    });
+    return !modes.includes('160000\0');
+  } catch {
+    return false;
+  }
+}
+
 function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: string[]): WorkspaceTarget[] {
   const targets: WorkspaceTarget[] = [];
   try {
@@ -214,12 +230,36 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     // Missing configuration has no transcripts, and never triggers legacy discovery.
   }
 
-  // Shared state, including HOME .omc, requires explicit ownership in each entry.
-  const stateRoot = join(projectRoot, '.omc');
-  const artifactProject = isProjectStateRoot(projectRoot, stateRoot) ? projectRoot : undefined;
+  // Centralized and multi-repo state can share a root with other worktrees.
+  try {
+    const sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
+      || existsSync(join(projectRoot, '.omc-workspace'));
+    if (sharedRoot) {
+      // Shared sessions cannot establish ownership, so do not open them.
+      // Replays are still inspected; only an explicit row cwd can own one.
+      const dir = join(projectRoot, OmcPaths.ROOT, 'state');
+      for (const filePath of listConfinedJsonFiles(dir, false)) {
+        const id = /^agent-replay-(.+)\.jsonl$/.exec(basename(filePath))?.[1];
+        if (!id) continue;
+        try {
+          validateSessionId(id);
+        } catch {
+          continue;
+        }
+        targets.push({
+          filePath, sourceType: 'omc-session-replay', fileSessionId: id,
+          workspaceBoundary: dir, artifactProject: undefined,
+        });
+      }
+      return targets;
+    }
+  } catch {
+    return targets;
+  }
+  let inferOwner: boolean | undefined;
   for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
     const replay = sourceType === 'omc-session-replay';
-    const dir = join(stateRoot, replay ? 'state' : 'sessions');
+    const dir = join(projectRoot, OmcPaths.ROOT, replay ? 'state' : 'sessions');
     for (const filePath of listConfinedJsonFiles(dir, false)) {
       const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(basename(filePath))?.[1];
       if (!id) continue;
@@ -228,7 +268,11 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
       } catch {
         continue;
       }
-      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject, workspaceBoundary: dir });
+      inferOwner ??= canInferArtifactOwner(projectRoot);
+      targets.push({
+        filePath, sourceType, fileSessionId: id, workspaceBoundary: dir,
+        artifactProject: inferOwner ? projectRoot : undefined,
+      });
     }
   }
   return targets;
@@ -493,6 +537,25 @@ function createMatchRetainer(limit: number): MatchRetainer {
   };
 }
 
+async function openWorkspaceFile(filePath: string, boundary: string | undefined) {
+  if (!boundary) return;
+  let handle: import('fs/promises').FileHandle | undefined;
+  try {
+    const { open } = await import('fs/promises');
+    if (!isConfinedPath(filePath, boundary)) return;
+    const expected = lstatSync(filePath, { bigint: true });
+    if (!expected.isFile()) return;
+    handle = await open(filePath, 'r');
+    const opened = await handle.stat({ bigint: true });
+    if (opened.dev === expected.dev && opened.ino === expected.ino && isConfinedPath(filePath, boundary)) {
+      return handle;
+    }
+  } catch {
+    // A file can disappear between discovery and open.
+  }
+  await handle?.close();
+}
+
 async function collectMatchesFromFile(
   target: SessionFile & Partial<WorkspaceTarget>,
   options: {
@@ -507,10 +570,12 @@ async function collectMatchesFromFile(
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
-  if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
+  const handle = options.workspace ? await openWorkspaceFile(target.filePath, target.workspaceBoundary) : undefined;
+  if (options.workspace && !handle) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
-      const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
+      const text = handle ? await handle.readFile('utf8') : await (await import('fs/promises')).readFile(target.filePath, 'utf8');
+      const payload = JSON.parse(text);
       const entry = buildSearchableEntry(payload as Record<string, unknown>, target);
       if (!entry) return;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
@@ -538,11 +603,13 @@ async function collectMatchesFromFile(
       }
     } catch {
       return;
+    } finally {
+      await handle?.close();
     }
     return;
   }
 
-  const stream = createReadStream(target.filePath, { encoding: 'utf-8' });
+  const stream = createReadStream(target.filePath, { encoding: 'utf-8', fd: handle });
   const reader = createInterface({ input: stream, crlfDelay: Infinity });
   let line = 0;
 

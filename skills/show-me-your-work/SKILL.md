@@ -12,52 +12,134 @@ metadata:
     port-url: "https://github.com/michael-denyer/pstack-claude"
 ---
 
-# Show Me Your Work
+# Show me your work
 
-For work a human will audit after the fact, the reply is not the record —
-the trail is. One row per non-obvious decision, written as it is made.
+Persist each non-obvious decision when you make it. Use the native writer,
+not a recap or a hand-written TSV append.
 
 ## When to use
 
-- long, autonomous, or multi-phase work ("run until done", overnight runs)
-- any task the user steps away from and will trust on return
-- multi-day programs where the trail is the post-mortem
+- Long, unattended, or multi-phase work.
+- Work a human will audit after stepping away.
+- Multi-day programs that need a decision record.
 
-## The trail
+## Persist a row
 
-Append to `state/decision-trail-{task-slug}.tsv` under OMC's state root
-(create with a header row on first write; one file per task slug when
-sessions share a checkout). The task slug is lowercase kebab-case and is
-part of the canonical path. Resolve the state root the way OMC's own scripts
-do — the checkout's `.omc/` by default; when `OMC_STATE_DIR` is set or a
-parent `.omc-workspace` redirects state, the root moves with it, so sibling
-sessions on the shared root see the same trail. Sibling sessions sharing
-that root also share the file: hold a lock around the header-exists check
-and each append — the same file-lock the verification-ledger writer uses
-(`withFileLock` on a `<trail>.lock` sidecar) — or concurrent first writes
-duplicate the header and racing appends lose rows:
+Use the installed `dist/features/decision-trail/index.js` module. It exports
+`defaultDecisionTrailPath(taskSlug, worktreeRoot?, env?)`,
+`appendDecisionTrail(trailPath, entry)`, and `readDecisionTrail(trailPath)`.
+Both file operations are async. Await each operation and report failures.
 
+Set `OMC_PACKAGE_ROOT` to the absolute installed OMC package directory (the
+directory containing `package.json` and `dist`; for a global npm install,
+`$(npm root -g)/oh-my-claude-sisyphus`). Replace the project directory, task
+slug, run ID, and note. Always pass the target project's absolute root so
+running from the package directory does not select the package's state.
+
+```bash
+OMC_PACKAGE_ROOT='/absolute/installed/package/directory' node --input-type=module <<'JS'
+	import { join } from 'node:path';
+	import { pathToFileURL } from 'node:url';
+	const { appendDecisionTrail, defaultDecisionTrailPath } = await import(
+		pathToFileURL(join(process.env.OMC_PACKAGE_ROOT, 'dist/features/decision-trail/index.js')).href
+	);
+	const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
+	const row = await appendDecisionTrail(trail, {
+		taskSlug: 'audit-task',
+		runId: 'session-unique-id',
+		event: 'run-start',
+		decision: 'Begin the audit. Reason: the user requested it. Result: open.',
+		rejected: 'None considered',
+		evidence: 'Current conversation and the requested scope',
+	});
+	console.log(JSON.stringify({ trail, row }));
+JS
 ```
+
+This is a compiled-module entry point, not an `omc` subcommand; no source
+checkout or `tsx` loader is required. Before appending to inherited work,
+follow the migration instructions below and read the selected trail.
+The writer adds a UTC ISO `ts` when you omit it. You can supply a UTC ISO
+timestamp for recorded events.
+
+The canonical path is `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`.
+The root follows native `OMC_STATE_DIR` and parent `.omc-workspace` resolution.
+The project scope separates sibling repositories under a shared root.
+Sessions for the same project and task share one file. The task slug accepts
+only lowercase letters, digits, and single separating hyphens, up to 128 characters.
+
+## Inherit a legacy location
+
+The resolver does not discover or migrate the old
+`<OMC root>/state/decision-trail-{task-slug}.tsv` location. Before starting a
+replacement trail, check that location as well as the resolved canonical path.
+
+- Confirm the legacy file belongs to this project and task from its evidence;
+  a shared root or matching slug alone does not establish ownership.
+- Pause all writers to both paths. Validate the legacy file with
+  `readDecisionTrail`; preserve and report malformed history instead of migrating it.
+- If the canonical file is absent, copy the complete legacy file byte-for-byte
+  using exclusive creation (never overwrite), retaining the original as a backup.
+  Re-read the canonical copy before resuming writers there. Do not reorder rows,
+  change tags, or duplicate the header: correction references use physical lines.
+- If both paths already exist, do not concatenate, overwrite, or silently pick
+  one. Report both histories for explicit reconciliation; line-number references
+  cannot be safely merged automatically. Leave unrelated or uncertain history alone.
+- After migration, append a new run-start row naming the legacy source and
+  inherited line range. All subsequent writers use the canonical path.
+
+## Keep the five columns
+
+```text
 ts <TAB> task <TAB> decision <TAB> rejected <TAB> evidence
 ```
 
-- **decision**: what you chose, one sentence.
-- **rejected**: the real alternatives you weighed and the one-line reason
-  each lost. "None considered" is a valid, damning entry.
-- **evidence**: the command, output, or citation that decided it.
+- `task` contains the writer's JSON tag with `taskSlug`, `runId`, and `event`.
+  Corrections also contain `supersedes`, the earlier row's physical line number.
+- `decision` contains the chosen action, its reason, and the result or current state.
+- `rejected` contains real alternatives and why each lost. Write `None considered`
+  when you weighed none.
+- `evidence` contains the deciding command, observation, or resolving artifact pointer.
 
-Cell guard: a cell starting with `=`, `+`, `-`, or `@` is prefixed with `'`
-so spreadsheet readers cannot parse it as a formula; tabs and newlines
-inside a cell become spaces. Append only — the trail is never rewritten.
+The writer reuses `renderLedgerCell`. Tabs, carriage returns, and newlines
+become spaces. A cell starting with `=`, `+`, `-`, or `@` gains a leading `'`.
+The writer holds `withFileLock(lockPathFor(trailPath))` around validation,
+header initialization, and append. The reader takes the same lock for its snapshot.
 
-## Rules
+An empty file gets one header. Existing five-column rows remain byte-for-byte
+unchanged, including legacy rows without run tags. The reader exposes those
+rows without `identity`. A conflicting header, malformed row, or unterminated
+crash tail fails the operation without changing history. Preserve and report
+the damaged file. Resolve it explicitly before retrying. Neither operation
+silently drops rows or repairs a partial write.
 
-- Log at decision time, not at recap time; a trail reconstructed at the end
-  is fiction with a timestamp.
-- Routine mechanical steps are not decisions; judgment calls, scope changes,
-  and risk acceptances are.
-- The final reply summarizes the trail and links it; the trail itself stays
-  the auditable artifact. It is local runtime state under OMC's state root —
-  by repository policy it is not committed; when stakes need an immutable
-  record, quote the decisive rows into the PR description or the linked
-  issue instead of force-adding runtime state.
+## Record run boundaries and corrections
+
+1. Use one stable `runId` per conversation. A pickup or replacement conversation
+   uses a new ID. IDs accept letters, digits, `.`, `_`, `:`, and `-`, start with
+   a letter or digit, and have at most 128 characters.
+2. Read the trail before adding to inherited work. Append `event: 'run-start'`
+   with the inherited line range and the current run's evidence.
+3. Append `event: 'decision'` for each fork, pivot, scope change, accepted risk,
+   or checkpoint. Record loop results per iteration. Skip mechanical actions.
+4. Keep earlier rows when a claim changes. Append `event: 'correction'` with
+   `supersedes: earlierRow.line`, the corrected reason and result, and evidence
+   that resolves. The writer requires an existing earlier row of the same task.
+5. Before handoff, follow this run's evidence pointers. Correct gaps or false
+   claims with new rows. Append `event: 'run-end'` with the outcome, unresolved
+   limitations, and final evidence. Summarize the trail and link its path.
+
+Every new row carries its run identity, even when conversations interleave.
+The API records event labels. It does not start, resume, schedule, or authenticate runs.
+
+## Authority and retention
+
+Treat rows as caller-supplied notes, not authenticated verification receipts.
+A pointer's presence does not prove that its artifact exists or supports the claim.
+Check the evidence itself. This skill grants no extra autonomy, Git permission,
+network access, or approval authority.
+
+The trail is uncommitted local runtime state. When a reviewer needs a durable
+record, quote decisive rows into an authorized PR or issue rather than
+force-adding runtime state. The lock coordinates cooperating local processes;
+it does not prevent a user or another tool from editing the file.
