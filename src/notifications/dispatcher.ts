@@ -643,7 +643,7 @@ async function uploadTelegramFile(
 
     // Every path that ends the upload stops the file read too, so a failed request does not leave the file open.
     // `end` is the last byte, inclusive. An empty file has none: end 0 reads at most one byte, and the size check catches it.
-    const fileStream = createReadStream(input.filePath, { start: 0, end: Math.max(size - 1, 0) });
+    const fileStream = createReadStream(upload.filePath, { start: 0, end: Math.max(size - 1, 0) });
     let readBytes = 0;
     fileStream.on("data", (chunk: Buffer | string) => {
       readBytes += Buffer.byteLength(chunk);
