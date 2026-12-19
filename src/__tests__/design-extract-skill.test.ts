@@ -8,6 +8,8 @@ const SKILL_DIR = join(ROOT, 'skills', 'design-extract');
 const SKILL = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8');
 const PLUGIN = JSON.parse(readFileSync(join(ROOT, '.claude-plugin', 'plugin.json'), 'utf-8')) as { skills: string[] };
 const FRAGMENTS = ['tokens.md', 'components.md', 'product.md', 'output-layout.md'];
+const TOKENS = readFileSync(join(SKILL_DIR, 'references', 'tokens.md'), 'utf-8');
+const LAYOUT = readFileSync(join(SKILL_DIR, 'references', 'output-layout.md'), 'utf-8');
 
 describe('design-extract skill contract', () => {
   it('is named design-extract and is user-invoked only', () => {
@@ -31,6 +33,19 @@ describe('design-extract skill contract', () => {
       expect(existsSync(join(ROOT, 'scripts', script)), script).toBe(true);
       expect(SKILL).toContain(`\${CLAUDE_PLUGIN_ROOT}/scripts/${script}`);
     }
+  });
+
+  it('gives a plugin-root fallback for the skill directory when the host did not fill in CLAUDE_SKILL_DIR', () => {
+    expect(SKILL).toContain('$CLAUDE_PLUGIN_ROOT/skills/design-extract/');
+  });
+
+  it('keeps the colour files in one place: input under 90_evidence, clusters under 10_design', () => {
+    expect(SKILL).toContain('design-extract/90_evidence/colors.json');
+    expect(SKILL).toContain('--out design-extract/10_design/clusters.json');
+    expect(TOKENS).toContain('--in <out>/90_evidence/colors.json --out <out>/10_design/clusters.json');
+    expect(TOKENS).not.toContain('Keep them in `90_evidence/`');
+    expect(TOKENS).not.toContain('--out clusters.json');
+    expect(LAYOUT).toMatch(/Scripts write only .*clusters\.json/);
   });
 
   it('states the four confidence levels of the token scheme', () => {

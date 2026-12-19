@@ -1,9 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { ciede2000, clusterColors } from '../../scripts/cluster-colors.mjs';
 
@@ -33,6 +33,17 @@ function runExtract(project) {
     conflicts: readFileSync(join(out, '90_evidence', 'conflicts.md'), 'utf8'),
   };
 }
+
+describe('importing a script runs no command', () => {
+  for (const script of [EXTRACT, CLUSTER]) {
+    it(`${basename(script)} exports its functions without running its CLI`, () => {
+      const url = pathToFileURL(script).href;
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(url)}); process.stdout.write(String(process.exitCode ?? 0));`], { encoding: 'utf8' });
+      expect(res.stderr).toBe('');
+      expect(res.stdout).toBe('0');
+    });
+  }
+});
 
 describe('extract-tokens script', () => {
   it('takes the higher-confidence code token over the CSS variable and records the conflict', () => {
@@ -85,14 +96,39 @@ describe('extract-tokens script', () => {
     expect(tokens.space['1'].$value).toBe('4px');
   });
 
-  it('keeps the leaf when a name is both a value and a group, and records the dropped path', () => {
-    const project = fixture('shape', {
-      'styles.css': ':root{--color-primary:#3355ee;--color-primary-dark:#112233}\n',
+  it('keeps a base token and its variants: the base moves to DEFAULT when variants sit under it', () => {
+    const project = fixture('shape-variants', {
+      'styles.css': ':root{--primary:#111111;--primary-foreground:#ffffff;--color-brand:#0066ff;--color-brand-hover:#0055dd}\n',
     });
     const { tokens, conflicts } = runExtract(project);
+    expect(tokens.primary.DEFAULT.$value).toBe('#111111');
+    expect(tokens.primary.foreground.$value).toBe('#ffffff');
+    expect(tokens.color.brand.DEFAULT.$value).toBe('#0066ff');
+    expect(tokens.color.brand.hover.$value).toBe('#0055dd');
+    expect(conflicts).not.toContain('| shape |');
+  });
+
+  it('takes only $value leaves from tokens.json, so a bare string is never a token', () => {
+    const project = fixture('bare-string', {
+      'config/tokens.json': JSON.stringify({ oauth: 'secret-value-123', brand: { '500': { $value: '#112233', $type: 'color' } } }),
+    });
+    const { raw, tokens, conflicts } = runExtract(project);
+    expect(tokens.oauth).toBeUndefined();
+    expect(tokens.brand['500'].$value).toBe('#112233');
+    expect(raw).not.toContain('secret-value-123');
+    expect(conflicts).not.toContain('secret-value-123');
+  });
+
+  it('reads a tokens.json with a UTF-8 BOM, and records an unparsable one as unreadable without stopping', () => {
+    const project = fixture('unreadable', {
+      'styles.css': ':root{--color-primary:#3355ee}\n',
+      'a/tokens.json': `\uFEFF${JSON.stringify({ brand: { '500': { $value: '#112233' } } })}`,
+      'b/tokens.json': '{ not json',
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.brand['500'].$value).toBe('#112233');
     expect(tokens.color.primary.$value).toBe('#3355ee');
-    expect(tokens.color.primary.dark).toBeUndefined();
-    expect(conflicts).toContain('color.primary.dark');
+    expect(conflicts).toContain('b/tokens.json');
   });
 
   it('gives identical output for identical input', () => {
@@ -142,6 +178,28 @@ describe('cluster-colors script', () => {
   it('is deterministic for the same input', () => {
     const input = ['#102030', '#405060', '#708090', '#a0b0c0', '#c0d0e0', '#ff8800', '#00aa55', '#333333', '#eeeeee', '#884499'];
     expect(clusterColors(input, { k: 3 })).toEqual(clusterColors(input, { k: 3 }));
+  });
+
+  it('skips translucent colours and counts them, so rgba(0, 0, 0, 0) is not black', () => {
+    const result = clusterColors(['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0.5)', '#ff0000']);
+    expect(result.input).toBe(3);
+    expect(result.skipped).toBe(2);
+    expect(result.clusters).toHaveLength(1);
+    expect(result.clusters[0].members).toBe(1);
+  });
+
+  it('reads the space-separated rgb syntax with an opaque alpha', () => {
+    const result = clusterColors(['rgb(0 0 255)', 'rgb(0 0 255 / 100%)', 'rgb(0 0 255 / 1)', 'rgb(0 0 0 / 50%)']);
+    expect(result.skipped).toBe(1);
+    expect(result.clusters).toHaveLength(1);
+    expect(result.clusters[0].members).toBe(3);
+  });
+
+  it('creates the parent directory of --out', () => {
+    const dir = fixture('cluster-nested', { 'colors.json': JSON.stringify(['#ff0000']) });
+    const out = join(dir, 'deep', 'clusters.json');
+    execFileSync(process.execPath, [CLUSTER, '--in', join(dir, 'colors.json'), '--out', out], { encoding: 'utf8' });
+    expect(JSON.parse(readFileSync(out, 'utf8')).input).toBe(1);
   });
 
   it('runs from the command line and writes the JSON file', () => {
