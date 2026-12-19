@@ -8,7 +8,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { getWikiDir, readPage, resolvePageFilename, SCHEMA_FILE } from './storage.js';
+import { getWikiDir, readPage, resolvePageReference, SCHEMA_FILE } from './storage.js';
 import type { WikiPage, WikiRejectedRelation, WikiRelation, WikiRelationInput } from './types.js';
 
 export interface WikiRelationType {
@@ -140,7 +140,7 @@ function checkRelation(
   if (!type) return `relation type not in schema: ${input.rel}`;
   if (!page.frontmatter.tags.includes(type.from)) return `domain: subject page lacks tag ${type.from}`;
 
-  const targetFilename = resolvePageFilename(root, input.to);
+  const targetFilename = resolvePageReference(root, input.to);
   const target = readPage(root, targetFilename);
   if (!target) return 'target page not found';
   if (!target.frontmatter.tags.includes(type.to)) return `range: target page lacks tag ${type.to}`;

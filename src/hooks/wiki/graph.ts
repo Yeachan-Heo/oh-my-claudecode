@@ -10,7 +10,7 @@
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { readGraphSchema } from './relations.js';
-import { ensureWikiDir, getWikiDir, readAllPages, resolvePageFilename, resolveStoredLinks } from './storage.js';
+import { ensureWikiDir, getWikiDir, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Text results other than export are cut to this many bytes. */
@@ -97,7 +97,7 @@ export function runWikiGraph(root: string, query: WikiGraphQuery): string {
   }
   const graph = buildGraph(readAllPages(root), query.includeStale === true);
   const resolve = (name: string): string => {
-    const filename = name.endsWith('.md') ? name : resolvePageFilename(root, name);
+    const filename = resolvePageReference(root, name);
     if (!graph.pages.has(filename)) throw new Error(`page not found: ${name}`);
     return filename;
   };
