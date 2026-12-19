@@ -20,6 +20,7 @@ import { recordAgentStart, recordAgentStop } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
 import { collectWorktreeDirtyEvidence, EVIDENCE_DEADLINE_MS, isAbnormalTermination, } from './worktree-evidence.js';
+import { subagentListBlock } from './task-list-stop.js';
 import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
@@ -1529,7 +1530,9 @@ export async function handleSubagentStart(input) {
  * Handle SubagentStop hook
  */
 export async function handleSubagentStop(input) {
-    return processSubagentStop(input);
+    // The list decision comes before processSubagentStop, so a blocked agent is not recorded as completed.
+    const blocked = await subagentListBlock(input);
+    return blocked ?? processSubagentStop(input);
 }
 /**
  * Clear all tracking state (for testing or cleanup)
