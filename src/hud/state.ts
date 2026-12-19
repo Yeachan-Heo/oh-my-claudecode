@@ -12,7 +12,7 @@ import {
   validateWorkingDirectory,
   getOmcRoot,
   ensureSessionStateDir,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
 } from "../lib/worktree-paths.js";
 import {
   atomicWriteFileSync,
@@ -62,7 +62,7 @@ function getLegacyRootStateFilePath(directory?: string): string {
 function getStateFilePath(directory?: string, sessionId?: string): string {
   const baseDir = validateWorkingDirectory(directory);
   if (sessionId) {
-    return resolveSessionStatePath("hud", sessionId, baseDir);
+    return resolveSessionStatePaths("hud", sessionId, baseDir).sessionScoped;
   }
   return getLocalStateFilePath(baseDir);
 }

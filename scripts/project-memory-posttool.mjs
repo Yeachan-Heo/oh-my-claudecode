@@ -52,8 +52,8 @@ async function main() {
   }
 
   try {
-    await loadRuntimeModules();
     const input = await readStdin();
+    await loadRuntimeModules();
     const data = JSON.parse(input);
 
     // Early exit if imports failed

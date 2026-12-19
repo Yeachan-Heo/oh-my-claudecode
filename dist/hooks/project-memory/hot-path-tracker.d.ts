@@ -13,5 +13,7 @@ export declare function trackAccess(hotPaths: HotPath[] | null | undefined, file
 export declare function getTopHotPaths(hotPaths: HotPath[] | null | undefined, limit?: number, context?: ProjectMemoryContext): HotPath[];
 /**
  * Decay old hot paths (reduce access count over time)
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export declare function decayHotPaths(hotPaths: HotPath[] | null | undefined): HotPath[];

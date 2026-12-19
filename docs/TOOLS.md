@@ -19,6 +19,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
+- [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -525,6 +526,8 @@ ast_grep_replace(
 
 > **Always run with `dryRun=true` first to review changes before applying.**
 
+When applying (`dryRun=false`), a file that cannot be written safely is reported as `Failed to write <file>: <reason>` and is not counted as replaced. Files are refused when they are not writable, or when they have other hard links (the write would split them). The new content is written to a new file that replaces the old one, so file watchers see a rename rather than a change, and the file keeps its mode and owner. On Windows, when the rename is refused because another process holds the file open, the content is written into the existing file instead and the file is listed as `Written in place (rename refused)`.
+
 **Examples:**
 
 ```
@@ -786,17 +789,35 @@ wiki_delete(page="deploy-checklist")
 
 ## Task List
 
-Task list of a subagent. Registered only when `OMC_TASK_LIST=1` is set when the MCP server starts.
+Task list of this agent. Registered only when `OMC_TASK_LIST=1` is set when the MCP server starts.
 
 ### Tool
 
 #### `task_list`
 
-Sends the whole list as `items`, or changes it with `advance`, `done`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why.
+Sends the whole list as `items`, or changes it with `advance`, `done`, `drop`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why. `drop` marks the tasks `abandoned`: a task that will not be done counts neither as open nor as done. A task may carry a `phase` (up to 80 characters, e.g. `Auth`); the answer then starts with the phase of the task in progress and how many of its tasks are done. `done`, `drop` and `start` name a task by its 1-based number or by the text of its content (up to 2000 characters); a number beyond the list, or a text that names no task or more than one, refuses the whole call, and the answer says why.
 
 ```
 task_list(items=[{"content": "Write tests", "status": "in_progress", "note": "Covering the parser edge cases"}])
 task_list(done=[1], advance=true)
+task_list(drop=[2])
+task_list(done=["Write tests"])
+```
+
+---
+
+## Agent Result
+
+Final report of a subagent, saved by the SubagentStop hook. Registered only when `OMC_AGENT_RESULT=1` is set when the MCP server starts.
+
+Tool: `agent_result`.
+
+Without `id`, lists the saved results. With `id`, returns `limit` characters (default 4000) of the report from `offset`; the footer gives the next offset. `query` reads one field of the first JSON in the report, e.g. `items.0.n`.
+
+```
+agent_result()
+agent_result(id="<agent_id>", offset=4000)
+agent_result(id="<agent_id>", query="items.0.n")
 ```
 
 ---
@@ -865,6 +886,87 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Artifacts
+
+Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
+
+A publish refuses, before anything is sent: a `.env*`, `*.pem` or `id_rsa*` file, a text file in which a credential-shaped token is found, a symbolic link, a file over 25 MiB, a folder over 100 MiB, a `dir` that is a Markdown file, and any capability the provider does not host. The list of refusals is not exhaustive: review a folder before you publish it. A publish that fails midway can leave objects or a project behind that no receipt lists, and `artifact_delete` cannot remove them. A retry with the same ID adopts the Vercel project or Cloudflare resource that the earlier attempt created, and rewrites the S3 objects under the same keys. Each artifact gets a receipt in `.omc/artifacts/<id>.json` that pins its provider and destination; an update or delete against another destination is refused.
+
+### Providers
+
+A provider is registered only when its settings are in the environment. The `provider` argument names one of the registered providers.
+
+**S3** (`provider="s3"`, static files only; also S3-compatible stores such as R2 and MinIO). Set `OMC_ARTIFACT_S3_BUCKET` and `OMC_ARTIFACT_S3_PUBLIC_BASE_URL`, the URL readers open the bucket at. Optional: `OMC_ARTIFACT_S3_ENDPOINT` (default `https://s3.<region>.amazonaws.com`; the path-style API origin), `OMC_ARTIFACT_S3_PREFIX` (folder for all artifacts), `OMC_ARTIFACT_S3_REGION` (default `AWS_REGION`, `AWS_DEFAULT_REGION` or `us-east-1`). Keys come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, or from the static keys of the `AWS_PROFILE` profile (default `default`) in `AWS_SHARED_CREDENTIALS_FILE` (default `~/.aws/credentials`). The keys need `s3:PutObject` and `s3:DeleteObject` on the prefix. Links are `<publicBaseUrl>/<prefix>/<id>/<file>`. An invalid value, such as a bucket with a slash or a public URL without `https://`, is reported by the artifact tools and does not stop the server. Single-page apps and server code are refused.
+
+**Vercel** (`provider="vercel"`, static sites and single-page apps). Set `VERCEL_TOKEN`, a [Vercel access token](https://vercel.com/account/settings/tokens). Optional: `VERCEL_TEAM_ID` (the team the projects belong to) and `OMC_ARTIFACT_VERCEL_API` (default `https://api.vercel.com`). Each artifact is one project named `omc-<id>`, served at its production domain `<project>.vercel.app`, which stays the same across updates. `server` runs as one Node.js function that receives every path that matches no static file. Each `blob` binding is a private Vercel Blob store connected with OIDC, and its variable `<NAME>_STORE_ID` names the store. Each cron calls its `path` on schedule; the path answers 401 without the project's `CRON_SECRET`, which the publish sets once. `sqlite` and `kv` bindings are refused: Vercel functions have no persistent disk. Delete removes the project and keeps the Blob stores.
+
+**Cloudflare** (`provider="cloudflare"`, static sites and single-page apps). Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`; the token needs Workers Scripts edit permission and the account needs a `workers.dev` subdomain. Optional: `OMC_ARTIFACT_CF_API` (default `https://api.cloudflare.com/client/v4`). Each artifact is one Worker named `omc-<id>` at `https://omc-<id>.<subdomain>.workers.dev`. Only the files the account does not hold yet are sent. Server code, bindings and crons are published as described under [artifact.json](#artifactjson). Secrets are set with `wrangler secret put` and survive updates. Delete removes the Worker only; its D1 databases, KV namespaces and R2 buckets stay in the account.
+
+### artifact.json
+
+An optional `artifact.json` at the top of the folder says what a publish deploys. Unknown keys are refused.
+
+- `assets`: the folder served as the public files, relative to the published folder.
+- `spa`: `true` serves `index.html` for paths that match no file.
+- `server`: one ES module with the server code. It is never public as a file.
+- `bindings`: `[{ "name": "DB", "kind": "sqlite" | "kv" | "blob", "migrations": ["migrations"] }]`. `migrations` names folders of `.sql` files, applied in name order before the new server is uploaded (Cloudflare D1 only).
+- `crons`: `[{ "schedule": "0 * * * *", "path": "/tasks" }]`. A cron needs a server file. `path` is optional.
+
+The provider must host every capability the manifest uses. A publish that needs one it lacks is refused before anything is sent.
+
+### Tools
+
+#### `artifact_publish`
+
+Publishes the folder `dir` with `provider`. Reuse `id` to update an artifact; without it, an ID is made from the folder name.
+
+```
+artifact_publish(dir="site", provider="s3", id="demo", confirm_public=true)
+```
+
+#### `artifact_list`
+
+Lists the artifacts published from this project.
+
+```
+artifact_list()
+```
+
+#### `artifact_delete`
+
+Deletes the objects that an artifact's receipt lists, then the receipt. Data the provider keeps apart from the publish stays.
+
+```
+artifact_delete(id="demo")
+```
+
+---
+
+## Enabling Tool Groups
+
+Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
+
+```bash
+export OMC_ENABLE_TOOLS="sqlite,github"
+```
+
+While a group is enabled, the server sends one instructions line for it.
+
+| Group | Tools |
+|-------|-------|
+| `sqlite` | `sqlite_read` |
+| `mermaid` | `render_mermaid` |
+| `archive` | `archive_read` |
+| `conflict` | `conflict_list`, `conflict_resolve` |
+| `github` | `github_view` |
+| `telegram` | `telegram_send_file` |
+| `codegraph` | `codegraph` |
+| `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
+| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
+| `ssh` | `ssh_exec` |
+| `image` | `generate_image` |
+| `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -887,6 +989,10 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `agent-result` | `agent_result` |
+| `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+
+The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.

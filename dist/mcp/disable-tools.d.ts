@@ -1,7 +1,7 @@
-import { type ToolCategory } from '../constants/index.js';
+import type { ToolCategory } from '../constants/index.js';
 /**
  * Map from user-facing OMC_DISABLE_TOOLS group names to ToolCategory values.
- * Supports both canonical names and common aliases.
+ * Supports both canonical names and common aliases. The map lives in scripts/lib/tool-groups.mjs.
  */
 export declare const DISABLE_TOOLS_GROUP_MAP: Record<string, ToolCategory>;
 /**

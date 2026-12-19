@@ -39,6 +39,10 @@ export interface ReplayEvent {
         worktree_root: string;
         truncated: boolean;
     };
+    /** Token usage of a stopped agent, from its transcript. */
+    tokens?: ReplayTokens;
+    /** Set when the token total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+    token_limit_exceeded?: boolean;
     /** Hook name (e.g., "keyword-detector") */
     hook?: string;
     /** Claude Code event (e.g., "UserPromptSubmit") */
@@ -75,6 +79,14 @@ export interface ReplaySummary {
     agents_untracked_stops?: number;
     /** Number of agent stops that left a dirty worktree behind (#3663). */
     dirty_worktrees?: number;
+    /** Token total of each agent stop that has a transcript total. */
+    agent_tokens?: Array<{
+        agent: string;
+        agent_type: string;
+        total_tokens: number;
+        partial?: boolean;
+        token_limit_exceeded?: boolean;
+    }>;
     tool_summary: Record<string, {
         count: number;
         total_ms: number;
@@ -116,6 +128,16 @@ export declare function appendReplayEvent(directory: string, sessionId: string, 
  * Record agent start event
  */
 export declare function recordAgentStart(directory: string, sessionId: string, agentId: string, agentType: string, task?: string, parentMode?: string, model?: string, description?: string, name?: string): void;
+export interface ReplayTokens {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+    /** Sum of the four buckets. */
+    total_tokens: number;
+    /** The total is a lower bound. */
+    partial?: boolean;
+}
 export interface AgentStopReplayMetadata {
     synthetic?: boolean;
     telemetry_status?: "unmatched_stop";
@@ -128,6 +150,8 @@ export interface AgentStopReplayMetadata {
         worktree_root: string;
         truncated: boolean;
     };
+    tokens?: ReplayTokens;
+    token_limit_exceeded?: boolean;
 }
 /**
  * Record agent stop event

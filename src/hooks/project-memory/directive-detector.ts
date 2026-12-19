@@ -77,6 +77,8 @@ function isPriorityDirective(text: string): boolean {
 
 /**
  * Infer directives from repeated patterns
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export function inferDirectiveFromPattern(
   commandHistory: string[],

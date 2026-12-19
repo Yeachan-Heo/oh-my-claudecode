@@ -71,6 +71,11 @@ new one.
 - Prefer explicit success criteria over vague prose.
 - If the workflow still has unresolved branching decisions, note them before drafting.
 - Keep `omc-learned` as the storage directory name for compatibility; do not present it as the public invocation name.
+- Do not capture steps that are environment-dependent, such as a missing binary or absent credentials. They describe the machine at that moment, not a repeatable workflow.
+- Do not capture a negative claim such as "tool X does not work". Capture the fix that made it work, so the next run gets a method instead of a dead end.
+- Do not capture transient errors that went away on a retry.
+- Do not capture attempts that never produced a working method.
+- A single fact is written to exactly one store, never copied into several.
 
 ## Output
 - Decision ladder outcome (update, extend, deprecate, split, create or none) with the reason

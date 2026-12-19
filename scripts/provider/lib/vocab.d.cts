@@ -4,6 +4,7 @@ export declare const CAUSES: Readonly<Record<string, string>>;
 export declare const FAILURE_CLASSES: Readonly<Record<string, string>>;
 export declare const DONE_CLAIM_KEYS: Readonly<Record<string, string>>;
 export declare const GATE_REASONS: Readonly<Record<string, string>>;
+export declare const ACCOUNT_REASONS: Readonly<Record<string, string>>;
 export declare const QUOTA_LEVELS: Readonly<Record<'PAUSE' | 'STOP' | 'WORK', string>>;
 export declare const EXIT: Readonly<Record<string, number>>;
 export declare function signalExitCode(signalNumber: number): number;

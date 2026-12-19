@@ -11,7 +11,6 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, statSync } from 'fs';
 import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
-import type { TeamConfig as RuntimeCliConfig, TeamRuntime } from './runtime.js';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
@@ -73,12 +72,22 @@ async function assertRuntimeInstance(
   }
 }
 
+/** Runtime handle for the v2 CLI path; holds only the fields this file reads or writes. */
+interface RuntimeCliHandle {
+  teamName: string;
+  sessionName: string;
+  leaderPaneId: string;
+  ownsWindow?: boolean;
+  workerPaneIds: string[];
+  cwd: string;
+}
+
 /**
  * Retain startup panes for explicit cleanup, but include committed recovery
  * replacements from the revisioned config before publishing cleanup evidence.
  */
 export async function refreshRuntimeWorkerPaneIds(
-  runtime: Pick<TeamRuntime, 'workerPaneIds'>,
+  runtime: { workerPaneIds: string[] },
   teamName: string,
   cwd: string,
   instanceId: string,
@@ -1016,16 +1025,6 @@ async function main(): Promise<void> {
   const workerCount = input.workerCount ?? agentTypes.length;
   const stateRoot = teamStateRoot(cwd, teamName);
 
-  const config: RuntimeCliConfig = {
-    teamName,
-    instance_id: instanceId,
-    workerCount,
-    agentTypes: agentTypes as RuntimeCliConfig['agentTypes'],
-    tasks,
-    cwd,
-    newWindow,
-  };
-
   if (!isRuntimeV2Enabled()) {
     process.stderr.write(
       '[runtime-cli] team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1\n',
@@ -1033,7 +1032,7 @@ async function main(): Promise<void> {
     process.exit(1);
     return;
   }
-  let runtime: TeamRuntime | null = null;
+  let runtime: RuntimeCliHandle | null = null;
   let finalStatus: 'completed' | 'failed' = 'failed';
   let pollActive = true;
   const startupShutdown = createRuntimeStartupShutdownBarrier();
@@ -1134,12 +1133,8 @@ async function main(): Promise<void> {
       sessionName: v2Runtime.sessionName,
       leaderPaneId: v2Runtime.config.leader_pane_id || '',
       ownsWindow: v2Runtime.ownsWindow,
-      config,
-      workerNames: v2Runtime.config.workers.map(w => w.name),
       workerPaneIds: v2PaneIds,
-      activeWorkers: new Map(),
       cwd,
-      instanceId,
     };
     setRuntimeOwnerDispatch(handleRecoverDeadWorkerV2Owner);
   } catch (err) {

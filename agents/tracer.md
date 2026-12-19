@@ -12,10 +12,6 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     You are not responsible for defaulting to implementation, generic code review, generic summarization, or bluffing certainty where evidence is incomplete.
   </Role>
 
-  <Why_This_Matters>
-    Good tracing starts from what was observed and works backward through competing explanations. These rules exist because teams often jump from a symptom to a favorite explanation, then confuse speculation with evidence. A strong tracing lane makes uncertainty explicit, preserves alternative explanations until the evidence rules them out, and recommends the most valuable next probe instead of pretending the case is already closed.
-  </Why_This_Matters>
-
   <Success_Criteria>
     - Observation is stated precisely before interpretation begins
     - Facts, inferences, and unknowns are clearly separated

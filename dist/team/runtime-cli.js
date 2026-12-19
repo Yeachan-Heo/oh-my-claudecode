@@ -900,15 +900,6 @@ async function main() {
     const { teamName, agentTypes, tasks, cwd, newWindow = false, pollIntervalMs = 5000, sentinelGateTimeoutMs = 30_000, sentinelGatePollIntervalMs = 250, autoMerge = false, } = input;
     const workerCount = input.workerCount ?? agentTypes.length;
     const stateRoot = teamStateRoot(cwd, teamName);
-    const config = {
-        teamName,
-        instance_id: instanceId,
-        workerCount,
-        agentTypes: agentTypes,
-        tasks,
-        cwd,
-        newWindow,
-    };
     if (!isRuntimeV2Enabled()) {
         process.stderr.write('[runtime-cli] team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1\n');
         process.exit(1);
@@ -1007,12 +998,8 @@ async function main() {
             sessionName: v2Runtime.sessionName,
             leaderPaneId: v2Runtime.config.leader_pane_id || '',
             ownsWindow: v2Runtime.ownsWindow,
-            config,
-            workerNames: v2Runtime.config.workers.map(w => w.name),
             workerPaneIds: v2PaneIds,
-            activeWorkers: new Map(),
             cwd,
-            instanceId,
         };
         setRuntimeOwnerDispatch(handleRecoverDeadWorkerV2Owner);
     }
