@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { GhRunner } from '../../../factory/map-ingest.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import {
   FLEET_NEEDS_HUMAN_LABEL,
   FLEET_TAKEOVER_LABEL,
@@ -524,6 +525,22 @@ describe('PR fleet registry under concurrent writers', () => {
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 7, action: 'released' })]);
     expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#7', 'o/r#9']);
+  });
+
+  it('refuses a record while another process holds the registry lock, and writes nothing', () => {
+    const path = join(stateDir, 'pr-fleet.json');
+    const held = acquireFileLockSync(lockPathFor(path));
+    expect(held).not.toBeNull();
+    try {
+      const gh = fakeGh(() => NOW);
+      expect(() => recordFleetRound(
+        { stateDir, gh: gh.runner, settings: SETTINGS, now: NOW, stateLockTimeoutMs: 50 },
+        { repo: 'o/r', pr: 6, round: 1, verdict: 'progress' },
+      )).toThrow('Failed to acquire file lock');
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(existsSync(path)).toBe(false);
   });
 });
 

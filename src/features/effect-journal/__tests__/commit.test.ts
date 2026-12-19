@@ -122,6 +122,42 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
   });
 
+  it('records outcome_unknown when the provider hangs past the timeout, and a retry never accepts again', async () => {
+    const c = freshCase();
+    setMode(c, 'hang');
+    const input = { effect_kind: 'release', effect_id: 'e10', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options({ timeoutMs: 300 }))).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e10')?.state).toBe('outcome_unknown');
+
+    expect(await effectCommit(input, c.options({ timeoutMs: 300 }))).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
+  it('records outcome_unknown when the provider exits 0 with output that is not JSON, and a retry never accepts again', async () => {
+    const c = freshCase();
+    setMode(c, 'garbage');
+    const input = { effect_kind: 'release', effect_id: 'e11', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e11')?.state).toBe('outcome_unknown');
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
+  it('records outcome_unknown when the provider exits 0 with an answer that has no receipt, and a retry never accepts again', async () => {
+    const c = freshCase();
+    setMode(c, 'bad_shape');
+    const input = { effect_kind: 'release', effect_id: 'e12', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e12')?.state).toBe('outcome_unknown');
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
   it('refuses before dispatch when a strict rule meets a provider without the strict guarantee', async () => {
     const c = freshCase();
     setMode(c, 'unqualified');
