@@ -4,6 +4,8 @@ import { userInfo, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
+import { projectRegistersStartBlock } from '../../scripts/lib/project-registers.mjs';
 
 const REVISIONS = fileURLToPath(new URL('../../skills/design-lineage/revisions.mjs', import.meta.url));
 const ISSUES = fileURLToPath(new URL('../../skills/issues/issues.mjs', import.meta.url));
@@ -319,4 +321,100 @@ describe('SessionStart indicator (OMC_PROJECT_REGISTERS)', () => {
 
     expect(startContext(false)).not.toContain('Open issues:');
   }, 60000);
+
+  it('adds the designs of the current branch, and only when the switch is on', () => {
+    initBranchRepo();
+    writeDesign('a-design-20260101-100000.md', { branch: 'feature/auth', created: '2026-01-01T10:00:00' });
+    writeDesign('b-design-20260102-100000.md', { branch: 'feature/auth', created: '2026-01-02T10:00:00' });
+
+    const enabled = startContext(true);
+    expect(enabled).toContain('Designs on branch feature/auth: 2 revisions, latest b-design-20260102-100000.md');
+    expect(enabled).not.toContain('Open issues:');
+    expect(startContext(false)).not.toContain('Designs on branch');
+  }, 60000);
+
+  it.skipIf(process.platform === 'win32')('does not hold up SessionStart while the branch lookup is slow', () => {
+    initBranchRepo();
+    // Only the branch lookup (rev-parse --abbrev-ref) is slow; every other git call reaches the real git.
+    const realGit = spawnSync('which', ['git'], { encoding: 'utf-8' }).stdout.trim();
+    const slowBin = join(dir, 'slow-git');
+    mkdirSync(slowBin);
+    writeFileSync(
+      join(slowBin, 'git'),
+      `#!/bin/sh\ncase "$*" in *--abbrev-ref*) sleep 10 ;; esac\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const started = Date.now();
+    const result = spawnSync(process.execPath, [SESSION_START], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'project-registers', cwd: repo, source: 'startup' }),
+      encoding: 'utf-8',
+      env: {
+        PATH: `${slowBin}:${process.env.PATH ?? ''}`,
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: join(home, 'config'),
+        CLAUDE_CONFIG_DIR: join(home, 'claude'),
+        OMC_NOTIFY: '0',
+        NODE_NO_WARNINGS: '1',
+        OMC_PROJECT_REGISTERS: '1',
+      },
+      timeout: 20000,
+    });
+    const elapsed = Date.now() - started;
+
+    expect(result.status, result.stderr).toBe(0);
+    // The git call is cut off by its own budget; the hook does not wait out git's 5 s timeout.
+    expect(elapsed).toBeLessThan(4500);
+  }, 60000);
+});
+
+describe('projectRegistersStartBlock', () => {
+  const omcRoot = () => join(repo, '.omc');
+  // A branch name of 353 characters: its designs line is 419 bytes, so it fits alone but not with the counts line (35 bytes).
+  const LONG_BRANCH = `x/${'a'.repeat(170)}/${'b'.repeat(180)}`;
+
+  it('gives the designs of the branch in full and the counts in the short form', () => {
+    initBranchRepo();
+    writeDesign('a-design-20260101-100000.md', { branch: 'feature/auth', created: '2026-01-01T10:00:00' });
+    writeDesign('b-design-20260102-100000.md', { branch: 'feature/auth', created: '2026-01-02T10:00:00' });
+    writeDesign('c-design-20260103-100000.md', { branch: 'main', created: '2026-01-03T10:00:00' });
+    const added = runScript(ISSUES, ['add', '--severity', 'high', '--category', 'alpha', '--desc', 'Auth not working']);
+    expect(added.status, added.stderr).toBe(0);
+
+    const block = projectRegistersStartBlock(omcRoot(), 'feature/auth');
+
+    expect(block.full).toBe([
+      '<project-registers>',
+      'Designs on branch feature/auth: 2 revisions, latest b-design-20260102-100000.md',
+      'Open issues: 1 (0 critical, 1 high)',
+      '</project-registers>',
+      '',
+      '---',
+      '',
+    ].join('\n'));
+    expect(block.short).toBe('<project-registers>\nOpen issues: 1 (0 critical, 1 high)\n</project-registers>\n\n---\n');
+  });
+
+  it('drops the designs line when the two lines pass 440 bytes, and keeps the counts', () => {
+    initBranchRepo();
+    writeDesign('a-design-20260102-100000.md', { branch: LONG_BRANCH, created: '2026-01-02T10:00:00' });
+    const added = runScript(ISSUES, ['add', '--severity', 'high', '--category', 'alpha', '--desc', 'Auth not working']);
+    expect(added.status, added.stderr).toBe(0);
+
+    const block = projectRegistersStartBlock(omcRoot(), LONG_BRANCH);
+
+    expect(block.full).toBe('<project-registers>\nOpen issues: 1 (0 critical, 1 high)\n</project-registers>\n\n---\n');
+    expect(block.short).toBeUndefined();
+  });
+
+  it('keeps a designs line that fits alone, and gives no block when the designs line does not fit', () => {
+    writeDesign('a-design-20260102-100000.md', { branch: LONG_BRANCH, created: '2026-01-02T10:00:00' });
+    const fits = projectRegistersStartBlock(omcRoot(), LONG_BRANCH);
+    expect(fits?.full).toContain(`Designs on branch ${LONG_BRANCH}: 1 revision, latest a-design-20260102-100000.md`);
+
+    const tooLongBranch = `x/${'a'.repeat(200)}/${'b'.repeat(200)}`;
+    writeDesign('b-design-20260102-100000.md', { branch: tooLongBranch, created: '2026-01-02T10:00:00' });
+    expect(projectRegistersStartBlock(omcRoot(), tooLongBranch)).toBeNull();
+  });
 });

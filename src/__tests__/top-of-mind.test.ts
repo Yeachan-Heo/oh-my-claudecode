@@ -55,6 +55,23 @@ function writeFile(path: string, text: string): string {
   return path;
 }
 
+// A project-memory.json that the storage module accepts (version, projectRoot and lastScanned are set).
+function projectMemory(userDirectives: unknown[]) {
+  return {
+    version: '1.0.0',
+    lastScanned: Date.now(),
+    projectRoot: proj,
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives,
+  };
+}
+
 describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => {
   it('wraps OMC_TOP_OF_MIND_TEXT in a top-of-mind frame as hook output', () => {
     const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main' });
@@ -156,23 +173,10 @@ describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => 
   }, 120_000);
 
   it('adds high-priority project directives only when OMC_TOP_OF_MIND_DIRECTIVES=1', () => {
-    const memory = {
-      version: '1.0.0',
-      lastScanned: Date.now(),
-      projectRoot: proj,
-      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
-      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
-      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
-      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
-      customNotes: [],
-      directoryMap: {},
-      hotPaths: [],
-      userDirectives: [
-        { timestamp: 1, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' },
-        { timestamp: 2, directive: 'Prefer tabs', context: 'style', source: 'explicit', priority: 'normal' },
-      ],
-    };
-    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(memory));
+    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(projectMemory([
+      { timestamp: 1, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' },
+      { timestamp: 2, directive: 'Prefer tabs', context: 'style', source: 'explicit', priority: 'normal' },
+    ])));
 
     const off = runHook();
     const on = runHook({ OMC_TOP_OF_MIND_DIRECTIVES: '1' });
@@ -184,13 +188,27 @@ describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => 
     expect(context).not.toContain('Prefer tabs');
   });
 
-  it('keeps the other sources when the project memory entries are malformed', () => {
-    const memory = { version: '1.0.0', userDirectives: [null, { directive: 'Never use rm -rf', priority: 'high' }] };
-    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(memory));
+  it('skips a null directive entry and keeps the valid directives and the text', () => {
+    // A valid memory file, so the entries are read: the null one must be skipped, not end the list.
+    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(projectMemory([
+      null,
+      { timestamp: 2, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' },
+    ])));
 
     const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main', OMC_TOP_OF_MIND_DIRECTIVES: '1' });
 
     expect(run.status).toBe(0);
-    expect(contextOf(run.stdout)).toContain('Never push to main');
+    const context = contextOf(run.stdout) ?? '';
+    expect(context).toContain('Never push to main');
+    expect(context).toContain('Never use rm -rf');
+  });
+
+  it('keeps the text when the project memory file cannot be parsed', () => {
+    writeFile(join(proj, '.omc', 'project-memory.json'), '{not json');
+
+    const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main', OMC_TOP_OF_MIND_DIRECTIVES: '1' });
+
+    expect(run.status).toBe(0);
+    expect(contextOf(run.stdout)).toBe('<top-of-mind>\nNever push to main\n</top-of-mind>');
   });
 });
