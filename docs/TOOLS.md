@@ -1241,6 +1241,52 @@ While a group is enabled, the server sends one instructions line for it.
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `x` | `x_read` |
 
+### Binary analysis (`binary`)
+
+The `binary` group analyzes a file with Ghidra. It needs a Ghidra install (`GHIDRA_INSTALL_DIR`), a JDK 17 or later and `pyghidra` for `python3`; `omc doctor binary` checks the three. `binary_open` analyzes a file and makes it the current binary; the other tools work on it. The Ghidra project files are kept in the OMC state directory (`state/binary`). `binary_edit` renames a function, comments an address or retypes a function return type. `binary_script` runs Python in Ghidra, and the read-only role guard refuses both writing tools.
+
+#### `binary_open`
+
+Analyze a binary with Ghidra and make it the current binary.
+
+```
+binary_open(path="firmware.bin")
+```
+
+The project id is made from the file name, the path and the content of the binary. Opening the same unchanged file again reuses its project. Opening a rebuilt file at the same path starts a new project, which Ghidra analyzes again, and removes the project files of the old content. Ghidra never answers from the analysis of a file that has changed.
+
+#### `binary_list`
+
+List the functions, strings, imports or xrefs of the current binary.
+
+```
+binary_list(kind="functions")
+```
+
+#### `binary_get`
+
+Show the decompiled code (`view="decompile"`, the default) or the disassembly (`view="disasm"`) of one function.
+
+```
+binary_get(name="main", view="decompile")
+```
+
+#### `binary_edit`
+
+Rename a function, comment an address, or retype a function return type. Give exactly one of `rename`, `comment` or `retype`.
+
+```
+binary_edit(name="FUN_00101000", rename="parse_header")
+```
+
+#### `binary_script`
+
+Run Python in the Ghidra worker on the current binary. The script can change the project.
+
+```
+binary_script(code="print(currentProgram.getName())")
+```
+
 ## Media Frames
 
 With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
