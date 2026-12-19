@@ -134,6 +134,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     timeoutMs: 2000,
     visionModel: false,
   }),
+  offload: Object.freeze({ tasks: Object.freeze({}) }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -284,6 +285,29 @@ const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const EXTRA_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const EXTRA_FIELDS = ['id', 'wireApi', 'vision', 'agent'];
+
+// Named tasks of the offload worker (provider-offload.cjs): the kind, the tier, and the limits of the file and of the answer.
+const OFFLOAD_KINDS = ['summarize', 'digest', 'generate'];
+const OFFLOAD_FIELDS = ['kind', 'model', 'temperature', 'instructions', 'maxFileBytes', 'maxResultChars'];
+const offloadTask = (v, p) => {
+  if (!isPlain(v)) fail(p, 'an object with kind and model');
+  const unknown = Object.keys(v).find((k) => !OFFLOAD_FIELDS.includes(k));
+  if (unknown !== undefined) fail(`${p}.${unknown}`, `one of ${OFFLOAD_FIELDS.join(', ')}`);
+  return {
+    kind: rule.oneOf(...OFFLOAD_KINDS)(v.kind, `${p}.kind`),
+    model: rule.oneOf('opus', 'sonnet', 'haiku')(v.model, `${p}.model`),
+    temperature: v.temperature === undefined ? null : rule.num(0, 2)(v.temperature, `${p}.temperature`),
+    instructions: v.instructions === undefined ? '' : (typeof v.instructions === 'string' ? v.instructions : fail(`${p}.instructions`, 'a string')),
+    maxFileBytes: v.maxFileBytes === undefined ? 65536 : rule.int(64, 1048576)(v.maxFileBytes, `${p}.maxFileBytes`),
+    maxResultChars: v.maxResultChars === undefined ? 4000 : rule.int(1, 16384)(v.maxResultChars, `${p}.maxResultChars`),
+  };
+};
+const offloadTasks = (v, p) => {
+  if (!isPlain(v)) fail(p, 'an object of named tasks');
+  const out = {};
+  for (const [name, task] of Object.entries(v)) out[name] = offloadTask(task, `${p}.${name}`);
+  return out;
+};
 
 const TIER = {
   id: rule.str,
@@ -440,6 +464,9 @@ const SCHEMA = {
     virtualModels: rule.strs,
     timeoutMs: rule.int(1, 2 ** 31),
     visionModel: rule.bool,
+  },
+  offload: {
+    tasks: offloadTasks,
   },
 };
 
