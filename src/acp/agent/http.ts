@@ -27,6 +27,9 @@ type Json = Record<string, unknown>;
 /** The one model this server offers. A request's `model` field is echoed back, not looked up. */
 const MODEL_ID = 'omc';
 
+/** Tools a chat or responses turn may use without asking. */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['Read', 'Grep', 'Glob']);
+
 /** Largest request body accepted, in bytes. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -221,24 +224,19 @@ class ServeApp {
     send(res, 200, { status: 'cancelling' });
   }
 
-  /** One-shot chat: a fresh session per request. Tools that need approval are denied (no approval channel). */
+  /** One-shot chat: a fresh session per request. Only read-only tools run; any other tool is denied. */
   private async chatCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
-    const messages = Array.isArray(body.messages) ? (body.messages as unknown[]) : [];
-    const last = [...messages].reverse().find((message) => isRecord(message) && message.role === 'user' && typeof message.content === 'string');
-    if (!isRecord(last)) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message with string content');
-    const model = typeof body.model === 'string' ? body.model : 'omc';
+    const prompt = chatPrompt(body.messages, false);
+    const model = typeof body.model === 'string' ? body.model : MODEL_ID;
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
     const session = new AgentSession({ cwd: this.cwd });
     try {
       if (body.stream === true) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-        await session.prompt(last.content as string, {
-          onEvent: (event) => {
-            if (event.type === 'text') res.write(`data: ${JSON.stringify(chunk(id, created, model, { content: event.text }, null))}\n\n`);
-          },
-          onPermission: () => Promise.resolve(false),
+        await this.runPrompt(session, prompt, (event) => {
+          if (event.type === 'text') res.write(`data: ${JSON.stringify(chunk(id, created, model, { content: event.text }, null))}\n\n`);
         });
         res.write(`data: ${JSON.stringify(chunk(id, created, model, {}, 'stop'))}\n\n`);
         res.write('data: [DONE]\n\n');
@@ -246,11 +244,8 @@ class ServeApp {
         return;
       }
       let content = '';
-      await session.prompt(last.content as string, {
-        onEvent: (event) => {
-          if (event.type === 'text') content += event.text;
-        },
-        onPermission: () => Promise.resolve(false),
+      await this.runPrompt(session, prompt, (event) => {
+        if (event.type === 'text') content += event.text;
       });
       send(res, 200, {
         id,
@@ -263,6 +258,15 @@ class ServeApp {
       session.close();
     }
   }
+
+  /** A chat or responses turn. Read-only tools run; any other tool is denied, as dontAsk would deny it. */
+  private async runPrompt(session: AgentSession, prompt: string, onEvent: (event: AgentEvent) => void): Promise<void> {
+    await session.prompt(prompt, {
+      onEvent,
+      onPermission: (request) => Promise.resolve(READ_ONLY_TOOLS.has(request.toolName)),
+    });
+  }
+}
 }
 
 /** A run asks the client to decide one tool use; the decision comes back through POST /approval. */
@@ -309,6 +313,32 @@ function eventFrame(event: AgentEvent): [string, Json] {
 
 function chunk(id: string, created: number, model: string, delta: Json, finishReason: string | null): Json {
   return { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
+}
+
+/**
+ * The prompt for a chat request. A new conversation folds all its messages into one prompt. A continued
+ * session already holds its history, so only the last user message is sent.
+ */
+function chatPrompt(messages: unknown, continuing: boolean): string {
+  if (!Array.isArray(messages) || messages.length === 0) throw new HttpError(400, 'invalid_messages', 'messages must be a non-empty array');
+  const turns = messages.map((message: unknown) => {
+    if (!isRecord(message) || typeof message.role !== 'string') throw new HttpError(400, 'invalid_messages', 'every message needs a role');
+    const text = contentText(message.content);
+    if (text === undefined) throw new HttpError(400, 'invalid_messages', 'message content must be a string or a list of text parts');
+    return { role: message.role, text };
+  });
+  const last = turns[turns.length - 1];
+  if (last.role !== 'user') throw new HttpError(400, 'invalid_messages', 'the last message must come from the user');
+  if (continuing || turns.length === 1) return last.text;
+  return turns.map((turn) => `${turn.role}: ${turn.text}`).join('\n\n');
+}
+
+/** Text of a message's content: a string, or the text parts of a list. Undefined for any other shape. */
+function contentText(content: unknown): string | undefined {
+  if (content === undefined || content === null) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return undefined;
+  return content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
 }
 
 function models(): Json {
