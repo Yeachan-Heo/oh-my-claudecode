@@ -745,6 +745,11 @@ describe('run-provider-advisor script contract', () => {
   it('uses the pinned GitHub release only when --via-mise is requested', () => {
     expect(parseAskArgs(['throng', '--prompt', '--via-mise']).viaMise).toBeUndefined();
     expect(parseAskArgs(['throng', '--via-mise', 'review']).viaMise).toBe(true);
+    expect(parseAskArgs(['throng', 'explain', '--via-mise'])).toMatchObject({
+      provider: 'throng', prompt: 'explain --via-mise',
+    });
+    expect(parseAskArgs(['throng', 'explain', '--via-mise']).viaMise).toBeUndefined();
+    expect(parseAskArgs(['throng', '--agent-prompt', 'planner', '--via-mise', 'review']).viaMise).toBe(true);
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-throng-mise-'));
     try {
       const capturePath = join(wd, 'calls.json');

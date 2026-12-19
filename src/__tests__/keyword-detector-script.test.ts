@@ -642,6 +642,8 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     '/ask antigravity',
     '/ask agy',
     '/ask cursor',
+    '/ask throng',
+    '/oh-my-claudecode:ask throng',
   ])('does not activate modes from a delegated %s payload in both detector copies', (command) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const tempDir = mkdtempSync(join(tmpdir(), 'keyword-detector-ask-provider-'));

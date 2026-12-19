@@ -1,16 +1,16 @@
 ---
 name: ask
-description: Process-first advisor routing for Claude, Codex, Gemini, Antigravity, Grok, Cursor, or Muse via `omc ask`, with artifact capture and no raw CLI assembly
+description: Process-first advisor routing for Claude, Codex, Gemini, Antigravity, Grok, Cursor, Muse, or Throng via `omc ask`, with artifact capture and no raw CLI assembly
 ---
 
 # Ask
 
-Use OMC's canonical advisor skill to route a prompt through the local Claude, Codex, Gemini, Antigravity, Grok, Cursor, or Muse CLI and persist the result as an ask artifact.
+Use OMC's canonical advisor skill to route a prompt through the local Claude, Codex, Gemini, Antigravity, Grok, Cursor, Muse, or Throng CLI and persist the result as an ask artifact.
 
 ## Usage
 
 ```bash
-/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse> <question or task>
+/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> <question or task>
 ```
 
 Examples:
@@ -34,7 +34,7 @@ omc ask {{ARGUMENTS}}
 
 Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; pass `--allow-write` to give them write access.
 
-**Do NOT manually construct raw provider CLI commands.** Never run `codex`, `claude`, `gemini`, `agy`, `grok`, `cursor-agent`, or `muse` directly to fulfill this skill. The `omc ask` wrapper handles correct flag selection, artifact persistence, and provider-version compatibility automatically. Manually assembling provider CLI flags will produce incorrect or outdated invocations.
+**Do NOT manually construct raw provider CLI commands.** Never run `codex`, `claude`, `gemini`, `agy`, `grok`, `cursor-agent`, `muse`, or `throng` directly to fulfill this skill. The `omc ask` wrapper handles correct flag selection, artifact persistence, and provider-version compatibility automatically. Manually assembling provider CLI flags will produce incorrect or outdated invocations.
 
 ## Requirements
 
@@ -49,6 +49,7 @@ agy --version
 grok --version
 cursor-agent --version
 muse --version
+throng --version
 ```
 
 - **Antigravity CLI install** (Google's successor to the Gemini CLI): install the `agy`
@@ -56,6 +57,7 @@ muse --version
   any installer before running it). Verify: `agy --version`
   > **Platform note:** `omc ask antigravity` is supported on macOS, Linux, and Windows.
 - **Gemini CLI** remains supported for enterprise/API-key use cases.
+- **Throng** always runs in plan mode. Use an installed CLI and configured model, or supply `--via-mise` only when the user explicitly requests the pinned download.
 - **Muse and Grok** require versions supporting `--prompt-file`. The wrapper uses private temporary files for prompts, including role files with YAML frontmatter. Muse runs with approvals disabled and preserves its configured sandbox behavior.
 
 ## Artifacts

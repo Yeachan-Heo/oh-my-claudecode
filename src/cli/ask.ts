@@ -156,7 +156,7 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
-    if (token === '--via-mise' && provider === 'throng') {
+    if (token === '--via-mise' && provider === 'throng' && !prompt) {
       viaMise = true;
       continue;
     }
