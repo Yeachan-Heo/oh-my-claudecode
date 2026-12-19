@@ -71,8 +71,8 @@ describe('Builtin Skills', () => {
   describe('createBuiltinSkills()', () => {
     it('should return correct number of skills (96 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 98 entries: 96 canonical skills (learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe added) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(98);
+      // 101 entries: 99 canonical skills (co-change, blue-green-deploy, pr-program, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe added) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(101);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -138,9 +138,11 @@ describe('Builtin Skills', () => {
         'beads',
         'benchmark-checklist',
         'blast-radius',
+        'blue-green-deploy',
         'bro',
         'cancel',
         'cancel-ralph',
+        'co-change',
         'configure-notifications',
         'correct',
         'create-formal-verification-skill',
@@ -184,6 +186,7 @@ describe('Builtin Skills', () => {
         'omc-setup',
         'pathfinder',
         'pr',
+        'pr-program',
         'personal-mode',
         'plan-clusters',
         'principles',
@@ -967,7 +970,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(96);
+      // 99 = 96 + co-change, blue-green-deploy, pr-program
+      expect(names).toHaveLength(99);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1008,8 +1012,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added
-      expect(names).toHaveLength(98);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; co-change, blue-green-deploy, pr-program, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added
+      expect(names).toHaveLength(101);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

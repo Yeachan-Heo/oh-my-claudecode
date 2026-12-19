@@ -76,6 +76,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 |---|---|
 | Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications` |
 | Manage skills themselves | `skill` (local); `skillify` (extract from session) |
+| A change needs its companion files in the same PR | `co-change` |
 | Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime) |
 | Cancel a mode | `cancel` |
 | CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
@@ -91,6 +92,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
 | The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
+| Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
 
 ## Rules
 

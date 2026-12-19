@@ -9,6 +9,9 @@ const SKILLS_DIR = join(import.meta.dirname, '..', '..', 'skills');
 const RELATIVE_LINK = /(?:^|[\s`("'/])((?:references|scripts)\/[A-Za-z0-9_./-]+)/g;
 
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'blue-green-deploy', maxBytes: 6000 },
+  { name: 'co-change', maxBytes: 6000 },
+  { name: 'pr-program', maxBytes: 8192 },
   { name: 'screenpipe', maxBytes: 4096 },
 ];
 
