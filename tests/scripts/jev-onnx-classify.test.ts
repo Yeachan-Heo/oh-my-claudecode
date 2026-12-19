@@ -149,13 +149,14 @@ afterEach(() => {
 describe('the ONNX classifier on its real code', () => {
   it('gives each label the logit that names it, in the order of the labels, as probabilities', async () => {
     const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
-    const probabilities = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c0', 'c1', 'c2'], GLICLASS);
+    const { probabilities, truncated } = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c0', 'c1', 'c2'], GLICLASS);
     const expected = softmax([0, 1, 2]);
     expect(probabilities).toHaveLength(3);
     probabilities.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 12));
     expect(probabilities.reduce((total, value) => total + value, 0)).toBeCloseTo(1, 12);
+    expect(truncated).toBe(false);
 
-    const reversed = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c2', 'c1', 'c0'], GLICLASS);
+    const reversed = (await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, ['c2', 'c1', 'c0'], GLICLASS)).probabilities;
     expect(reversed[0]).toBeCloseTo(expected[2], 12);
     expect(reversed[2]).toBeCloseTo(expected[0], 12);
     await classifier.close();
@@ -176,12 +177,13 @@ describe('the ONNX classifier on its real code', () => {
   it('cuts the state to the token limit and keeps the instructions and the criteria whole', async () => {
     const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
     const long = 'w '.repeat(2000);
-    await classifier.classify({ instructions: 'Rubric.', state: long }, ['c0', 'c1', 'c2'], GLICLASS);
+    const { truncated } = await classifier.classify({ instructions: 'Rubric.', state: long }, ['c0', 'c1', 'c2'], GLICLASS);
     const [run] = state.runs;
     expect(run.ids.length).toBeLessThanOrEqual(512);
     expect(run.ids.length).toBeGreaterThan(500);
     expect(run.ids.filter((token) => token === 1)).toHaveLength(3);
     expect(run.ids.filter((token) => token === 2)).toHaveLength(1);
+    expect(truncated).toBe(true);
     await classifier.close();
   });
 
@@ -213,7 +215,7 @@ describe('the ONNX classifier on its real code', () => {
   it('scores DeBERTa in batches of eight and gives each label its own entailment logit', async () => {
     const classifier = createClassifier({ onnxRoot: '/unused', models: [DEBERTA], runtimeLoader });
     const labels = Array.from({ length: 9 }, (_, index) => `c${index}`);
-    const probabilities = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, labels, DEBERTA);
+    const { probabilities } = await classifier.classify({ instructions: 'Rubric.', state: 'fix typo' }, labels, DEBERTA);
     const expected = softmax(labels.map((_, index) => index));
     probabilities.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 12));
     expect(state.runs.map((run) => run.dims[0])).toEqual([8, 1]);
@@ -239,8 +241,8 @@ describe('the ONNX classifier on its real code', () => {
       classifier.classify({ instructions: '', state: 'b' }, ['c0', 'c1', 'c2'], GLICLASS),
     ]);
     expect(state.maxActive).toBe(1);
-    expect(first).toHaveLength(2);
-    expect(second).toHaveLength(3);
+    expect(first.probabilities).toHaveLength(2);
+    expect(second.probabilities).toHaveLength(3);
     await classifier.close();
   });
 });

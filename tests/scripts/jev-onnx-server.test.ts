@@ -22,13 +22,16 @@ import {
   onnxRootOf,
   verifyModel,
 } from '../../scripts/lib/jev-onnx/models.mjs';
-import { answerJevRequest, DEFAULT_MAX_CHARS, JEV_PATH, JevOnnxConfigError, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
+import { answerJevRequest, DEFAULT_MAX_CHARS, JEV_PATH, JevOnnxConfigError, MAX_QUESTIONS, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
 import { JEV_POINTS, JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 import { serializeQuestions } from '../../scripts/jev-resolve.mjs';
-import { blockQuestion, scoreQuestion } from '../../hooks/jev-compaction.mjs';
+import { BATCH, blockQuestion, scoreQuestion } from '../../hooks/jev-compaction.mjs';
 import { jevOnnxDownloadCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { formatProbe, parseExamples, runProbe } from '../../scripts/lib/jev-onnx/probe.mjs';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
+
+/** A classifier answer for a state that the classifier read whole. */
+const whole = (probabilities: number[]) => ({ probabilities, truncated: false });
 
 describe('answers of the local decision server', () => {
   it('answers a choice with the most probable criterion name, its probabilities and its confidence', () => {
@@ -106,9 +109,21 @@ describe('answers of the local decision server', () => {
   });
 
   it('keeps the instructions whole and cuts the state to the character limit', () => {
-    expect(classifiedInput('Rubric.', { task: 'fix typo' }, 1000)).toEqual({ instructions: 'Rubric.', state: '{"task":"fix typo"}' });
-    expect(classifiedInput('', 'abcdefgh', 3)).toEqual({ instructions: '', state: 'abc' });
-    expect(classifiedInput(undefined, null, 100)).toEqual({ instructions: '', state: 'null' });
+    expect(classifiedInput('Rubric.', { task: 'fix typo' }, 1000))
+      .toEqual({ instructions: 'Rubric.', state: '{"task":"fix typo"}', truncated: false });
+    expect(classifiedInput('', 'abcdefgh', 3)).toEqual({ instructions: '', state: 'abc', truncated: true });
+    expect(classifiedInput(undefined, null, 100)).toEqual({ instructions: '', state: 'null', truncated: false });
+  });
+
+  it('marks an answer truncated when the state was cut to maxChars or by the classifier, and only then', async () => {
+    const size = { size: { type: 'choice', criteria: { small: 'tiny change', large: 'big change' } } };
+    const answer = async (state: unknown, maxChars: number, truncated: boolean) => {
+      const classify = async () => ({ probabilities: [0.8, 0.2], truncated });
+      return (await answerJevRequest({ state, questions: size }, { classify, models: ['gliclass-edge-v3.0'], maxChars })).answers.size;
+    };
+    expect(await answer({ task: 'fix typo' }, 1000, false)).not.toHaveProperty('truncated');
+    expect(await answer('x'.repeat(50), 10, false)).toMatchObject({ type: 'choice', choice: 'small', truncated: true });
+    expect(await answer({ task: 'fix typo' }, 1000, true)).toMatchObject({ type: 'choice', truncated: true });
   });
 });
 
@@ -138,7 +153,7 @@ describe('the question shapes the senders really send', () => {
   it('answers every question set the registry and the compaction hook send, as they go out on the wire', async () => {
     const sets = sentSets();
     expect(sets.length).toBeGreaterThanOrEqual(15);
-    const classify = async (_input: unknown, labels: string[]) => labels.map(() => 1 / labels.length);
+    const classify = async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length));
     const state = { task: 'fix typo', results: { r1: 'output' }, blocks: { b1: 'text' }, items: { i1: 'x' }, fragment: { text: 'pasted' } };
     for (const { path, set } of sets) {
       const names = Object.keys(serializeQuestions(set)).sort();
@@ -153,7 +168,7 @@ describe('the question shapes the senders really send', () => {
     const seen: string[][] = [];
     const classify = async (_input: unknown, labels: string[]) => {
       seen.push(labels);
-      return labels.map(() => 1 / labels.length);
+      return whole(labels.map(() => 1 / labels.length));
     };
     const result = await answerJevRequest({ state: { task: 'x' }, questions: set }, { classify, models: ['gliclass-edge-v3.0'], maxChars: DEFAULT_MAX_CHARS });
     expect(seen).toEqual([Object.values(set['task-size'].criteria)]);
@@ -163,10 +178,10 @@ describe('the question shapes the senders really send', () => {
 });
 
 // The fake classifier: it gives the probabilities the test asks for, by the labels it is called with.
-const fakeClassify = async (_input: unknown, labels: string[]): Promise<number[]> => {
-  if (labels[0] === 'tiny change') return labels.map((label) => (label === 'tiny change' ? 0.8 : 0.2));
-  if (labels[0] === 'The user asks for a change.') return [0.7, 0.3];
-  return [0, 0, 0.5, 0.5, 0];
+const fakeClassify = async (_input: unknown, labels: string[]) => {
+  if (labels[0] === 'tiny change') return whole(labels.map((label) => (label === 'tiny change' ? 0.8 : 0.2)));
+  if (labels[0] === 'The user asks for a change.') return whole([0.7, 0.3]);
+  return whole([0, 0, 0.5, 0.5, 0]);
 };
 
 const TASK_BODY = {
@@ -197,7 +212,7 @@ async function stop(): Promise<void> {
 afterEach(stop);
 
 /** Start the server on a free loopback port and return the Jev endpoint URL. */
-async function serve(classify: (input: unknown, labels: string[]) => Promise<number[]>): Promise<string> {
+async function serve(classify: (input: unknown, labels: string[]) => Promise<{ probabilities: number[]; truncated: boolean }>): Promise<string> {
   server = await startJevOnnxServer({ port: 0, classify, models: ['gliclass-edge-v3.0'] });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}${JEV_PATH}`;
 }
@@ -242,6 +257,20 @@ describe('the local decision server over HTTP', () => {
     expect(await failed.text()).not.toContain('/secret/path');
   });
 
+  it('answers a compaction batch of BATCH named questions with 200, and refuses one more with 422', async () => {
+    expect(MAX_QUESTIONS).toBeGreaterThanOrEqual(BATCH);
+    const batchOf = (count: number) => serializeQuestions(
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`r${index + 1}`, scoreQuestion(`r${index + 1}`, true)])),
+    );
+    const url = await serve(async (_input, labels) => whole(labels.map(() => 1 / labels.length)));
+    const batch = await post(url, JSON.stringify({ state: { task: 'fix typo' }, questions: batchOf(BATCH) }));
+    expect(batch.status).toBe(200);
+    expect(Object.keys((await batch.json() as { answers: object }).answers)).toHaveLength(BATCH);
+    const over = await post(url, JSON.stringify({ state: { task: 'fix typo' }, questions: batchOf(MAX_QUESTIONS + 1) }));
+    expect(over.status).toBe(422);
+    expect(await over.json()).toEqual({ error: `a request needs 1-${MAX_QUESTIONS} questions, got ${MAX_QUESTIONS + 1}` });
+  });
+
   it('refuses another host, an oversized body, a failing classifier and an unsupported question', async () => {
     await expect(startJevOnnxServer({ host: '0.0.0.0', port: 0, classify: fakeClassify })).rejects.toThrow(JevOnnxConfigError);
     await expect(startJevOnnxServer({ host: 'localhost', port: 0, classify: fakeClassify })).rejects.toThrow(JevOnnxConfigError);
@@ -270,7 +299,7 @@ describe('the local decision server over HTTP', () => {
   });
 
   it('sends a request to a loopback endpoint without an Authorization header even when a key is set', async () => {
-    const url = await serve(async (_text, labels) => labels.map((label) => (label === 'small' ? 0.8 : 0.2)));
+    const url = await serve(async (_text, labels) => whole(labels.map((label) => (label === 'small' ? 0.8 : 0.2))));
     const headers: Array<Record<string, string | string[] | undefined>> = [];
     server!.on('request', (req) => headers.push(req.headers));
     const result = await queryJev({ task: 'fix typo' }, { size: { type: 'choice', criteria: { small: 'tiny', large: 'big' } } }, {
@@ -323,7 +352,7 @@ describe('the model catalog', () => {
         }
       }
     }
-    expect(findModel('gliner2.5-small-v1')?.family).toBe('gliner');
+    expect(findModel('gliner2.5-small-v1')).toBeUndefined();
     expect(findModel('gliclass-instruct-edge-v1.0')?.source.kind).toBe('local-export');
     expect(findModel('no-such-model')).toBeUndefined();
   });
@@ -483,9 +512,9 @@ describe('the classifier and the serve command', () => {
     expect(calls[0].args.join(' ')).not.toContain('Jane');
   });
 
-  it('refuses an entity extractor, an unknown model and out-of-range threads or loaded models', () => {
+  it('refuses an unknown model and out-of-range threads or loaded models', () => {
     const onnx = onnxRootOf(root);
-    expect(() => createClassifier({ onnxRoot: onnx, models: ['gliner2.5-small-v1'] })).toThrow(/GLiNER extracts entities/);
+    expect(() => createClassifier({ onnxRoot: onnx, models: ['gliner2.5-small-v1'] })).toThrow(/unknown model gliner2.5-small-v1/);
     expect(() => createClassifier({ onnxRoot: onnx, models: ['no-such-model'] })).toThrow(JevOnnxUnsupportedModelError);
     expect(() => createClassifier({ onnxRoot: onnx, models: ['gliclass-edge-v3.0'], threads: 9 })).toThrow(/threads/);
     expect(() => createClassifier({ onnxRoot: onnx, models: ['gliclass-edge-v3.0'], maxLoaded: 6 })).toThrow(/maxLoaded/);
@@ -509,7 +538,7 @@ describe('the classifier and the serve command', () => {
       const on = { OMC_JEV_ONNX: '1' };
       expect(await jevOnnxServeCommand({ host: '0.0.0.0', port: 0, models: [], omcRoot: root, env: on, io })).toBe(2);
       expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: { ...on, OMC_JEV_ONNX_THREADS: '9' }, io })).toBe(2);
-      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: ['gliner2.5-base-v1'], omcRoot: root, env: on, io })).toBe(2);
+      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: ['no-such-model'], omcRoot: root, env: on, io })).toBe(2);
       expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: on, io })).toBe(2);
       expect(lines.join('\n')).toMatch(/runtime is not installed/);
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -534,7 +563,7 @@ describe('the probe', () => {
     const result = await runProbe({
       classify: async (_text, labels) => {
         const pick = picks.shift();
-        return labels.map((label) => (label === pick ? 0.8 : 0.2));
+        return whole(labels.map((label) => (label === pick ? 0.8 : 0.2)));
       },
       examples,
       modelId: DEFAULT_MODEL_ID,
