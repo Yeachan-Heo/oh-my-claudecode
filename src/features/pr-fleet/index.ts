@@ -247,6 +247,130 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   return entry;
 }
 
+export type FleetPrState = 'working' | 'conflicting' | 'ci-red' | 'idle' | 'needs-human';
+
+export interface FleetListRow {
+  repo: string;
+  pr: number;
+  title: string;
+  state: FleetPrState;
+}
+
+interface GhFleetPr {
+  number: number;
+  title: string;
+  labels: Array<{ name: string }>;
+  mergeable?: string;
+  mergeStateStatus?: string;
+  statusCheckRollup?: Array<{ conclusion?: string; state?: string }>;
+}
+
+const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
+const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
+
+/**
+ * One state per PR, first match wins: needs-human (escalated), conflicting
+ * (CONFLICTING or DIRTY), ci-red (a failed check), idle (no record, or the last
+ * round was a wait), working (otherwise).
+ */
+function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined): FleetPrState {
+  if (pr.labels.some((label) => label.name === FLEET_NEEDS_HUMAN_LABEL)) return 'needs-human';
+  if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
+  const red = (pr.statusCheckRollup ?? []).some(
+    (check) => FAILED_CHECK_CONCLUSIONS.has(check.conclusion ?? '') || FAILED_CHECK_STATES.has(check.state ?? ''),
+  );
+  if (red) return 'ci-red';
+  if (!entry || entry.lastVerdict === 'waiting') return 'idle';
+  return 'working';
+}
+
+/** Repository for a command without --repo: the one gh resolves in the working directory. */
+export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
+  if (repo) return repo;
+  const view = parseJson<{ nameWithOwner?: string }>(run(ctx, ['repo', 'view', '--json', 'nameWithOwner']), 'repo view');
+  if (!view.nameWithOwner) throw new FleetError('cannot resolve the current repository; pass --repo');
+  return view.nameWithOwner;
+}
+
+/** Every open PR that carries omc:takeover, with its state. */
+export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
+  const state = readFleetState(ctx.stateDir);
+  const prs = parseJson<GhFleetPr[]>(
+    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,mergeable,mergeStateStatus,statusCheckRollup']),
+    `pr list ${repo}`,
+  );
+  return prs.map((pr) => ({
+    repo,
+    pr: pr.number,
+    title: pr.title,
+    state: classifyFleetPr(pr, state.prs[prKey(repo, pr.number)]),
+  }));
+}
+
+export interface SweepOutcome {
+  pr: number;
+  action: 'released' | 'skipped';
+  reason: string;
+}
+
+function hasFleetLabels(labels: Array<{ name: string }>): boolean {
+  const names = new Set(labels.map((label) => label.name));
+  return names.has(FLEET_TAKEOVER_LABEL) && names.has(FLEET_NEEDS_HUMAN_LABEL);
+}
+
+/**
+ * Releases the takeover of PRs that have stayed stopped longer than
+ * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
+ * once. Candidates are the open PRs carrying both labels whose escalation is
+ * older than the limit; the oldest go first, at most AUTO_RELEASE_LIMIT per
+ * run. Each candidate's labels are read again right before the change.
+ */
+export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
+  const state = readFleetState(ctx.stateDir);
+  const listed = parseJson<Array<{ number: number; labels: Array<{ name: string }> }>>(
+    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,labels']),
+    `pr list ${repo}`,
+  );
+  const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
+  const candidates: Array<{ pr: number; stoppedAt: number }> = [];
+  for (const pr of listed) {
+    const entry = state.prs[prKey(repo, pr.number)];
+    if (!hasFleetLabels(pr.labels) || !entry || entry.needsHumanAt === null) continue;
+    const stoppedAt = Date.parse(entry.needsHumanAt);
+    if (stoppedAt < cutoff) candidates.push({ pr: pr.number, stoppedAt });
+  }
+  candidates.sort((a, b) => a.stoppedAt - b.stoppedAt);
+
+  const outcomes: SweepOutcome[] = [];
+  let released = 0;
+  for (const candidate of candidates) {
+    if (released >= AUTO_RELEASE_LIMIT) break;
+    const live = parseJson<{ labels?: Array<{ name: string }> }>(
+      run(ctx, ['pr', 'view', String(candidate.pr), '--repo', repo, '--json', 'labels']),
+      `pr view ${repo}#${candidate.pr}`,
+    );
+    if (!hasFleetLabels(live.labels ?? [])) {
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
+      continue;
+    }
+    editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
+    const body = [
+      AUTO_RELEASE_MARKER,
+      '',
+      `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+    ].join('\n');
+    run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
+
+    const key = prKey(repo, candidate.pr);
+    updateFleetState(ctx, (current) => {
+      current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+    });
+    released++;
+    outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
+  }
+  return outcomes;
+}
+
 /**
  * Clears an escalation after a person has looked at the PR: removes
  * omc:needs-human (a 404 is fine, the label is already gone), restores

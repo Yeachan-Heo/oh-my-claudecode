@@ -9,11 +9,15 @@ import {
   FLEET_TAKEOVER_LABEL,
   FleetError,
   fleetEnabled,
+  listFleetPrs,
   NEEDS_HUMAN_MARKER,
   readFleetSettings,
+  resolveFleetRepo,
   readFleetState,
   rearmFleetPr,
   recordFleetRound,
+  sweepFleetPrs,
+  AUTO_RELEASE_MARKER,
   type FleetContext,
   type FleetState,
 } from '../index.js';
@@ -239,6 +243,224 @@ describe('PR fleet rearm', () => {
   });
 });
 
+describe('PR fleet list', () => {
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-list-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function ctxWith(gh: GhRunner): FleetContext {
+    return { stateDir, gh, settings: SETTINGS, now: Date.now() };
+  }
+
+  function writeRegistry(prs: Record<string, { lastVerdict: string }>): void {
+    mkdirSync(stateDir, { recursive: true });
+    const entries = Object.fromEntries(
+      Object.entries(prs).map(([key, value]) => [
+        key,
+        {
+          repo: 'o/r',
+          pr: Number(key.split('#')[1]),
+          rounds: 2,
+          lastRound: 2,
+          consecutiveFailures: 0,
+          takeover: true,
+          armedAt: new Date(0).toISOString(),
+          needsHumanAt: null,
+          releasedAt: null,
+          ...value,
+        },
+      ]),
+    );
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: entries }));
+  }
+
+  const pr = (number: number, extra: Record<string, unknown> = {}) => ({
+    number,
+    title: `PR ${number}`,
+    labels: [{ name: FLEET_TAKEOVER_LABEL }],
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    statusCheckRollup: [{ conclusion: 'SUCCESS', state: '' }],
+    ...extra,
+  });
+
+  function listRunner(prs: unknown[], seen: string[][] = []): GhRunner {
+    return (args) => {
+      seen.push(args);
+      if (args[0] === 'pr' && args[1] === 'list') return { status: 0, stdout: JSON.stringify(prs), stderr: '' };
+      if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: JSON.stringify({ nameWithOwner: 'o/r' }), stderr: '' };
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+  }
+
+  it('gives one row per PR under takeover with its state', () => {
+    writeRegistry({ 'o/r#1': { lastVerdict: 'progress' }, 'o/r#2': { lastVerdict: 'progress' }, 'o/r#3': { lastVerdict: 'progress' }, 'o/r#4': { lastVerdict: 'progress' } });
+    const rows = listFleetPrs(ctxWith(listRunner([
+      pr(1),
+      pr(2, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+      pr(3, { statusCheckRollup: [{ conclusion: 'FAILURE', state: '' }] }),
+      pr(4, { labels: [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }] }),
+    ])), 'o/r');
+    expect(rows.map((r) => [r.pr, r.state])).toEqual([
+      [1, 'working'],
+      [2, 'conflicting'],
+      [3, 'ci-red'],
+      [4, 'needs-human'],
+    ]);
+    expect(rows[0]).toMatchObject({ repo: 'o/r', title: 'PR 1' });
+  });
+
+  it('marks a PR idle when babysit has no record of it or its last round waited', () => {
+    writeRegistry({ 'o/r#6': { lastVerdict: 'waiting' } });
+    const rows = listFleetPrs(ctxWith(listRunner([pr(5), pr(6)])), 'o/r');
+    expect(rows.map((r) => [r.pr, r.state])).toEqual([
+      [5, 'idle'],
+      [6, 'idle'],
+    ]);
+  });
+
+  it('reads the current repository when --repo is not given', () => {
+    const seen: string[][] = [];
+    expect(resolveFleetRepo(ctxWith(listRunner([], seen)))).toBe('o/r');
+    expect(resolveFleetRepo(ctxWith(listRunner([], seen)), 'x/y')).toBe('x/y');
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe('PR fleet sweep', () => {
+  const DAY = 24 * 3600_000;
+  const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-sweep-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** Registry entries: stoppedDaysAgo is the age of the needs-human escalation. */
+  function writeStopped(stopped: Record<number, number>): void {
+    mkdirSync(stateDir, { recursive: true });
+    const prs: Record<string, unknown> = {};
+    for (const [pr, days] of Object.entries(stopped)) {
+      prs[`o/r#${pr}`] = {
+        repo: 'o/r',
+        pr: Number(pr),
+        rounds: 8,
+        lastRound: 8,
+        lastVerdict: 'progress',
+        consecutiveFailures: 0,
+        takeover: true,
+        armedAt: new Date(NOW - 30 * DAY).toISOString(),
+        needsHumanAt: new Date(NOW - days * DAY).toISOString(),
+        releasedAt: null,
+      };
+    }
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs }));
+  }
+
+  /**
+   * `listed` is what `gh pr list` reports; `live` is what `gh pr view` and
+   * `gh pr edit` see. They differ only to test the re-check before a change.
+   */
+  function sweepRunner(listed: Map<number, string[]>, live: Map<number, Set<string>>, log: string[][]): GhRunner {
+    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    return (args) => {
+      log.push(args);
+      const [cmd, sub] = args;
+      const pr = Number(args[2]);
+      if (cmd === 'pr' && sub === 'list') {
+        return ok(JSON.stringify([...listed].map(([number, names]) => ({ number, title: `PR ${number}`, labels: names.map((name) => ({ name })) }))));
+      }
+      if (cmd === 'pr' && sub === 'view') {
+        return ok(JSON.stringify({ labels: [...(live.get(pr) ?? new Set<string>())].map((name) => ({ name })) }));
+      }
+      if (cmd === 'pr' && sub === 'edit') {
+        const set = live.get(pr) ?? new Set<string>();
+        if (args.includes('--remove-label')) set.delete(args[args.indexOf('--remove-label') + 1]);
+        live.set(pr, set);
+        return ok();
+      }
+      if (cmd === 'pr' && sub === 'comment') return ok();
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+  }
+
+  const BOTH = [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL];
+
+  function run(listed: Map<number, string[]>, live: Map<number, Set<string>>) {
+    const log: string[][] = [];
+    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log), settings: SETTINGS, now: NOW };
+    const outcomes = sweepFleetPrs(ctx, 'o/r');
+    return { outcomes, log };
+  }
+
+  it('releases a PR stopped longer than the limit and keeps needs-human', () => {
+    writeStopped({ 7: 4 });
+    const live = new Map([[7, new Set(BOTH)]]);
+    const { outcomes, log } = run(new Map([[7, BOTH]]), live);
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 7, action: 'released' })]);
+    expect([...(live.get(7) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
+    const comments = log.filter((c) => c[0] === 'pr' && c[1] === 'comment');
+    expect(comments).toHaveLength(1);
+    expect(comments[0].join('\n')).toContain(AUTO_RELEASE_MARKER);
+    expect(readFleetState(stateDir).prs['o/r#7'].takeover).toBe(false);
+  });
+
+  it('leaves a PR stopped three days minus one hour alone', () => {
+    writeStopped({ 8: 3 - 1 / 24 });
+    const live = new Map([[8, new Set(BOTH)]]);
+    const { outcomes, log } = run(new Map([[8, BOTH]]), live);
+
+    expect(outcomes).toEqual([]);
+    expect(log.some((c) => c[0] === 'pr' && (c[1] === 'edit' || c[1] === 'comment'))).toBe(false);
+    expect([...(live.get(8) ?? [])].sort()).toEqual([...BOTH].sort());
+  });
+
+  it('releases at most three PRs per run, the longest stopped first', () => {
+    writeStopped({ 21: 4, 22: 5, 23: 6, 24: 7 });
+    const listed = new Map([21, 22, 23, 24].map((pr): [number, string[]] => [pr, BOTH]));
+    const live = new Map([21, 22, 23, 24].map((pr): [number, Set<string>] => [pr, new Set(BOTH)]));
+    const { outcomes } = run(listed, live);
+
+    const released = outcomes.filter((o) => o.action === 'released').map((o) => o.pr);
+    expect(released).toEqual([24, 23, 22]);
+    expect(live.get(21)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('skips a PR whose labels changed between the list and the change', () => {
+    writeStopped({ 31: 4, 32: 4 });
+    const listed = new Map([[31, BOTH], [32, BOTH]]);
+    const live = new Map([[31, new Set([FLEET_NEEDS_HUMAN_LABEL])], [32, new Set(BOTH)]]);
+    const { outcomes, log } = run(listed, live);
+
+    expect(outcomes).toEqual([
+      expect.objectContaining({ pr: 31, action: 'skipped' }),
+      expect.objectContaining({ pr: 32, action: 'released' }),
+    ]);
+    expect(log.some((c) => c[0] === 'pr' && c[1] === 'edit' && c[2] === '31')).toBe(false);
+  });
+
+  it('never releases a PR without an escalation record', () => {
+    writeStopped({});
+    const live = new Map([[40, new Set(BOTH)]]);
+    expect(run(new Map([[40, BOTH]]), live).outcomes).toEqual([]);
+  });
+});
+
 describe('PR fleet registry under concurrent writers', () => {
   const DAY = 24 * 3600_000;
   const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
@@ -276,6 +498,33 @@ describe('PR fleet registry under concurrent writers', () => {
     recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 1, verdict: 'progress' });
 
     expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#5', 'o/r#9']);
+  });
+
+  it('keeps a PR another process recorded while a sweep was releasing a takeover', () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#7': {
+        repo: 'o/r', pr: 7, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(),
+        needsHumanAt: new Date(NOW - 4 * DAY).toISOString(), releasedAt: null,
+      },
+    } }));
+    const labels = [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }];
+    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    const runner: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'list') return ok(JSON.stringify([{ number: 7, title: 'PR 7', labels }]));
+      if (args[0] === 'pr' && args[1] === 'view') return ok(JSON.stringify({ labels }));
+      if (args[0] === 'pr' && args[1] === 'edit') return ok();
+      if (args[0] === 'pr' && args[1] === 'comment') {
+        recordOtherPr();
+        return ok();
+      }
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 7, action: 'released' })]);
+    expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#7', 'o/r#9']);
   });
 
   it('refuses a record while another process holds the registry lock, and writes nothing', () => {
