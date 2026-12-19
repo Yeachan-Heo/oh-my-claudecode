@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { Command } from "commander";
@@ -104,7 +104,8 @@ describe("omc voice wake", () => {
   it("reports each failed turn at once and keeps the detector running", async () => {
     fakeCommand(dir, "fake-rec", "exit 1");
     process.env.OMC_VOICE_REC_CMD = "fake-rec {audio_path}";
-    fakeCommand(dir, "fake-wake", "echo 'hey omc'; echo 'hey omc'");
+    // The second detection comes after the first turn has failed: a line during a running turn is dropped.
+    fakeCommand(dir, "fake-wake", "echo 'hey omc'; sleep 0.5; echo 'hey omc'");
     process.env.OMC_VOICE_WAKE_CMD = "fake-wake";
 
     await runVoice(["wake", "run"]);
@@ -140,5 +141,74 @@ describe("omc voice wake", () => {
     await runVoice(["wake", "run"]);
 
     expect(readFileSync(seen, "utf8")).toBe(JSON.stringify(["hey omc"]));
+  });
+
+  it("drops a wake line that arrives while a turn is running, so one utterance is recorded", async () => {
+    const log = join(dir, "rec.log");
+    fakeCommand(dir, "fake-rec", `sleep 0.5; echo recorded >> "${log}"; printf RIFF > "$1"`);
+    fakeCommand(dir, "fake-stt", "echo 'run the tests'");
+    fakeCommand(dir, "fake-wake", "echo 'hey omc'; echo 'hey omc'; echo 'hey omc'");
+    process.env.OMC_VOICE_REC_CMD = "fake-rec {audio_path}";
+    process.env.OMC_VOICE_STT_CMD = "fake-stt {audio_path}";
+    process.env.OMC_VOICE_WAKE_CMD = "fake-wake";
+
+    await runVoice(["wake", "run"]);
+
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("starts a turn only for a line that contains one of the saved triggers", async () => {
+    const log = join(dir, "rec.log");
+    fakeCommand(dir, "fake-rec", `echo recorded >> "${log}"; printf RIFF > "$1"`);
+    fakeCommand(dir, "fake-stt", "echo 'run the tests'");
+    fakeCommand(dir, "fake-wake", "echo 'hey omc'; echo 'computer'");
+    process.env.OMC_VOICE_REC_CMD = "fake-rec {audio_path}";
+    process.env.OMC_VOICE_STT_CMD = "fake-stt {audio_path}";
+    process.env.OMC_VOICE_WAKE_CMD = "fake-wake";
+    await runVoice(["wake", "set", "computer"]);
+
+    await runVoice(["wake", "run"]);
+
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("matches the triggers of a hand-edited config only after normalizing them", async () => {
+    const log = join(dir, "rec.log");
+    mkdirSync(join(dir, "claude"), { recursive: true });
+    writeFileSync(join(dir, "claude", ".omc-config.json"), JSON.stringify({ voice: { wake: { triggers: ["Hey OMC"] } } }));
+    fakeCommand(dir, "fake-rec", `echo recorded >> "${log}"; printf RIFF > "$1"`);
+    fakeCommand(dir, "fake-stt", "echo 'run the tests'");
+    fakeCommand(dir, "fake-wake", "echo 'hey omc'");
+    process.env.OMC_VOICE_REC_CMD = "fake-rec {audio_path}";
+    process.env.OMC_VOICE_STT_CMD = "fake-stt {audio_path}";
+    process.env.OMC_VOICE_WAKE_CMD = "fake-wake";
+
+    await runVoice(["wake", "run"]);
+
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("does not wake on every line when the config holds an empty trigger", async () => {
+    const log = join(dir, "rec.log");
+    mkdirSync(join(dir, "claude"), { recursive: true });
+    writeFileSync(join(dir, "claude", ".omc-config.json"), JSON.stringify({ voice: { wake: { triggers: [""] } } }));
+    fakeCommand(dir, "fake-rec", `echo recorded >> "${log}"; printf RIFF > "$1"`);
+    fakeCommand(dir, "fake-wake", "echo 'some words'");
+    process.env.OMC_VOICE_REC_CMD = "fake-rec {audio_path}";
+    process.env.OMC_VOICE_WAKE_CMD = "fake-wake";
+
+    await runVoice(["wake", "run"]);
+
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it("names the signal when the detector is ended by one", async () => {
+    fakeCommand(dir, "fake-wake", "kill -TERM $$");
+    process.env.OMC_VOICE_WAKE_CMD = "fake-wake";
+
+    await runVoice(["wake", "run"]);
+
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("SIGTERM"));
   });
 });
