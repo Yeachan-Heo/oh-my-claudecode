@@ -76,8 +76,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     note: 'café über 日本語', // non-ASCII text must come back as it was, not as \uXXXX escapes
   });
   // the hook and the interpreter are given as a user gives them on this system (native on Windows): add writes the path it is given
-  const tool = (f: Fixture, action: string, extra: string[] = []) =>
-    runSync(SETTINGS_TOOL, [action, '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN), ...extra]);
+  // the tool given the hook path in the spelling that the command names it with: the negative cases write HOOK (forward slashes) into their
+  // commands, so they give the tool HOOK too; with the native spelling on Windows the regex could never match their text and any boundary would pass
+  const toolWith = (hook: string) => (f: Fixture, action: string, extra: string[] = []) =>
+    runSync(SETTINGS_TOOL, [action, '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', hook, '--python', native(PYBIN), ...extra]);
+  const tool = toolWith(native(HOOK));
   const backups = (f: Fixture) => readdirSync(f.dir).filter((n) => n.startsWith('settings.json.before-five-hour-guard-'));
   const entryCommand = (f: Fixture, python = PYBIN) => {
     const hook = native(HOOK), py = native(python);
@@ -547,8 +550,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
 
   it('an entry written by an earlier version of add (no marker, the exact path of the hook in the command) is found by check and remove, and add replaces it in place: no second entry', () => {
     const forms = {
-      'the form of the previous head, with the checks of the hook and the interpreter': (f: Fixture) => `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] && [ -r ${quote(HOOK)} ] && [ -x ${quote(PYBIN)} ] || exit 0; exec ${quote(PYBIN)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)}`,
-      'the older form, on one line, without those checks': (f: Fixture) => `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] || exit 0; exec ${quote(PYBIN)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)}`,
+      'the form of the previous head, with the checks of the hook and the interpreter': (f: Fixture) => `[ -f ${quote(f.pause)} ] && [ -f ${HQ} ] && [ -r ${HQ} ] && [ -x ${quote(PYBIN)} ] || exit 0; exec ${quote(PYBIN)} -I ${HQ} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)}`,
+      'the older form, on one line, without those checks': (f: Fixture) => `[ -f ${quote(f.pause)} ] && [ -f ${HQ} ] || exit 0; exec ${quote(PYBIN)} -I ${HQ} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)}`,
     };
     for (const [name, build] of Object.entries(forms)) {
       const f = fixture('settings-old-entry');
@@ -578,6 +581,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
 
   it('a handler of another tool is not our entry: one with a similar file name, or with the hook file after node --check, python3 --version, bash -n or printf, is left alone by add and remove, and check warns that no entry has the marker', () => {
     const f = fixture('settings-foreign-forms');
+    const tool = toolWith(HOOK);
     const foreign = [
       `node --check ${HOOK}.js --pause-file /tmp/p`,
       'node --check /opt/a-five-hour-guard-hook.py.js --pause-file /tmp/p',
@@ -609,6 +613,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       foreign.push(`node ${glue}${HOOK} --pause-file /tmp/p`);
     }
     for (const command of foreign) {
+      const tool = toolWith(HOOK);
       const f = fixture('settings-whole-word');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
@@ -698,6 +703,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     for (const command of foreign) {
       // what the shell does: the comment is not run, the path is not printed or run
       expect(shStdout(command).split('\n').some((line) => line.includes(HOOK)), `${JSON.stringify(command)}: the path is in a comment`).toBe(false);
+      const tool = toolWith(HOOK);
       const f = fixture('settings-comment-path');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
@@ -730,6 +736,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       const lines = shStdout(command).split('\n');
       expect(lines.some((line) => line === HOOK), `${JSON.stringify(command)}: the path is no word of its own`).toBe(false);
       expect(lines.some((line) => new RegExp(`^foo.{0,2}${escape(HOOK)}$`).test(line)), `${JSON.stringify(command)}: the path is joined to foo`).toBe(true);
+      const tool = toolWith(HOOK);
       const f = fixture('settings-escaped-boundary');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
@@ -747,7 +754,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     // the path after the path is no boundary either (a backslash is no boundary), as before
     const f1 = fixture('settings-escaped-after');
     write(f1, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `printf '%s\\n' ${HOOK}\\ foo`, timeout: 21600 }] }] } });
-    expect(tool(f1, 'check').status, 'a path that a backslash joins to a word after it').toBe(1);
+    expect(toolWith(HOOK)(f1, 'check').status, 'a path that a backslash joins to a word after it').toBe(1);
     const real = [`printf '%s\\n' foo\\\\ ${HQ}`, `printf '%s\\n' foo\\\\\\\\ ${HQ}`, `sh ${HQ} --pause-file p`, `'${HK}'`, `"${HK}"`, `x\\\\;'${HK}'`];
     for (const command of real) {
       if (command.startsWith('printf')) expect(shStdout(command).split('\n'), `${JSON.stringify(command)}: the path is a word of its own`).toContain(HK);
@@ -773,6 +780,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
   it('quotes that touch the path of the hook make it part of a longer word of the shell (quote concatenation): a handler of another tool whose word is the path plus something outside the quotes, or something before the quote, is left alone by remove and add, while the path bare, in single or in double quotes, and in the shapes of the older entries is found', () => {
     const foreign = [`'${HOOK}'+audit`, `audit'${HOOK}'`, `"${HOOK}"x`, `'${HOOK}'"x"`, `${HOOK}'x'`, `'${HOOK}'x`, `x"${HOOK}"`, `"${HOOK}'`, `'${HOOK}"`, `exec '${HOOK}'+audit --pause-file /tmp/p`, `sh -c 'x'${HOOK}`];
     for (const command of foreign) {
+      const tool = toolWith(HOOK);
       const f = fixture('settings-adjacent-quotes');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
@@ -801,6 +809,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
   it('a hook path that only opens a quoted argument of data (printf "path is data") is not the entry: check, remove and add leave that handler alone, while the quoted command after an option that ends in c is still found', () => {
     const foreign = [`printf '%s\\n' "${HOOK} is data"`, `printf '%s\\n' '${HOOK} is data'`, `echo "${HOOK} --pause-file /tmp/p"`, `printf '%s\\n' "${HOOK} is data" -c x`];
     for (const command of foreign) {
+      const tool = toolWith(HOOK);
       const f = fixture('settings-quoted-data');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
