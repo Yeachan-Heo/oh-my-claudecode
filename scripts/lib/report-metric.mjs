@@ -15,7 +15,8 @@ export const REPORT_METRIC_LABEL_MAX = 32;
 export const REPORT_METRIC_ROWS_MAX = 8;
 export const REPORT_METRIC_CHARTS_MAX = 4;
 const MINUTE_MS = 60_000;
-// An agent's charts leave the HUD 10 minutes after the agent completed; the main thread's 30 minutes after its last update.
+// An agent's charts leave the HUD 10 minutes after the agent completed (a running agent: 30 minutes after its last update), and
+// the main thread's 30 minutes after its last update.
 export const REPORT_METRIC_AGENT_TTL_MS = 10 * MINUTE_MS;
 export const REPORT_METRIC_MAIN_TTL_MS = 30 * MINUTE_MS;
 // Files of a session that ended, or that were last written this long ago, are removed at session end.
@@ -150,14 +151,17 @@ export async function recordReportMetric(data, now = Date.now()) {
   }
 }
 
-// HUD side: the agents whose charts are still shown. completedAtOf(agent) gives the completion time in ms from the subagent
-// tracker, or undefined for an agent the tracker does not know (still running, or pruned from the tracker's completed list).
-// Such an agent is judged by its own last update, so its charts cannot stay on the HUD for the rest of the session.
+// HUD side: the agents whose charts are still shown. completedAtOf(agent) answers from the subagent tracker: the completion
+// time in ms for an agent that completed, null for an agent the tracker lists as running, undefined for an agent it does not
+// list (pruned from its completed list). A completed agent's charts leave 10 minutes after it completed. A running agent is
+// judged by its last chart update against the main thread's window, so it stays while it reports and cannot keep a chart
+// for the rest of the session. An agent the tracker does not list is judged by its last update against the agent window.
 export function selectVisibleCharts(agents, now, completedAtOf) {
   return agents.filter((entry) => {
     if (entry.agent === MAIN) return now - entry.updated_at <= REPORT_METRIC_MAIN_TTL_MS;
-    const completed = completedAtOf(entry.agent) ?? entry.updated_at;
-    return now - completed <= REPORT_METRIC_AGENT_TTL_MS;
+    const tracked = completedAtOf(entry.agent);
+    if (tracked === null) return now - entry.updated_at <= REPORT_METRIC_MAIN_TTL_MS;
+    return now - (tracked ?? entry.updated_at) <= REPORT_METRIC_AGENT_TTL_MS;
   });
 }
 

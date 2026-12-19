@@ -24,15 +24,24 @@ const IPV6 =
 // A URL with its scheme: the whole text after "scheme://" goes, the host and the path with it.
 const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]*/gi;
 const LOCAL_HOST = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|localdomain|lan|internal)\b/gi;
+// A host name written after a resolver or connection error (ENOTFOUND git.corp.example, ECONNREFUSED db.corp.example:5432).
+// Only these forms are removed: a bare name anywhere else is not known to be a host.
+const HOST_AFTER_ERROR = /((?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)\s+)[A-Za-z0-9.-]+/g;
 // The scheme of a file URL (an ESM stack frame prints one): removed first, so its path is a POSIX path or a drive path.
 const FILE_URL = /file:\/\/(?:localhost)?/gi;
-// A POSIX absolute path starts a token: after a space, a quote, an opening bracket or brace, "=", ":", "," or "@".
-// A Windows one starts with a drive, and a UNC share with two backslashes.
-const POSIX_PATH = /(^|[\s"'`(=:\[{,@])(\/[^\s"'`<>|;,()]+)/g;
+// A POSIX absolute path starts where a relative path cannot continue: at the start of the text, after a character that is
+// not a word, dot, tilde, slash, backslash or hyphen (a space, a quote, a bracket, "=", ":", ",", "@", ">", "|", ";", "&"),
+// after a short option such as -I or -L, or after the escape \n, \r or \t of JSON-escaped output. A "/" inside src/index.ts does not start one.
+// A Windows path starts with a drive, and a UNC share with two backslashes.
+const POSIX_PATH = /(?:^|(?<![A-Za-z0-9_.~/\\-])|(?<=(?:^|[^A-Za-z0-9_.~/\\-])-[A-Za-z])|(?<=\\[nrt]))\/[^\s"'`<>|;,()]+/g;
+// A tilde path that a user or a shell wrote (~/clients/x, ~\clients\x): the same form of the home directory, so it is replaced the same way.
+const TILDE_PATH = /~[/\\][^\s"'`<>|;,()]*/g;
 const UNC_PATH = /\\\\[^\s"'`<>|;,()]+/g;
 // A drive path is written with a backslash or with a slash (C:/Users).
 const WINDOWS_PATH = /\b[A-Za-z]:[\\/][^\s"'`<>|;,()]*/g;
-const RESIDUE_POSIX_PATH = /(^|[\s"'`(=:\[{,@])\/[^\s"'`<>|;,()]+/;
+// The residue scan is stricter than the replacement: a "/" followed by a name is a path unless a word, dot or tilde precedes it.
+const RESIDUE_POSIX_PATH = /(?<![A-Za-z0-9_.~])\/[A-Za-z0-9_.-]/;
+const RESIDUE_TILDE_PATH = /~[/\\]\S/;
 const RESIDUE_WINDOWS_PATH = /\b[A-Za-z]:[\\/]/;
 const RESIDUE_UNC_PATH = /\\\\[^\s"'`<>|;,()]/;
 const SECRET_TOKEN = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})/;
@@ -57,15 +66,23 @@ function applyRules(text, { rules }) {
     const own = hostname();
     if (own.length >= 3) out = out.split(own).join('[host]');
     out = out.replace(LOCAL_HOST, '[host]');
+    out = out.replace(HOST_AFTER_ERROR, '$1[host]');
   }
   if (rules.includes('home')) {
-    // The home directory with backslashes and with slashes (C:\Users\jan and C:/Users/jan).
+    // The home directory with backslashes and with slashes (C:\Users\jan and C:/Users/jan). A path under it is a path, not a
+    // tilde: the tail goes with the directory, so a project directory name does not survive as ~/name.
     const home = trimSlash(homedir());
     const forms = [...new Set([home, home.replace(/\\/g, '/')])];
-    if (home.length >= 2) out = out.replace(new RegExp(`(?:${forms.map(escapeRegExp).join('|')})(?=[/\\\\\\s"'\`:),]|$)`, 'g'), '~');
+    if (home.length >= 2) {
+      out = out.replace(
+        new RegExp(`(?:${forms.map(escapeRegExp).join('|')})(?![A-Za-z0-9_.-])(?:[/\\\\][^\\s"'\`<>|;,()]*)?`, 'g'),
+        (match) => (match.length > home.length ? '[path]' : '~'),
+      );
+    }
+    out = out.replace(TILDE_PATH, '[path]');
   }
   if (rules.includes('absolute-path')) {
-    out = out.replace(POSIX_PATH, (_match, before) => `${before}[path]`);
+    out = out.replace(POSIX_PATH, '[path]');
     out = out.replace(UNC_PATH, '[path]');
     out = out.replace(WINDOWS_PATH, '[path]');
   }
@@ -73,7 +90,7 @@ function applyRules(text, { rules }) {
 }
 
 function residue(text) {
-  if (RESIDUE_POSIX_PATH.test(text) || RESIDUE_WINDOWS_PATH.test(text) || RESIDUE_UNC_PATH.test(text)) {
+  if (RESIDUE_POSIX_PATH.test(text) || RESIDUE_TILDE_PATH.test(text) || RESIDUE_WINDOWS_PATH.test(text) || RESIDUE_UNC_PATH.test(text)) {
     return 'an absolute path is still in the text';
   }
   if (SECRET_TOKEN.test(text) || MIXED_RUN.test(text)) return 'a secret-like token is still in the text';

@@ -14,8 +14,10 @@ const BAR_CHARACTER = '█';
 
 type Row = MetricChart['rows'][number];
 
+// The ratio is at most 1, so a value near Number.MAX_VALUE cannot overflow the product. max is a power of two, so the result is
+// the same as (max * value) / scale wherever that product does not overflow.
 function barOf(value: number, scale: number, max: number): string {
-  return scale > 0 ? BAR_CHARACTER.repeat(Math.round((max * value) / scale)) : '';
+  return scale > 0 ? BAR_CHARACTER.repeat(Math.round(max * (value / scale))) : '';
 }
 
 function chartLine(chart: MetricChart, width: number): string {
