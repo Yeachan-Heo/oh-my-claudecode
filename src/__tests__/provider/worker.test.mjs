@@ -158,9 +158,12 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(r.called).toBe(true);
       expect(r.stderr).not.toMatch(/subscription account/);
       const settings = f.settingsOf(r);
-      expect(settings.env.ANTHROPIC_BASE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(settings.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41779');
       expect(JSON.stringify(settings)).not.toContain('FAKE-SUBSCRIPTION-KEY');
       expect(r.stdout + r.stderr).not.toContain('FAKE-SUBSCRIPTION-KEY');
+      // The claude process gets the client token of the gateway in ANTHROPIC_AUTH_TOKEN, never the subscription key
+      expect(r.auth).toBe('client-token-0123456789');
+      expect(r.auth).not.toContain('FAKE-SUBSCRIPTION-KEY');
     } finally {
       await stub.stop();
     }

@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache';
+type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
 interface Scenario {
   id: string;
   script: string;
@@ -64,6 +64,9 @@ const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason:
 const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
+  // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
+  'accounts-journal': (home) =>
+    write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: '2026-12-16T10:00:00.000Z', session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
   // A fresh update-check cache keeps session-start from querying the npm registry,
   // whose answer within its 2 s timeout would otherwise decide what the cache holds.
   'update-cache': (home) =>
@@ -132,6 +135,9 @@ const SCENARIOS: Scenario[] = [
   { id: 'an-stop', script: 'accounts-notice.mjs', payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
   { id: 'an-failure', script: 'accounts-notice.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
+  // Inside an account session (OMC_ACCOUNTS_STATE_DIR under the sandbox home) the same hooks print the change of the session: run.cjs and direct execution must agree on the text.
+  { id: 'an-stop-change', script: 'accounts-notice.mjs', seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: stop('Done.') },
+  { id: 'an-prompt-change', script: 'accounts-notice.mjs', seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.
@@ -249,7 +255,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       CLAUDE_PLUGIN_DATA: join(home, '.claude', 'plugins', 'data', 'oh-my-claudecode-omc'),
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
-      ...scenario.env,
+      ...Object.fromEntries(Object.entries(scenario.env ?? {}).map(([name, value]) => [name, value.split('$HOME').join(home)])),
     };
     execFileSync('git', ['init', '-q'], { cwd: proj, env });
     execFileSync('git', ['add', '-A'], { cwd: proj, env });

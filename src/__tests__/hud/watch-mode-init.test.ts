@@ -210,6 +210,8 @@ describe('HUD watch mode initialization', () => {
     return import('../../hud/index.js');
   }
 
+  // An account session is recognised by OMC_ACCOUNTS_STATE_DIR: each case starts without it, and the value the process already had is put back afterwards.
+  let savedStateDir: string | undefined;
   beforeEach(() => {
     Object.defineProperty(process.stdin, 'isTTY', {
       configurable: true,
@@ -217,9 +219,13 @@ describe('HUD watch mode initialization', () => {
     });
     consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    savedStateDir = process.env.OMC_ACCOUNTS_STATE_DIR;
+    delete process.env.OMC_ACCOUNTS_STATE_DIR;
   });
 
   afterEach(() => {
+    if (savedStateDir === undefined) delete process.env.OMC_ACCOUNTS_STATE_DIR;
+    else process.env.OMC_ACCOUNTS_STATE_DIR = savedStateDir;
     vi.resetModules();
     vi.clearAllMocks();
     vi.doUnmock('../../hud/stdin.js');
@@ -474,8 +480,34 @@ describe('HUD watch mode initialization', () => {
       expect(render).toHaveBeenCalledWith(
         expect.objectContaining({
           rateLimitsResult: null,
+          accountSession: true,
           accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
         }),
+        expect.anything(),
+      );
+    } finally {
+      delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      rmSync(accountsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('an account session with the pool element off reads no journal, and still says it is an account session (no login label, no stdin limits)', async () => {
+    const accountsDir = mkdtempSync(join(tmpdir(), 'omc-hud-account-off-'));
+    writeFileSync(join(accountsDir, 'state.json'), JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }));
+    writeFileSync(join(accountsDir, 'journal.jsonl'), 'not read\n');
+    process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
+    try {
+      const config = makeConfig(true);
+      config.elements.accountPool = false;
+      const hud = await importHudModule({
+        config,
+        stdin: { ...makeStdin(true), session_id: 'session-1' } as ReturnType<typeof makeStdin>,
+      });
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({ accountPool: null, accountSession: true, rateLimitsResult: null }),
         expect.anything(),
       );
     } finally {

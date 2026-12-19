@@ -28,12 +28,14 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
   let fakeClaude;
   beforeAll(() => {
     tmp = makeTmp('accounts-launch-');
-    // Fake claude: writes argv and the whole environment to $HOME/fake.json, exits 0.
+    // Fake claude: writes argv and the whole environment to $HOME/fake.json, then exits 0. FAKE_CLAUDE_MODE=exit7 exits 7; =signal is killed by SIGTERM.
     fakeClaude = join(tmp.dir, 'fake-claude');
     writeFileSync(fakeClaude, [
       `#!${process.execPath}`,
       "const fs = require('node:fs');",
       'fs.writeFileSync(process.env.HOME + "/fake.json", JSON.stringify({ argv: process.argv.slice(2), env: process.env }));',
+      "if (process.env.FAKE_CLAUDE_MODE === 'exit7') process.exit(7);",
+      "if (process.env.FAKE_CLAUDE_MODE === 'signal') process.kill(process.pid, 'SIGTERM');",
       'process.exit(0);',
       '',
     ].join('\n'), { mode: 0o755 });
@@ -429,7 +431,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
 
-  it('(7d) the same profile with a running gateway: provider-launch starts through it (exit 0, claude called, no refusal for the subscription account)', async () => {
+  it('(7d) the same profile with a running gateway: provider-launch starts through it (exit 0, claude called); its copy holds the client token and never the key', async () => {
     const f = fixture();
     const stub = gateway(f);
     try {
@@ -439,17 +441,58 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.stderr).not.toMatch(/subscription account/);
       expect(r.status, r.stderr).toBe(0);
       expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
+      const copyText = readFileSync(join(f.dir, 'lane-provider.json'), 'utf8');
+      const copy = JSON.parse(copyText);
+      expect(copy.env.ANTHROPIC_AUTH_TOKEN).toBe(TOKEN);
+      expect(copyText).not.toContain(KEY);
+      expect(copy.env.ANTHROPIC_BASE_URL).toContain(`127.0.0.1:${PORT}`);
+      expect(copy.env.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe(String(PORT));
     } finally {
       await stub.stop();
     }
   });
 
-  it('(7b) the same profile with the account pool off: provider-launch does not refuse it for the subscription account (the start is unchanged)', () => {
+  it('(7b) the same profile with the account pool off: the start is unchanged (exit 0, claude called, the copy holds the key as before)', () => {
     const f = fixture({ pool: false });
     const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
       env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
     });
     expect(r.stderr).not.toMatch(/subscription account/);
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
+    expect(JSON.parse(readFileSync(join(f.dir, 'lane-provider.json'), 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+  });
+
+  it('(19) the launcher ends with the exit code of claude (7 as 7, a signal as 128 + its number) and removes the session copy of a start without --bg', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const exited = f.run(['prompt'], { FAKE_CLAUDE_MODE: 'exit7' });
+      expect(exited.status).toBe(7);
+      expect(exited.called).toBe(true);
+      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+      const signaled = f.run(['prompt'], { FAKE_CLAUDE_MODE: 'signal' });
+      expect(signaled.status).toBe(128 + 15);
+      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(20) no usable claude binary (the override names a missing file): exit 127, claude not called; a --settings file that does not exist: exit 2, no copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const noBinary = f.run(['--bg', 'prompt'], { OMC_PROVIDER_CLAUDE_BIN: join(f.dir, 'missing-claude') });
+      expect(noBinary.status).toBe(127);
+      expect(noBinary.called).toBe(false);
+      const noSettings = f.run(['--bg', '--settings', join(f.dir, 'nope.json'), 'prompt']);
+      expect(noSettings.status).toBe(2);
+      expect(noSettings.called).toBe(false);
+      expect(noSettings.stderr).toMatch(/does not exist/);
+    } finally {
+      await stub.stop();
+    }
   });
 });
 

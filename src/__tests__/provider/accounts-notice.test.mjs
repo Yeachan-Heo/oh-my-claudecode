@@ -3,9 +3,9 @@
 // hooks/hooks.json runs it: a node process with the event on stdin. The gateway restart uses the real provider-proxy.mjs (a detached server
 // on the fixed port, stopped at the end of its case); no upstream is contacted.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { makeTmp, stubProxyProcess } from './_helpers.mjs';
@@ -141,19 +141,31 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(message(r.out)).toBe('account changed from a to b');
     });
 
-    it('records a failed restart in a stamp file: the next prompt answers at once with the same message', () => {
+    it('records a failed restart in a stamp file: a prompt within a minute of it does not start the gateway again, an older stamp does', () => {
       const f = fixture();
       const proxy = join(f.accounts, '..', 'proxy');
       mkdirSync(proxy, { recursive: true, mode: 0o700 });
       writeFileSync(join(proxy, 'proxy.pid'), `${DEAD_PID}\n`);
       writeFileSync(join(proxy, 'proxy.port'), '41999\n');
-      const first = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, { OMC_ACCOUNT_POOL: 'anthropic' });
-      expect(message(first.out)).toBe('The account gateway is not running and could not be restarted.');
-      expect(existsSync(join(f.accounts, 'gateway-restart-failed'))).toBe(true);
-      const started = Date.now();
-      const second = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, { OMC_ACCOUNT_POOL: 'anthropic' });
-      expect(message(second.out)).toBe('The account gateway is not running and could not be restarted.');
-      expect(Date.now() - started).toBeLessThan(20_000);
+      // The profile file does not exist, so `provider-proxy.mjs start` really runs and fails: a restart that is attempted leaves the stamp behind.
+      const failing = { OMC_ACCOUNT_POOL: 'anthropic', OMC_ACCOUNTS_PROFILE: 'acme', OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'missing.jsonc') };
+      const stamp = join(f.accounts, 'gateway-restart-failed');
+      const down = 'The account gateway is not running and could not be restarted.';
+      const first = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, failing);
+      expect(message(first.out)).toBe(down);
+      expect(existsSync(stamp)).toBe(true);
+      // A stamp 30 s old: the prompt answers at once and writes nothing, so the stamp keeps its time (a restart would write it anew).
+      const recent = new Date(Date.now() - 30_000);
+      utimesSync(stamp, recent, recent);
+      const second = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, failing);
+      expect(message(second.out)).toBe(down);
+      expect(Math.abs(statSync(stamp).mtimeMs - recent.getTime())).toBeLessThan(1000);
+      // A stamp older than a minute: the prompt tries the start again, which fails again, and the stamp is written anew.
+      const old = new Date(Date.now() - 120_000);
+      utimesSync(stamp, old, old);
+      const third = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, failing);
+      expect(message(third.out)).toBe(down);
+      expect(statSync(stamp).mtimeMs).toBeGreaterThan(old.getTime() + 60_000);
     });
 
     it('leaves a running gateway alone', async () => {
@@ -231,6 +243,26 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(text).not.toContain(secret);
     });
 
+    it('prints the notice before the row waits for the pool lock, and appends the row once the lock is free', async () => {
+      const f = fixture();
+      // A live owner holds the pool lock (its pid is this test process, its time is fresh): the hook waits for it before it appends.
+      const lock = join(f.accounts, '.lock');
+      writeFileSync(lock, json({ pid: process.pid, ts: Date.now(), token: 'held-by-test' }));
+      const child = spawn(process.execPath, [HOOK], { env: f.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.stdin.end(json({ hook_event_name: 'StopFailure', session_id: 's1', error: 'rate_limit' }));
+      const deadline = Date.now() + 15_000;
+      while (!out.endsWith('\n') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      // The notice is out while the hook still waits for the lock: no row yet.
+      expect(JSON.parse(out).terminalSequence).toContain('\x1b]9;');
+      expect(existsSync(join(f.accounts, 'failures.jsonl'))).toBe(false);
+      rmSync(lock, { force: true });
+      const status = await new Promise((resolve) => child.on('exit', resolve));
+      expect(status).toBe(0);
+      expect(JSON.parse(readFileSync(join(f.accounts, 'failures.jsonl'), 'utf8').trim())).toMatchObject({ session_id: 's1', error: 'rate_limit' });
+    }, 30_000);
+
     it('records an error code that is not a plain word as unknown', () => {
       const f = fixture();
       f.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'Rate Limit!' });
@@ -266,6 +298,16 @@ describe('accounts-view', () => {
     expect(changes[0].reset).toBe(T0 + 9_000_000);
     expect(changes[1].reset).toBeNull();
     expect(view.changesOf(view.readJournal(dir), 'other')).toEqual([]);
+  });
+
+  it('names the bench in force for a change: the newest bench of that account that still lasts, past any newer bench that has expired', () => {
+    const rows = [
+      benchRow(T0, 'a', 'retry_after', T0 + 5_000_000),
+      benchRow(T0 + 1, 'a', 'billing', T0 - 1),
+      benchRow(T0 + 2, 'b', 'forbidden', T0 + 9_000_000),
+      moveRow(T0 + 3, 's1', 'a', 'b', 'benched'),
+    ].map((line) => JSON.parse(line));
+    expect(view.changesOf(rows, 's1')).toEqual([{ t: iso(T0 + 3), from: 'a', to: 'b', reason: 'benched', cause: 'retry_after', reset: T0 + 5_000_000 }]);
   });
 
   it('reads the rotated journal before the current one', () => {
