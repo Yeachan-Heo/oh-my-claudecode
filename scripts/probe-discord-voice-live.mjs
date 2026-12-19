@@ -33,6 +33,8 @@ if (process.env.OMC_MEETINGS !== '1' || process.env.OMC_DISCORD_VOICE !== '1') {
       autoJoin: false,
       followUsers: [followedUserId],
       allowedChannels: [channelId],
+      authorizedUserIds: [],
+      mode: 'stt',
     },
     productionDeps(),
   );
