@@ -151,8 +151,11 @@ function placeId() {
   return `${machine}|${namespace}`;
 }
 // Only a record that names this very place is local. A record without the field (made by the previous publisher, possibly on another machine
-// of a shared profile during a rolling update) has an unknown origin and is foreign: never judged by a local probe, never removed as gone.
+// of a shared profile during a rolling update) has an unknown origin and is foreign: never judged by a local probe, removed only past FOREIGN_RECORD_MAX_AGE_MS.
 // When this machine cannot name itself, no record can be compared with it, so every record is foreign.
+// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old (a session writes its record
+// once, at SessionStart, so the bound is longer than any session).
+const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export function isForeignOwner(record) {
   return typeof record?.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
 }
@@ -251,6 +254,10 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
     }
     try { record = JSON.parse(content); } catch { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     if (record?.version !== 1 || !Number.isSafeInteger(record?.pid) || !record?.processStartIdentity || !record?.pluginRoot || !Number.isFinite(Date.parse(record?.updatedAt)) || (!windows && stale(record))) {
+      try { unlinkSync(path); } catch {}
+      continue;
+    }
+    if (isForeignOwner(record) && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
       try { unlinkSync(path); } catch {}
       continue;
     }

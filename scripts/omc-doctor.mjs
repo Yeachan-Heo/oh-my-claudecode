@@ -1112,9 +1112,12 @@ const isForeignOwner = (record) => typeof record?.host !== 'string' || record.ho
 // A record is ignored only when its owner is proven gone: the process does not exist, on Linux its start time
 // differs from the recorded one, or the record is dated more than 5 minutes in the future (not for a record of another place, whose clock this
 // system cannot judge).
+// A foreign record can never be judged by a local probe, so it is gone once its updatedAt is this old (the runtime reader removes it then).
+const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const ownerGone = (record) => {
   // A record of another host or PID namespace cannot be judged by a local probe (isForeignOwner, as the runtime reader treats it).
-  if (Number.isSafeInteger(record.pid) && record.pid > 0 && !isForeignOwner(record)) {
+  if (isForeignOwner(record)) return typeof record.updatedAt == 'string' && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS;
+  if (Number.isSafeInteger(record.pid) && record.pid > 0) {
     try {
       process.kill(record.pid, 0);
     } catch (error) {
@@ -1131,7 +1134,7 @@ const ownerGone = (record) => {
     }
   }
   // The clock of another host is not judged here: a record of another place is not ignored for its date.
-  return typeof record.updatedAt == 'string' && Date.parse(record.updatedAt) - Date.now() > 300000 && !isForeignOwner(record);
+  return typeof record.updatedAt == 'string' && Date.parse(record.updatedAt) - Date.now() > 300000;
 };
 
 // == modification dates ==

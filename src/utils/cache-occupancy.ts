@@ -109,6 +109,10 @@ function placeId(): string {
   return `${machine}|${namespace}`;
 }
 
+// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old (a session writes its record
+// once, at SessionStart, so the bound is longer than any session).
+const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
 function isForeignOwner(record: CacheOccupancyRecord): boolean {
   return typeof record.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
 }
@@ -247,6 +251,7 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
     }
     try { record = JSON.parse(content); } catch { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     if (!validRecord(record)) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
+    if (isForeignOwner(record) && now - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     const age = now - Date.parse(record.updatedAt);
     // The clock of another host is not judged here: a record of another place cannot be told invalid by its date.
     if (age < -5 * 60 * 1000 && !isForeignOwner(record)) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
