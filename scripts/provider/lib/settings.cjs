@@ -204,7 +204,7 @@ function addAccountsSession(settings, opts) {
   return next;
 }
 
-// The inverse of addAccountsSession: the seven account keys and the guard hook are removed; the rest of the object stays. A hook list left empty is dropped.
+// The inverse of addAccountsSession: the six account keys and the guard hook are removed; the rest of the object stays. A hook list left empty is dropped.
 function removeAccountsSession(settings) {
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
   if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];

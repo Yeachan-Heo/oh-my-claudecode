@@ -30,7 +30,8 @@ hardenWindowsExeSearch();
 // The result of the live probe of a running session that is started with a settings file and is given the file again. The
 // closing result is in effect: enable writes nothing and prints the command that resumes the session through the launcher.
 // Set this to true only when a live session shows that a rewritten settings file is applied again; then enable writes the
-// account keys and disable removes them. Either way disable changes the copy only, so a session that runs keeps its settings.
+// account keys and disable removes them. This is a source edit, not an environment switch, and it is off in this change, so the writing branch is dormant.
+// Whether a running session re-reads a rewritten copy is not verified; disable changes the copy only.
 const ENABLE_IN_RUNNING_SESSION = false;
 // The guard hook that the launcher writes into a session settings copy is the one of this package.
 const GUARD_PATH = join(__dirname, 'provider-bash-guard.cjs');
@@ -328,7 +329,7 @@ function run(argv, env, options) {
       if (command === 'disable') {
         removeAccountKeys(profile, env, file);
         if (!(options.enableInRunningSession ?? ENABLE_IN_RUNNING_SESSION)) {
-          out('the settings copy no longer routes through the gateway; the running session keeps the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
+          out('the settings copy no longer routes through the gateway. Whether a running session re-reads its settings file is not verified, so it may keep the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
           return EXIT.OK;
         }
         out('disabled\n');
