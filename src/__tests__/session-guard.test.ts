@@ -13,8 +13,6 @@ vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
 // @ts-expect-error the script module has no type declarations
-import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
-// @ts-expect-error the script module has no type declarations
 import { guardStatePath, readGuardState, writeGuardState } from '../../scripts/lib/session-guard.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -27,7 +25,7 @@ let stateDir = '';
 let logDir = '';
 let guardStateDir = '';
 
-beforeAll(async () => {
+beforeAll(() => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'session-guard-')));
   homeDir = join(tmp, 'home');
   projectDir = join(tmp, 'project');
@@ -36,15 +34,8 @@ beforeAll(async () => {
   for (const dir of [join(homeDir, '.claude'), join(projectDir, 'src'), join(projectDir, 'other'), stateDir, logDir]) {
     mkdirSync(dir, { recursive: true });
   }
-  // The hook keeps its state under the state root it resolves for the project; the tests write the same place.
-  const previous = process.env.OMC_STATE_DIR;
-  process.env.OMC_STATE_DIR = stateDir;
-  try {
-    guardStateDir = join(await resolveOmcStateRoot(projectDir), 'state');
-  } finally {
-    if (previous === undefined) delete process.env.OMC_STATE_DIR;
-    else process.env.OMC_STATE_DIR = previous;
-  }
+  // The guard states live under OMC_STATE_DIR/state, whatever the working directory (see guardStateRoot).
+  guardStateDir = join(stateDir, 'state');
 });
 
 afterAll(() => {
