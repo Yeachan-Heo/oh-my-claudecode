@@ -33,7 +33,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
-  [TOOL_CATEGORIES.OFFLOAD]: 'offload: offload_task runs a named task on a cheaper model over project files.',
+  [TOOL_CATEGORIES.OFFLOAD]: 'offload: offload_task runs a task on a cheap model.',
 };
 
 /**
