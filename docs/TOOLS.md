@@ -897,7 +897,7 @@ Claim ledger for a research run. Each claim gets evidence entries and a verdict:
 .omc/research/runs/<researchSessionID>/ledger.json
 ```
 
-The first write creates the file, so the ledger works without a research run start. Each write reads and writes the file under a lock, so parallel calls keep all their entries.
+The first write creates the file for its `researchSessionID`; no run start is needed. Each write reads and writes the file under a lock, so parallel calls keep all their entries.
 
 ### Tool
 
@@ -992,7 +992,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
-| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
+| `research` | `research_ledger` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
