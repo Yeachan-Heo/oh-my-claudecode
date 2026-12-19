@@ -98,6 +98,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -329,6 +330,7 @@ const SCHEMA = {
   accountPool: {
     enabled: rule.bool,
     transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
