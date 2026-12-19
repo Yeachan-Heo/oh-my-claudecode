@@ -47,7 +47,7 @@ describe('isToolGroupEnabled', () => {
 
 describe('group names', () => {
   it('has thirteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus binary and artifact.
+    // The eleven earlier opt-in groups, plus binary, memory-directives and artifact.
     expect(OPT_IN_GROUPS).toHaveLength(13);
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
