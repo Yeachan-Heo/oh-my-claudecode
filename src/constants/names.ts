@@ -26,6 +26,7 @@ export const TOOL_CATEGORIES = {
   ARCHIVE: 'archive',
   CONFLICT: 'conflict',
   GITHUB: 'github',
+  GITLAB: 'gitlab',
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
   HINDSIGHT: 'hindsight',
@@ -34,6 +35,8 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
+  X: 'x',
+  MEDIA: 'media',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

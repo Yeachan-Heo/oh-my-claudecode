@@ -84,21 +84,38 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   binary: 2500,
   artifact: 1800,
+  x: 700,
+  gitlab: 3400,
 };
 
 let savedHome: string | undefined;
+let savedOmcHome: string | undefined;
+let savedXdgConfigHome: string | undefined;
+let savedCwd: string;
 let emptyHome: string;
 
 beforeAll(() => {
-  // The ssh budget is measured with an empty host registry: keep the user's state out of the measurement.
+  // The ssh budget is measured with an empty host registry. The user registry is read from OMC_HOME (or the XDG config
+  // dir, or HOME) and the project registry from the working directory, so all three are pointed at an empty place.
   savedHome = process.env.HOME;
+  savedOmcHome = process.env.OMC_HOME;
+  savedXdgConfigHome = process.env.XDG_CONFIG_HOME;
+  savedCwd = process.cwd();
   emptyHome = mkdtempSync(join(tmpdir(), 'omc-enable-tools-'));
   process.env.HOME = emptyHome;
+  process.env.OMC_HOME = join(emptyHome, 'omc-home');
+  delete process.env.XDG_CONFIG_HOME;
+  process.chdir(emptyHome);
 });
 
 afterAll(() => {
+  process.chdir(savedCwd);
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 
@@ -145,7 +162,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     );
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
-      expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);
+      expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
     }
   });
 
@@ -164,6 +181,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  });
+});
+
+describe('hindsight group', () => {
+  it('registers its three tools only when the group is enabled', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
+    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 
