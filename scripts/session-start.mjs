@@ -1886,7 +1886,8 @@ async function main() {
       } catch { /* the list line is advisory: session start goes on without it */ }
     }
     // A session imported with `omc session import --next-session` is pointed to once, at startup. The document itself is
-    // not put in the context; the marker is removed only after the output that names the document is written.
+    // not put in the context; the marker is removed only after the output that names the document is written. A marker
+    // whose pointer cannot be built here is removed at once: it could never be shown from this path.
     let pendingImport = null;
     if (data.source === 'startup' && isTopLevelSession(data)) {
       try {
@@ -1895,6 +1896,8 @@ async function main() {
         if (queued && pointer) {
           pendingImport = { ...queued, pointer };
           messages.push(pointer);
+        } else if (queued) {
+          clearPendingImport(queued.pendingPath);
         }
       } catch {
         // The pointer is advisory: session start goes on without it.

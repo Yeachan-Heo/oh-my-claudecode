@@ -37,7 +37,7 @@ function printResult(result: SessionImportResult, json: boolean | undefined, que
   console.log(`Document: ${result.documentPath}`);
   console.log(`Provenance: ${result.provenancePath}`);
   if (result.quarantinePath) console.log(`Quarantine: ${result.quarantinePath}`);
-  if (queued) console.log('Queued: the next session start points to this import.');
+  if (queued) console.log('Queued: the next fresh session start (not resume, clear or compact) points to this import.');
 }
 
 function printDiscovered(sessions: DiscoveredSession[], json: boolean | undefined): void {

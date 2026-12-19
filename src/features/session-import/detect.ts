@@ -13,12 +13,13 @@ export interface DetectedFormat {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-const SCAN_LINES = 32;
-
+/**
+ * Scans every line until both providers have shown a signal: a long Claude session can open with many bookkeeping
+ * records, so a line cap would decide the format on the wrong evidence.
+ */
 function detectJsonl(text: string): DetectedFormat | undefined {
   let sawCodex = false;
   let sawClaude = false;
-  let examined = 0;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (line.length === 0) continue;
@@ -30,9 +31,10 @@ function detectJsonl(text: string): DetectedFormat | undefined {
       continue;
     }
     if (!isRecord(value)) continue;
-    examined++;
     if (value.type === 'session_meta' && isRecord(value.payload)) return { provider: 'codex', format: 'codex-rollout-jsonl' };
     if (value.type === 'response_item' || value.type === 'turn_context' || value.type === 'event_msg') sawCodex = true;
+    // A Claude Code summary record (`{type:'summary', summary, leafUuid}`) has no session id; its text is the signal.
+    if (value.type === 'summary' && typeof value.summary === 'string') sawClaude = true;
     if (
       (value.type === 'user' || value.type === 'assistant' || value.type === 'summary' || value.type === 'system') &&
       (value.sessionId !== undefined || value.parentUuid !== undefined || isRecord(value.message))
@@ -40,7 +42,6 @@ function detectJsonl(text: string): DetectedFormat | undefined {
       sawClaude = true;
     }
     if (sawCodex && sawClaude) break;
-    if (examined >= SCAN_LINES) break;
   }
   if (sawCodex && !sawClaude) return { provider: 'codex', format: 'codex-rollout-jsonl' };
   if (sawClaude && !sawCodex) return { provider: 'claude', format: 'claude-code-jsonl' };

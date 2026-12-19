@@ -16,6 +16,8 @@ const REPO_NAME = 'oh-my-claudecode';
 const REPO_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}`;
 
 export const STAR_REMINDER_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
+/** After an unknown result (no gh, no login, no network): the next check is due in a day, not in 30 days. */
+export const STAR_REMINDER_RETRY_MS = 24 * 60 * 60 * 1000;
 export const STAR_REMINDER_GH_TIMEOUT_MS = 10_000;
 export const STAR_REMINDER_MESSAGE = `[OMC] If oh-my-claudecode is useful to you, a star on GitHub helps others find it: ${REPO_URL}`;
 
@@ -27,7 +29,7 @@ export function starReminderStatePath() {
 
 /** Reads the state; a missing or unreadable file yields the defaults. */
 export function readStarReminderState() {
-  const defaults = { checkedAt: null, starred: null, shownAt: null };
+  const defaults = { checkedAt: null, starred: null, shownAt: null, retryAt: null };
   try {
     const parsed = JSON.parse(readFileSync(starReminderStatePath(), 'utf-8'));
     if (!parsed || typeof parsed !== 'object') return defaults;
@@ -35,6 +37,7 @@ export function readStarReminderState() {
       checkedAt: typeof parsed.checkedAt === 'string' ? parsed.checkedAt : null,
       starred: typeof parsed.starred === 'boolean' ? parsed.starred : null,
       shownAt: typeof parsed.shownAt === 'string' ? parsed.shownAt : null,
+      retryAt: typeof parsed.retryAt === 'string' ? parsed.retryAt : null,
     };
   } catch {
     return defaults;
@@ -46,9 +49,13 @@ export function writeStarReminderState(state) {
   atomicWriteFileSync(starReminderStatePath(), `${JSON.stringify(state, null, 2)}\n`);
 }
 
-/** True when a GitHub check is due: not yet starred, not yet shown, and the last check is missing or 30 days old. */
+/**
+ * True when a GitHub check is due: not yet starred, not yet shown, past any retry time, and the last definite check is
+ * missing or 30 days old.
+ */
 export function starReminderNeedsCheck(state, nowMs) {
   if (state.starred === true || state.shownAt) return false;
+  if (state.retryAt && nowMs < Date.parse(state.retryAt)) return false;
   if (!state.checkedAt) return true;
   const checkedMs = Date.parse(state.checkedAt);
   if (Number.isNaN(checkedMs)) return true;
@@ -79,16 +86,25 @@ export function checkStarredOnGitHub() {
 
 /**
  * Runs the check and stores the result. Re-reads the state before writing so a concurrent markStarReminderShown
- * is kept. Returns the stored state.
+ * is kept. A definite answer starts the 30-day window; an unknown one only sets the retry time, so a fixed network or
+ * a `gh auth login` is picked up within a day. Returns the stored state.
  */
 export function refreshStarReminderState(nowMs) {
   const current = readStarReminderState();
   if (current.shownAt || current.starred === true) return current;
   const starred = checkStarredOnGitHub();
   const latest = readStarReminderState();
-  const next = { ...latest, checkedAt: new Date(nowMs).toISOString(), starred };
+  const next =
+    starred === null
+      ? { ...latest, starred, retryAt: new Date(nowMs + STAR_REMINDER_RETRY_MS).toISOString() }
+      : { ...latest, starred, checkedAt: new Date(nowMs).toISOString(), retryAt: null };
   writeStarReminderState(next);
   return next;
+}
+
+/** Clears the last check and the retry time, so the next session start checks again. Keeps the other fields. */
+export function resetStarReminderCheck() {
+  writeStarReminderState({ ...readStarReminderState(), checkedAt: null, retryAt: null });
 }
 
 /** Records that the request was shown. Keeps the other fields. */

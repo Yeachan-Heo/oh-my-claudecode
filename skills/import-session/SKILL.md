@@ -28,7 +28,7 @@ Run it with the Bash tool and `timeout: 600000`.
 
 - `--discover codex|claude` only lists the sessions of the current directory. Pick one, then import it by path.
 - `--conversation <id>` selects one conversation of a claude.ai export that holds several; without it the command lists them and exits with code 2.
-- `--next-session` queues the import for the next session start, which then points to the document once.
+- `--next-session` queues the import for the next fresh session start (a startup, not resume, clear or compact), which then points to the document once. The queue entry expires after 24 hours.
 
 ## Reading the result
 

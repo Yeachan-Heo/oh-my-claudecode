@@ -523,7 +523,7 @@ describe('session import: Claude', () => {
     return source;
   };
 
-  it('refuses a claude.ai export with several conversations and no conversation id, and names every conversation', () => {
+  it('refuses a claude.ai export with several conversations and no conversation id, and names the conversations', () => {
     const source = exportFile(root);
 
     let caught: unknown;
