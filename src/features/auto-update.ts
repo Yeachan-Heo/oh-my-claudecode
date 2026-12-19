@@ -648,6 +648,9 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
+  /** Whether session start shows a one-time request to star the repository (default: false).
+   *  The SessionStart hook reads this key from the file itself. */
+  starReminder?: boolean;
 }
 
 /**
