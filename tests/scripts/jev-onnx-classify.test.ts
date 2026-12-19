@@ -162,10 +162,8 @@ describe('the ONNX classifier on its real code', () => {
     await classifier.close();
   });
 
-  it('refuses a reserved marker in the state, the instructions or a label, before any run', async () => {
+  it('refuses a reserved marker in the instructions or a label, before any run', async () => {
     const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
-    await expect(classifier.classify({ instructions: '', state: 'a <<SEP>> b' }, ['c0', 'c1'], GLICLASS))
-      .rejects.toThrow(JevOnnxInputError);
     await expect(classifier.classify({ instructions: 'rubric <<LABEL>>', state: 'x' }, ['c0', 'c1'], GLICLASS))
       .rejects.toThrow(JevOnnxInputError);
     await expect(classifier.classify({ instructions: '', state: 'x' }, ['c0', 'x <<LABEL>>'], GLICLASS))
@@ -198,16 +196,6 @@ describe('the ONNX classifier on its real code', () => {
     const [run] = state.runs;
     expect(run.ids.filter((token) => token === 1)).toHaveLength(3);
     expect(run.ids.filter((token) => token === 2)).toHaveLength(1);
-    await classifier.close();
-  });
-
-  it('still refuses a reserved marker in the criteria or in the instructions', async () => {
-    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
-    await expect(classifier.classify({ instructions: '', state: 'x' }, ['c0', '<<SEP>>'], GLICLASS))
-      .rejects.toThrow(/reserved GLiClass markers/);
-    await expect(classifier.classify({ instructions: 'Use <<EXAMPLE>>.', state: 'x' }, ['c0', 'c1'], GLICLASS))
-      .rejects.toThrow(JevOnnxInputError);
-    expect(state.runs).toHaveLength(0);
     await classifier.close();
   });
 
