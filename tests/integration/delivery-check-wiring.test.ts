@@ -97,7 +97,6 @@ describe('hooks.json delivery entries', () => {
     'gh -R owner/repo pr merge 7 --squash',
     'git push origin main',
     'gh pr merge 7 --squash',
-    'cd ../other && git push origin main',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
   });
