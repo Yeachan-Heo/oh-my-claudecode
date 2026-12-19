@@ -1,0 +1,54 @@
+/**
+ * The files a patch may name. A path is relative to the project root (an absolute path is read the same way). The file
+ * must stay inside the real project root, also through symlinks, and must not be inside `.git`. These checks run
+ * whatever OMC_RESTRICT_TOOL_PATHS says: the Edit(...) permission rules cover built-in tools only, so this is the
+ * boundary for patches.
+ */
+
+import { lstatSync, realpathSync } from 'fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'path';
+import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { resolveToolFile } from '../tool-output.js';
+import { PatchError } from './parser.js';
+import type { PatchTarget } from './plan.js';
+
+/**
+ * Resolves a path of a patch to the file it names. `mustExist` is set for Delete File and Update File. For a file that
+ * does not exist yet, the nearest existing directory above it must lie inside the project.
+ * @throws PatchError when the path is outside the project, inside `.git`, or (with mustExist) missing.
+ */
+export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarget {
+  const root = realpathSync(validateWorkingDirectory());
+  const lexical = resolve(root, file);
+  checkInside(file, root, lexical);
+  if (lstatOrNull(lexical) !== null) {
+    const real = resolveToolFile(lexical, { insideProject: true });
+    checkInside(file, root, real);
+    return { path: real, exists: true };
+  }
+  if (mustExist) throw new PatchError(`No such file: ${file}`);
+  let ancestor = dirname(lexical);
+  while (lstatOrNull(ancestor) === null) ancestor = dirname(ancestor);
+  resolveToolFile(ancestor, { insideProject: true });
+  return { path: lexical, exists: false };
+}
+
+/** Refuses an absolute path outside the root, the root itself, and any path inside a `.git` directory. */
+function checkInside(file: string, root: string, abs: string): void {
+  const rel = relative(root, abs);
+  if (rel === '') throw new PatchError(`Path is the project root: ${file}`);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new PatchError(`Path is outside the project root: ${file}`);
+  }
+  if (rel.split(sep).some((part) => part.toLowerCase() === '.git')) {
+    throw new PatchError(`Path is inside .git, which a patch does not edit: ${file}`);
+  }
+}
+
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
