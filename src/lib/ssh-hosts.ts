@@ -6,7 +6,7 @@
  * both files name the same host, the user entry wins and the project entry is skipped.
  */
 
-import { readFileSync, statSync } from 'fs';
+import { readFileSync, statSync, watchFile } from 'fs';
 import { isAbsolute, join } from 'path';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
 import { validateWorkingDirectory } from './worktree-paths.js';
@@ -31,6 +31,7 @@ export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; rea
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+const WATCH_INTERVAL_MS = 2000;
 
 function isAddress(value: unknown): value is string {
   return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
@@ -167,4 +168,16 @@ export function onSshHostsChanged(listener: () => void): () => void {
 
 export function notifySshHostsChanged(): void {
   for (const listener of changeListeners) listener();
+}
+
+/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
+export function watchSshHostFiles(): void {
+  const paths = [userSshHostsPath()];
+  const projectPath = projectSshHostsPathOrWarn();
+  if (projectPath !== undefined) paths.push(projectPath);
+  for (const path of paths) {
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
+      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
+    });
+  }
 }
