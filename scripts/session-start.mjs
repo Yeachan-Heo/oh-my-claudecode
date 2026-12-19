@@ -28,6 +28,7 @@ import {
   starReminderNeedsCheck,
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
+import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1870,6 +1871,21 @@ async function main() {
         }
       } catch { /* the list line is advisory: session start goes on without it */ }
     }
+    // A session imported with `omc session import --next-session` is pointed to once, at startup. The document itself is
+    // not put in the context; the marker is removed only after the output that names the document is written.
+    let pendingImport = null;
+    if (data.source === 'startup') {
+      try {
+        const queued = readPendingImport(join(omcRoot, 'imports'));
+        const pointer = queued ? importPointer(queued.documentPath) : null;
+        if (queued && pointer) {
+          pendingImport = { ...queued, pointer };
+          messages.push(pointer);
+        }
+      } catch {
+        // The pointer is advisory: session start goes on without it.
+      }
+    }
     if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
@@ -2391,6 +2407,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
         try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
       }
+      if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath);
       if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
