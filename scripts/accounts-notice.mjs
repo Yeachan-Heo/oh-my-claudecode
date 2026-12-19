@@ -97,6 +97,8 @@ function main() {
 
   if (event === 'StopFailure') {
     const row = failureRow(data, env, session, now);
+    // The notice is printed first: the row waits for the pool lock, which may take longer than the hook timeout.
+    process.stdout.write(`${JSON.stringify({ terminalSequence: terminalSequence() })}\n`);
     try {
       accounts.withAccountsLock(accountsDir, () => {
         appendFileSync(join(accountsDir, 'failures.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 });
@@ -105,7 +107,6 @@ function main() {
     } catch {
       // the terminal notice does not depend on the row
     }
-    process.stdout.write(`${JSON.stringify({ terminalSequence: terminalSequence() })}\n`);
     return;
   }
   if (event !== 'Stop' && event !== 'UserPromptSubmit') return;
