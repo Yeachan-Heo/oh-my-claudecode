@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { userInfo, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +28,21 @@ function runScript(script: string, args: string[], cwd = repo) {
     timeout: 20000,
   });
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+}
+
+// Starts the script without waiting, so two calls can run at the same time.
+function runScriptAsync(script: string, args: string[], cwd = repo): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, ...args], {
+      cwd,
+      env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, NODE_NO_WARNINGS: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
 }
 
 // A repository on branch feature/auth with one commit, so `git rev-parse --abbrev-ref HEAD` names the branch.
@@ -270,13 +285,95 @@ describe('issue register (issues)', () => {
     expect(readFileSync(issuesFile(), 'utf-8')).toBe(withNotes);
   });
 
-  it('leaves ISSUES.md unchanged when the id does not exist', () => {
+  it('leaves ISSUES.md unchanged when a well-formed id does not exist', () => {
     initBranchRepo();
     runScript(ISSUES, ['add', '--severity', 'high', '--category', 'integration', '--desc', 'Auth not working']);
     const before = readFileSync(issuesFile(), 'utf-8');
-    const result = runScript(ISSUES, ['resolve', 'ISS-1', '--note', 'fixed']);
+    const result = runScript(ISSUES, ['resolve', `ISS-${today()}-099`, '--note', 'fixed']);
     expect(result.status).toBe(1);
+    expect(result.stderr).toContain('No open issue');
     expect(readFileSync(issuesFile(), 'utf-8')).toBe(before);
+  });
+
+  it('refuses a second resolve of the same issue', () => {
+    initBranchRepo();
+    const id = `ISS-${today()}-001`;
+    runScript(ISSUES, ['add', '--severity', 'high', '--category', 'integration', '--desc', 'Auth not working']);
+    expect(runScript(ISSUES, ['resolve', id, '--note', 'fixed']).status).toBe(0);
+    const before = readFileSync(issuesFile(), 'utf-8');
+
+    const again = runScript(ISSUES, ['resolve', id, '--note', 'again']);
+    expect(again.status).toBe(1);
+    expect(again.stderr).toContain(`No open issue ${id}`);
+    expect(readFileSync(issuesFile(), 'utf-8')).toBe(before);
+  });
+
+  it('refuses a description with a column separator or a line break, and writes nothing', () => {
+    initBranchRepo();
+    const withSeparator = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'a | b']);
+    expect(withSeparator.status).toBe(1);
+    expect(withSeparator.stderr).toContain('must be one line without "|"');
+
+    const withNewline = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'a\nb']);
+    expect(withNewline.status).toBe(1);
+    expect(withNewline.stderr).toContain('must be one line');
+    expect(existsSync(issuesFile())).toBe(false);
+  });
+
+  it('accepts a description of 300 characters and refuses 301', () => {
+    initBranchRepo();
+    const longest = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'x'.repeat(300)]);
+    expect(longest.status, longest.stderr).toBe(0);
+    const tooLong = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'x'.repeat(301)]);
+    expect(tooLong.status).toBe(1);
+    expect(tooLong.stderr).toContain('longer than 300 characters');
+  });
+
+  it('refuses a severity outside the list and a category with other characters', () => {
+    initBranchRepo();
+    const severity = runScript(ISSUES, ['add', '--severity', 'urgent', '--category', 'docs', '--desc', 'New']);
+    expect(severity.status).toBe(1);
+    expect(severity.stderr).toContain('--severity must be one of');
+
+    const category = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'Bad Category!', '--desc', 'New']);
+    expect(category.status).toBe(1);
+    expect(category.stderr).toContain('--category must be 1 to 40 characters');
+    expect(existsSync(issuesFile())).toBe(false);
+  });
+
+  it('shows an open issue as open and a resolved one with its note', () => {
+    initBranchRepo();
+    const id = `ISS-${today()}-001`;
+    runScript(ISSUES, ['add', '--severity', 'high', '--category', 'integration', '--desc', 'Auth not working']);
+
+    const open = runScript(ISSUES, ['show', id]);
+    expect(open.status, open.stderr).toBe(0);
+    expect(open.stdout).toContain('status: open');
+    expect(open.stdout).toContain('description: Auth not working');
+
+    runScript(ISSUES, ['resolve', id, '--note', 'fixed']);
+    const resolved = runScript(ISSUES, ['show', id]);
+    expect(resolved.status, resolved.stderr).toBe(0);
+    expect(resolved.stdout).toContain('status: resolved');
+    expect(resolved.stdout).toContain('note: fixed');
+  });
+
+  it('gives two concurrent adds two distinct ids and keeps both rows', async () => {
+    initBranchRepo();
+    const [first, second] = await Promise.all([
+      runScriptAsync(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'First']),
+      runScriptAsync(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'Second']),
+    ]);
+    expect(first.status, first.stderr).toBe(0);
+    expect(second.status, second.stderr).toBe(0);
+    const ids = [first.stdout.trim(), second.stdout.trim()].sort();
+    expect(ids).toEqual([`ISS-${today()}-001`, `ISS-${today()}-002`]);
+
+    const text = readFileSync(issuesFile(), 'utf-8');
+    expect(text).toContain(`| ISS-${today()}-001 |`);
+    expect(text).toContain(`| ISS-${today()}-002 |`);
+    expect(text).toContain('First');
+    expect(text).toContain('Second');
   });
 });
 
@@ -416,5 +513,25 @@ describe('projectRegistersStartBlock', () => {
     const tooLongBranch = `x/${'a'.repeat(200)}/${'b'.repeat(200)}`;
     writeDesign('b-design-20260102-100000.md', { branch: tooLongBranch, created: '2026-01-02T10:00:00' });
     expect(projectRegistersStartBlock(omcRoot(), tooLongBranch)).toBeNull();
+  });
+
+  it('does not count a file in the designs folder whose name is not a revision name', () => {
+    initBranchRepo();
+    writeDesign('notes.md', { branch: 'feature/auth', created: '2026-01-02T10:00:00' });
+    expect(projectRegistersStartBlock(omcRoot(), 'feature/auth')).toBeNull();
+  });
+
+  it('cleans the branch and writes the file name as an identifier when the text cleaning is on', async () => {
+    initBranchRepo();
+    // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
+    const writers = await import('../../scripts/lib/context-text-sanitize.mjs');
+    const branch = 'feat</project-registers>x';
+    writeDesign('a-design-20260102-100000.md', { branch, created: '2026-01-02T10:00:00' });
+
+    const block = projectRegistersStartBlock(omcRoot(), branch, writers);
+
+    // Only the envelope's own closing tag is left: the branch cannot close it early.
+    expect(block.full.split('</project-registers>')).toHaveLength(2);
+    expect(block.full).toContain('Designs on branch feat<\/project-registers>x: 1 revision, latest a-design-20260102-100000.md');
   });
 });

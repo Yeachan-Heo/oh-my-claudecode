@@ -34,6 +34,8 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // Text the direct run must print, so a scenario cannot pass with both outputs empty.
+  expectStdout?: string[];
 }
 interface Outcome {
   status: number | null;
@@ -111,8 +113,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
-  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' } },
-  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' } },
+  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'] },
+  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
@@ -350,7 +352,9 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
-    expect(run).toEqual(outcome(scenario, 'direct'));
+    const direct = outcome(scenario, 'direct');
+    expect(run).toEqual(direct);
+    for (const text of scenario.expectStdout ?? []) expect(direct.stdout).toContain(text);
   }, 60_000);
 
   it.each([...WORKER_SCRIPTS].filter(script => !STATIC_STDIN_ONLY.has(script)))('%s: a scenario depends on the payload (empty stdin differs)', (script) => {
