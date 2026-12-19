@@ -16,6 +16,7 @@ export const ASIDE_INSTALL_COMMAND = `curl -fsSL ${ASIDE_INSTALL_URL} | bash`;
 
 const ASIDE_BINARY_NAME = process.platform === 'win32' ? 'aside.exe' : 'aside';
 const ASIDE_EXEC_LIMIT_MS = 570_000;
+const ASIDE_KILL_GRACE_MS = 5_000;
 const ASIDE_VERSION_LIMIT_MS = 15_000;
 const ASIDE_SUBCOMMANDS = new Set(['exec', 'account', 'mcp', 'repl', 'help']);
 
@@ -96,30 +97,48 @@ function readVersion(binary: string): string | null {
   return firstLine || null;
 }
 
-/** Runs the binary with inherited stdio and resolves with its exit code. */
+/**
+ * Runs the binary with inherited stdio and resolves with its exit code. A binary that is still running after the time limit gets
+ * SIGTERM, then SIGKILL after ASIDE_KILL_GRACE_MS, so a binary that ignores SIGTERM cannot hold the call past the limit. A
+ * timed-out run resolves 124.
+ */
 function runBinary(binary: string, argv: string[], timeoutMs?: number): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn(binary, argv, { stdio: 'inherit', windowsHide: true });
-    let timedOut = false;
-    const timer = timeoutMs === undefined
-      ? undefined
-      : setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGTERM');
-      }, timeoutMs);
-    child.on('error', (error) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (code: number): void => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      clearTimeout(killTimer);
+      resolve(code);
+    };
+    const timedOut = (): void => {
+      if (settled) return;
+      process.stderr.write('[aside] Aside CLI did not finish within the time limit and was stopped. Split the task into smaller prompts.\n');
+      finish(124);
+    };
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => {
+          child.kill('SIGKILL');
+          timedOut();
+        }, ASIDE_KILL_GRACE_MS);
+      }, timeoutMs);
+    }
+    child.on('error', (error) => {
       process.stderr.write(`[aside] failed to start ${binary}: ${error.message}\n`);
-      resolve(1);
+      finish(1);
     });
     child.on('exit', (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        process.stderr.write('[aside] Aside CLI did not finish within the time limit and was stopped. Split the task into smaller prompts.\n');
-        resolve(124);
+      if (killTimer !== undefined) {
+        timedOut();
         return;
       }
-      resolve(code ?? 1);
+      finish(code ?? 1);
     });
   });
 }

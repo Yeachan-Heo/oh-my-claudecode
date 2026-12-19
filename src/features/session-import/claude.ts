@@ -54,6 +54,13 @@ export function parseClaudeCodeTranscript(text: string): ParsedImport {
       case 'system':
       case 'file-history-snapshot':
       case 'queue-operation':
+      case 'attachment':
+      case 'progress':
+      case 'permission-mode':
+      case 'ai-title':
+      case 'custom-title':
+      case 'last-prompt':
+      case 'pr-link':
         // Provider hooks and bookkeeping are not conversation content.
         builder.mapped++;
         break;

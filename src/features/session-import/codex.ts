@@ -133,7 +133,7 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'custom_tool_call': {
             const name = builder.redact(typeof payload.name === 'string' ? payload.name : 'tool');
             const argsText = payload.type === 'function_call' ? summarizeArguments(payload.arguments) : String(payload.input ?? '');
-            const summary = builder.redact(boundEvidence(argsText));
+            const summary = boundEvidence(builder.redact(argsText));
             builder.addEvidence(summary ? `$ ${name} ${summary}` : `$ ${name}`);
             break;
           }
@@ -144,14 +144,14 @@ export function parseCodexRollout(text: string): ParsedImport {
               : typeof payload.output === 'string'
                 ? payload.output
                 : '';
-            const summary = builder.redact(boundEvidence(output));
+            const summary = boundEvidence(builder.redact(output));
             if (summary) builder.addEvidence(`→ ${summary}`);
             break;
           }
           case 'local_shell_call': {
             const action = isRecord(payload.action) ? payload.action : undefined;
             const command = action && Array.isArray(action.command) ? action.command.join(' ') : '';
-            const summary = builder.redact(boundEvidence(command));
+            const summary = boundEvidence(builder.redact(command));
             builder.addEvidence(summary ? `$ ${summary}` : '$ shell');
             break;
           }
@@ -185,6 +185,17 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'agent_reasoning_raw_content_delta':
           case 'agent_reasoning_section_break':
           case 'token_count':
+          case 'task_started':
+          case 'task_complete':
+          case 'turn_aborted':
+          case 'context_compacted':
+          case 'exec_command_begin':
+          case 'exec_command_output_delta':
+          case 'exec_command_end':
+          case 'patch_apply_begin':
+          case 'patch_apply_end':
+          case 'mcp_tool_call_begin':
+          case 'mcp_tool_call_end':
             builder.mapped++;
             break;
           default:

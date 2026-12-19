@@ -62,6 +62,14 @@ try {
   });
 }
 
+/**
+ * A top-level session: neither a subagent nor a team worker. The startup extras for the user's own session (the star request
+ * and the queued import pointer) run only for it, so a worker never takes or clears them.
+ */
+function isTopLevelSession(data) {
+  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER;
+}
+
 // Read JSON file safely
 function readJsonFile(path) {
   try {
@@ -1874,7 +1882,7 @@ async function main() {
     // A session imported with `omc session import --next-session` is pointed to once, at startup. The document itself is
     // not put in the context; the marker is removed only after the output that names the document is written.
     let pendingImport = null;
-    if (data.source === 'startup') {
+    if (data.source === 'startup' && isTopLevelSession(data)) {
       try {
         const queued = readPendingImport(join(omcRoot, 'imports'));
         const pointer = queued ? importPointer(queued.documentPath) : null;
@@ -1958,8 +1966,7 @@ async function main() {
     let starReminderLine = null;
     try {
       const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
-      const topLevel = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER;
-      if (starConfig?.starReminder === true && data.source === 'startup' && topLevel) {
+      if (starConfig?.starReminder === true && data.source === 'startup' && isTopLevelSession(data)) {
         const starState = readStarReminderState();
         if (starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
         if (starState.starred === false && !starState.shownAt) {

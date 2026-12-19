@@ -9,6 +9,7 @@ import { basename, dirname, join, parse, resolve } from 'path';
 import { homedir } from 'os';
 import { buildCurrentProjectTargets } from '../session-history-search/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { encodeProjectPath } from '../../utils/encode-project-path.js';
 
 export interface DiscoveredSession {
   path: string;
@@ -80,12 +81,18 @@ function isProjectSessionFile(filePath: string, projectsDir: string): boolean {
   return name.endsWith('.jsonl') && !name.startsWith('agent-') && dirname(dirname(filePath)) === projectsDir;
 }
 
-/** Claude Code transcripts of the current project, newest first. */
+/**
+ * Claude Code transcripts of the current directory's own project directory, newest first. The main repository and the
+ * worktree parent of a worktree are other projects: their transcripts are not listed for it.
+ */
 export function discoverClaudeSessions(cwd: string): DiscoveredSession[] {
   const current = resolve(cwd);
   const projectsDir = join(getClaudeConfigDir(), 'projects');
+  const ownDir = join(projectsDir, encodeProjectPath(current));
   return buildCurrentProjectTargets(current)
-    .filter((target) => target.sourceType === 'project-transcript' && isProjectSessionFile(target.filePath, projectsDir))
+    .filter((target) => target.sourceType === 'project-transcript'
+      && dirname(target.filePath) === ownDir
+      && isProjectSessionFile(target.filePath, projectsDir))
     .map((target) => {
       const mtime = statSync(target.filePath).mtimeMs;
       return {
