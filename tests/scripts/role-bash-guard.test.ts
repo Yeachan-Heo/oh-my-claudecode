@@ -151,6 +151,13 @@ describe('ANSI-C words', () => {
     expect(ro("echo $'a\\nb'")).toBe(false);
     expect(vf("$'\\x72m\\0' -rf src")).toBe(false);
   });
+
+  it('refuses a $\'...\' word with a control escape in both profiles, though bash decodes \\t and \\n exactly (fail-closed, see docs/HOOKS.md)', () => {
+    expect(ro("git log --format=$'%h\\t%s'")).toBe(false);
+    expect(vf("printf $'%s\\n' x | tee /tmp/out")).toBe(false);
+    expect(vf("FOO=$'a\\nb' npm test")).toBe(false);
+    expect(vf("grep -P $'\\t' file")).toBe(false);
+  });
 });
 
 describe('verify profile', () => {
