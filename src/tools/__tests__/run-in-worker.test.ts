@@ -1,15 +1,12 @@
-import { existsSync } from 'fs';
 import { join } from 'path';
 import { execFileSync } from 'child_process';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runInChildProcess, runInWorker } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
-// The worker script is bridge/tool-worker.cjs. It is not committed: the test builds it when it is missing.
-const WORKER_SCRIPT = join(REPO_ROOT, 'bridge', 'tool-worker.cjs');
-
 beforeAll(() => {
-  if (existsSync(WORKER_SCRIPT)) return;
+  // The worker script bridge/tool-worker.cjs is not committed. It is rebuilt on every run: a bundle left by an earlier run
+  // of the same CI workspace can predate this checkout's entry.
   execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
 }, 60_000);
 
