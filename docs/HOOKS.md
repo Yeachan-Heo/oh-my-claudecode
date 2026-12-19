@@ -153,11 +153,11 @@ With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Writ
 
 ### Skill states (opt-in)
 
-Opt-in with `OMC_SKILL_STATES=1`; off by default. The lists `skills.disabled`, `skills.enabled` and `skills.defaultDisabled` live in `<Claude config dir>/.omc-config.json` (user) and `.omc/config.json` (project). The two files are merged by union per list. Precedence: `cancel`, `omc-doctor`, `omc-setup` and `skill` are always on; then `disabled` turns a skill off, `enabled` turns it on, `defaultDisabled` turns it off. The module is `scripts/lib/skill-states.mjs`.
+Opt-in with `OMC_SKILL_STATES=1`; off by default. The lists `skills.disabled`, `skills.enabled` and `skills.defaultDisabled` live in `<Claude config dir>/.omc-config.json` (user) and `.omc/config.json` (project). The two files are merged by union per list, so a `disabled` entry in either file keeps the skill off; `omc skills enable --scope` names the file that still holds it. The lists are keyed by the registered name of a skill (`omc-plan`, not the directory `plan`), and an alias counts as its skill. Precedence: `cancel`, `omc-doctor`, `omc-setup` and `skill` are always on; then `disabled` turns a skill off, `enabled` turns it on, `defaultDisabled` turns it off. The module is `scripts/lib/skill-states.mjs`.
 
 - `pre-tool-enforcer.mjs` leaves an off skill out of the skill registry and denies the `Skill` tool call with the list that decided (`defaultDisabled` or `disabled`).
 - `skill-state-expansion.mjs` (`UserPromptExpansion`) blocks a typed `/oh-my-claudecode:<name>` of an off skill. A typed command does not pass through `PreToolUse`.
-- A config file that is not valid JSON, or holds a list that is not an array of names, enforces nothing; `omc skills list` reports the error.
+- A config file that is not valid JSON, or holds a list that is not an array of names, enforces nothing; the other file still applies. `omc skills list` reports the error.
 - Manage the lists with `omc skills list [--json]`, `omc skills disable|enable|default-off <name...> [--scope user|project]`. At most 100 names per command; the protected skills cannot be changed.
 
 ### Denial counter

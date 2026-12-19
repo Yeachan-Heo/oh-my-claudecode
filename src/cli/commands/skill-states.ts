@@ -1,21 +1,22 @@
-import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { getRuntimePackageRoot } from '../../installer/index.js';
 import {
+  bundledSkillTable,
   changeSkillStates,
   resolveSkillStates,
   SKILL_STATE_ACTIONS,
   SKILL_STATE_PROTECTED,
+  SKILL_STATE_SCOPES,
   SkillStateConfigError,
   skillStateConfigPath,
   skillStateOf,
+  skillStateSources,
   skillStatesEnabled,
 } from '../../../scripts/lib/skill-states.mjs';
 
 const MAX_NAMES_PER_COMMAND = 100;
-const SCOPES = ['user', 'project'] as const;
 
-type SkillStateScope = (typeof SCOPES)[number];
+type SkillStateScope = (typeof SKILL_STATE_SCOPES)[number];
 type SkillStateAction = (typeof SKILL_STATE_ACTIONS)[number];
 
 export const SKILLS_HELP = `omc skills - Turn bundled skills on or off for this user or project (takes effect with OMC_SKILL_STATES=1)
@@ -26,6 +27,7 @@ Usage:
   omc skills enable <name...> [--scope user|project]
   omc skills default-off <name...> [--scope user|project]
 
+Names are the registered names of the skills (omc-plan, omc-review, ...); an alias names the skill it belongs to.
 Scope defaults to user: the file <Claude config dir>/.omc-config.json. Project writes .omc/config.json in the working directory.
 At most ${MAX_NAMES_PER_COMMAND} names per command. Protected skills (${SKILL_STATE_PROTECTED.join(', ')}) cannot be changed.`;
 
@@ -36,13 +38,9 @@ export interface SkillStatesOptions {
   cwd?: string;
 }
 
-// Bundled skills are the directories of the package that hold a SKILL.md.
-function bundledSkillNames(): string[] {
-  const skillsDir = join(getRuntimePackageRoot(), 'skills');
-  return readdirSync(skillsDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(join(skillsDir, entry.name, 'SKILL.md')))
-    .map((entry) => entry.name)
-    .sort();
+// The bundled skills of the installed package: their registered names, and the table of every name a skill answers to.
+function bundledSkills() {
+  return bundledSkillTable([join(getRuntimePackageRoot(), 'skills')]);
 }
 
 function listSkills(rest: string[], cwd: string): void {
@@ -50,7 +48,7 @@ function listSkills(rest: string[], cwd: string): void {
   if (unknown.length > 0) throw new SkillStatesError(`Unknown option for list: ${unknown[0]}`);
   const lists = resolveSkillStates({ cwd });
   const switchOn = skillStatesEnabled();
-  const rows = bundledSkillNames().map((name) => ({ name, ...skillStateOf(name, lists) }));
+  const rows = bundledSkills().primaries.map((name) => ({ name, ...skillStateOf(name, lists) }));
 
   if (rest.includes('--json')) {
     console.log(JSON.stringify({ switch: switchOn ? 'on' : 'off', skills: rows }, null, 2));
@@ -70,7 +68,7 @@ function changeSkills(action: SkillStateAction, rest: string[], cwd: string): vo
     const arg = rest[index];
     if (arg === '--scope') {
       const value = rest[index + 1];
-      if (!SCOPES.includes(value as SkillStateScope)) throw new SkillStatesError('--scope expects user or project');
+      if (!SKILL_STATE_SCOPES.includes(value as SkillStateScope)) throw new SkillStatesError('--scope expects user or project');
       scope = value as SkillStateScope;
       index += 1;
     } else if (arg.startsWith('--')) {
@@ -84,18 +82,35 @@ function changeSkills(action: SkillStateAction, rest: string[], cwd: string): vo
     throw new SkillStatesError(`At most ${MAX_NAMES_PER_COMMAND} skill names per command; got ${names.length}`);
   }
 
-  const known = new Set(bundledSkillNames());
-  const normalized = names.map((name) => name.trim().toLowerCase());
-  for (const name of normalized) {
+  // Every name is stored as the registered name of its skill, so an alias and the registered name change the same entry.
+  const skills = bundledSkills();
+  const registered: string[] = [];
+  for (const raw of names) {
+    const name = raw.trim().toLowerCase();
     if (SKILL_STATE_PROTECTED.includes(name)) {
       throw new SkillStatesError(`Skill ${name} is protected and cannot be turned on or off`);
     }
-    if (!known.has(name)) throw new SkillStatesError(`Unknown bundled skill: ${name}`);
+    const primary = skills.invoked.get(name);
+    if (!primary) throw new SkillStatesError(`Unknown bundled skill: ${name}`);
+    if (SKILL_STATE_PROTECTED.includes(primary)) {
+      throw new SkillStatesError(`Skill ${primary} is protected and cannot be turned on or off`);
+    }
+    if (!registered.includes(primary)) registered.push(primary);
   }
 
-  changeSkillStates(skillStateConfigPath(scope, { cwd }), action, normalized);
-  console.log(`skills ${action}: ${normalized.join(', ')} (${scope} scope)`);
+  changeSkillStates(skillStateConfigPath(scope, { cwd }), action, registered);
+  console.log(`skills ${action}: ${registered.join(', ')} (${scope} scope)`);
   if (!skillStatesEnabled()) console.log('OMC_SKILL_STATES is not 1: the change takes effect once it is set.');
+
+  // The other file can hold the skill on a list that wins over this change. Name that file instead of reporting a plain success.
+  const effective = resolveSkillStates({ cwd });
+  const wanted = action === 'enable' ? 'on' : 'off';
+  for (const name of registered) {
+    const state = skillStateOf(name, effective);
+    if (state.state === wanted) continue;
+    const holds = skillStateSources(name, { cwd }).map((source) => `${source.list} in ${source.path}`).join(', ');
+    console.log(`warning: ${name} stays ${state.state} (${holds})`);
+  }
 }
 
 export async function skillStatesCommand(args: string[], options: SkillStatesOptions = {}): Promise<void> {

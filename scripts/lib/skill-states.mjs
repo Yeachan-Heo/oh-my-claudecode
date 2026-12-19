@@ -2,18 +2,39 @@
 // Per-user and per-project on/off lists for bundled skills: `skills.disabled`, `skills.enabled` and `skills.defaultDisabled`
 // in `<Claude config dir>/.omc-config.json` (user) and `.omc/config.json` (project). Precedence: a protected skill is always on,
 // then `disabled` turns a skill off, then `enabled` turns it on, then `defaultDisabled` turns it off. The user and the project
-// file are merged by union per list. Nothing here is consulted unless OMC_SKILL_STATES=1 (skillStatesEnabled).
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+// file are merged by union per list. The lists are keyed by the registered name of a bundled skill (its frontmatter name, with
+// `omc-` for a Claude Code native command name), so `omc-plan` is the key of the skill in `skills/plan`.
+// Nothing here is consulted unless OMC_SKILL_STATES=1 (skillStatesEnabled).
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
+import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 export const SKILL_STATE_PROTECTED = Object.freeze(['cancel', 'omc-doctor', 'omc-setup', 'skill']);
 export const SKILL_STATE_LISTS = Object.freeze(['disabled', 'enabled', 'defaultDisabled']);
 export const SKILL_STATE_ACTIONS = Object.freeze(['disable', 'enable', 'default-off']);
+export const SKILL_STATE_SCOPES = Object.freeze(['user', 'project']);
 
 const NAMESPACE = 'oh-my-claudecode';
+const DEFAULT_SKILLS_DIRS = Object.freeze([join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills')]);
+
+// Claude Code native command names. A skill registered under one of them is named `omc-<name>`. Mirrors CC_NATIVE_SKILL_COMMANDS
+// and toSafeSkillName in scripts/pre-tool-enforcer.mjs, which build the skill registry.
+const CC_NATIVE_SKILL_COMMANDS = new Set([
+  'review',
+  'plan',
+  'security-review',
+  'init',
+  'doctor',
+  'help',
+  'config',
+  'clear',
+  'compact',
+  'memory',
+]);
 
 export class SkillStateConfigError extends Error {
   constructor(message) {
@@ -28,6 +49,11 @@ function normalizeName(name) {
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function toSafeSkillName(name) {
+  const normalized = name.trim();
+  return CC_NATIVE_SKILL_COMMANDS.has(normalized.toLowerCase()) ? `omc-${normalized}` : normalized;
 }
 
 export function skillStatesEnabled(env = process.env) {
@@ -45,6 +71,73 @@ export function bundledSkillName(raw) {
   if (text.slice(0, colon) !== NAMESPACE) return null;
   const name = text.slice(colon + 1);
   return name && !name.includes(':') ? name : null;
+}
+
+// The registered name and the aliases of a SKILL.md, read from its first frontmatter block as the skill registry reads them.
+function skillNamesOf(content) {
+  const block = /^---[\r\n]+([\s\S]*?)[\r\n]+---/.exec(stripLeadingUtf8Bom(content));
+  if (!block) return { primary: null, aliases: [] };
+  const fm = block[1];
+  const nameMatch = fm.match(/^name:\s*(\S+)/m);
+  const primary = nameMatch ? nameMatch[1].trim().replace(/^["']|["']$/g, '') : null;
+  const aliases = [];
+  const aliasMatch = fm.match(/^aliases:\s*(.+)$/m);
+  if (aliasMatch) {
+    const raw = aliasMatch[1].trim();
+    const tokens = raw.startsWith('[')
+      ? raw.slice(1, raw.indexOf(']') === -1 ? raw.length : raw.indexOf(']')).split(',')
+      : [raw.split(/\s+/)[0]];
+    for (const token of tokens) {
+      const clean = token.trim().replace(/^["']|["']$/g, '');
+      if (clean) aliases.push(clean);
+    }
+  }
+  return { primary, aliases };
+}
+
+// The bundled skills of the skills directories, named as the skill registry names them. `primaries` are the registered names
+// (the names the state lists hold and `omc skills` shows). `invoked` maps every name a skill answers to (its registered name and
+// its aliases, lowercase) to its registered name. The first claim of a name wins, and skillify is read first, as in the registry.
+export function bundledSkillTable(skillsDirs = DEFAULT_SKILLS_DIRS) {
+  const invoked = new Map();
+  for (const dir of skillsDirs) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => {
+      if (a.name === 'skillify') return -1;
+      if (b.name === 'skillify') return 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const skillPath = join(dir, entry.name, 'SKILL.md');
+      if (!existsSync(skillPath)) continue;
+      let names;
+      try {
+        names = skillNamesOf(readFileSync(skillPath, 'utf-8'));
+      } catch {
+        continue;
+      }
+      const primary = toSafeSkillName(names.primary || entry.name).toLowerCase();
+      for (const candidate of [primary, ...names.aliases.map(toSafeSkillName)]) {
+        const key = candidate.toLowerCase();
+        if (!invoked.has(key)) invoked.set(key, primary);
+      }
+    }
+  }
+  return { primaries: [...new Set(invoked.values())].sort(), invoked };
+}
+
+// The state key of a Skill tool input or a typed command: the registered name of the bundled skill it invokes, or the bare name
+// when no bundled skill answers to it. Null for a name in another plugin's namespace.
+export function bundledSkillKey(raw, skillsDirs = DEFAULT_SKILLS_DIRS) {
+  const name = bundledSkillName(raw);
+  if (!name) return null;
+  return bundledSkillTable(skillsDirs).invoked.get(name) ?? name;
 }
 
 export function skillStateConfigPath(scope, options = {}) {
@@ -94,26 +187,50 @@ export function readSkillStateLists(path) {
   return listsOf(readConfigFile(path), path);
 }
 
-// The merged lists of the user file and the project file, as Sets.
+// The merged lists of the user file and the project file, as Sets. A file that cannot be read or holds an invalid list throws.
 export function resolveSkillStates(options = {}) {
+  return collectSkillStateLists(options, null);
+}
+
+// The lists for a hook. A file that cannot be read or holds an invalid list enforces nothing, and the other file still applies.
+// `omc skills list` reports the error through resolveSkillStates.
+export function resolveSkillStatesFailOpen(options = {}) {
+  return collectSkillStateLists(options, () => {});
+}
+
+function collectSkillStateLists(options, onUnreadable) {
   const lists = { disabled: new Set(), enabled: new Set(), defaultDisabled: new Set() };
-  for (const scope of ['user', 'project']) {
-    const stored = readSkillStateLists(skillStateConfigPath(scope, options));
+  for (const scope of SKILL_STATE_SCOPES) {
+    let stored;
+    try {
+      stored = readSkillStateLists(skillStateConfigPath(scope, options));
+    } catch (error) {
+      if (!onUnreadable || !(error instanceof SkillStateConfigError)) throw error;
+      onUnreadable(error);
+      continue;
+    }
     for (const key of SKILL_STATE_LISTS) for (const name of stored[key]) lists[key].add(name);
   }
   return lists;
 }
 
-// The lists for a hook. A config that cannot be read enforces nothing; `omc skills list` reports the error.
-export function resolveSkillStatesFailOpen(options = {}) {
-  try {
-    return resolveSkillStates(options);
-  } catch (error) {
-    if (error instanceof SkillStateConfigError) {
-      return { disabled: new Set(), enabled: new Set(), defaultDisabled: new Set() };
+// The config files that hold a skill on a list, with the scope and the list. A file that cannot be read is skipped, as in
+// resolveSkillStatesFailOpen.
+export function skillStateSources(name, options = {}) {
+  const bare = normalizeName(name);
+  const sources = [];
+  for (const scope of SKILL_STATE_SCOPES) {
+    const path = skillStateConfigPath(scope, options);
+    let stored;
+    try {
+      stored = readSkillStateLists(path);
+    } catch (error) {
+      if (!(error instanceof SkillStateConfigError)) throw error;
+      continue;
     }
-    throw error;
+    for (const list of SKILL_STATE_LISTS) if (stored[list].includes(bare)) sources.push({ scope, path, list });
   }
+  return sources;
 }
 
 // The state of one skill and the list that decided it: { state: 'on'|'off', by: 'protected'|'disabled'|'enabled'|'defaultDisabled'|null }.
@@ -126,9 +243,15 @@ export function skillStateOf(name, lists) {
   return { state: 'on', by: null };
 }
 
-export function skillStateDenialReason(name, by) {
+// The denial text. It names the list that decided and the scope of each file that holds the skill on that list, and gives the
+// command that changes that file.
+export function skillStateDenialReason(name, by, options = {}) {
   const bare = normalizeName(name);
-  return `Skill ${bare} is disabled (list: ${by}). Enable it with: omc skills enable ${bare}`;
+  const holders = skillStateSources(bare, options).filter((source) => source.list === by);
+  if (holders.length === 0) return `Skill ${bare} is disabled (list: ${by}). Enable it with: omc skills enable ${bare}`;
+  const scopes = holders.map((source) => source.scope).join(' and ');
+  const enable = holders.map((source) => `omc skills enable ${bare} --scope ${source.scope}`).join(' and ');
+  return `Skill ${bare} is disabled (list: ${by} in ${scopes} scope). Enable it with: ${enable}`;
 }
 
 // Applies one action to each name in one config file and writes the file atomically. Other keys of the file are kept.

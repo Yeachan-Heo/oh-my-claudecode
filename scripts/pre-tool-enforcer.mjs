@@ -29,7 +29,7 @@ import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
-import { bundledSkillName, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
@@ -487,7 +487,7 @@ function buildCanonicalSkillRegistry() {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       // Entitlement filter: hidden skills are not registered for this user.
-      if (!isSkillVisibleToUser(entry.name) || isSkillOffByState(entry.name)) continue;
+      if (!isSkillVisibleToUser(entry.name)) continue;
       const skillPath = join(skillsDir, entry.name, 'SKILL.md');
       if (!existsSync(skillPath)) continue;
       let parsed;
@@ -497,6 +497,8 @@ function buildCanonicalSkillRegistry() {
         continue;
       }
       const primary = toSafeSkillName(parsed.primary || entry.name);
+      // Opt-in skill states: a skill that is off under its registered name is left out, aliases included.
+      if (isSkillOffByState(primary)) continue;
       const allNames = [primary, ...parsed.aliases.map(toSafeSkillName)];
       for (const candidate of allNames) {
         const key = candidate.toLowerCase();
@@ -615,7 +617,7 @@ function resolveBundledSkill(subagentType, directory) {
   // claim (e.g. the plan/ dir whose frontmatter registers as omc-plan).
   // Fail closed: a directory that is hidden from this user must never be
   // suggested as an invocable bundled skill, even though it exists on disk.
-  if (!isSkillVisibleToUser(foldedName) || isSkillOffByState(foldedName)) return null;
+  if (!isSkillVisibleToUser(foldedName)) return null;
   for (const skillsDir of getPluginSkillsDirs()) {
     const directPath = join(skillsDir, foldedName, 'SKILL.md');
     if (existsSync(directPath)) {
@@ -626,7 +628,10 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      const safePrimary = toSafeSkillName(primary);
+      // Opt-in skill states: an off skill is not suggested under its registered name.
+      if (isSkillOffByState(safePrimary)) return null;
+      return { primary: safePrimary };
     }
   }
   return null;
@@ -2664,7 +2669,7 @@ function isForceInheritEnabled() {
 }
 
 // Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
-// the registry and denied at the Skill tool. A config that cannot be read enforces nothing.
+// the registry and denied at the Skill tool. A config file that cannot be read enforces nothing; the other file still applies.
 let cachedSkillStateLists = null;
 function skillStateListsForHook() {
   if (!cachedSkillStateLists) cachedSkillStateLists = resolveSkillStatesFailOpen();
@@ -2677,16 +2682,16 @@ function isSkillOffByState(name) {
 
 function evaluateSkillStateDeny(rawSkillName) {
   if (!skillStatesEnabled()) return null;
-  const name = bundledSkillName(rawSkillName);
-  if (!name) return null;
-  const state = skillStateOf(name, skillStateListsForHook());
+  const key = bundledSkillKey(rawSkillName, getPluginSkillsDirs());
+  if (!key) return null;
+  const state = skillStateOf(key, skillStateListsForHook());
   if (state.state !== 'off') return null;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
-      permissionDecisionReason: skillStateDenialReason(name, state.by),
+      permissionDecisionReason: skillStateDenialReason(key, state.by),
     },
   };
 }
@@ -3666,13 +3671,9 @@ async function main() {
         const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
         const stateDeny = evaluateSkillStateDeny(rawSkillName);
         if (stateDeny) {
-          const reason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-          // A null reason is a release by the denial counter: the call passes.
-          if (reason !== null) {
-            stateDeny.hookSpecificOutput.permissionDecisionReason = reason;
-            emitPreToolUseOutput(stateDeny, data);
-            return;
-          }
+          stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+          emitPreToolUseOutput(stateDeny, data);
+          return;
         }
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
         confirmSkillModeStates(stateDir, skillName, sid);
