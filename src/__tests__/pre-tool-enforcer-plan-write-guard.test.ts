@@ -750,6 +750,13 @@ interface PhaseCallOptions {
 }
 
 describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
+  it('lets an edit_file call through when the phase guard is off', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    const input = { input: '[src/a.ts#ABCD]\nPUT 1.=1:\n+x' };
+    expect(verdictOf(phaseCall('mcp__plugin_oh-my-claudecode_t__edit_file', '', { input, env: { OMC_PLAN_PHASE_WRITE_GUARD: undefined } }))).toBe('allow');
+    expect(phaseRows()).toEqual([]);
+  });
+
   let repo = '';
   let omcRoot = '';
   let outside = '';
@@ -966,6 +973,11 @@ describe('plan write guard covers the edit_file tool', () => {
     const result = callTool(EDIT_FILE, '', { input: { input: '[src/a.js#ABCD]\nPUT 1.=1:\n+x' } });
     expect(verdictOf(result)).toBe('deny');
     expect(reasonOf(result)).toContain('PLAN WRITE GUARD');
+  });
+
+  it('lets an edit_file call through when the planner guard is off', () => {
+    const input = { input: '[src/a.js#ABCD]\nPUT 1.=1:\n+x' };
+    expect(verdictOf(callTool(EDIT_FILE, '', { input, guard: null }))).toBe('allow');
   });
 
   it('denies a move of a plan file to a source file through the MV row of a section', () => {
