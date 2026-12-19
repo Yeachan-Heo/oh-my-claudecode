@@ -3113,9 +3113,13 @@ def guard_pause_document(d):
         return d if type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at']) else None
     if d['v'] == 3:
         pauses = d.get('pauses')
+        # document_pauses keeps the id and the since of every entry in a set: an entry with any other value would raise in a leave
         return d if isinstance(pauses, list) and bool(pauses) and all(
             isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
-            type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses) else None
+            type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) and
+            (p.get('id') is None or (isinstance(p.get('id'), str) and p['id'] != '')) and
+            (p.get('since') is None or (type(p.get('since')) in (int, float) and math.isfinite(p['since'])))
+            for p in pauses) else None
     return None
 
 
