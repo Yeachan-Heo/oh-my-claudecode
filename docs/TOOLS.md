@@ -872,6 +872,8 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 `vision_describe {path, question?}` (group `vision`, see [Enabling Tool Groups](#enabling-tool-groups)) describes a PNG, JPEG, WebP or GIF image of 20 MB at most with the vision model of the provider profile. `OMC_VISION_MODEL` names the extra model with `vision: true` to use; without it the first such model is used. The answer is text from outside the session and comes back inside the untrusted frame. PDF files are refused: page rendering is not available.
 
+`OMC_VISION_BRIDGE=1` turns on the `Read` hook (`scripts/vision-bridge.mjs`, see [Hooks](HOOKS.md)). When the default model of the profile has `vision: false`, the image of a `Read` result is replaced by the description of the vision model, as text. Any other result shape is left unchanged.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
