@@ -108,6 +108,11 @@ function requireString(value: unknown, what: string): string {
   return value;
 }
 
+/** The decision word of an approval card's submit action, or null for any other value. */
+function decisionWord(value: unknown): "approve" | "deny" | null {
+  return value === "approve" || value === "deny" ? value : null;
+}
+
 /**
  * The inbound message of one verified activity, or null when the activity is not for the bot (other types, the bot's
  * own messages, group messages without a mention, messages without text). Throws when the activity is malformed or
@@ -128,7 +133,7 @@ export function normalizeTeamsActivity(
   const serviceUrl = requireString(activity.serviceUrl, "service url");
   const activityId = requireString(activity.id, "activity id");
   // A card submit is a deliberate tap on the bot's own card, so it needs no mention.
-  const decision = activity.value?.omcDecision === "approve" || activity.value?.omcDecision === "deny" ? activity.value.omcDecision : null;
+  const decision = decisionWord(activity.value?.omcDecision);
   const type = activity.conversation?.conversationType;
   if (decision === null && requireMention && (type === "groupChat" || type === "channel")) {
     const mentioned = (activity.entities ?? []).some(
