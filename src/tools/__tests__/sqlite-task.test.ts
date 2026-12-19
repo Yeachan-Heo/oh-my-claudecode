@@ -35,6 +35,44 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
+  const run = engineTest(engine);
+  const engines = [engine];
+
+  run('refuses a query whose result has two columns with one name, instead of showing one value twice', () => {
+    expect(() =>
+      runSqliteOperation({ op: 'query', path: usersDb, sql: 'SELECT id, id FROM users', maxRows: 10 }, engines),
+    ).toThrow(/two columns named 'id'/);
+  });
+
+  run('keeps generated columns in a table read, and can order by them', () => {
+    const path = join(dir, `generated-${engine}.db`);
+    const db = new Database(path);
+    db.exec(
+      'CREATE TABLE gen (a INTEGER, b INTEGER, c INTEGER GENERATED ALWAYS AS (a + b) VIRTUAL); ' +
+        'INSERT INTO gen (a, b) VALUES (1, 2);',
+    );
+    db.close();
+    const result = runSqliteOperation(
+      { op: 'table', path, table: 'gen', order: 'c', limit: 20, offset: 0 },
+      engines,
+    );
+    expect(result).toMatchObject({ kind: 'table', columns: ['a', 'b', 'c'], rows: [['1', '2', '3']] });
+  });
+
+  run('finds an integer key in a column with no declared type', () => {
+    const path = join(dir, `untyped-${engine}.db`);
+    const db = new Database(path);
+    db.exec("CREATE TABLE t (id PRIMARY KEY, v); INSERT INTO t VALUES (2, 'two');");
+    db.close();
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'two'],
+    });
+  });
+});
+
 describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
   const run = engineTest(engine);
   const engines = [engine];
