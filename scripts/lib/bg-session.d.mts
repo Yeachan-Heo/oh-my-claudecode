@@ -44,7 +44,7 @@ export interface BackgroundCommandResult {
 }
 
 /** Runs the starter with argv; stdout and stderr come back together in output. */
-export function runBackgroundCommand(options: { starter: string; argv: string[]; cwd: string; env: NodeJS.ProcessEnv; timeout?: number }): BackgroundCommandResult;
+export function runBackgroundCommand(options: { starter: string; argv: string[]; cwd: string; env: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number }): BackgroundCommandResult;
 
 export interface StartBackgroundOptions {
   starter: string;
