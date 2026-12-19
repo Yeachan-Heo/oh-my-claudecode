@@ -12,7 +12,7 @@
 // - A target is written once. A target with other content is held, not overwritten. Symlinks are never followed.
 
 const { randomBytes } = require('node:crypto');
-const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
+const { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { EXIT } = require('./vocab.cjs');
 const plan = require('./batch-plan.cjs');
@@ -25,6 +25,7 @@ const WAIT_FIRST_MS = 10 * 1000;
 const WAIT_MAX_MS = 60 * 1000;
 const HELD_AMBIGUOUS = 'submission-ambiguous';
 const HELD_SOURCE = 'source-changed';
+const HELD_CONFLICT = 'target-conflict';
 const DELIVERABLE_STOPS = Object.freeze(['end_turn', 'stop_sequence']);
 const TRUNCATING_STOPS = Object.freeze(['max_tokens', 'model_context_window_exceeded']);
 
@@ -187,11 +188,14 @@ async function run(ctx, { planFile, expect, dryRun }) {
 async function reconcile(ctx, task, attempt, apiKey, lines) {
   const listed = await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey });
   const at = Date.parse(attempt.intentAt);
-  const candidates = listed.filter((batch) => {
+  // The list carries no custom_ids, so a batch of the same size from another run or tool cannot be told apart by content.
+  // Adopt only when the window holds exactly one batch at all; any other batch in the window holds the items.
+  const inWindow = listed.filter((batch) => {
     const created = Date.parse(batch.createdAt);
-    return created >= at - RECONCILE_BEFORE_MS && created <= at + RECONCILE_AFTER_MS && sumCounts(batch.requestCounts) === attempt.requestCount;
+    return created >= at - RECONCILE_BEFORE_MS && created <= at + RECONCILE_AFTER_MS;
   });
-  if (candidates.length === 1) {
+  const candidates = inWindow.filter((batch) => sumCounts(batch.requestCounts) === attempt.requestCount);
+  if (candidates.length === 1 && inWindow.length === 1) {
     attempt.state = 'submitted';
     attempt.remoteId = candidates[0].remoteId;
     attempt.error = null;
@@ -200,9 +204,10 @@ async function reconcile(ctx, task, attempt, apiKey, lines) {
   }
   attempt.state = 'held';
   for (const item of task.items) {
-    if (item.attempt === attempt.n) Object.assign(item, { status: 'held', holdReason: HELD_AMBIGUOUS, reason: `${candidates.length} candidate batches in the window` });
+    if (item.attempt === attempt.n) Object.assign(item, { status: 'held', holdReason: HELD_AMBIGUOUS, reason: `${inWindow.length} batches in the window` });
   }
-  lines.push(`task ${task.id}: ${candidates.length} candidate batches in the window; the items are held and nothing was resubmitted; check the provider console before any action`);
+  const named = inWindow.map((batch) => `${batch.remoteId} (${sumCounts(batch.requestCounts)} requests)`).join(', ');
+  lines.push(`task ${task.id}: ${inWindow.length} batches in the window (${named || 'none'}); the items are held and nothing was resubmitted; check the provider console before any action`);
   return false;
 }
 
@@ -229,11 +234,17 @@ function writeTarget(realRoot, rel, text) {
     if (current === text) return null;
     return { holdReason: 'target-conflict', reason: 'target exists with other content' };
   }
+  // Written whole to a temporary file in the same directory, then linked to the target: link fails with EEXIST like wx,
+  // and a failed or killed write never leaves a partial file under the target name.
+  const tmp = join(dir, `.${parts[parts.length - 1]}.${randomBytes(6).toString('hex')}.tmp`);
   try {
-    writeFileSync(file, text, { flag: 'wx', mode: 0o644 });
+    writeFileSync(tmp, text, { flag: 'wx', mode: 0o644 });
+    linkSync(tmp, file);
   } catch (error) {
     if (error.code === 'EEXIST') return { holdReason: 'target-conflict', reason: 'target exists with other content' };
     throw error;
+  } finally {
+    rmSync(tmp, { force: true });
   }
   return null;
 }
@@ -283,11 +294,47 @@ function applyResults(task, attempt, rows, lines) {
       Object.assign(item, { status: 'held', holdReason: HELD_SOURCE, reason: 'source changed since submission; retry resubmits it against the new source' });
       continue;
     }
-    const outcome = writeTarget(realRoot, item.target, row.text);
-    if (outcome === null) Object.assign(item, { status: 'delivered', reason: null });
-    else Object.assign(item, { status: 'held', holdReason: outcome.holdReason, reason: outcome.reason });
+    let outcome;
+    try {
+      outcome = writeTarget(realRoot, item.target, row.text);
+    } catch (error) {
+      // An I/O error (ENOSPC, EACCES, a filesystem without hard links...) fails this item only; the rest of the batch is delivered.
+      Object.assign(item, { status: 'failed', reason: `write failed: ${error.code ?? error.message}` });
+      continue;
+    }
+    if (outcome === null) {
+      Object.assign(item, { status: 'delivered', reason: null });
+    } else if (outcome.holdReason === HELD_CONFLICT) {
+      // The paid answer is kept in the record, so retry can deliver it once the target is free.
+      Object.assign(item, { status: 'held', holdReason: HELD_CONFLICT, reason: `${outcome.reason}; the answer is stored, retry delivers it once the target is free`, heldText: row.text });
+    } else {
+      Object.assign(item, { status: 'held', holdReason: outcome.holdReason, reason: outcome.reason });
+    }
   }
   if (ignored > 0) lines.push(`task ${task.id}: ${ignored} result lines ignored (unknown or duplicated custom_id)`);
+}
+
+// Delivers stored answers (held as target-conflict) whose target is now free or already holds the same text.
+// Lines report each item; an item that is still blocked keeps its stored answer.
+function reapplyHeld(task) {
+  const lines = [];
+  for (const item of task.items) {
+    if (item.status !== 'held' || item.holdReason !== HELD_CONFLICT || typeof item.heldText !== 'string') continue;
+    let outcome;
+    try {
+      outcome = writeTarget(task.root, item.target, item.heldText);
+    } catch (error) {
+      lines.push(`task ${task.id}: ${item.id} still held (write failed: ${error.code ?? error.message})`);
+      continue;
+    }
+    if (outcome === null) {
+      Object.assign(item, { status: 'delivered', reason: null, holdReason: null, heldText: undefined });
+      lines.push(`task ${task.id}: ${item.id} delivered from the stored answer`);
+    } else {
+      lines.push(`task ${task.id}: ${item.id} still held (${outcome.reason})`);
+    }
+  }
+  return lines;
 }
 
 function summaryOf(task, attempt) {
@@ -364,8 +411,10 @@ async function retry(ctx, taskId, { maxOutputTokens }) {
       const hint = last.state === 'held' ? ' (a held submission needs a manual decision)' : '';
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: attempt ${last.n} is ${last.state}; collect it first${hint}`);
     }
+    const delivered = reapplyHeld(task);
+    if (delivered.length > 0) ledger.writeRecord(dir, task);
     const eligible = task.items.filter((item) => item.status === 'failed' || (item.status === 'held' && item.holdReason === HELD_SOURCE));
-    if (eligible.length === 0) return [`task ${task.id}: nothing to retry`];
+    if (eligible.length === 0) return [...delivered, `task ${task.id}: nothing to retry`];
     const truncated = eligible.filter((item) => item.status === 'failed' && item.reason?.startsWith('truncated')).length;
     if (truncated > 0 && maxOutputTokens === undefined) {
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: ${truncated} truncated items need --max-output-tokens above ${last.maxOutputTokens}`);

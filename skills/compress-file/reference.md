@@ -19,7 +19,7 @@ Compression is re-encoding, not word deletion. Re-frame each claim into a regist
 | --- | --- |
 | The `name` field is the stable launch identifier. | `name: stable launch id.` |
 | You must call open before you can run code. | `MUST open before run.` |
-| If no value is given, the timeout defaults to 30 seconds. | `Default 30s.` |
+| Without a value, the timeout defaults to 30 seconds. | `Default 30s.` |
 | Because navigation re-renders the page, refs go stale, so snapshot again. | `Navigation invalidates refs → re-snapshot.` |
 | The action may be open, close, or run. | `action: open, close, run.` |
 | This requires that the branch was already checked out. | `Requires prior checkout.` |
