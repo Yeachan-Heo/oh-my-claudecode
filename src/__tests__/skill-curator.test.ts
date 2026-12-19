@@ -233,7 +233,7 @@ describe('curation plan and apply (sub-step b)', () => {
   });
 });
 
-describe('lock state and writer refusal (sub-step d)', () => {
+describe('lock state (sub-step d)', () => {
   it('setSkillFlag stores the flag and isSkillLocked reads it', () => {
     const path = writeUserSkill('locked', 'extracted', NOW);
 
@@ -244,7 +244,7 @@ describe('lock state and writer refusal (sub-step d)', () => {
     expect(isSkillLocked(path)).toBe(false);
   });
 
-  it('writeSkill refuses to overwrite a locked file with the word locked', () => {
+  it('writeSkill never overwrites an existing skill file, locked or not', () => {
     const request = {
       problem: 'Parser fails on empty input',
       solution: 'Guard the empty case',
@@ -256,28 +256,11 @@ describe('lock state and writer refusal (sub-step d)', () => {
     const path = first.path as string;
     setSkillFlag(path, 'locked', true, NOW);
 
-    const second = writeSkill(request, projectRoot, 'empty-parser');
+    const second = writeSkill({ ...request, solution: 'Overwrite attempt' }, projectRoot, 'empty-parser');
 
     expect(second.success).toBe(false);
-    expect(second.error).toMatch(/locked/);
-    expect(readFileSync(path, 'utf8')).toContain('Parser fails on empty input');
-  });
-
-  it('writeSkill ignores the lock without OMC_SKILL_CURATOR=1', () => {
-    const request = {
-      problem: 'Parser fails on empty input',
-      solution: 'Guard the empty case',
-      triggers: ['empty input'],
-      targetScope: 'project' as const,
-    };
-    const first = writeSkill(request, projectRoot, 'switch-off-skill');
-    const path = first.path as string;
-    setSkillFlag(path, 'locked', true, NOW);
-    delete process.env.OMC_SKILL_CURATOR;
-
-    const second = writeSkill(request, projectRoot, 'switch-off-skill');
-
-    expect(second.error).not.toMatch(/locked/);
+    expect(second.error).toBe('Skill file already exists: empty-parser.md');
+    expect(readFileSync(path, 'utf8')).toContain('Guard the empty case');
   });
 });
 
