@@ -21,6 +21,18 @@ export function roundTag(round) {
   return `r${String(round).padStart(3, '0')}`;
 }
 
+// The prompt that asks a seat with a low quality score to elaborate on its previous answer.
+export function elaboratePrompt(prompt, answer) {
+  return [
+    prompt,
+    '',
+    'Your answer to this prompt was too short or unsupported:',
+    answer,
+    '',
+    'Elaborate: write at least 50 words, cite a source in [brackets] or with a link, and refer to another seat by its label.',
+  ].join('\n');
+}
+
 // The prompt of one seat in one round. Round 1 is an independent argument; later rounds answer the other seats.
 export function debatePrompt({ label, round, rounds, task, evidence, style, words, others, ownEarlier }) {
   const lines = [

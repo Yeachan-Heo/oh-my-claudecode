@@ -1,5 +1,5 @@
 // Council runner. One round runs four phases over a roster of provider CLIs: advice, critique, revision and chair.
-// A debate run (mode debate) runs rounds in which every seat answers the others; see debate.mjs.
+// A debate run (mode debate) runs rounds in which every seat answers the others; see debate.mjs and quality.mjs.
 // Seats are read-only provider processes. The run directory keeps summary.json, usage.jsonl and stderr/<seat>.log.
 // The phase layout and the limits follow claude-octopus docs/COUNCIL.md (MIT); the code is written for this repository.
 import { spawn, spawnSync } from 'child_process';
@@ -7,8 +7,9 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { join } from 'path';
 import { untrustedEnvelope } from '../context-text-sanitize.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
-import { debatePrompt, roundTag, seatLabel } from './debate.mjs';
+import { debatePrompt, elaboratePrompt, roundTag, seatLabel } from './debate.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
+import { FLAG_SCORE, PASS_SCORE, qualityScore } from './quality.mjs';
 
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const QUORUM_MIN = 2;
@@ -305,8 +306,18 @@ function debateOthers(self, seats, previous, critique) {
   return text || '(none)';
 }
 
-// Debate: every seat answers in every round; round 2 onward sees the previous round's answers. A round with fewer
-// than QUORUM_MIN answers is incomplete and ends the debate. Writes state.json after each round.
+// Labels and provider names of the other seats: a reference to either scores the quality gate's peer check.
+function debatePeers(self, seats, critique) {
+  return seats
+    .filter((seat) => seat.seat !== self.seat)
+    .flatMap((seat) => (critique === 'blinded'
+      ? [`Doradca ${seat.index + 1}`]
+      : [`Doradca ${seat.index + 1}`, seat.provider]));
+}
+
+// Debate: every seat answers in every round; round 2 onward sees the previous round's accepted answers. A seat under
+// PASS_SCORE gets one elaboration request; an answer that still fails is excluded. A round with fewer than QUORUM_MIN
+// accepted answers is incomplete and ends the debate. Writes state.json after each round.
 export async function runDebate(request) {
   const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, debate } = request;
   const pool = poolOf(limits);
@@ -335,11 +346,11 @@ export async function runDebate(request) {
 
   let previous = new Map();
   let lastAccepted = new Map();
-  let lastAnswers = new Map();
+  let lastOutcome = new Map();
   let partial = false;
   for (let round = 1; round <= debate.rounds; round += 1) {
     const tag = roundTag(round);
-    const results = await phase(`round-${round}`, seats, (seat) => debatePrompt({
+    const prompts = new Map(seats.map((seat) => [seat.seat, debatePrompt({
       label: seatLabel(seat.index, seat.provider, debate.critique),
       round,
       rounds: debate.rounds,
@@ -349,30 +360,72 @@ export async function runDebate(request) {
       words: debate.words,
       others: debateOthers(seat, seats, previous, debate.critique),
       ownEarlier: previous.get(seat.seat),
-    }));
+    })]));
+    const results = await phase(`round-${round}`, seats, (seat) => prompts.get(seat.seat));
     const texts = new Map(seats.map((seat, i) => [seat.seat, answerOf(results[i])]));
     for (const [letter, text] of texts) {
       if (text !== null) writeFileSync(join(runDir, 'rounds', `${tag}_${letter}.md`), `${text}\n`);
     }
-    const accepted = new Map([...texts].filter(([, text]) => text !== null));
+
+    // Quality gate: an answer under PASS_SCORE gets one elaboration from the same provider.
+    const accepted = new Map();
+    const retry = [];
+    for (const seat of seats) {
+      const text = texts.get(seat.seat);
+      if (text === null) continue;
+      const score = qualityScore(text, { peers: debatePeers(seat, seats, debate.critique) });
+      if (score >= PASS_SCORE) accepted.set(seat.seat, { text, path: `rounds/${tag}_${seat.seat}.md`, score });
+      else retry.push(seat);
+    }
+    if (retry.length > 0) {
+      const elaborated = await phase(`retry-${round}`, retry, (seat) => elaboratePrompt(prompts.get(seat.seat), texts.get(seat.seat)));
+      for (let i = 0; i < retry.length; i += 1) {
+        const seat = retry[i];
+        const dir = join(runDir, 'retries', `${tag}_${seat.seat}`);
+        mkdirSync(dir, { recursive: true });
+        const text = answerOf(elaborated[i]);
+        if (text === null) continue;
+        const score = qualityScore(text, { peers: debatePeers(seat, seats, debate.critique) });
+        if (score < PASS_SCORE) continue;
+        writeFileSync(join(dir, 'response.md.tmp'), `${text}\n`);
+        renameSync(join(dir, 'response.md.tmp'), join(dir, 'response.md'));
+        accepted.set(seat.seat, { text, path: `retries/${tag}_${seat.seat}/response.md`, score });
+      }
+    }
+
     const complete = accepted.size >= QUORUM_MIN;
     if (accepted.size < seats.length) partial = true;
-    state.rounds.push({ round, status: complete ? 'complete' : 'incomplete', accepted: [...accepted.keys()] });
+    const outcome = new Map(seats.map((seat) => [seat.seat, accepted.has(seat.seat)
+      ? 'valid'
+      : texts.get(seat.seat) === null ? 'failed' : 'excluded']));
+    state.rounds.push({
+      round,
+      status: complete ? 'complete' : 'incomplete',
+      accepted: [...accepted.keys()],
+      excluded: [...outcome].filter(([, value]) => value !== 'valid').map(([letter]) => letter),
+      flagged: [...accepted].filter(([, entry]) => entry.score < FLAG_SCORE).map(([letter]) => letter),
+    });
     if (complete) state.rounds_completed = round;
     writeJson(join(runDir, 'state.json'), state);
     lastAccepted = accepted;
-    lastAnswers = texts;
+    lastOutcome = outcome;
     if (!complete) break;
-    previous = accepted;
+    previous = new Map([...accepted].map(([letter, entry]) => [letter, entry.text]));
   }
 
   const met = state.rounds_completed === debate.rounds;
-  const lastTag = roundTag(state.rounds.length);
   const seatRecords = seats.map((seat) => {
-    if (lastAccepted.has(seat.seat)) {
-      return { seat: seat.seat, provider: seat.provider, status: 'valid', answer: `rounds/${lastTag}_${seat.seat}.md` };
+    const entry = lastAccepted.get(seat.seat);
+    if (entry) {
+      return {
+        seat: seat.seat,
+        provider: seat.provider,
+        status: 'valid',
+        flagged: entry.score < FLAG_SCORE,
+        answer: entry.path,
+      };
     }
-    return { seat: seat.seat, provider: seat.provider, status: lastAnswers.get(seat.seat) ? 'excluded' : 'failed', answer: null };
+    return { seat: seat.seat, provider: seat.provider, status: lastOutcome.get(seat.seat), flagged: false, answer: null };
   });
   const summary = {
     command,

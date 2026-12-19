@@ -6,8 +6,9 @@ import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
 // Fake provider CLI, one file per provider name. It logs each call with its prompt to COUNCIL_STUB_LOG and answers:
-// a long answer with a citation, a reference to another advisor and a verdict; a short answer when the environment
-// names this provider (COUNCIL_STUB_SHORT_BIN) and the prompt is not an elaboration request; a veto for a verifier.
+// a long answer with a citation, a reference to another advisor and a verdict; a short answer for the provider named in
+// COUNCIL_STUB_SHORT_BIN (every prompt) or COUNCIL_STUB_SHORT_ONCE_BIN (every prompt except an elaboration request);
+// a veto for a verifier in the ratification phase.
 const STUB_SOURCE = [
   '#!/usr/bin/env node',
   "const fs = require('fs');",
@@ -24,7 +25,7 @@ const STUB_SOURCE = [
   "  const prompt = input || (idx >= 0 ? argv[idx + 1] : argv[argv.length - 1]) || '';",
   "  emit({ ev: 'start', prompt });",
   "  const elaborating = prompt.includes('Elaborate');",
-  "  const short = name === process.env.COUNCIL_STUB_SHORT_BIN && !elaborating;",
+  "  const short = name === process.env.COUNCIL_STUB_SHORT_BIN || (name === process.env.COUNCIL_STUB_SHORT_ONCE_BIN && !elaborating);",
   "  const vetoing = prompt.includes('Phase: ratify') && prompt.includes('Persona: verifier');",
   '  let text = Array(74).fill("argument").join(" ") + " Doradca 2 raises a point [1].\\nVERDICT: APPROVE";',
   "  if (short) text = 'Too short answer here.\\nVERDICT: APPROVE';",
@@ -146,7 +147,7 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   });
 
   it('keeps a seat whose one elaboration reaches 50 quality points', async () => {
-    const { runDir, summary } = await runWith(councilEnv({ COUNCIL_STUB_SHORT_BIN: 'gemini' }), {
+    const { runDir, summary } = await runWith(councilEnv({ COUNCIL_STUB_SHORT_ONCE_BIN: 'gemini' }), {
       mode: 'debate',
       rounds: 1,
       critique: 'cross',
