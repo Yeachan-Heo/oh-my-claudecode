@@ -11,6 +11,8 @@ import { listPullRequestBindings } from '../features/session-pr/store.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
 
 const ENV_KEYS = [
+  'HOME',
+  'USERPROFILE',
   'OMC_SESSION_PR',
   'OMC_STATE_DIR',
   'OMC_DISABLE_MULTIREPO',
@@ -40,8 +42,9 @@ function writeTranscript(filePath: string, entries: Array<Record<string, unknown
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-')));
-  // Non-git directories share a fallback state root; a repository keeps state under root/.omc.
-  execFileSync('git', ['init', '-q', root]);
+  // Non-git directories keep state under $HOME/.omc, so HOME is this test's root.
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
   process.env.OMC_SESSION_PR = '1';
   process.env.OMC_STATE_DIR = '';
   process.env.OMC_DISABLE_MULTIREPO = '1';
