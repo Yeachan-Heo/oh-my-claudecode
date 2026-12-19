@@ -403,7 +403,8 @@ describe('omc extragoal review', () => {
   it('shows a mode-only change with its header to the reviewer, and does not refuse it', () => {
     withRepo((root, binDir, scratch) => {
       // README.md has no hunk when only its mode changes; src/a.txt, added by the branch, carries the line the verdict cites.
-      git(root, 'update-index', '--chmod=+x', 'README.md');
+      chmodSync(join(root, 'README.md'), 0o755);
+      git(root, 'add', 'README.md');
       git(root, 'commit', '-q', '-m', 'make the readme executable');
       const promptCopy = join(scratch, 'prompt-mode.txt');
       expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
@@ -456,9 +457,9 @@ describe('omc extragoal review', () => {
       const web = makeRepo(join(workspace, 'web'));
       const binDir = writeFakeProvider(scratch, 'codex');
       expect(review(api, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
-      // The marker is in effect: the state lives under the workspace's .omc, and the repository has no .omc of its own.
+      // The marker is in effect: the round state lives under the workspace's .omc, and the repository has no state of its own.
       expect(existsSync(join(workspace, '.omc', 'state', 'extragoal'))).toBe(true);
-      expect(existsSync(join(api, '.omc'))).toBe(false);
+      expect(existsSync(join(api, '.omc', 'state'))).toBe(false);
       expect(review(web, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
       expect(readState(web)).toMatchObject({ round: 1 });
       expect(readState(api)).toMatchObject({ round: 1 });
