@@ -129,7 +129,11 @@ describe('graphCommand run subcommand', () => {
     // Arrange: the run was started with the switch on
     const input = {
       ...descriptorInput('run-cli-when-resume', 'resume with when'),
-      nodes: [commandNode('start'), { ...commandNode('term'), when: 'products.start.hasEvidence == 0' }],
+      nodes: [commandNode('start'), { ...commandNode('mid'), when: 'products.start.hasEvidence == 0' }, commandNode('term')],
+      edges: [
+        { id: 'e-start-mid', kind: 'fixed' as const, from: 'start', to: 'mid' },
+        { id: 'e-mid-term', kind: 'fixed' as const, from: 'mid', to: 'term' },
+      ],
     };
     process.env.OMC_GRAPH_WHEN = '1';
     let sealed: SealedGraphDescriptor;
@@ -155,7 +159,11 @@ describe('graphCommand run subcommand', () => {
   it('refuses a new run that uses when while OMC_GRAPH_WHEN is unset', async () => {
     const input = {
       ...descriptorInput('run-cli-when-new', 'new when run'),
-      nodes: [commandNode('start'), { ...commandNode('term'), when: 'products.start.hasEvidence == 0' }],
+      nodes: [commandNode('start'), { ...commandNode('mid'), when: 'products.start.hasEvidence == 0' }, commandNode('term')],
+      edges: [
+        { id: 'e-start-mid', kind: 'fixed' as const, from: 'start', to: 'mid' },
+        { id: 'e-mid-term', kind: 'fixed' as const, from: 'mid', to: 'term' },
+      ],
     };
     const runsRoot = join(workDir, '.omc', 'graph-runs');
     const fixturePath = join(workDir, 'descriptor.json');

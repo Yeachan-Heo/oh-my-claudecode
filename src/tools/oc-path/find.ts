@@ -92,6 +92,7 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
       if (ast.doc.contents !== null) {
         yamlDoc = ast.doc;
         yamlAliasExpansions = 0;
+        yamlAliasTargets = new Map();
         try {
           yamlOps.walk(ast.doc.contents, subs, 0, [], context);
         } finally {
@@ -424,19 +425,27 @@ let yamlDoc: Document | undefined;
 /** Alias expansions one findOcPaths call may make. A non-cyclic alias graph multiplies the routes per level, so its walk is bounded here. */
 const MAX_YAML_ALIAS_EXPANSIONS = 100_000;
 let yamlAliasExpansions = 0;
+/** The target of each alias node, resolved once per findOcPaths call (yaml resolves an alias by scanning the document). */
+let yamlAliasTargets = new Map<unknown, Node | null>();
 
 /** derefYamlNode for the yaml walker; each alias expansion counts against the per-call budget. */
 function derefFindNode(node: unknown): Node | null {
-  if (isAlias(node)) {
-    yamlAliasExpansions += 1;
-    if (yamlAliasExpansions > MAX_YAML_ALIAS_EXPANSIONS) {
-      throw new OcPathError(
-        `findOcPaths made more than ${MAX_YAML_ALIAS_EXPANSIONS} YAML alias expansions; the alias graph is too large to walk`,
-        "OC_PATH_ALIAS_LIMIT",
-      );
-    }
+  if (!isAlias(node)) {
+    return derefYamlNode(yamlDoc, node);
   }
-  return derefYamlNode(yamlDoc, node);
+  yamlAliasExpansions += 1;
+  if (yamlAliasExpansions > MAX_YAML_ALIAS_EXPANSIONS) {
+    throw new OcPathError(
+      `findOcPaths made more than ${MAX_YAML_ALIAS_EXPANSIONS} YAML alias expansions; the alias graph is too large to walk`,
+      "OC_PATH_ALIAS_LIMIT",
+    );
+  }
+  let target = yamlAliasTargets.get(node);
+  if (target === undefined) {
+    target = derefYamlNode(yamlDoc, node);
+    yamlAliasTargets.set(node, target);
+  }
+  return target;
 }
 
 const yamlOps: WalkOps<Node> = {
