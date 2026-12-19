@@ -74,8 +74,8 @@ Incoming lines larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 64 MiB) end the 
 
 ## omc serve
 
-`omc serve` runs the same engine behind a local HTTP API. It listens on `127.0.0.1` only. Every `/v1`
-request needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to start without one.
+`omc serve` runs the same engine behind a local HTTP API. It listens on `127.0.0.1` only. Every request except
+`GET /health` needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to start without one.
 
 ```bash
 OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
@@ -83,12 +83,31 @@ OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | `/v1/capabilities` | What this server supports |
+| GET | `/health` | `{status: "ok"}`, no token needed |
+| GET | `/v1/models` | One model, `omc` |
+| GET | `/v1/capabilities` | What this server supports, including the settings below |
 | POST | `/v1/runs` | `{prompt, session?}` returns 202 and `run_id` |
 | GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `run.completed`, `run.failed`, `run.cancelled` |
-| POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny` |
+| POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny`; 409 `approval_not_pending` once decided or timed out |
 | POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
-| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied |
+| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]` |
+| POST | `/v1/responses` | OpenAI-style response; `previous_response_id` continues its session, `conversation` names one; no streaming |
+| POST | `/api/jobs` | `{prompt, interval_seconds}` runs the prompt every interval; lives only as long as the server |
+| GET | `/api/jobs` | Jobs with `last_error` when a tick could not start |
 
 Requests without the bearer token get 401.
+
+Chat and responses requests:
+
+- A request without `X-OMC-Session-Id` gets a fresh session and folds all its messages into one prompt. The
+  last message must come from the user.
+- `X-OMC-Session-Id` continues the named session and sends only the last user message.
+- `Idempotency-Key` on a request that is not streamed returns the stored answer of the first request with that
+  key, and starts no new run.
+- `Read`, `Grep` and `Glob` run without asking; every other tool is denied. In a stream each tool use is sent as
+  `omc.tool.progress` with its name, unless `tool_progress_events` is `false`. A keep-alive comment goes out every
+  10 seconds.
+
+Approval requests wait 300 seconds for a decision and are denied after that. The `approval.requested` event
+carries a 500-character preview of the input with tokens redacted.
