@@ -6,8 +6,10 @@
 //
 // Invariants:
 // - The attempt is recorded as "intent" before the create request. A create answer that is lost, or a process that
-//   dies mid-request, leaves "intent" or "submit-unknown". Collect then looks for the batch in the provider list and
-//   adopts exactly one candidate; zero or several candidates hold the items. Nothing is resubmitted blindly.
+// dies mid-request, leaves "intent" or "submit-unknown". Collect then looks for the batch in the provider list and
+// adopts exactly one candidate; several candidates hold the items. A 5xx create answer with a complete list and no batch
+// in the window rejects the attempt. A held submission waits for "collect <task> --batch <remote-id>", the batch the
+// user names after checking the console. Nothing is resubmitted blindly.
 // - Results apply only to the attempt that owns the item. A duplicate or unknown result line is ignored.
 // - A target is written once. A target with other content is held, not overwritten. Symlinks are never followed.
 // - Nothing is billed for a target that cannot be written: the preview, the real run and retry refuse it first. A hold
@@ -48,6 +50,8 @@ const lstatOrNull = (path) => {
 };
 const now = () => new Date().toISOString();
 const sumCounts = (counts) => Object.values(counts).reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
+// A 5xx answer to create: a gateway can send it after the provider created the batch, so it is not a definite refusal.
+const isServerError = (status) => Number.isInteger(status) && status >= 500 && status <= 599;
 
 function apiKeyOf(ctx) {
   const name = ctx.profile.batch.apiKeyEnv ?? ctx.wire.defaultKeyEnv;
@@ -106,7 +110,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
     if (!fresh) continue;
     Object.assign(item, { attempt: attemptNo, status: 'pending', reason: null, holdReason: null, sourceSha256: fresh.sourceSha256 });
   }
-  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, error: null };
+  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, error: null, httpStatus: null };
   task.attempts.push(attempt);
   ledger.writeRecord(dir, task);
 
@@ -115,6 +119,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
     created = await ctx.wire.submit({ baseUrl: ctx.baseUrl, apiKey, requests });
   } catch (error) {
     attempt.error = error.message;
+    attempt.httpStatus = error.status ?? null;
     if (error.definite === true) {
       attempt.state = 'rejected';
       for (const item of task.items) {
@@ -246,6 +251,17 @@ async function reconcile(ctx, task, attempt, apiKey, lines) {
     lines.push(`task ${task.id}: adopted batch ${attempt.remoteId}, the only one of ${attempt.requestCount} requests created in the window; nothing was resubmitted`);
     return true;
   }
+  if (inWindow.length === 0 && isServerError(attempt.httpStatus)) {
+    // The list is complete (a partial one throws above) and holds no batch in the window, so the 5xx create answer created
+    // nothing and retry is safe. The window is the one the list was read for: a local clock more than RECONCILE_BEFORE_MS
+    // ahead of the provider places the batch before the window, and this check then misses it.
+    attempt.state = 'rejected';
+    for (const item of task.items) {
+      if (item.attempt === attempt.n) Object.assign(item, { status: 'failed', reason: `submission rejected: HTTP ${attempt.httpStatus}; no batch in the window` });
+    }
+    lines.push(`task ${task.id}: attempt ${attempt.n} rejected: HTTP ${attempt.httpStatus} on create and no batch in the window; nothing was created, retry is safe`);
+    return false;
+  }
   attempt.state = 'held';
   for (const item of task.items) {
     if (item.attempt === attempt.n) Object.assign(item, { status: 'held', holdReason: HELD_AMBIGUOUS, reason: `${inWindow.length} batches in the window` });
@@ -253,6 +269,25 @@ async function reconcile(ctx, task, attempt, apiKey, lines) {
   const named = inWindow.map((batch) => `${batch.remoteId} (${sumCounts(batch.requestCounts)} requests)`).join(', ');
   lines.push(`task ${task.id}: ${inWindow.length} batches in the window (${named || 'none'}); the items are held and nothing was resubmitted; check the provider console before any action`);
   return false;
+}
+
+// A held submission names its batch: the user checked the provider console and gives the id. The batch must exist and have been
+// created inside the window of the attempt, the window reconcile searches. It then becomes the submission and its held items
+// return to pending, so the normal collect reads and delivers its answers. Nothing is written for a refused batch.
+async function adoptHeld(ctx, task, attempt, apiKey, remoteId, lines) {
+  const batch = await ctx.wire.status({ baseUrl: ctx.baseUrl, apiKey, remoteId });
+  const at = Date.parse(attempt.intentAt);
+  const created = Date.parse(batch.createdAt);
+  if (!(created >= at - RECONCILE_BEFORE_MS && created <= at + RECONCILE_AFTER_MS)) {
+    throw new BatchError(EXIT.CONFIG, `task ${task.id}: batch ${remoteId} was not created in the window of attempt ${attempt.n}; refusing it, nothing was recorded`);
+  }
+  attempt.state = 'submitted';
+  attempt.remoteId = remoteId;
+  attempt.error = null;
+  for (const item of task.items) {
+    if (item.attempt === attempt.n && item.status === 'held') Object.assign(item, { status: 'pending', holdReason: null, reason: null });
+  }
+  lines.push(`task ${task.id}: batch ${remoteId} named for attempt ${attempt.n}; its results are collected`);
 }
 
 // Writes one target once. Returns null on success, or the reason it was held.
@@ -412,13 +447,18 @@ function summaryOf(task, attempt) {
   return [head, ...items.map((item) => `  ${item.id}: ${item.status}${detail(item)}`)];
 }
 
-// One pass over the task under its lock. Returns { settled, lines }.
-async function collectOnce(ctx, dir) {
+// One pass over the task under its lock. Returns { settled, lines }. batchId names the batch of a held attempt (null otherwise).
+async function collectOnce(ctx, dir, batchId) {
   const task = ledger.readRecord(dir);
   const apiKey = apiKeyOf(ctx);
   assertPinned(ctx, task, apiKey);
   const attempt = task.attempts.at(-1);
   const lines = [];
+  if (batchId !== null) {
+    if (attempt.state !== 'held') throw new BatchError(EXIT.CONFIG, `task ${task.id}: --batch names the batch of a held submission; attempt ${attempt.n} is ${attempt.state}`);
+    await adoptHeld(ctx, task, attempt, apiKey, batchId, lines);
+    ledger.writeRecord(dir, task);
+  }
   if (attempt.state === 'intent' || attempt.state === 'submit-unknown') {
     await reconcile(ctx, task, attempt, apiKey, lines);
     ledger.writeRecord(dir, task);
@@ -437,7 +477,7 @@ async function collectOnce(ctx, dir) {
     ledger.writeRecord(dir, task);
   }
   if (attempt.state === 'held') {
-    lines.push(`task ${task.id}: attempt ${attempt.n} is held; decide manually, retry is refused`);
+    lines.push(`task ${task.id}: attempt ${attempt.n} is held; check the provider console, then collect ${task.id} --batch <remote-id> names the batch of this submission; retry is refused until then`);
     return { settled: true, lines };
   }
   if (attempt.state === 'collected' || attempt.state === 'rejected') {
@@ -447,12 +487,15 @@ async function collectOnce(ctx, dir) {
   throw new BatchError(EXIT.FAILURE, `task ${task.id}: attempt ${attempt.n} is ${attempt.state}`);
 }
 
-async function collect(ctx, taskId, { wait, timeoutMs }) {
+async function collect(ctx, taskId, { wait, timeoutMs, batchId = null }) {
   const dir = ledger.taskDir(ctx.store, taskId);
   const started = Date.now();
   let delay = WAIT_FIRST_MS;
+  let named = batchId;
   for (;;) {
-    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir));
+    // The named batch is taken once: after it the attempt is no longer held.
+    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named));
+    named = null;
     if (outcome.settled || !wait) return outcome.lines;
     if (timeoutMs !== null && Date.now() - started >= timeoutMs) {
       return [...outcome.lines, `task ${taskId}: still running after the timeout; collect again later`];
@@ -470,7 +513,7 @@ async function retry(ctx, taskId, { maxOutputTokens }) {
     assertPinned(ctx, task, apiKey);
     const last = task.attempts.at(-1);
     if (last.state !== 'collected' && last.state !== 'rejected') {
-      const hint = last.state === 'held' ? ' (a held submission needs a manual decision)' : '';
+      const hint = last.state === 'held' ? ` (name its batch with collect ${task.id} --batch <remote-id>)` : '';
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: attempt ${last.n} is ${last.state}; collect it first${hint}`);
     }
     const delivered = reapplyHeld(task);

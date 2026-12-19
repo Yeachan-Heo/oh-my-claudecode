@@ -7,9 +7,10 @@
 // Client seam (the engine calls only these): name, defaultBaseUrl, defaultKeyEnv, customIdMax, customIdOf(engineId),
 // submit, status, results, list, probe, cancel. Every call throws WireError. `definite` is true when nothing was created:
 // a 4xx answer, a 529 (overloaded) answer, or a connection that failed before the request was processed (name resolution,
-// a refused connection, a TLS certificate error, a redirect answer). A resubmission is then safe. Reads (status, list,
-// probe, results) retry transient failures (429, 5xx, a dropped connection, a body that stops) inside the wire; creates
-// and cancels are never retried here. The results URL is built from the endpoint and the batch id: the answer's
+// a refused connection, a TLS certificate error, a redirect answer). A resubmission is then safe. `status` is the HTTP
+// status of an answer that was an HTTP error (null otherwise), so the engine can tell a 5xx answer from a dropped connection.
+// Reads (status, list, probe, results) retry transient failures (429, 5xx, a dropped connection, a body that stops) inside
+// the wire; creates and cancels are never retried here. The results URL is built from the endpoint and the batch id: the answer's
 // results_url is only checked for presence, so the key never travels to an address the endpoint did not give us.
 
 const { setTimeout: sleep } = require('node:timers/promises');
@@ -33,12 +34,13 @@ const OUTCOMES = Object.freeze(['errored', 'canceled', 'expired']);
 const REFUSED_CODE_RE = /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_|UNABLE_TO_|ERR_TLS_|ERR_SSL_)/;
 
 class WireError extends Error {
-  constructor(message, definite, { transient = false, retryAfterMs = null } = {}) {
+  constructor(message, definite, { transient = false, retryAfterMs = null, status = null } = {}) {
     super(message);
     this.name = 'WireError';
     this.definite = definite;
     this.transient = transient;
     this.retryAfterMs = retryAfterMs;
+    this.status = status;
   }
 }
 
@@ -114,7 +116,7 @@ async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, cont
     // 429 and 5xx are transient for the reads.
     const transient = response.status === 429 || response.status >= 500;
     const definite = (response.status >= 400 && response.status < 500) || response.status === 529;
-    throw new WireError(mask(text), definite, { transient, retryAfterMs: retryAfterOf(response) });
+    throw new WireError(mask(text), definite, { transient, retryAfterMs: retryAfterOf(response), status: response.status });
   }
   return response;
 }
@@ -188,6 +190,7 @@ async function status({ baseUrl, apiKey, remoteId }) {
     processingStatus: batch.processing_status ?? null,
     requestCounts: batch.request_counts ?? {},
     resultsUrl: batch.results_url ?? null,
+    createdAt: batch.created_at ?? null,
   };
 }
 
@@ -237,8 +240,8 @@ async function results({ baseUrl, apiKey, remoteId, idleMs = RESULTS_IDLE_MS }) 
 }
 
 // Lists batches, newest first, one page of PAGE_LIMIT at a time. Paging stops at the first page that reaches a batch created
-// before notBefore, since every later page is older. Throws when MAX_PAGES do not reach that point: a partial list cannot
-// prove a match.
+// before notBefore, since every later page is older. Throws when MAX_PAGES do not reach that point, or when a page is empty
+// while more follow: a partial list cannot prove a match, and a complete list is the only proof that no batch exists.
 async function list({ baseUrl, apiKey, notBefore }) {
   const out = [];
   let afterId = null;
@@ -251,7 +254,8 @@ async function list({ baseUrl, apiKey, notBefore }) {
       out.push({ remoteId: batch.id, createdAt: batch.created_at, requestCounts: batch.request_counts ?? {} });
     }
     const oldest = body.data.at(-1);
-    if (body.has_more !== true || oldest === undefined) return out;
+    if (body.has_more !== true) return out;
+    if (oldest === undefined) throw new WireError('the list says more batches follow on an empty page; the list is partial', false);
     if (Date.parse(oldest.created_at) < notBefore) return out;
     afterId = oldest.id;
   }
