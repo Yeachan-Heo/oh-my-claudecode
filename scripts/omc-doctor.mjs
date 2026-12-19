@@ -1824,11 +1824,14 @@ const secretText = (file) => {
 };
 // Whether the repository of root shows a trace of a scanner: null when root is not in a git repository, otherwise true or false.
 const secretScanTrace = (root) => {
-  const result = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+  const result = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--show-toplevel', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
   if (result.error || result.status !== 0) return null;
-  const hooks = path.resolve(root, result.stdout.trim());
+  // One line per argument: the top of the work tree, then the hooks directory relative to root (git prints it relative to the -C directory).
+  const [top, gitHooks] = result.stdout.split('\n');
+  if (!top) return null;
+  const hooks = path.resolve(root, gitHooks);
   const files = [
-    ...SECRET_FILES.map((rel) => ({ file: path.join(root, rel), byName: SECRET_BY_NAME.has(rel) })),
+    ...SECRET_FILES.map((rel) => ({ file: path.join(top, rel), byName: SECRET_BY_NAME.has(rel) })),
     { file: path.join(hooks, 'pre-commit'), byName: false },
   ];
   return files.some(({ file, byName }) => {
