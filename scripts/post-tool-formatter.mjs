@@ -59,8 +59,6 @@ async function logErrors(cwd, filePath, errors) {
  * edit, or nothing changed. Formatter failures are logged to formatter.log; the caller treats a throw as no note.
  */
 export async function formatterContextFor({ toolName, filePath, cwd }) {
-  // With the auto-check on, its own process runs the formatters before the linter, so this stays silent.
-  if (process.env.OMC_AUTO_CHECK === '1') return null;
   if (!EDIT_TOOLS.has(toolName) || typeof filePath !== 'string' || filePath === '') return null;
 
   // Without the switch no config file is read and no process starts.

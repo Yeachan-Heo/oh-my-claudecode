@@ -4,7 +4,9 @@
 // services/site/src/docs/content/br/formatters.mdx (behaviour and table) and
 // packages/core/src/formatter/builtins.ts (commands and detection). Opt-in: see scripts/post-tool-formatter.mjs.
 // Trust: a built-in whose detection finds a binary in the project (node_modules/.bin, vendor/bin) runs that binary, as the project's
-// own tooling would. Only the user config adds commands (see loadFormatterSetting).
+// own tooling would. Some of these tools also run the project's own configuration: `mix format` evaluates .formatter.exs (and its
+// plugins), rubocop and standardrb load the `require:` entries of .rubocop.yml, prettier runs prettier.config.js or .prettierrc.js.
+// Those run with the user's environment once OMC_FORMATTER=1 is set. Only the user config adds commands (see loadFormatterSetting).
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -16,8 +18,13 @@ import { readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
 const BUILTINS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'formatters.json'), 'utf8')).formatters;
+// One budget for the detection probes and the formatter runs of one edit. The hook entry that runs them has a timeout of 15 s
+// (hooks/hooks.json), so the budget leaves room for the rules and directory context of the same call.
+const FORMAT_BUDGET_MS = 8_000;
 const FORMAT_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
+// A .cmd or .bat file starts only through a shell, which spawnSync does not use here.
+const NEEDS_SHELL = /\.(?:cmd|bat)$/i;
 const ERROR_TEXT_CHARS = 200;
 
 function isPlainObject(value) {
@@ -147,7 +154,7 @@ function findExecutable(name) {
     if (!dir) continue;
     for (const suffix of suffixes) {
       const candidate = join(dir, `${name}${suffix}`);
-      if (isExecutableFile(candidate)) return candidate;
+      if (!NEEDS_SHELL.test(candidate) && isExecutableFile(candidate)) return candidate;
     }
   }
   return null;
@@ -182,6 +189,8 @@ function declaresPackage(manifest, name) {
 
 // The bin of a package the nearest package.json declares, from that package's node_modules/.bin.
 function packageBin(name, bin, context) {
+  // On Windows the bin is a shell shim or a .cmd file: spawnSync cannot start either, so the package formatters do not run there.
+  if (process.platform === 'win32') return null;
   for (const dir of ancestorsWithin(context.file, context.root)) {
     if (!declaresPackage(readJsonOrNull(join(dir, 'package.json')), name)) continue;
     const path = join(dir, 'node_modules', '.bin', bin);
@@ -190,13 +199,22 @@ function packageBin(name, bin, context) {
   return null;
 }
 
+function leftMs(deadline) {
+  return Math.max(0, deadline - Date.now());
+}
+
+// spawnSync reads a timeout of 0 as no timeout, so a run always gets at least 1 ms.
+function timeoutWithin(capMs, deadline) {
+  return Math.max(1, Math.min(capMs, leftMs(deadline)));
+}
+
 // Runs `program probe...` in the project and checks exit status 0 and the first output line.
 function probeHolds(predicate, context) {
-  if (!context.program) return false;
+  if (!context.program || leftMs(context.deadline) === 0) return false;
   const result = spawnSync(context.program, predicate.probe, {
     cwd: context.root,
     encoding: 'utf8',
-    timeout: PROBE_TIMEOUT_MS,
+    timeout: timeoutWithin(PROBE_TIMEOUT_MS, context.deadline),
     stdio: ['ignore', 'pipe', 'ignore'],
     windowsHide: true,
   });
@@ -238,8 +256,8 @@ function holds(predicate, context) {
 }
 
 // The argv to run for an entry on this file, or null when a requirement is not met.
-function planFor(entry, file, root) {
-  const context = { file, root, program: null };
+function planFor(entry, file, root, deadline) {
+  const context = { file, root, program: null, deadline };
   if (!(entry.requires ?? []).every((predicate) => holds(predicate, context))) return null;
   const [command, ...args] = entry.command;
   return {
@@ -259,13 +277,13 @@ function clipText(text) {
   return Array.from(singleLine(text)).slice(0, ERROR_TEXT_CHARS).join('');
 }
 
-function runFormatter(plan, root) {
+function runFormatter(plan, root, deadline) {
   const [program, ...args] = plan.argv;
   const result = spawnSync(program, args, {
     cwd: root,
     env: { ...process.env, ...plan.environment },
     encoding: 'utf8',
-    timeout: FORMAT_TIMEOUT_MS,
+    timeout: timeoutWithin(FORMAT_TIMEOUT_MS, deadline),
     stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
   });
@@ -287,10 +305,10 @@ function realpathOrNull(path) {
 /**
  * Formats one file with the first matching formatter that succeeds. Returns `{ changed, formatter, errors }`: `formatter` is
  * the name that ran successfully (or null), `changed` tells whether its output differs from the file before, and `errors`
- * lists one `name: reason` line per formatter that failed. A file outside the project, under node_modules, not a regular
+ * lists one `name: reason` line per formatter that failed. `budgetMs` bounds the probes and the runs of the whole call. A file outside the project, under node_modules, not a regular
  * file, or with no matching formatter is left alone.
  */
-export function formatAfterEdit({ filePath, cwd, config }) {
+export function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGET_MS }) {
   const outcome = { changed: false, formatter: null, errors: [] };
   const entries = formatterEntries(config);
   if (entries.length === 0) return outcome;
@@ -308,10 +326,20 @@ export function formatAfterEdit({ filePath, cwd, config }) {
   } catch {
     return outcome;
   }
+  // The budget covers every candidate: once it is used up, the remaining candidates are not tried.
+  const deadline = Date.now() + budgetMs;
   for (const entry of candidates) {
-    const plan = planFor(entry, file, root);
+    if (leftMs(deadline) === 0) {
+      outcome.errors.push(`${entry.name}: time budget used up`);
+      break;
+    }
+    const plan = planFor(entry, file, root, deadline);
     if (plan === null) continue;
-    const run = runFormatter(plan, root);
+    if (leftMs(deadline) === 0) {
+      outcome.errors.push(`${entry.name}: time budget used up`);
+      break;
+    }
+    const run = runFormatter(plan, root, deadline);
     if (!run.ok) {
       outcome.errors.push(`${entry.name}: ${run.error}`);
       continue;

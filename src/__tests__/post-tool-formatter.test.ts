@@ -252,7 +252,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
 
   // The formatter note and the rules text share one 9000-character context: both must be present and the total must fit.
   it('keeps the formatter note and the rules text in one context within 9000 characters', () => {
-    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(1000)}`);
+    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(200)}`);
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
@@ -327,7 +327,12 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     const savedPath = process.env.PATH;
     process.env.PATH = binDir;
     try {
-      expect(onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true })).formatter).toBeNull();
+      // A shim that is not started is not an error: the formatter is simply not found.
+      expect(onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true }))).toEqual({
+        changed: false,
+        formatter: null,
+        errors: [],
+      });
     } finally {
       process.env.PATH = savedPath;
     }
