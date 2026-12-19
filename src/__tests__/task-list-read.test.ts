@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { createCompactCheckpoint } from '../hooks/pre-compact/index.js';
-import { renderTodosWithCurrent } from '../hud/elements/todos.js';
+import { renderTodos, renderTodosWithCurrent } from '../hud/elements/todos.js';
 import {
   hudTodos,
   listSessionKeys,
@@ -60,6 +60,33 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+describe('abandoned tasks in the HUD', () => {
+  it('a dropped task is not counted: the HUD shows the working task of the open ones', async () => {
+    const sid = session();
+    saveList(sid, [
+      { content: 'Alpha', status: 'in_progress' },
+      { content: 'Beta', status: 'pending' },
+    ]);
+    L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { drop: [1] } }, writerEnv());
+
+    const record = await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+
+    expect(record?.items.map((item) => item.status)).toEqual(['abandoned', 'in_progress']);
+    expect(renderTodosWithCurrent(record?.items ?? [])?.replace(ANSI, '')).toBe('todos:0/1 (working: Beta)');
+    expect(renderTodos(record?.items ?? [])?.replace(ANSI, '')).toBe('todos:0/1');
+  });
+
+  it('a list of abandoned tasks alone is shown as nothing', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'abandoned' }]);
+
+    const record = await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: LOGS });
+
+    expect(renderTodosWithCurrent(record?.items ?? [])).toBeNull();
+    expect(renderTodos(record?.items ?? [])).toBeNull();
+  });
 });
 
 describe('readAgentList', () => {
@@ -226,5 +253,17 @@ describe('listSessionKeys and newestListSession', () => {
     expect(await listSessionKeys('../escape', writerEnv())).toEqual([]);
     expect(await newestListSession(writerEnv())).toBe(newer);
     expect(await newestListSession({ OMC_TASK_LIST_LOG_DIR: join(LOGS, 'empty') })).toBeNull();
+  });
+});
+
+describe('listSessionKeys', () => {
+  it('lists the keys of the lists of a session, and no key for a session without a list or an unsafe id', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Main', status: 'pending' }]);
+    saveList(sid, [{ content: 'Worker', status: 'pending' }], 'worker-1');
+
+    expect((await listSessionKeys(sid, writerEnv())).sort()).toEqual(['main', 'worker-1']);
+    expect(await listSessionKeys('no-such-session', writerEnv())).toEqual([]);
+    expect(await listSessionKeys('../escape', writerEnv())).toEqual([]);
   });
 });
