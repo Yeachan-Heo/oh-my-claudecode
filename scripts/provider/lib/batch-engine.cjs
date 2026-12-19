@@ -460,7 +460,7 @@ function summaryOf(task, attempt) {
 }
 
 // One pass over the task under its lock. Returns { settled, lines }. batchId names the batch of a held attempt (null otherwise).
-async function collectOnce(ctx, dir, batchId) {
+async function collectOnce(ctx, dir, batchId = null) {
   const task = ledger.readRecord(dir);
   const apiKey = apiKeyOf(ctx);
   assertPinned(ctx, task, apiKey);
