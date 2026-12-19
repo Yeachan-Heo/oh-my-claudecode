@@ -172,6 +172,56 @@ describe('omc backup', () => {
       expect(keptFiles.get('omc-config/project-config.jsonc')?.toString('utf8')).toContain('exa-project-key');
     });
 
+    it('masks the Feishu app secret at the top level and under an event, and any other credential-named key', async () => {
+      write(
+        join(claudeDir, '.omc-config.json'),
+        JSON.stringify({
+          notifications: {
+            feishu: { enabled: true, appId: 'cli_x', appSecret: 's3cr3t', chatId: 'oc_1' },
+            events: { 'session-start': { enabled: true, feishu: { appSecret: 'ev-secret' } } },
+          },
+          env: { OPENAI_API_KEY: 'openai-key', GITHUB_TOKEN: 'gh-token', maxTokens: 4096 },
+        }),
+      );
+
+      const { code, file } = await exportTo('feishu-masked.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      expect(config).not.toContain('s3cr3t');
+      expect(config).not.toContain('ev-secret');
+      expect(config).not.toContain('openai-key');
+      expect(config).not.toContain('gh-token');
+      expect(config).toContain('"appSecret": "[redacted]"');
+      expect(config).toContain('"appId": "cli_x"');
+      expect(config).toContain('"maxTokens": 4096');
+    });
+
+    it('exports a configuration file that is a symbolic link, masked as the file it points to', async () => {
+      const target = join(root, 'dotfiles', 'omc-config.json');
+      write(target, '{"notifications":{"telegram":{"botToken":"tg-link-token","chatId":"1"}}}');
+      rmSync(join(claudeDir, '.omc-config.json'));
+      symlinkSync(target, join(claudeDir, '.omc-config.json'));
+
+      const { code, file } = await exportTo('config-link.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      expect(config).toContain('"chatId": "1"');
+      expect(config).not.toContain('tg-link-token');
+    });
+
+    it('fails and writes nothing when a configuration symbolic link points at a missing file', async () => {
+      rmSync(join(claudeDir, '.omc-config.json'));
+      symlinkSync(join(root, 'dotfiles', 'gone.json'), join(claudeDir, '.omc-config.json'));
+
+      const { code, file } = await exportTo('config-dangling.ndjson');
+
+      expect(code).toBe(1);
+      expect(existsSync(file)).toBe(false);
+      expect(errored.join('\n')).toMatch(/\.omc-config\.json/);
+    });
+
     it('adds the logs directory only with --include-logs', async () => {
       const plain = await exportTo('plain.ndjson');
       const withLogs = await exportTo('logs.ndjson', { includeLogs: true });
