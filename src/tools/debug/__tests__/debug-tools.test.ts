@@ -83,6 +83,7 @@ beforeAll(() => {
     JSON.stringify({
       adapters: {
         fake: { command: process.execPath, args: [fakePath] },
+        'fake-memory': { command: process.execPath, args: [fakePath, '--memory'] },
         'fake-attach': { command: process.execPath, args: [fakePath], attachDefaults: { mode: 'local', pid: 1 } },
         'fake-lang': { command: process.execPath, args: [fakePath], fileTypes: ['.fakelang'] },
         'fake-skip': { command: process.execPath, args: [fakePath], skipAttachRequest: true },
@@ -298,6 +299,71 @@ describe('debug tool breakpoint reports and the no-session message', () => {
     const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3, condition: 'x > 1' });
     expect(set.isError).toBe(true);
     expect(text(set)).toContain('supportsConditionalBreakpoints');
+  }, 30_000);
+});
+
+describe('debug tool inspection, custom requests and data breakpoints', () => {
+  // Each test closes its own session, so a failing one cannot leave an adapter that breaks the next.
+  afterEach(async () => {
+    await shutdownDebugSessions();
+  });
+
+  it('reads memory at the memory reference, with the count', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-memory' });
+    const read = await call({ action: 'read_memory', memory_reference: '0x1000', count: 2 });
+    expect(read.isError).toBeFalsy();
+    expect(text(read)).toContain('address: 0x1000');
+    expect(text(read)).toContain('unreadable: 2');
+    expect(text(read)).toContain('data: AQID');
+    expect(sentCommands('readMemory').at(-1)).toEqual({ memoryReference: '0x1000', count: 2 });
+  }, 30_000);
+
+  it('refuses read_memory without a count', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-memory' });
+    const read = await call({ action: 'read_memory', memory_reference: '0x1000' });
+    expect(read.isError).toBe(true);
+    expect(text(read)).toContain('count is required for read_memory');
+  }, 30_000);
+
+  it('disassembles from the instruction pointer of the top frame when no memory reference is given', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-memory' });
+    const disassembled = await call({ action: 'disassemble', instruction_count: 2 });
+    expect(disassembled.isError).toBeFalsy();
+    expect(sentCommands('disassemble').at(-1)).toEqual({ memoryReference: 'ip-1', instructionCount: 2, resolveSymbols: true });
+    expect(text(disassembled)).toContain('0x1000 nop');
+  }, 30_000);
+
+  it('refuses disassemble without a memory reference when the top frame has no instruction pointer', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const disassembled = await call({ action: 'disassemble', instruction_count: 2 });
+    expect(disassembled.isError).toBe(true);
+    expect(text(disassembled)).toContain('requires memory_reference unless');
+  }, 30_000);
+
+  it('refuses an instruction count below 1', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-memory' });
+    const disassembled = await call({ action: 'disassemble', memory_reference: '0x1000', instruction_count: 0 });
+    expect(disassembled.isError).toBe(true);
+    expect(text(disassembled)).toContain('instruction_count must be at least 1');
+  }, 30_000);
+
+  it('refuses a custom request for a request the debug actions send', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const before = sentCommands('continue').length;
+    const sent = await call({ action: 'custom_request', command: 'continue', arguments: '{"threadId":1}' });
+    expect(sent.isError).toBe(true);
+    expect(text(sent)).toContain('is sent by its own debug action');
+    expect(sentCommands('continue')).toHaveLength(before);
+  }, 30_000);
+
+  it('refuses a data breakpoint whose adapter lists no write access', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    await call({ action: 'data_breakpoint_info', name: 'ro' });
+    const before = sentCommands('setDataBreakpoints').length;
+    const set = await call({ action: 'set_data_breakpoint', data_id: 'd-ro' });
+    expect(set.isError).toBe(true);
+    expect(text(set)).toContain('cannot stop on writes');
+    expect(sentCommands('setDataBreakpoints')).toHaveLength(before);
   }, 30_000);
 });
 

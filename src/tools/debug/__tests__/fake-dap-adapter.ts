@@ -51,6 +51,7 @@ function serve(input, output) {
           supportsWriteMemoryRequest: true,
           supportsModulesRequest: true,
           supportsLoadedSourcesRequest: true,
+          supportsReadMemoryRequest: args.includes('--memory'),
         });
         emit('initialized');
         return;
@@ -90,7 +91,7 @@ function serve(input, output) {
         respond(request, { threads: [{ id: 1, name: 'main' }] });
         return;
       case 'stackTrace':
-        respond(request, { stackFrames: [{ id: 1, name: '<module>', line: 3, column: 1, source: { name: 'prog.py', path: programPath } }], totalFrames: 1 });
+        respond(request, { stackFrames: [{ id: 1, name: '<module>', line: 3, column: 1, source: { name: 'prog.py', path: programPath }, instructionPointerReference: args.includes('--memory') ? 'ip-1' : undefined }], totalFrames: 1 });
         return;
       case 'evaluate':
         if (request.arguments.expression === 'boom') {
@@ -110,13 +111,16 @@ function serve(input, output) {
         respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
         return;
       case 'dataBreakpointInfo':
-        respond(request, { dataId: 'd1', description: 'x', accessTypes: ['write'] });
+        respond(request, { dataId: request.arguments.name === 'ro' ? 'd-ro' : 'd1', description: 'x', accessTypes: request.arguments.name === 'ro' ? ['read'] : ['write'] });
         return;
       case 'setDataBreakpoints':
         respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
         return;
       case 'disassemble':
         respond(request, { instructions: [{ address: '0x1000', instruction: 'nop' }, { address: '0x1001', instruction: 'ret' }] });
+        return;
+      case 'readMemory':
+        respond(request, { address: '0x1000', unreadableBytes: 2, data: 'AQID' });
         return;
       case 'writeMemory':
         respond(request, { bytesWritten: Buffer.from(request.arguments.data, 'base64').length });
