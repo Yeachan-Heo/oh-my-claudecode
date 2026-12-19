@@ -101,6 +101,11 @@ import {
 } from "./model-contract.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
+  assertWorkerBinaryAttested,
+  attestWorkerBinary,
+  type WorkerBinaryAttestation,
+} from "./binary-attestation.js";
+import {
   createTeamSession,
   spawnOwnedWorkerInPane,
   deliverStartupInbox,
@@ -2291,6 +2296,7 @@ async function spawnV2Worker(
   };
   let startupContext: StartupPaneContext;
   try {
+    assertWorkerBinaryAttested(opts.agentType, launchDescriptor.binary_attestation);
     startupContext = await spawnOwnedWorkerInPane(
       opts.sessionName,
       ownership,
@@ -2823,6 +2829,15 @@ async function cleanupRecoveryPaneAttempt(
   return false;
 }
 
+function recoveryDescriptorError(
+  error: unknown,
+): RecoverDeadWorkerV2Error {
+  return error instanceof Error &&
+    error.message.startsWith("worker_binary_attestation_failed:")
+    ? "worker_binary_attestation_failed"
+    : "launch_descriptor_unresolvable";
+}
+
 async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
@@ -2840,6 +2855,7 @@ async function buildRecoveryPaneContext(
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
+  assertWorkerBinaryAttested(descriptor.provider, descriptor.binary_attestation);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -5116,8 +5132,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 if (!pending.startupContext)
                   return { ok: false, error: "worker_activation_failed" };
                 pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
-              } catch {
-                return { ok: false, error: "launch_descriptor_unresolvable" };
+              } catch (error) {
+                return { ok: false, error: recoveryDescriptorError(error) };
               }
             }
             const expected = {
@@ -5492,11 +5508,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             paneAttemptId,
             instance.instance_id,
           );
-        } catch {
-          return { ok: false, error: "launch_descriptor_unresolvable" };
+        } catch (error) {
+          return { ok: false, error: recoveryDescriptorError(error) };
         }
         pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
         try {
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -6721,6 +6741,9 @@ export async function startTeamV2(
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
   const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
+  const resolvedBinaryAttestations: Partial<
+    Record<CliAgentType, WorkerBinaryAttestation>
+  > = {};
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
@@ -6781,6 +6804,13 @@ export async function startTeamV2(
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
+  for (const agentType of effectiveAgentTypes) {
+    const attestation = attestWorkerBinary(
+      agentType,
+      resolvedBinaryPaths[agentType]!,
+    );
+    if (attestation) resolvedBinaryAttestations[agentType] = attestation;
+  }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
@@ -6791,6 +6821,10 @@ export async function startTeamV2(
   }
 
   return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+    // A binary swapped after preflight is refused before any state exists.
+    for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
+      assertWorkerBinaryAttested(agentType, attestation);
+    }
     // Reserve the name before creating any state, worktree, pane, or provider
     // effect.  The reservation remains external and blocks same-name startup
     // until this incarnation is either fully activated or safely released.
@@ -6962,7 +6996,7 @@ export async function startTeamV2(
         const promptArgs = transportPrompt
           ? getPromptModeArgs(assignment.agentType, transportPrompt)
           : [];
-        const descriptor = buildValidatedWorkerLaunchDescriptor(
+        const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
           assignment.agentType,
           {
             teamName: sanitized,
@@ -6974,6 +7008,10 @@ export async function startTeamV2(
           },
           promptArgs,
         );
+        const attestation = resolvedBinaryAttestations[assignment.agentType];
+        const descriptor: WorkerLaunchDescriptor = attestation
+          ? { ...builtDescriptor, binary_attestation: attestation }
+          : builtDescriptor;
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
