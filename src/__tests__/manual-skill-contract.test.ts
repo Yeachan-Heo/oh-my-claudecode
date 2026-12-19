@@ -7,9 +7,15 @@ import { parseFrontmatter } from '../utils/frontmatter.js';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 
-/** Manual-only skills (`disable-model-invocation: true`), one per line, sorted by name. */
+/**
+ * Skills that are run by hand only: each has disable-model-invocation: true, its
+ * relative references/ and scripts/ links resolve, and its SKILL.md stays under
+ * maxBytes. One entry per skill, sorted by name.
+ */
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'adversarial-qa', maxBytes: 6500 },
+  { name: 'agent-reproduce-align', maxBytes: 8192 },
+  { name: 'agent-reproduce-feature', maxBytes: 8192 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'deep-dive', maxBytes: 700 },
   { name: 'find-simplifications', maxBytes: 6000 },
@@ -29,8 +35,22 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'writer-memory', maxBytes: 700 },
 ];
 
-// Relative links to bundled files, e.g. `references/scan.md` or `scripts/run.mjs`.
-const RELATIVE_LINK = /(?<![\w./-])((?:references|scripts)\/[\w./-]+)/g;
+// A relative link starts at the beginning of a token: after whitespace, a
+// backtick, a quote, an opening parenthesis, a closing brace of a variable such
+// as ${CLAUDE_SKILL_DIR}, or a slash after it.
+const RELATIVE_LINK = /(?:^|[\s`"'(}/])((?:references|scripts)\/[A-Za-z0-9_./-]+)/gm;
+
+function skillDir(name: string): string {
+  return join(SKILLS_DIR, name);
+}
+
+function relativeLinks(text: string): string[] {
+  const links = new Set<string>();
+  for (const match of text.matchAll(RELATIVE_LINK)) {
+    links.add(match[1].replace(/\.+$/, ''));
+  }
+  return [...links].sort();
+}
 
 describe('manual skill contract', () => {
   it('lists manual skills sorted by name, one entry each', () => {
@@ -40,16 +60,17 @@ describe('manual skill contract', () => {
   });
 
   it.each(MANUAL_SKILLS)('$name is manual-only, links to existing files, and stays small', ({ name, maxBytes }) => {
-    const skillDir = join(SKILLS_DIR, name);
-    const skillPath = join(skillDir, 'SKILL.md');
+    const skillPath = join(skillDir(name), 'SKILL.md');
     const source = readFileSync(skillPath, 'utf-8');
-    const { metadata, body } = parseFrontmatter(source);
+    const { metadata } = parseFrontmatter(source);
 
     expect(metadata['disable-model-invocation'], `${name} disable-model-invocation`).toBe('true');
 
-    for (const match of body.matchAll(RELATIVE_LINK)) {
-      const target = join(skillDir, match[1]);
-      expect(existsSync(target), `${name} links to missing ${match[1]}`).toBe(true);
+    // Links resolve against the skill directory, or against the repository root for
+    // repo-level scripts a skill tells the user to run (for example `scripts/tool-prompt-probe.mjs`).
+    for (const link of relativeLinks(source)) {
+      const resolved = existsSync(join(skillDir(name), link)) || existsSync(join(REPO_ROOT, link));
+      expect(resolved, `${name} links to missing ${link}`).toBe(true);
     }
 
     expect(statSync(skillPath).size, `${name} SKILL.md bytes`).toBeLessThan(maxBytes);
