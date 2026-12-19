@@ -156,6 +156,7 @@ export function locationOf(directory: string): string {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: HOST_READ_TIMEOUT_MS,
+      windowsHide: true,
     }).trim();
     return realpathSync(resolve(absolute, common));
   } catch {
