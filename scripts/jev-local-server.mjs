@@ -4,7 +4,8 @@
  * OpenAI-compatible engine, so OMC_JEV_ENDPOINT can point at 127.0.0.1 and no key is sent.
  *
  * It listens on 127.0.0.1 only and accepts only the loopback Host header, so a web page cannot
- * reach it through DNS rebinding. Each question is one chat completion of one output token with
+ * reach it through DNS rebinding. It accepts only application/json POSTs, which a page on another
+ * origin cannot send without a CORS preflight that the server does not answer. Each question is one chat completion of one output token with
  * top logprobs: choice reads the letter of the criterion, score reads the digit of the scale
  * (answer = expected digit), noul reads the probability of "yes". An engine without logprobs gives
  * the answer from the reply text at confidence 0.5, and a log line says so. A question the engine
@@ -48,6 +49,30 @@ function criteriaDescriptions(criteria) {
   return Array.isArray(criteria) ? criteria : Object.values(criteria);
 }
 
+/** The text of one criterion: a string, or the {what} entry of the compaction module. Undefined when it is neither. */
+function criterionText(criterion) {
+  if (typeof criterion === "string") return criterion;
+  if (criterion !== null && typeof criterion === "object" && typeof criterion.what === "string") return criterion.what;
+  return undefined;
+}
+
+/**
+ * The text of a question's instructions: a string, or the {question, compare, focus} object of the compaction
+ * module. Null when it is neither.
+ */
+function instructionsText(instructions) {
+  if (!instructions) return "";
+  if (typeof instructions === "string") return instructions;
+  if (typeof instructions !== "object" || typeof instructions.question !== "string") return null;
+  const { question, compare = [], focus } = instructions;
+  if (!Array.isArray(compare) || !compare.every((item) => typeof item === "string")) return null;
+  if (focus !== undefined && typeof focus !== "string") return null;
+  const lines = [question];
+  if (compare.length > 0) lines.push(`Compare: ${compare.join(", ")}.`);
+  if (focus) lines.push(focus);
+  return lines.join("\n");
+}
+
 function validateQuestions(questions) {
   if (questions === null || typeof questions !== "object" || Array.isArray(questions)) {
     throw new HttpError(400, "questions must be an object");
@@ -58,6 +83,9 @@ function validateQuestions(questions) {
     if (question === null || typeof question !== "object" || !QUESTION_TYPES.has(question.type)) {
       throw new HttpError(400, `question "${name}" has an unknown type`);
     }
+    if (question.instructions && instructionsText(question.instructions) === null) {
+      throw new HttpError(400, `question "${name}" has instructions that are not text`);
+    }
     if (question.type === "noul") continue;
     const criteria = question.criteria;
     if (criteria === null || typeof criteria !== "object") {
@@ -66,6 +94,9 @@ function validateQuestions(questions) {
     const count = criteriaDescriptions(criteria).length;
     if (count < 1 || count > MAX_CRITERIA) {
       throw new HttpError(400, `question "${name}" needs 1 to ${MAX_CRITERIA} criteria`);
+    }
+    if (criteriaDescriptions(criteria).some((description) => criterionText(description) === undefined)) {
+      throw new HttpError(400, `question "${name}" has a criterion that is not text`);
     }
   }
   return entries;
@@ -83,17 +114,18 @@ function questionRule(question) {
 
 function questionPrompt(question, state) {
   const lines = [];
-  if (question.instructions) lines.push(String(question.instructions), "");
+  const instructions = instructionsText(question.instructions);
+  if (instructions) lines.push(instructions, "");
   lines.push("State:", JSON.stringify(state ?? null));
   if (question.type === "choice") {
     lines.push("", "Criteria:");
-    Object.values(question.criteria).forEach((description, index) => {
-      lines.push(`${LETTERS[index]}: ${description}`);
+    criteriaDescriptions(question.criteria).forEach((description, index) => {
+      lines.push(`${LETTERS[index]}: ${criterionText(description)}`);
     });
   } else if (question.type === "score") {
     lines.push("", "Scale:");
     criteriaDescriptions(question.criteria).forEach((description, index) => {
-      lines.push(`${index}: ${description}`);
+      lines.push(`${index}: ${criterionText(description)}`);
     });
   }
   return lines.join("\n");
@@ -232,6 +264,10 @@ async function answerQuestion({ name, question, state, base, model, fetchFn, tim
   return answerNoul(reply, log, name);
 }
 
+function isJsonContentType(value) {
+  return typeof value === "string" && value.split(";")[0].trim().toLowerCase() === "application/json";
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -280,6 +316,9 @@ export function createJevLocalServer({
     const { pathname } = new URL(req.url ?? "/", `http://${LOOPBACK_HOST}`);
     if (pathname !== JEV_LOCAL_PATH) return sendJson(res, 404, { error: "not found" });
     if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" }, { Allow: "POST" });
+    if (!isJsonContentType(req.headers["content-type"])) {
+      return sendJson(res, 415, { error: "content-type must be application/json" });
+    }
     const raw = await readBody(req);
     let payload;
     try {
