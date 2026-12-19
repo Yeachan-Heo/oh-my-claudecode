@@ -277,7 +277,8 @@ describe('runtime-v2 PR flow wiring', () => {
   });
 
   it('refuses OMC_TEAM_RESUME_BRANCH for a team of two workers', async () => {
-    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', 'named');
     vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
     const { startTeamV2 } = await import('../runtime-v2.js');
 
@@ -289,6 +290,22 @@ describe('runtime-v2 PR flow wiring', () => {
       cwd,
       pluginConfig: {},
     })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  it('refuses OMC_TEAM_RESUME_BRANCH under the PR flow, because the guard cannot push a resumed branch', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-flow',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1');
     expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
   });
 
