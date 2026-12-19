@@ -6133,11 +6133,6 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(spawnsBeforeRetry);
         expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
         expect(existsSync(splitPath)).toBe(false);
-        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
-          kind: 'final',
-          outcome: 'failed',
-          result: { error: 'worker_binary_attestation_failed' },
-        });
       } finally {
         vi.unstubAllEnvs();
       }

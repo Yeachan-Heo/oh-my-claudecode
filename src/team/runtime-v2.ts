@@ -2829,11 +2829,17 @@ async function cleanupRecoveryPaneAttempt(
   return false;
 }
 
+function isWorkerBinaryAttestationRefusal(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.message.startsWith("worker_binary_attestation_failed:")
+  );
+}
+
 function recoveryDescriptorError(
   error: unknown,
 ): RecoverDeadWorkerV2Error {
-  return error instanceof Error &&
-    error.message.startsWith("worker_binary_attestation_failed:")
+  return isWorkerBinaryAttestationRefusal(error)
     ? "worker_binary_attestation_failed"
     : "launch_descriptor_unresolvable";
 }
@@ -2871,6 +2877,8 @@ async function refuseRecoveryPane(
   paneAttemptId: string,
   error: unknown,
 ): Promise<RecoverDeadWorkerV2Error> {
+  if (!isWorkerBinaryAttestationRefusal(error))
+    return recoveryDescriptorError(error);
   const stopped = await withTeamInstanceLifecycleLock(
     instance.cwd,
     instance.team_name,
@@ -5655,10 +5663,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           };
         } catch (error) {
           // Refused before the provider spawn, so the split pane is empty: it is stopped the way the other refusals stop theirs.
-          if (
-            error instanceof Error &&
-            error.message.startsWith("worker_binary_attestation_failed:")
-          ) {
+          if (isWorkerBinaryAttestationRefusal(error)) {
             return {
               ok: false,
               error: await refuseRecoveryPane(
