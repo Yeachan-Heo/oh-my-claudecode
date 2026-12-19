@@ -1505,6 +1505,8 @@ function checkStarReminderAndExit() {
 
 function checkStarReminderInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  // RED MUTATION (reverted in the fix commit): the check runs inline, to show the slow-gh test catches it.
+  try { refreshStarReminderState(Date.now()); return; } catch {}
   try {
     const child = spawn(process.execPath, [__filename, CHECK_STAR_REMINDER_FLAG], {
       detached: true,
