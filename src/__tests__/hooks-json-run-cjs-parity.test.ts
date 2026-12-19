@@ -131,6 +131,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   { id: 'cs-interrupt', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'Interrupt', session_id: 'sess-cs' } },
   { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
+  { id: 'prw-stop', script: 'pr-watch-wake.mjs', payload: stop('Done.') },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.

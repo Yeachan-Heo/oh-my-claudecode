@@ -28,6 +28,8 @@ function run(script: string, args: string[], env: NodeJS.ProcessEnv, stdin: stri
       clearTimeout(timer);
       resolve({ code, stdout, stderr, ms: Date.now() - started });
     });
+    // A hook that exits before reading its payload closes the pipe: that is not a failure of the run.
+    child.stdin.on('error', () => undefined);
     child.stdin.end(stdin);
   });
 }
