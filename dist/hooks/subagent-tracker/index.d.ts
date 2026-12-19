@@ -12,6 +12,8 @@
  * Locking:  withFileLockSync from file-lock.ts (O_CREAT|O_EXCL advisory lock)
  */
 import { type WorktreeDirtyEvidence } from './worktree-evidence.js';
+import { resolveSubagentReport } from './report-source.js';
+export { resolveSubagentReport };
 export interface SubagentInfo {
     agent_id: string;
     agent_type: string;
@@ -37,6 +39,8 @@ export interface SubagentInfo {
     telemetry_note?: string;
     /** Bounded dirty-worktree evidence recorded on abnormal termination (#3663). */
     worktree_evidence?: WorktreeDirtyEvidence;
+    /** Completion-gate reminders already sent for this agent (OMC_SUBAGENT_STOP_GATE=1). */
+    stop_gate_attempts?: number;
 }
 export interface ToolUsageEntry {
     tool_name: string;
@@ -120,6 +124,8 @@ export interface HookOutput {
         stale_agents?: string[];
     };
     suppressOutput?: boolean;
+    decision?: "block";
+    reason?: string;
     systemMessage?: string;
 }
 export interface AgentIntervention {

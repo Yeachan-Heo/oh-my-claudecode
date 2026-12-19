@@ -34,6 +34,7 @@ interface ToolNameFilterOptions {
     includeDeepinit?: boolean;
     includeWiki?: boolean;
     includeTaskList?: boolean;
+    includeAgentResult?: boolean;
 }
 /**
  * Get tool names filtered by category.
