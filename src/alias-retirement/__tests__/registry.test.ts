@@ -112,10 +112,10 @@ describe('alias-retirement registry', () => {
     // Raised 93 -> 94 canonical when pr-program shipped as a real skill
     // directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(96);
+    expect(all).toHaveLength(97);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(94);
+    expect(canonical).toHaveLength(95);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
