@@ -20,8 +20,11 @@ import {
 import {
   wikiIngestTool,
   wikiAddTool,
+  wikiAddIndexTool,
   wikiQueryTool,
+  wikiQueryIndexTool,
   wikiReadTool,
+  wikiReadIndexTool,
   wikiListTool,
   wikiLintTool,
   wikiDeleteTool,
@@ -44,6 +47,7 @@ async function invokeAllWikiTools(workingDirectory: string): Promise<Array<{ nam
     { name: 'wiki_lint', result: await wikiLintTool.handler({ workingDirectory }) },
     { name: 'wiki_delete', result: await wikiDeleteTool.handler({ page: 'session-secret', workingDirectory }) },
     { name: 'wiki_lookup', result: await wikiLookupTool.handler({ name: 'session-secret', workingDirectory }) },
+    { name: 'wiki_read_id', result: await wikiReadIndexTool.handler({ id: 'note:1', workingDirectory }) },
   ];
 }
 
@@ -158,6 +162,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     expect(existsSync(secretPage)).toBe(true);
     expect(readFileSync(secretPage, 'utf8')).toBe(secretBefore);
     expect(existsSync(join(sessionRepo, '.omc', 'wiki', 'foreign-page.md'))).toBe(false);
+    expect(existsSync(join(sessionRepo, '.omc', 'state', 'index'))).toBe(false);
     expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'foreign-page.md'))).toBe(false);
     expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'aapanel-setup.md'))).toBe(true);
     expect(existsSync(join(srcDir, '.omc'))).toBe(false);
@@ -166,7 +171,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
   async function assertAllToolsRejectWithoutIo(workingDirectory: string): Promise<void> {
     const secretBefore = readFileSync(secretPage, 'utf8');
     const results = await invokeAllWikiTools(workingDirectory);
-    expect(results).toHaveLength(8);
+    expect(results).toHaveLength(9);
     for (const { name, result } of results) {
       expect(result.isError, name).toBe(true);
       const text = result.content[0].text;
@@ -182,7 +187,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     assertNoWikiIo(secretBefore);
   }
 
-  it('eight wiki tools reject a trusted subdirectory when fake git exits 1 and perform no reads/writes/deletes', async () => {
+  it('all wiki tools reject a trusted subdirectory when fake git exits 1 and perform no reads/writes/deletes', async () => {
     const bin = installFakeGit(tempDir, 'exit 1', 'exit /b 1');
     process.env.PATH = `${bin}${delimiter}${originalPath ?? ''}`;
     clearWorktreeCache();
@@ -191,13 +196,13 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     await assertAllToolsRejectWithoutIo('');
   });
 
-  it('eight wiki tools reject omitted workingDirectory when fake git exits 1', async () => {
+  it('all wiki tools reject omitted workingDirectory when fake git exits 1', async () => {
     const bin = installFakeGit(tempDir, 'exit 1', 'exit /b 1');
     process.env.PATH = `${bin}${delimiter}${originalPath ?? ''}`;
     clearWorktreeCache();
     const secretBefore = readFileSync(secretPage, 'utf8');
     const results = await invokeAllWikiTools(undefined as unknown as string);
-    expect(results).toHaveLength(8);
+    expect(results).toHaveLength(9);
     for (const { name, result } of results) {
       expect(result.isError, name).toBe(true);
       expect(result.content[0].text, name).toMatch(/git probe failed and was not used/);
@@ -205,7 +210,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     assertNoWikiIo(secretBefore);
   });
 
-  it('eight wiki tools reject absolute existing non-worktree stdout with no wiki IO', async () => {
+  it('all wiki tools reject absolute existing non-worktree stdout with no wiki IO', async () => {
     const bogus = join(tempDir, 'bogus-root');
     mkdirSync(bogus, { recursive: true });
     setGitShowToplevelProbeForTests(() => `${bogus}\n`);
@@ -213,7 +218,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     await assertAllToolsRejectWithoutIo(srcDir);
     await assertAllToolsRejectWithoutIo(undefined as unknown as string);
   });
-  it('eight wiki tools reject foreign worktree stdout with no wiki IO', async () => {
+  it('all wiki tools reject foreign worktree stdout with no wiki IO', async () => {
     setGitShowToplevelProbeForTests(() => `${foreignRepo}\n`);
     clearWorktreeCache();
     await assertAllToolsRejectWithoutIo(srcDir);
@@ -221,7 +226,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     await assertAllToolsRejectWithoutIo('');
   });
 
-  it('eight wiki tools reject trusted-root plus foreign subdirectory stdout with no wiki IO', async () => {
+  it('all wiki tools reject trusted-root plus foreign subdirectory stdout with no wiki IO', async () => {
     setGitShowToplevelProbeForTests((cwd) => {
       try {
         if (realpathSync(cwd) === realpathSync(sessionRepo)) {
@@ -237,7 +242,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
   });
 
 
-  it('eight wiki tools reject injectable EACCES/ETIMEDOUT/signal/malformed probes with no wiki IO', async () => {
+  it('all wiki tools reject injectable EACCES/ETIMEDOUT/signal/malformed probes with no wiki IO', async () => {
     const probes: Array<() => never | string> = [
       () => {
         const err = new Error('spawnSync git EACCES') as NodeJS.ErrnoException;
@@ -283,7 +288,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     clearWorktreeCache();
     await assertAllToolsRejectWithoutIo(srcDir);
   });
-  it('eight wiki tools reject omitted workingDirectory when trusted root has malformed .git and git returns 128', async () => {
+  it('all wiki tools reject omitted workingDirectory when trusted root has malformed .git and git returns 128', async () => {
     const broken = join(tempDir, 'broken-trusted');
     mkdirSync(broken, { recursive: true });
     writeFileSync(join(broken, '.git'), 'gitdir: /nonexistent-omc-3858-gitdir\n');
@@ -294,7 +299,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     clearWorktreeCache();
     const secretBefore = readFileSync(secretPage, 'utf8');
     const results = await invokeAllWikiTools(undefined as unknown as string);
-    expect(results).toHaveLength(8);
+    expect(results).toHaveLength(9);
     for (const { name, result } of results) {
       expect(result.isError, name).toBe(true);
       expect(result.content[0].text, name).toMatch(/git probe failed and was not used/);
@@ -334,5 +339,28 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     setGitShowToplevelProbeForTests(() => { throw gitExit(1, 'boom'); });
     clearWorktreeCache();
     await assertAllToolsRejectWithoutIo(foreignRepo);
+  });
+
+  it('the index variants fail closed with the switch on, and create no index file', async () => {
+    const previous = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    try {
+      setGitShowToplevelProbeForTests(() => { throw spawnEnoent(); });
+      clearWorktreeCache();
+      const secretBefore = readFileSync(secretPage, 'utf8');
+      const results = [
+        await wikiQueryIndexTool.handler({ query: 'session-secret', workingDirectory: srcDir }),
+        await wikiAddIndexTool.handler({ title: 'Foreign Page', content: 'should never be written', aliases: ['x'], workingDirectory: srcDir }),
+        await wikiReadIndexTool.handler({ id: 'note:1', workingDirectory: srcDir }),
+      ];
+      for (const result of results) {
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toMatch(/git probe failed and was not used/);
+      }
+      assertNoWikiIo(secretBefore);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = previous;
+    }
   });
 });

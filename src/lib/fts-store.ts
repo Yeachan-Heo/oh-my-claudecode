@@ -1,7 +1,7 @@
 /**
  * Shared SQLite FTS5 store.
  *
- * Opens a WAL database through an optional better-sqlite3 load (the native
+ * Opens a database through an optional better-sqlite3 load (the native
  * binding may be missing in a plugin cache, see mode-state-io.ts) and checks
  * that the SQLite build has FTS5. Consumers own their schema and version; this
  * module only opens, probes and reports a clear error when FTS5 is unusable.
@@ -65,10 +65,11 @@ export interface FtsDatabase {
 }
 
 /**
- * Open (creating the directory and file when missing) a WAL database and
- * confirm that FTS5 is compiled in. Throws FtsUnavailableError otherwise.
+ * Open (creating the directory and file when missing) a database in the given
+ * journal mode, WAL by default, and confirm that FTS5 is compiled in. Throws
+ * FtsUnavailableError otherwise.
  */
-export function openFtsDatabase(path: string): FtsDatabase {
+export function openFtsDatabase(path: string, journalMode: 'WAL' | 'DELETE' = 'WAL'): FtsDatabase {
   const Database = databaseConstructor();
   mkdirSync(dirname(path), { recursive: true });
   let db: Database;
@@ -83,7 +84,7 @@ export function openFtsDatabase(path: string): FtsDatabase {
     );
   }
   try {
-    db.pragma('journal_mode = WAL');
+    db.pragma(`journal_mode = ${journalMode}`);
     if (!hasFts5(db)) {
       throw new FtsUnavailableError(`the SQLite build has no FTS5 (ENABLE_FTS5 is off). ${REMEDIATION}`);
     }
