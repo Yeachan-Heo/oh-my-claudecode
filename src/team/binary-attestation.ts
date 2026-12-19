@@ -63,8 +63,7 @@ function assertTrustedOwner(uid: bigint): void {
 /**
  * The user's private group is the group whose gid is the user's uid (the layout `useradd -U` makes). Root has none.
  */
-function isUserPrivateGroup(gid: bigint): boolean {
-  const uid = process.getuid?.();
+function isUserPrivateGroup(gid: bigint, uid: number | undefined): boolean {
   return uid !== undefined && uid !== 0 && gid === BigInt(uid);
 }
 
@@ -72,10 +71,10 @@ function isUserPrivateGroup(gid: bigint): boolean {
  * Whether a directory above the binary can be changed by someone else: writable by others, or writable by its group
  * when that group is not the user's private group. A sticky directory is never refused.
  */
-function isWritableAncestor(stat: BigIntStats): boolean {
+export function isWritableAncestor(stat: Pick<BigIntStats, 'mode' | 'gid'>, uid: number | undefined): boolean {
   if ((stat.mode & 0o1000n) !== 0n) return false;
   if ((stat.mode & 0o002n) !== 0n) return true;
-  return (stat.mode & 0o020n) !== 0n && !isUserPrivateGroup(stat.gid);
+  return (stat.mode & 0o020n) !== 0n && !isUserPrivateGroup(stat.gid, uid);
 }
 
 function ancestorsOf(file: string): string[] {
@@ -109,7 +108,7 @@ export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
     const stat = lstatSync(dir, { bigint: true });
     if (stat.isSymbolicLink()) refuse('ancestor_symlink');
     assertTrustedOwner(stat.uid);
-    if (isWritableAncestor(stat)) refuse('ancestor_writable');
+    if (isWritableAncestor(stat, process.getuid?.())) refuse('ancestor_writable');
     chain.push({ path: dir, dev: stat.dev.toString(), ino: stat.ino.toString() });
   }
 

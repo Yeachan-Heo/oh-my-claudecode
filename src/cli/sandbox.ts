@@ -38,6 +38,7 @@ function run(action: () => void): void {
  *   omc sandbox snapshot
  *   omc sandbox fork <snapshot-id>
  *   omc sandbox destroy <branch-id>
+ *   omc sandbox release <snapshot-id>
  *   omc sandbox list
  */
 export function sandboxCommand(): Command {
@@ -74,6 +75,16 @@ export function sandboxCommand(): Command {
       run(() => {
         createLocalWorktreeProvider(process.cwd()).destroy(branchId);
         console.log(`Branch ${branchId} destroyed.`);
+      });
+    });
+
+  command
+    .command('release <snapshot-id>')
+    .description('Release the parent hold on a snapshot; it is removed once no branch holds it')
+    .action((snapshotId: string) => {
+      run(() => {
+        createLocalWorktreeProvider(process.cwd()).release(snapshotId);
+        console.log(`Snapshot ${snapshotId} released.`);
       });
     });
 

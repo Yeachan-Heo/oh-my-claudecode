@@ -1,5 +1,5 @@
 /**
- * Sandbox tools (OMC_ENABLE_TOOLS=sandbox): snapshot the working tree, fork it into isolated worktrees and destroy them.
+ * Sandbox tools (OMC_ENABLE_TOOLS=sandbox): snapshot the working tree, fork it into isolated worktrees, destroy them and release snapshots.
  *
  * Thin adapters over src/features/sandbox (local_worktree). Registered through buildOptInTools (opt-in-tools.ts).
  */
@@ -70,6 +70,20 @@ export const sandboxDestroyTool = {
   }),
 };
 
+export const sandboxReleaseTool = {
+  name: 'sandbox_release',
+  description: 'Release the parent hold on a snapshot. The snapshot is removed once no branch holds it. Repeating it is a no-op.',
+  annotations: REMOVES,
+  schema: {
+    snapshot_id: z.string().regex(SNAPSHOT_ID).describe('Snapshot id from sandbox_snapshot'),
+  },
+  handler: async (args: unknown): Promise<ToolResult> => run(() => {
+    const { snapshot_id } = args as { snapshot_id: string };
+    createLocalWorktreeProvider(process.cwd()).release(snapshot_id);
+    return `Snapshot ${snapshot_id} released.`;
+  }),
+};
+
 export const sandboxListTool = {
   name: 'sandbox_list',
   description: 'List sandbox snapshots and forked branches of this repository.',
@@ -84,4 +98,10 @@ export const sandboxListTool = {
   }),
 };
 
-export const sandboxTools = [sandboxSnapshotTool, sandboxForkTool, sandboxDestroyTool, sandboxListTool];
+export const sandboxTools = [
+  sandboxSnapshotTool,
+  sandboxForkTool,
+  sandboxDestroyTool,
+  sandboxReleaseTool,
+  sandboxListTool,
+];

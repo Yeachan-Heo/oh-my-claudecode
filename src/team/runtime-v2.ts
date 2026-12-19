@@ -2838,6 +2838,39 @@ function recoveryDescriptorError(
     : "launch_descriptor_unresolvable";
 }
 
+/**
+ * A recovery may start the provider binary only when the launch descriptor still names the binary on disk and that
+ * binary passes attestation. Callers run this before a pane is split, or before a pane that already exists is given a
+ * context, so a refusal never leaves a pane behind without an owner.
+ */
+function assertRecoveryLaunchDescriptor(descriptor: WorkerLaunchDescriptor): void {
+  const currentProviderPath = resolvePreflightBinaryPath(descriptor.provider).path;
+  const sameProviderPath =
+    process.platform === "win32"
+      ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
+      : currentProviderPath === descriptor.binary;
+  if (!sameProviderPath) throw new Error("provider path changed");
+  assertWorkerBinaryAttested(descriptor.provider, descriptor.binary_attestation);
+}
+
+/**
+ * Stops a recovery pane that this attempt split or adopted but cannot give a context. The split marker is cleared only
+ * when the pane is proven dead; otherwise it stays, so the unverified pane remains recorded.
+ */
+async function discardRecoveryPane(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+): Promise<void> {
+  await killOwnedWorkerPane(ownership).catch(() => undefined);
+  const liveness = await getOwnedWorkerLiveness(ownership).catch(
+    () => "unknown" as const,
+  );
+  if (liveness === "dead")
+    await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+}
+
 async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
@@ -2847,15 +2880,6 @@ async function buildRecoveryPaneContext(
   paneAttemptId: string,
   instanceId: TeamInstanceId,
 ): Promise<PendingRecoveryPane> {
-  const currentProviderPath = resolvePreflightBinaryPath(
-    descriptor.provider,
-  ).path;
-  const sameProviderPath =
-    process.platform === "win32"
-      ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
-      : currentProviderPath === descriptor.binary;
-  if (!sameProviderPath) throw new Error("provider path changed");
-  assertWorkerBinaryAttested(descriptor.provider, descriptor.binary_attestation);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -5120,6 +5144,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               if (!adopted.ok)
                 return { ok: false, error: "worker_activation_failed" };
               try {
+                assertRecoveryLaunchDescriptor(launchDescriptor);
                 pending = await buildRecoveryPaneContext(
                   input,
                   sagaInput,
@@ -5129,12 +5154,25 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   committedPane.paneAttemptId,
                   instance.instance_id,
                 );
-                if (!pending.startupContext)
-                  return { ok: false, error: "worker_activation_failed" };
-                pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
               } catch (error) {
+                await discardRecoveryPane(
+                  input,
+                  sagaInput.recoveryId,
+                  adopted.ownership,
+                  committedPane.paneAttemptId,
+                );
                 return { ok: false, error: recoveryDescriptorError(error) };
               }
+              if (!pending.startupContext) {
+                await discardRecoveryPane(
+                  input,
+                  sagaInput.recoveryId,
+                  adopted.ownership,
+                  committedPane.paneAttemptId,
+                );
+                return { ok: false, error: "worker_activation_failed" };
+              }
+              pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
             }
             const expected = {
               recovery_id: sagaInput.recoveryId,
@@ -5226,15 +5264,27 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             });
             if (!adopted.ok)
               return { ok: false, error: "worker_activation_failed" };
-            const resumed = await buildRecoveryPaneContext(
-              input,
-              sagaInput,
-              currentWorker,
-              launchDescriptor,
-              adopted.ownership,
-              context.pane_attempt_id,
-              instance.instance_id,
-            );
+            let resumed: PendingRecoveryPane;
+            try {
+              assertRecoveryLaunchDescriptor(launchDescriptor);
+              resumed = await buildRecoveryPaneContext(
+                input,
+                sagaInput,
+                currentWorker,
+                launchDescriptor,
+                adopted.ownership,
+                context.pane_attempt_id,
+                instance.instance_id,
+              );
+            } catch (error) {
+              await discardRecoveryPane(
+                input,
+                sagaInput.recoveryId,
+                adopted.ownership,
+                context.pane_attempt_id,
+              );
+              return { ok: false, error: recoveryDescriptorError(error) };
+            }
             resumed.startupContext = {
               ownership: adopted.ownership,
               attempt: currentLaunch,
@@ -5365,17 +5415,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
 
         try {
-          const currentProviderPath = resolvePreflightBinaryPath(
-            launchDescriptor.provider,
-          ).path;
-          const sameProviderPath =
-            process.platform === "win32"
-              ? currentProviderPath.toLowerCase() ===
-                launchDescriptor.binary.toLowerCase()
-              : currentProviderPath === launchDescriptor.binary;
-          if (!sameProviderPath) throw new Error("provider path changed");
-        } catch {
-          return { ok: false, error: "launch_descriptor_unresolvable" };
+          assertRecoveryLaunchDescriptor(launchDescriptor);
+        } catch (error) {
+          return { ok: false, error: recoveryDescriptorError(error) };
         }
 
         const paneAttemptId = randomUUID();
@@ -5509,6 +5551,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             instance.instance_id,
           );
         } catch (error) {
+          await discardRecoveryPane(
+            input,
+            sagaInput.recoveryId,
+            ownershipResult.ownership,
+            paneAttemptId,
+          );
           return { ok: false, error: recoveryDescriptorError(error) };
         }
         pendingRecoveryPanes.set(sagaInput.recoveryId, pending);

@@ -17,7 +17,7 @@ export const FIDELITY_TIERS = [
 ] as const;
 export type FidelityTier = (typeof FIDELITY_TIERS)[number];
 
-/** Tiers that capture running processes: they need a paused sandbox (I1). */
+/** Tiers that capture running processes: they need a paused sandbox (I1). Reserved: no provider here reaches them. */
 export const PROCESS_TIERS: ReadonlySet<FidelityTier> = new Set<FidelityTier>([
   'process_tree_quiesced',
   'microvm_memory_exact',
@@ -68,7 +68,6 @@ export type SandboxErrorCode =
   | 'fidelity_unavailable'
   | 'resume_not_paused'
   | 'unsupported_operation'
-  | 'unknown_sandbox'
   | 'git_failed'
   | 'unsafe_branch_location';
 
@@ -91,7 +90,9 @@ export interface SandboxProvider {
   readonly id: SandboxProviderId;
   /** The most faithful tier this provider reaches. */
   readonly peakTier: FidelityTier;
+  /** Reserved for providers that capture processes. No command or tool reaches it; local_worktree refuses it. */
   pause(handle: SandboxHandle): SandboxHandle;
+  /** Reserved with pause: a paused sandbox resumes on the same handle. No command or tool reaches it. */
   resume(handle: SandboxHandle): SandboxHandle;
   snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor;
   fork(snapshotId: string): SandboxBranchHandle;
@@ -146,11 +147,6 @@ export function assertResumable(handle: SandboxHandle): void {
 /** Host variables a branch may inherit. Everything else is dropped. */
 const CHILD_ENV_ALLOWLIST = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TZ'] as const;
 const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD/i;
-
-/** Whether a variable name looks like it holds a credential. */
-export function isSecretName(name: string): boolean {
-  return SECRET_NAME.test(name);
-}
 
 export interface ScrubbedEnv {
   readonly child_env: Record<string, string>;
