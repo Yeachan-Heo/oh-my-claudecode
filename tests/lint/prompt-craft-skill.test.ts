@@ -315,7 +315,20 @@ describe('tool-prompt-probe artifacts, interruption and concurrency', () => {
     child.kill('SIGTERM');
     await exited;
     expect(readdirSync(tmp).filter((name) => name.startsWith('tool-prompt-probe-'))).toEqual([]);
-    expect(() => process.kill(pid, 0), 'omc child is gone').toThrow();
+    // A killed child can stay a zombie until its parent reaps it, and kill(0) still succeeds on a zombie, so read its state.
+    // /proc exists on Linux only; elsewhere the check is skipped.
+    const running = (): boolean => {
+      try {
+        const state = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0];
+        return state !== undefined && state !== 'Z' && state !== 'X';
+      } catch {
+        return false;
+      }
+    };
+    for (let waited = 0; running() && waited < 5_000; waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(running(), 'omc child is gone').toBe(false);
   }, 60_000);
 
   it('samples a provider concurrently and prints one progress line per finished sample', () => {
@@ -348,7 +361,7 @@ describe('tool-prompt-probe scoring edge cases', () => {
     tmpDirs.push(dir);
     const template = join(dir, 'template.txt');
     writeFileSync(template, '<demo>\none two three four five\n</demo>\n');
-    // The real line has five tokens. Three shared tokens with a three-token answer give 3 / 5 = 0.6; two give 2 / 6.
+    // The real line has five tokens. A three-token answer that shares all three gives 3 / 5 = 0.6; a two-token answer gives 2 / 5 = 0.4.
     const at = runProbe(['--schema', SCHEMA, '--template', template, '--name', 'demo', '--ask-bin', fakeOmcAsk('one two three\n')]);
     expect(at.status, at.stderr).toBe(0);
     const atLine = (JSON.parse(at.stdout) as ProbeReport).panel[0]?.lines.find((line) => line.text === 'one two three four five');
@@ -417,7 +430,7 @@ describe('prompt-craft skill', () => {
   it('tells the caller to run the probe in the background or with a timeout longer than its samples', () => {
     const text = readFileSync(SKILL, 'utf8');
     expect(text).toContain('in the background');
-    expect(text).toMatch(/timeout longer than/);
+    expect(text).toMatch(/with a longer timeout/);
   });
 
   it('resolves the schema-mode probe with the same loop that agent-reproduce uses, and runs in a compacted plugin install', () => {

@@ -34,11 +34,15 @@ npm package next to this notice.
 
 ## Upstream copyright notices
 
-Upstream copyright notices: none found. Checked on the `main` branch of QwenLM/qwen-code:
-the repository has no NOTICE file, its LICENSE file has no copyright line, and
-`.qwen/skills/agent-reproduce-feature/scripts/llm_dump.py` has no copyright header.
-The attribution lines in the file headers and in the table above are the only
-attribution the port carries. Re-check the other adapted files before a release.
+The upstream `LICENSE` file on the `main` branch of QwenLM/qwen-code ends its appendix with these
+two copyright lines, which are copied here:
+
+    Copyright 2025 Google LLC
+    Copyright 2025 Qwen
+
+The repository has no NOTICE file, and the adapted files carry no copyright header upstream.
+The attribution lines in the file headers and in the table above are therefore the only
+per-file attribution the port carries. Re-check the upstream LICENSE and the adapted files before a release.
 
 ## Modified files
 

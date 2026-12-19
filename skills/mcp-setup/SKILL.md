@@ -1,6 +1,6 @@
 ---
 name: mcp-setup
-description: Removed in 5.0.0. Points to Claude Code MCP configuration; runs no workflow of its own.
+description: Removed in 5.0.0. Points to Claude Code MCP configuration and forwards the task there; runs no workflow of its own.
 disable-model-invocation: true
 ---
 

@@ -134,7 +134,20 @@ def _redact_json(value: Any, key: str | None = None) -> Any:
     if key is not None and isinstance(value, (str, dict, list)) and _is_sensitive_body_key(key):
         return "[REDACTED]"
     if isinstance(value, dict):
-        return {str(k): _redact_json(v, str(k)) for k, v in value.items()}
+        redacted: dict[str, Any] = {}
+        for k, v in value.items():
+            name = str(k)
+            if name == "properties" and isinstance(v, dict):
+                # A JSON-Schema properties map names tool parameters. Its keys are parameter names, not credentials, so a
+                # parameter schema (an object) is redacted on its own and its name stays visible to the schema diff. A value
+                # that is not a schema keeps the key rule, so a credential in that position is still replaced.
+                redacted[name] = {
+                    str(param): _redact_json(schema) if isinstance(schema, dict) else _redact_json(schema, str(param))
+                    for param, schema in v.items()
+                }
+            else:
+                redacted[name] = _redact_json(v, name)
+        return redacted
     if isinstance(value, list):
         return [_redact_json(item) for item in value]
     if isinstance(value, str):

@@ -4,15 +4,20 @@ Use team mode only when the Phase 4 plan splits into streams that touch disjoint
 
 ## Shape
 
-Four executors and one verifier, started through the team skill:
+Four executors and one verifier, started through the team skill. The team skill decomposes the task itself from its text, so the Phase 4 stream table is written into that text. Without it the team's plan stage re-decomposes the goal and can give two streams the same file:
 
 ```
-/oh-my-claudecode:team 4:executor "<refactor goal>"
+/oh-my-claudecode:team 4:executor "<refactor goal>
+
+Stream table from the Phase 4 plan, one owner per file:
+- A: <ordered plan steps>; owns <files>
+- B: <ordered plan steps>; owns <files>
+Two streams never edit the same file. Each executor runs only the steps of its own stream."
 ```
 
-- **Lead (you).** Owns the Phase 4 plan. Assigns each executor one stream: an ordered list of plan steps and the files they own. Two streams never edit the same file.
+- **Lead (you).** Owns the Phase 4 plan and writes its stream table into the team task text before the team starts. Each stream is an ordered list of plan steps and the files it owns. Two streams never edit the same file.
 - **Executors (4).** Each runs Phase 5 for its own stream: edit, `lsp_diagnostics` on its files, its covering tests. An executor reports each step as pass or fail with the command output.
-- **Verifier.** A separate agent, not one of the four executors. It runs the full covering test set and `verify` on the merged diff, and reports pass or fail with evidence. It does not edit files.
+- **Verifier.** The team skill's `team-verify` stage, which it runs with its `verifier` agent after the executors finish. The recipe does not create it. The verifier runs the full covering test set and `verify` on the merged diff, and reports pass or fail with evidence. It does not edit files.
 
 ## Merge rules
 

@@ -24,7 +24,7 @@ Read one phase document before acting: `references/survey.md` to find and file c
 
 The deliverable of a run is a ledger entry, not a pull request: survey, file candidates, a maintainer approves one, land that one as one PR.
 
-The ledger is a comment on one tracking issue titled `[find-simplifications] candidate ledger` when `gh` is authenticated. Otherwise it is `$root/.omc/audit/ledger.md` (`$root` is `git rev-parse --show-toplevel`). A maintainer asking for the PR in this session counts as approval; record it first as `approved`.
+The ledger is `$root/.omc/audit/ledger.md` (`$root` is `git rev-parse --show-toplevel`), the one file every phase reads and appends. A maintainer asking for the PR in this session counts as approval; record it first as `approved`.
 
 ## Surface boundaries
 
@@ -71,12 +71,12 @@ A candidate in a directory the team edits every week loses the merge race: file 
 
 ## Ledger
 
-One line per candidate: `id — territory — status — date`. Statuses: `filed`, `approved`, `landed`, `declined`, `dropped-own-file`, `dropped-consumers`, `dropped-recency`, `dropped-wiring`, `dropped-design-doc`, `dropped-hidden-consumers`. The id is `slug` of the symbol or path, such as `enum-selector`.
+One line per candidate: `id — territory — status — date`. Statuses: `filed`, `approved`, `landed`, `declined`, `dropped-own-file`, `dropped-consumers`, `dropped-recency`, `dropped-wiring`, `dropped-design-doc`, `dropped-hidden-consumers`, and `surveyed-clean`. The id is `slug` of the symbol or path, such as `enum-selector`.
 
 - Append only. Never rewrite, reorder, or prune the ledger. A maintainer removing a line is the only retraction.
 - The last line for an id is its current status. `declined` is a permanent tombstone whenever it appears: never re-propose it, however good the new evidence looks.
 - Record rejections with the step that killed them. Without that record the next run re-derives the same rejects.
-- If the ledger cannot be read, stop and say so; without the tombstones a declined id gets re-proposed.
+- A missing ledger file is an empty ledger. If the file exists and cannot be read, stop and say so; without the tombstones a declined id gets re-proposed.
 
 ## Stopping and stop-loss
 

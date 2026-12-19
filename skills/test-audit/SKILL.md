@@ -39,12 +39,13 @@ Rule: one mutation is required for each R test that is the single keeper of a co
 
 The mutation edits a production file in the user's working tree, which may hold uncommitted work. Run it this way:
 
-1. Write `mutation in progress: <file> <backup>` to the lane ledger first.
-2. Back up the file to `.omc/test-audit/mutation/<repo-relative path with / replaced by __>.<sha256>`, where the digest is from `sha256sum` on the file. The path makes each backup name unique, so two files with one basename cannot overwrite each other.
-3. Make one change to the production file.
-4. Run the keeper. It must fail; record the failing test name. Restore the file from the backup in this same step, even if the keeper run fails, hangs, or is interrupted. Do not use `git checkout`: it also discards uncommitted work in that file.
-5. Run `sha256sum` on the restored file. The digest must equal the backup's digest.
-6. Remove the `mutation in progress` line from the ledger only after step 5 passes.
+1. Compute the sha256 digest of the production file with `sha256sum`.
+2. Back up the file to `.omc/test-audit/mutation/<repo-relative path with / replaced by __>.<sha256>`, where `<sha256>` is the digest from step 1, and run `sha256sum` on the copy: it must equal that digest before the first edit. The path makes each backup name unique, so two files with one basename cannot overwrite each other.
+3. Write `mutation in progress: <file> <backup>` to the lane ledger, with the backup path from step 2.
+4. Make one change to the production file.
+5. Run the keeper. It must fail; record the failing test name. Restore the file from the backup in this same step, even if the keeper run fails, hangs, or is interrupted. Do not use `git checkout`: it also discards uncommitted work in that file.
+6. Run `sha256sum` on the restored file. The digest must equal the backup's digest.
+7. Remove the `mutation in progress` line from the ledger only after step 6 passes.
 
 On resume, read the ledger before anything else. If a `mutation in progress` line exists, restore the named file from its backup and check the digest before any other work.
 

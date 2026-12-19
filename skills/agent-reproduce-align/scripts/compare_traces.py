@@ -24,29 +24,46 @@ def request_key(request: dict[str, Any]) -> tuple[Any, Any, Any]:
     return (request.get("method"), request.get("url_path"), request.get("model"))
 
 
+def tool_names_key(request: dict[str, Any]) -> tuple[Any, frozenset[str]] | None:
+    # A request without tools has no tool names to pair on; left unpaired, it is reported on its own side.
+    names = frozenset(tool_name_counts(request))
+    return (request.get("method"), names) if names else None
+
+
 def pair_requests(
     left: list[dict[str, Any]], right: list[dict[str, Any]]
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
-    """Pair requests by (method, url_path, model), in order within each group.
+    """Pair the requests of two traces in two passes, each in order within its group.
 
-    Position alone is not a pairing: an extra auxiliary call on one side, such as a title or quota call,
-    would shift every later request onto the wrong partner. A request with no partner is reported on its own side.
+    Pass 1 pairs by (method, url_path, model). Pass 2 pairs the leftovers by (method, tool names): the target project
+    under test usually sends another model or endpoint, so the key of pass 1 does not match, and the pair is still
+    compared. compare_request reports a different url_path or model on such a pair as a difference.
+    Position alone is not a pairing: an extra auxiliary call on one side, such as a title or quota call, would shift
+    every later request onto the wrong partner. A request with no partner in either pass is reported on its own side.
     Returns the (left, right) index pairs, the unpaired left indexes and the unpaired right indexes.
     """
-    waiting: dict[tuple[Any, Any, Any], list[int]] = {}
-    for idx, request in enumerate(right):
-        waiting.setdefault(request_key(request), []).append(idx)
     pairs: list[tuple[int, int]] = []
-    left_only: list[int] = []
-    for idx, request in enumerate(left):
-        candidates = waiting.get(request_key(request))
-        if candidates:
-            pairs.append((idx, candidates.pop(0)))
-        else:
-            left_only.append(idx)
-    paired_right = {right_idx for _, right_idx in pairs}
-    right_only = [idx for idx in range(len(right)) if idx not in paired_right]
-    return pairs, left_only, right_only
+    left_rest = list(range(len(left)))
+    right_rest = list(range(len(right)))
+    for key in (request_key, tool_names_key):
+        waiting: dict[Any, list[int]] = {}
+        for idx in right_rest:
+            right_key = key(right[idx])
+            if right_key is not None:
+                waiting.setdefault(right_key, []).append(idx)
+        next_left: list[int] = []
+        for idx in left_rest:
+            left_key = key(left[idx])
+            candidates = waiting.get(left_key) if left_key is not None else None
+            if candidates:
+                pairs.append((idx, candidates.pop(0)))
+            else:
+                next_left.append(idx)
+        paired_right = {right_idx for _, right_idx in pairs}
+        right_rest = [idx for idx in right_rest if idx not in paired_right]
+        left_rest = next_left
+    pairs.sort()
+    return pairs, left_rest, right_rest
 
 
 def tool_index(request: dict[str, Any]) -> dict[str, dict[str, Any]]:

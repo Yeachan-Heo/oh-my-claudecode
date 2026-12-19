@@ -1,6 +1,6 @@
 ---
 name: ccg
-description: Removed in 5.0.0. Points to ask and team; runs no workflow of its own.
+description: Removed in 5.0.0. Points to ask and team and forwards the task there; runs no workflow of its own.
 disable-model-invocation: true
 ---
 

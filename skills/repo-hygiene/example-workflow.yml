@@ -1,7 +1,10 @@
 # Example for repositories that use oh-my-claudecode. It is not run by this repository.
 # Copy it to .github/workflows/ in your own repository and set ANTHROPIC_API_KEY as a repository secret.
-# Note: the workflow does not install the oh-my-claudecode plugin. Install it on the runner before
-# the model steps, or the /oh-my-claudecode:repo-hygiene prompts run as plain text.
+# The scan and fix jobs install the plugin before their model steps: `claude plugin marketplace add` with the release tag in
+# OMC_RELEASE_TAG, then `claude plugin install oh-my-claudecode@omc`. The tag must be a release that ships repo-hygiene;
+# v5.21.0 predates it, so bump OMC_RELEASE_TAG to the first release that includes it. Without the plugin, the
+# /oh-my-claudecode:repo-hygiene prompts run as plain text. The install syntax is the one README.md documents; the
+# marketplace name `omc` is from .claude-plugin/marketplace.json.
 #
 # Three jobs keep the write token away from the model:
 #   scan    reads the repository, writes findings; no write scope.
@@ -30,6 +33,13 @@ jobs:
           persist-credentials: false
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code
+      - name: Install the oh-my-claudecode plugin at the release tag
+        env:
+          OMC_RELEASE_TAG: v5.21.0
+        run: |
+          set -euo pipefail
+          claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}
+          claude plugin install oh-my-claudecode@omc
       - name: Scan phase (read-only, no GitHub credentials)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -89,6 +99,13 @@ jobs:
           path: ${{ runner.temp }}/hygiene/
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code
+      - name: Install the oh-my-claudecode plugin at the release tag
+        env:
+          OMC_RELEASE_TAG: v5.21.0
+        run: |
+          set -euo pipefail
+          claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}
+          claude plugin install oh-my-claudecode@omc
       - name: Create the fix branch
         id: branch
         run: |
@@ -179,8 +196,9 @@ jobs:
         run: |
           set -euo pipefail
           # The grep above reads patch text, and git apply accepts quoted names that hide .github/ from it.
-          # This check reads the paths git applied, before anything is pushed.
-          changed="$(git -c core.quotePath=false diff --name-only -z "$BASE"..HEAD | tr '\0' '\n' | grep -E '^\.github/' || true)"
+          # This check reads the paths git applied, before anything is pushed. --no-renames lists both sides of a
+          # rename: with rename detection on, a file moved out of .github/ would be listed only under its new name.
+          changed="$(git -c core.quotePath=false diff --no-renames --name-only -z "$BASE"..HEAD | tr '\0' '\n' | grep -E '^\.github/' || true)"
           if [ -n "$changed" ]; then
             echo "refusing: the applied commits change files under .github/:" >&2
             echo "$changed" >&2

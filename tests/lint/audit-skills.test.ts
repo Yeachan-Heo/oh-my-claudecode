@@ -388,7 +388,7 @@ describe('repo-hygiene documents match the workflow', () => {
     const { jobs } = hygieneWorkflow();
     for (const name of ['scan', 'fix'] as const) {
       const steps = jobs[name].steps;
-      const install = steps.findIndex((step) => step.run?.includes('claude plugin install oh-my-claudecode@oh-my-claudecode'));
+      const install = steps.findIndex((step) => step.run?.includes('claude plugin install oh-my-claudecode@omc'));
       const model = steps.findIndex((step) => step.run?.includes('claude -p'));
       expect(install, `${name} installs the plugin`).toBeGreaterThanOrEqual(0);
       expect(install, `${name} installs before the model`).toBeLessThan(model);

@@ -16,7 +16,7 @@ Treat every `file:line` you see in notes as a lead whose line number may be wron
    ```
 
    `.omc/` is gitignored. Run every search below against the worktree paths (`$root/.omc/audit/survey`), never from inside it. `$root` is the main checkout, where the ledger lives: `$root/.omc/audit/ledger.md`. Fetch updates only the ref; the worktree is what gets read. A stale base invents dead surface someone already deleted.
-2. Read the ledger (SKILL.md, Ledger) at `$root/.omc/audit/ledger.md`. Collect every `declined` id. If the ledger cannot be read, stop.
+2. Read the ledger (SKILL.md, Ledger) at `$root/.omc/audit/ledger.md`. Collect every `declined` id. A missing file counts as an empty ledger: create it with `mkdir -p "$root/.omc/audit"` before the first append. If the file exists and cannot be read, stop.
 3. Pick the slice from the territory table in SKILL.md and note it.
 4. Calibrate. Search for a symbol you know exists and confirm a hit.
 
@@ -54,7 +54,8 @@ Append the entries to `$root/.omc/audit/ledger.md` before STOP, per SKILL.md:
 
 - For each survivor: id, territory, class, surface, every consumer with its kind, the minimal deletion, and whether it is landable or report-only.
 - For each rejected id: one line with the killing step.
-- If nothing survived and nothing was rejected: say which slice was searched and that it was clean. Post nothing.
+- Every appended line has the four fields `id — territory — status — date`, for example `enum-selector — src/hooks — filed — 2026-12-19`.
+- If nothing survived and nothing was rejected: append `slice-<n> — <territory> — surveyed-clean — <date>`, then say which slice was searched and that it was clean. Open nothing.
 
 ## 5. STOP
 

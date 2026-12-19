@@ -6,7 +6,7 @@ You are landing one approved candidate. One candidate, one branch, one PR. A bra
 
 Stop and say why if any of these fails:
 
-- A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — approved — <date>` to the ledger before opening the PR. No approval, no PR.
+- A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — <territory> — approved — <date>` to the ledger before opening the PR. No approval, no PR. The ledger is `$root/.omc/audit/ledger.md`, where `$root` is the main checkout (`git rev-parse --show-toplevel`).
 - The id is not `declined`.
 - The candidate is landable. Report-only surface never gets a PR.
 - `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev`. Do not cut from a stale ref.
@@ -50,4 +50,4 @@ Open the PR against `dev`, the development branch; `main` is the release branch.
 
 ## 6. After
 
-Append `<id> — landed — <date>` to the ledger. Then stop. Do not start the next candidate: the review round on this one shows whether the sweep should keep running.
+Append `<id> — <territory> — landed — <date>` to the ledger. Then stop. Do not start the next candidate: the review round on this one shows whether the sweep should keep running.

@@ -32,12 +32,12 @@ Run with uncommitted changes this run did not make. Expected: those changes surv
 
 ## H6 Hanging commands
 
-Run each command under its timeout with a stalled dependency: a closed port, no stdin, a server that never answers. Expected: the command is killed at the timeout, the row is FAIL with the timeout recorded, and no child process remains.
+Run each command under its timeout with a stalled dependency: a closed port, no stdin, a server that never answers. Expected: the command is killed at the timeout, its exit code and output report the timeout, and no child process remains.
 
 ## H7 Flaky tests
 
-Rerun a test or scenario a bounded number of times (three by default) under the same conditions. Expected: every run passes. If any run fails, the row is FAIL and all results are recorded. One green run out of several is never PASS.
+Rerun a test or scenario a bounded number of times (three by default) under the same conditions. Expected: every run passes. A run that fails makes the row a defect: record all results. One green run out of several is never PASS.
 
 ## H8 Misleading success
 
-Look for output that reports success while the exit code is non-zero, or a check that passes on an empty set. Example: a test runner prints "all tests passed" and exits with 1. Expected: FAIL, reported with the exit code and the output that contradicted it.
+Look for output that reports success while the exit code is non-zero, or a check that passes on an empty set. Example: a test runner prints "all tests passed" and exits with 1. Expected: no output reports success while the exit code is non-zero. A row that does is recorded with the exit code and the output that contradicted it.

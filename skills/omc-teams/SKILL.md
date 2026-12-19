@@ -1,6 +1,6 @@
 ---
 name: omc-teams
-description: Removed in 5.0.0. Points to /oh-my-claudecode:team; runs no workflow of its own.
+description: Removed in 5.0.0. Points to /oh-my-claudecode:team and forwards the task there; runs no workflow of its own.
 disable-model-invocation: true
 ---
 

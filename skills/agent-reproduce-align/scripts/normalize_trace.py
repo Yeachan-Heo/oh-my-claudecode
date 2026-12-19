@@ -62,8 +62,9 @@ SCHEMA_KEYS = (
     "nullable",
 )
 
-# Per-item ids that change on every run; excluded when an item is hashed whole.
-VOLATILE_ITEM_KEYS = ("call_id", "id")
+# Ids that change on every run: the item ids of Responses items, the tool call ids of Chat Completions messages and the
+# tool_use / tool_result ids of Anthropic content blocks. They are dropped wherever they occur before a message is hashed.
+VOLATILE_ID_KEYS = frozenset({"id", "call_id", "tool_call_id", "tool_use_id"})
 
 PARITY_BODY_VALUE_KEYS = (
     "model",
@@ -143,6 +144,14 @@ def summarize_tool(tool: Any) -> dict[str, Any]:
     }
 
 
+def strip_volatile_ids(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: strip_volatile_ids(child) for key, child in value.items() if key not in VOLATILE_ID_KEYS}
+    if isinstance(value, list):
+        return [strip_volatile_ids(item) for item in value]
+    return value
+
+
 def summarize_messages(value: Any) -> list[dict[str, Any]]:
     messages = None
     system_messages: list[Any] = []
@@ -177,13 +186,13 @@ def summarize_messages(value: Any) -> list[dict[str, Any]]:
     for item in messages:
         if not isinstance(item, dict):
             continue
-        if "content" in item:
-            content = item["content"]
+        if "content" in item and "tool_calls" not in item:
+            content = strip_volatile_ids(item["content"])
         else:
-            # Responses API items such as function_call and function_call_output
-            # carry their payload in other keys (name, arguments, output), so hash
-            # the whole item to keep those differences visible.
-            content = {k: v for k, v in item.items() if k not in VOLATILE_ITEM_KEYS}
+            # Responses API items such as function_call and function_call_output carry their payload in other keys
+            # (name, arguments, output), and a Chat Completions assistant turn with tool_calls has content null. Hash the
+            # whole item, so the tool name and arguments stay visible; only the ids are left out.
+            content = strip_volatile_ids(item)
         if not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False, sort_keys=True)
         summary.append(

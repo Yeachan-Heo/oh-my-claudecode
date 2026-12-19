@@ -75,7 +75,8 @@ node "$H/../../scripts/tool-prompt-probe.mjs" --schema <file|json> --template <f
 - `--show` prints the schema and the outline and calls no model. Run it before you spend tokens.
 - `--provider <a,b>` names the providers to ask (default `claude`); `omc ask --read-only` accepts only `claude`, `codex` and `gemini`. `--samples <N>` sets the samples per provider (default 3). `--ask-bin <path>` replaces `omc` for the calls.
 - Each sample runs `omc ask <provider> --read-only --prompt` in a fresh temporary git repository (`codex exec` refuses to run outside one), removed afterwards. The answer is read from the `## Raw output` block of the artifact `omc ask` prints.
-- The probe runs `omc` through `execFile` without a shell, so it does not run on Windows (`omc.cmd` is not resolved).
+- The probe calls `omc` without a shell: it does not run on Windows.
+- Samples run in parallel: run the probe in the background or with a longer timeout.
 - The sandbox stops a sample from grepping your repository, but a sample can still read absolute paths it knows. State that limit when you report a result.
 
 Reading the report: a real line is `recovered` when one sample writes a line with token Jaccard of at least 0.6 against it. It is `stable` when at least two of three samples do.

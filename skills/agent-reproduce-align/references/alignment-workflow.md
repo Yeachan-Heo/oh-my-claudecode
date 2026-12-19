@@ -46,6 +46,15 @@ It intentionally drops:
 - provider request IDs
 - full message text unless needed for a hash
 
+## Pairing
+
+`compare_traces.py` pairs the requests of the two traces in two passes, each pass in order within its group:
+
+1. By method, URL path (query included) and model. Requests that pair here are compared in full.
+2. The leftovers, by method and tool names. The target project often sends another model or endpoint than the reference agent, so a request can pair on its tools alone. Such a pair is compared in full too, and a different URL path or model is reported on the pair, as a difference of that request.
+
+A request with no partner in either pass is reported on its own side (`missing_in_right` or `extra_in_right`). An extra auxiliary call on one side, such as a title or quota call, therefore shows up alone and does not shift the later pairs.
+
 ## Diff Triage
 
 High priority:

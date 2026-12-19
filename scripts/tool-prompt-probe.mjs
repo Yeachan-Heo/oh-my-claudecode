@@ -14,12 +14,14 @@
  * --template is the real prompt. The probe keeps its section tags and blanks its prose.
  * --show prints the schema and the outline and calls no model.
  * Each sample runs `<ask-bin> ask <provider> --read-only --prompt <prompt>`; the default ask-bin is `omc`.
+ * The samples of one provider run concurrently; one stderr line reports each finished sample.
  * `ask` prints the path of an artifact, not the answer; the answer is the "## Raw output" block in that file.
  * A real line is recovered when some answer line has token Jaccard >= 0.6 with it.
  * A line is stable when at least ceil(2N/3) of N samples recover it.
+ * SIGINT and SIGTERM stop the running omc processes, with their advisor children, and remove the sandboxes.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -33,7 +35,6 @@ const JACCARD_THRESHOLD = 0.6;
 const DEFAULT_SAMPLES = 3;
 const MAX_SAMPLES = 10;
 const ASK_TIMEOUT_MS = 600_000;
-const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const TAG_LINE = /^<\/?[A-Za-z][\w-]*>$/;
 const VALUE_FLAGS = new Map([
   ['--tool', 'tool'],
@@ -46,6 +47,10 @@ const VALUE_FLAGS = new Map([
 ]);
 
 class ProbeError extends Error {}
+
+// Sandboxes and omc children that are running now, so an interrupt can stop them.
+const liveSandboxes = new Set();
+const liveChildren = new Set();
 
 function parseArgs(argv) {
   const opts = { show: false };
@@ -169,24 +174,68 @@ const RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
 const RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
 const EMPTY_RAW_OUTPUT = '(no output)';
 
+// Runs omc in its own process group, so a timeout or an interrupt also stops the advisor and the provider CLI it starts.
+// Resolves with the stdout of a successful run; rejects with the stderr of a failed one.
+function runAsk(askBin, args, options) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const posix = process.platform !== 'win32';
+    const child = spawn(askBin, args, { cwd: options.cwd, env: options.env, detached: posix, stdio: ['ignore', 'pipe', 'pipe'] });
+    liveChildren.add(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => killTree(child, 'SIGTERM'), ASK_TIMEOUT_MS);
+    const finish = () => {
+      clearTimeout(timer);
+      liveChildren.delete(child);
+    };
+    child.on('error', (error) => {
+      finish();
+      rejectPromise(new ProbeError(`ask ${options.provider} failed: ${error.code ?? error.message}`));
+    });
+    child.on('close', (code, signal) => {
+      finish();
+      if (code === 0) {
+        resolvePromise(stdout);
+        return;
+      }
+      const detail = stderr.trim().slice(0, 300) || String(signal ?? code ?? 'failed');
+      rejectPromise(new ProbeError(`ask ${options.provider} failed: ${detail}`));
+    });
+  });
+}
+
+function killTree(child, signal) {
+  try {
+    if (process.platform === 'win32') {
+      child.kill(signal);
+    } else {
+      process.kill(-child.pid, signal);
+    }
+  } catch {
+    // The group has already exited.
+  }
+}
+
 // Each sample runs in a fresh empty git repository, so the sampled agent cannot read the repository the schema
-// came from. codex exec refuses to run outside a git repository, so the sandbox is one. It is removed after the
-// answer is read.
+// came from. codex exec refuses to run outside a git repository, so the sandbox is one. The advisor artifact goes to a
+// state root inside the sandbox (OMC_STATE_DIR), so nothing is left in the user's state root. The sandbox is removed
+// after the answer is read.
 async function askOnce(askBin, provider, prompt) {
   const sandbox = mkdtempSync(join(tmpdir(), 'tool-prompt-probe-'));
+  liveSandboxes.add(sandbox);
   try {
     await execFileAsync('git', ['init', '-q'], { cwd: sandbox });
-    let stdout;
-    try {
-      ({ stdout } = await execFileAsync(
-        askBin,
-        ['ask', provider, '--read-only', '--prompt', prompt],
-        { cwd: sandbox, maxBuffer: MAX_BUFFER_BYTES, timeout: ASK_TIMEOUT_MS },
-      ));
-    } catch (error) {
-      const detail = String(error.stderr ?? '').trim().slice(0, 300) || String(error.code ?? error.signal ?? 'failed');
-      throw new ProbeError(`ask ${provider} failed: ${detail}`);
-    }
+    const stdout = await runAsk(askBin, ['ask', provider, '--read-only', '--prompt', prompt], {
+      cwd: sandbox,
+      env: { ...process.env, OMC_STATE_DIR: join(sandbox, 'state') },
+      provider,
+    });
     const artifactPath = String(stdout).trim().split('\n').pop().trim();
     if (artifactPath === '') throw new ProbeError(`ask ${provider} printed no artifact path`);
     let artifact;
@@ -202,6 +251,7 @@ async function askOnce(askBin, provider, prompt) {
     if (text === '' || text === EMPTY_RAW_OUTPUT) throw new ProbeError(`ask ${provider} returned an empty answer`);
     return text;
   } finally {
+    liveSandboxes.delete(sandbox);
     rmSync(sandbox, { recursive: true, force: true });
   }
 }
@@ -215,7 +265,33 @@ function parseSamples(value) {
   return samples;
 }
 
+// The samples of one provider run at the same time; a progress line on stderr counts each finished sample.
+async function sampleProvider(askBin, provider, prompt, samples) {
+  let finished = 0;
+  const outcomes = await Promise.all(
+    Array.from({ length: samples }, async () => {
+      let outcome;
+      try {
+        outcome = { answer: answerLines(await askOnce(askBin, provider, prompt)) };
+      } catch (error) {
+        outcome = { error: error.message };
+      }
+      finished += 1;
+      process.stderr.write(`tool-prompt-probe: ${provider} sample ${finished}/${samples} done\n`);
+      return outcome;
+    }),
+  );
+  return {
+    answers: outcomes.flatMap((outcome) => (outcome.answer ? [outcome.answer] : [])),
+    errors: outcomes.flatMap((outcome) => (outcome.error ? [outcome.error] : [])),
+  };
+}
+
 async function probe(opts, target, outline) {
+  // omc is a .cmd shim on Windows, and the probe calls it without a shell, so every sample would fail with ENOENT.
+  if (process.platform === 'win32') {
+    throw new ProbeError('tool-prompt-probe does not run on Windows: it calls omc without a shell, and omc is a .cmd shim there. Run it on macOS or Linux.');
+  }
   const samples = parseSamples(opts.samples);
   const providers = (opts.provider ?? 'claude').split(',').map((name) => name.trim()).filter(Boolean);
   if (providers.length === 0) throw new ProbeError('--provider needs at least one name');
@@ -226,15 +302,7 @@ async function probe(opts, target, outline) {
 
   const panel = [];
   for (const provider of providers) {
-    const errors = [];
-    const answers = [];
-    for (let i = 0; i < samples; i += 1) {
-      try {
-        answers.push(answerLines(await askOnce(askBin, provider, prompt)));
-      } catch (error) {
-        errors.push(error.message);
-      }
-    }
+    const { answers, errors } = await sampleProvider(askBin, provider, prompt, samples);
     const scored = lines.map((line) => {
       const hits = answers.filter((answer) => answer.some((tokens) => jaccard(line.tokens, tokens) >= JACCARD_THRESHOLD)).length;
       return { text: line.text, hits, recovered: hits > 0, stable: hits >= threshold };
@@ -242,6 +310,15 @@ async function probe(opts, target, outline) {
     panel.push({ provider, samples, errors, lines: scored });
   }
   return { name: target.name, threshold, panel };
+}
+
+// An interrupt stops the running omc processes with their advisors and removes the sandboxes, then exits.
+function stopOnSignal(signal) {
+  process.once(signal, () => {
+    for (const child of liveChildren) killTree(child, 'SIGTERM');
+    for (const sandbox of liveSandboxes) rmSync(sandbox, { recursive: true, force: true });
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  });
 }
 
 async function main(argv) {
@@ -252,6 +329,8 @@ async function main(argv) {
     process.stdout.write(`${JSON.stringify({ name: target.name, schema: target.schema, outline }, null, 2)}\n`);
     return 0;
   }
+  stopOnSignal('SIGINT');
+  stopOnSignal('SIGTERM');
   const report = await probe(opts, target, outline);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   return report.panel.some((entry) => entry.errors.length > 0) ? 1 : 0;

@@ -138,15 +138,11 @@ const SKILL_PROTECTION: Record<string, SkillProtectionLevel> = {
   review: 'medium',
   'external-context': 'medium',
   'ai-slop-cleaner': 'medium',
-  sciomc: 'medium',
   skillify: 'medium',
-  learner: 'medium',
   'omc-setup': 'medium',
   setup: 'medium',
-  'mcp-setup': 'medium',
   'project-session-manager': 'medium',
   psm: 'medium',
-  'writer-memory': 'medium',
   'ralph-init': 'medium',
   release: 'medium',
 
@@ -154,7 +150,12 @@ const SKILL_PROTECTION: Record<string, SkillProtectionLevel> = {
   deepinit: 'heavy',
 };
 
-const RETIRED_SKILL_NAMES = new Set(['ultrawork', 'ccg']);
+// Retired names keep no protection. The eleven that ship as pointer stubs (SKILL.md only points to the successor) are
+// listed here too: a stub keeps no state, so a leftover record for one must never make the Stop hook block.
+const RETIRED_SKILL_NAMES = new Set([
+  'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
+  'omc-reference', 'omc-teams', 'writer-memory',
+]);
 
 export function getSkillProtection(skillName: string, rawSkillName?: string): SkillProtectionLevel {
   if (rawSkillName != null && !rawSkillName.toLowerCase().startsWith('oh-my-claudecode:')) {

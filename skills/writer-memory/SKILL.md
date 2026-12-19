@@ -1,6 +1,6 @@
 ---
 name: writer-memory
-description: Removed in 5.0.0. Points to /oh-my-claudecode:remember; runs no workflow of its own.
+description: Removed in 5.0.0. Points to /oh-my-claudecode:remember and forwards the task there; runs no workflow of its own.
 disable-model-invocation: true
 ---
 

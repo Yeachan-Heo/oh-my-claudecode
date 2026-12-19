@@ -16,11 +16,13 @@ Read this file only when the run was started with `--campaign`. It turns the cyc
 
 ## Each fix
 
+Each fix runs in its own git worktree on its own branch (`git worktree add`), so the user's working tree is never edited. Stage only the files named in the ledger row. If a file the fix needs already has uncommitted changes, stop with `BLOCKED` and name that file; do not stash, reset or check it out.
+
 1. Reproduce the failure on the current tree with the exact command from the matrix.
 2. Fix the invariant in its owner. Compare callers, callees, and sibling implementations. Remove the obsolete branch; do not add a parallel path, a shim, or a literal that only fits this scenario.
 3. Add a regression check that fails before the fix and passes after it.
-4. Review the change with the `/oh-my-claudecode:review` skill. The reviewer checks the owner boundary and the sibling implementations, not only the diff size.
-5. Open the pull request with the `/oh-my-claudecode:pr` skill, with the matrix row and the artifacts as evidence.
+4. Review the change with the `/oh-my-claudecode:omc-review` skill. The reviewer checks the owner boundary and the sibling implementations, not only the diff size.
+5. Open the pull request (`gh pr create`) with a body drafted by the `/oh-my-claudecode:pr` skill, with the matrix row and the artifacts as evidence.
 
 ## Landing
 
