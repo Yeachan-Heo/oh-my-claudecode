@@ -27,7 +27,7 @@ export const wikiGraphTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_graph',
-  description: 'Query the typed relations between wiki pages (graph mode). ops: neighbors, backlinks (relations and [[links]]), traverse (1 or 2 hops), path (up to 2 hops), timeline (relations by since), communities (connected components over relations), export (json, graphml, jsonld). The graph is built from live pages on each call. Relations whose evidence is gone are hidden unless includeStale. The result is cut at 4 KB.',
+  description: 'Query the typed relations between wiki pages (graph mode). ops: neighbors, backlinks (relations and [[links]]), traverse (1 or 2 hops), path (up to 2 hops), timeline (relations by since), communities (connected components over relations), export (json, graphml, jsonld). The graph is built from live pages on each call. Relations whose evidence is gone are hidden unless includeStale. Results are cut at 4 KB, except export: export writes the whole graph to a file in the wiki directory and returns its path.',
   schema: {
     op: z.enum(['neighbors', 'backlinks', 'traverse', 'path', 'timeline', 'communities', 'export']).describe('Query to run'),
     node: z.string().optional().describe('Page for neighbors and backlinks (title or filename)'),
@@ -116,18 +116,11 @@ export const wikiRelationAuditTool: ToolDefinition<{
 // ============================================================================
 
 export const wikiMergeTool: ToolDefinition<{
-  op: z.ZodEnum<['propose', 'apply']>;
-  approved: z.ZodOptional<z.ZodArray<z.ZodObject<{ a: z.ZodString; b: z.ZodString }>>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_merge',
-  description: 'Find and merge duplicate wiki pages (graph mode). op "propose" lists candidate pairs with evidence and a confidence; nothing is changed. op "apply" merges only pairs listed in approved, and needs OMC_WIKI_HISTORY=1.',
+  description: 'List duplicate wiki page candidates (graph mode) with their evidence and a confidence. Nothing is changed; merging is not available.',
   schema: {
-    op: z.enum(['propose', 'apply']).describe('propose lists candidates; apply merges approved pairs'),
-    approved: z.array(z.object({
-      a: z.string().describe('First page filename'),
-      b: z.string().describe('Second page filename'),
-    })).optional().describe('Pairs the user approved, for apply'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
@@ -139,9 +132,7 @@ export const wikiMergeTool: ToolDefinition<{
           isError: true,
         };
       }
-      const text = args.op === 'propose'
-        ? runWikiMerge(resolved.root, { op: 'propose' })
-        : runWikiMerge(resolved.root, { op: 'apply', approved: args.approved ?? [] });
+      const text = runWikiMerge(resolved.root);
       return { content: [{ type: 'text' as const, text }] };
     } catch (error) {
       return {

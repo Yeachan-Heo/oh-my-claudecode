@@ -13,7 +13,7 @@ Graph mode needs the MCP server started with `OMC_WIKI_GRAPH=1`. Without it the 
 
 - **Opt-in per wiki.** Graph mode is on only after the user approves a `## Relations` section in `SCHEMA.md`. Never add it on your own initiative.
 - **Additive.** Typed relations live in the `relations` frontmatter field. Existing `[[wikilinks]]`, page bodies and tags are untouched.
-- **Merges need approval.** Propose with `wiki_merge`; apply only the pairs the user approved.
+- **Merges need approval.** `wiki_merge` only proposes pairs. Merge a pair only when the user approved it, and then by hand.
 - **No retrofit sweeps.** Do not back-fill `relations` across an existing wiki unless the user asks for that scope.
 
 ## 1. Scope test
@@ -66,9 +66,9 @@ After the first graph-mode ingest, and for each new source type, call `wiki_rela
 
 Duplicates are the main reason graphs give confidently wrong answers. Run this as an explicit operation, not on every ingest.
 
-1. `wiki_merge` with `op: "propose"` lists pairs that share a tag and a name key (same name, an alias equal to a name, or a short alias that is a subsequence of a name), with shared neighbours as evidence. Each pair has evidence and a confidence.
-2. Show the user the pairs with their evidence. Never apply a pair the user did not approve.
-3. `wiki_merge` with `op: "apply"` refuses without an approved pair and without `OMC_WIKI_HISTORY=1`. The merge itself is not available in this build: tell the user the pair is approved and merge it by hand, then log the merge in `log.md`.
+1. `wiki_merge` lists pairs that share a tag and a name key (same name, an alias equal to a name, or a short alias that is a subsequence of a name), with shared neighbours as evidence. Each pair has evidence and a confidence.
+2. Show the user the pairs with their evidence. Never merge a pair the user did not approve.
+3. Merging is not available in this build: tell the user the pair is approved and merge it by hand, then log the merge in `log.md`.
 
 ## 6. Graph queries
 
@@ -81,7 +81,7 @@ Use `wiki_graph` instead of building edge tables by hand. Each call builds the g
 - `communities` gives connected components over relations. It does not run Louvain.
 - `export` with `format` json, graphml or jsonld.
 
-A relation whose evidence quote is gone from its page is hidden. Pass `includeStale: true` to see it anyway. Results are cut at 4 KB.
+A relation whose evidence quote is gone from its page is hidden. Pass `includeStale: true` to see it anyway. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` and returns that path. Read the file for the full document.
 
 Answer multi-hop questions from the path, citing each hop's page and source: "[[a]] ACQUIRED [[b]] (raw/articles/x.md)". File substantial answers to `queries/` as usual.
 

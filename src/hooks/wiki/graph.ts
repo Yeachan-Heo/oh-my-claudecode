@@ -1,17 +1,21 @@
 /**
  * Wiki Graph
  *
- * Read-only queries over the typed relations of live wiki pages (graph mode).
+ * Queries over the typed relations of live wiki pages (graph mode). Queries read the pages only; export also
+ * writes the whole graph to a file in the wiki directory.
  * The graph is built from the pages on every query; there is no separate store.
  * A relation whose evidence quote is gone from its page is hidden unless includeStale is set.
  */
 
+import { join } from 'path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { readGraphSchema } from './relations.js';
-import { readAllPages, resolvePageFilename, resolveStoredLinks } from './storage.js';
+import { ensureWikiDir, getWikiDir, readAllPages, resolvePageFilename, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
 
-/** Results are cut to this many bytes, so a large export stays readable in the tool output. */
+/** Text results other than export are cut to this many bytes. */
 const MAX_RESULT_BYTES = 4096;
+const EXPORT_EXTENSION: Record<WikiGraphFormat, string> = { json: 'json', graphml: 'graphml', jsonld: 'jsonld' };
 /** Past two hops, results turn to noise. */
 const MAX_HOPS = 2;
 
@@ -129,8 +133,7 @@ export function runWikiGraph(root: string, query: WikiGraphQuery): string {
       text = communities(graph);
       break;
     case 'export':
-      text = exportGraph(graph, query.format ?? 'json');
-      break;
+      return exportToFile(root, graph, query.format ?? 'json');
   }
   return capResult(text);
 }
@@ -230,6 +233,15 @@ function communities(graph: WikiGraph): string {
     .join('\n') || 'no communities';
 }
 
+/** Write the whole export to <wiki dir>/graph.<format>, overwriting the previous one, and return its path and size. */
+function exportToFile(root: string, graph: WikiGraph, format: WikiGraphFormat): string {
+  const document = exportGraph(graph, format);
+  ensureWikiDir(root);
+  const file = join(getWikiDir(root), `graph.${EXPORT_EXTENSION[format]}`);
+  atomicWriteFileSync(file, document);
+  return `exported ${Buffer.byteLength(document, 'utf-8')} bytes to ${file}`;
+}
+
 function exportGraph(graph: WikiGraph, format: WikiGraphFormat): string {
   const pages = [...graph.pages.values()];
   if (format === 'graphml') return toGraphML(graph, pages);
@@ -288,9 +300,20 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-/** Cut the text to MAX_RESULT_BYTES, marking the cut. */
+/**
+ * Cut the text to MAX_RESULT_BYTES, marking the cut. The cut falls at a line break when one fits, and never inside
+ * a character.
+ */
 function capResult(text: string): string {
-  const bytes = Buffer.byteLength(text, 'utf-8');
-  if (bytes <= MAX_RESULT_BYTES) return text;
-  return `${Buffer.from(text, 'utf-8').subarray(0, MAX_RESULT_BYTES).toString('utf-8')}\n[truncated at ${MAX_RESULT_BYTES} bytes]`;
+  if (Buffer.byteLength(text, 'utf-8') <= MAX_RESULT_BYTES) return text;
+  let kept = '';
+  let bytes = 0;
+  for (const character of text) {
+    bytes += Buffer.byteLength(character, 'utf-8');
+    if (bytes > MAX_RESULT_BYTES) break;
+    kept += character;
+  }
+  const lineEnd = kept.lastIndexOf('\n');
+  if (lineEnd > 0) kept = kept.slice(0, lineEnd);
+  return `${kept}\n[truncated at ${MAX_RESULT_BYTES} bytes]`;
 }

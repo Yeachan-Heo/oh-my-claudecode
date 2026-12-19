@@ -29,5 +29,5 @@ Helper: `node "${CLAUDE_PLUGIN_ROOT}/skills/issues/issues.mjs" <command>`. Run i
 
 - Only the helper writes `ISSUES.md`. Do not edit the file by hand.
 - Each ID must match `ISS-YYYYMMDD-NNN`. Other IDs are refused.
-- A failed command leaves `ISSUES.md` unchanged. Report the error text as it is.
+- A failed command leaves `ISSUES.md` unchanged. Report the error text as it is. A file that cannot be read, or that has a line the helper would not write back (prose, another section, a malformed row), makes every command fail until the user fixes that line by hand.
 - The register is read at session start only when the user has turned on `OMC_PROJECT_REGISTERS=1`; the count line is then shown, the full list is not.

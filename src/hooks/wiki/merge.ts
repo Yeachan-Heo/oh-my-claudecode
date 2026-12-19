@@ -1,9 +1,8 @@
 /**
  * Wiki Merge
  *
- * Alias merging for graph mode. `propose` lists likely duplicate pages with their evidence;
- * `apply` merges only pairs the user approved explicitly, and needs OMC_WIKI_HISTORY=1.
- * Merges are never automatic.
+ * Duplicate-page proposals for graph mode. This only lists likely duplicate pages with their evidence and
+ * changes nothing; merging is not part of this module.
  */
 
 import { readGraphSchema } from './relations.js';
@@ -13,11 +12,6 @@ import type { WikiPage } from './types.js';
 /** Aliases up to this length may be matched as an acronym (e.g. SEU for Southeast University). */
 const MAX_ACRONYM_LENGTH = 6;
 
-export interface WikiMergePair {
-  a: string;
-  b: string;
-}
-
 export interface WikiMergeProposal {
   a: string;
   b: string;
@@ -25,23 +19,16 @@ export interface WikiMergeProposal {
   confidence: 'high' | 'medium' | 'low';
 }
 
-export type WikiMergeInput =
-  | { op: 'propose' }
-  | { op: 'apply'; approved: WikiMergePair[] };
-
-/** Run a merge operation on a wiki root. Throws with the reason when it cannot run. */
-export function runWikiMerge(root: string, input: WikiMergeInput): string {
+/** List the duplicate-page candidates of a wiki root. Throws with the reason when it cannot run. */
+export function runWikiMerge(root: string): string {
   if (!readGraphSchema(root)) {
     throw new Error('graph mode off: set OMC_WIKI_GRAPH=1 and add a ## Relations section to .omc/wiki/SCHEMA.md');
   }
-  if (input.op === 'propose') {
-    const proposals = proposeMerges(root);
-    if (proposals.length === 0) return 'no merge candidates';
-    return proposals
-      .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
-      .join('\n');
-  }
-  return applyApproved(root, input.approved);
+  const proposals = proposeMerges(root);
+  if (proposals.length === 0) return 'no merge candidates';
+  return proposals
+    .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
+    .join('\n');
 }
 
 /**
@@ -128,11 +115,4 @@ function neighbourSet(page: WikiPage, byFilename: Map<string, WikiPage>): Set<st
   const names = new Set<string>(resolveStoredLinks(page, filename => byFilename.get(filename)));
   for (const relation of page.frontmatter.relations ?? []) names.add(relation.to);
   return names;
-}
-
-/** apply: only the approved pairs, and only with OMC_WIKI_HISTORY=1. */
-function applyApproved(root: string, approved: WikiMergePair[]): string {
-  if (approved.length === 0) throw new Error('not approved: list the pairs to merge in approved');
-  if (process.env.OMC_WIKI_HISTORY !== '1') throw new Error('requires OMC_WIKI_HISTORY=1');
-  throw new Error('apply needs the wiki_lifecycle merge, which this build does not have yet');
 }

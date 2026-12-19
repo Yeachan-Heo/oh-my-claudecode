@@ -128,36 +128,51 @@ export function issuesPath(omcRoot) {
   return join(omcRoot, ISSUES_FILE);
 }
 
-// Open and resolved rows of ISSUES.md in file order. A row is a table line whose first cell is an issue ID and whose cell
-// count matches its section's columns; headers and separators are skipped.
+// Open and resolved rows of ISSUES.md in file order. The writer re-renders the whole file, so a line it would not write
+// back must refuse the read rather than be dropped: prose, a heading other than the two sections, and a table row that is
+// not an issue row of its section all throw. Blank lines, the title, the section headings, and each table's header and
+// separator rows are layout and are skipped.
 export function parseIssues(text) {
   const register = { open: [], resolved: [] };
-  let section = '';
-  for (const line of text.split(/\r?\n/)) {
+  let section = null;
+  text.split(/\r?\n/).forEach((line, index) => {
+    const refuse = (reason) => {
+      throw new Error(`${ISSUES_FILE} line ${index + 1} ${reason}; nothing is written, so the file is kept as it is`);
+    };
+    if (line.trim() === '' || line === '# Issues') return;
     if (line.startsWith('## ')) {
       section = line.slice(3).trim();
-      continue;
+      if (section !== 'Open' && section !== 'Resolved') refuse(`starts an unknown section "${section}"`);
+      return;
     }
-    if (!line.startsWith('|')) continue;
+    if (!line.startsWith('|')) refuse('is text outside the register layout');
+    if (section === null) refuse('is a table outside the Open and Resolved sections');
+    const columns = section === 'Open' ? OPEN_COLUMNS : RESOLVED_COLUMNS;
     const cells = line.split('|').slice(1, -1).map((cell) => cell.trim());
-    if (!ISSUE_ID.test(cells[0] ?? '')) continue;
-    if (section === 'Open' && cells.length === OPEN_COLUMNS.length) {
+    if (JSON.stringify(cells) === JSON.stringify(columns)) return;
+    if (cells.every((cell) => /^-+$/.test(cell))) return;
+    if (!ISSUE_ID.test(cells[0] ?? '') || cells.length !== columns.length) refuse('is a table row that is not a valid issue row');
+    if (section === 'Open') {
       const [id, added, severity, category, phase, description] = cells;
       register.open.push({ id, added, severity, category, phase, description });
-    } else if (section === 'Resolved' && cells.length === RESOLVED_COLUMNS.length) {
+    } else {
       const [id, added, resolved, severity, category, phase, description, note] = cells;
       register.resolved.push({ id, added, resolved, severity, category, phase, description, note });
     }
-  }
+  });
   return register;
 }
 
+// A missing ISSUES.md is an empty register. Any other read error is thrown, so a write never replaces a file it could not read.
 export function readIssues(omcRoot) {
+  let text;
   try {
-    return parseIssues(readFileSync(issuesPath(omcRoot), 'utf8'));
-  } catch {
-    return { open: [], resolved: [] };
+    text = readFileSync(issuesPath(omcRoot), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { open: [], resolved: [] };
+    throw error;
   }
+  return parseIssues(text);
 }
 
 export function renderIssues(register) {
@@ -227,7 +242,13 @@ export function projectRegistersStartBlock(omcRoot, branch) {
   const designsLine = revisions.length > 0
     ? `Designs on branch ${branch}: ${revisions.length} revision${revisions.length === 1 ? '' : 's'}, latest ${revisions[revisions.length - 1].name}`
     : null;
-  const open = readIssues(omcRoot).open;
+  // A register that cannot be read leaves its counts out of the start block; the issues command reports the error.
+  let open = [];
+  try {
+    open = readIssues(omcRoot).open;
+  } catch {
+    open = [];
+  }
   const count = (severity) => open.filter((issue) => issue.severity === severity).length;
   const issuesLine = open.length > 0
     ? `Open issues: ${open.length} (${count('critical')} critical, ${count('high')} high)`
