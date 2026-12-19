@@ -7,7 +7,10 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
+import pdfLib from 'pdf-lib';
 import { makeTmp, writeProfile } from './_helpers.mjs';
+
+const { PDFDocument } = pdfLib;
 
 const RUN = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
 const HOOK = fileURLToPath(new URL('../../../scripts/vision-bridge.mjs', import.meta.url));
@@ -16,6 +19,19 @@ const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8
 // The image result of Read in the shape the hook accepts (assumed; the owner's probe C1-04a confirms it).
 const IMAGE_RESULT = { type: 'image', file: { base64: PNG_BASE64, type: 'image/png' } };
 const READ_INPUT = { tool_name: 'Read', tool_input: { file_path: '/project/red.png' }, tool_response: IMAGE_RESULT };
+
+// A PDF of `count` pages; page n is 100 + n points wide, so a test can tell which pages were sent.
+async function makePdfBase64(count) {
+  const doc = await PDFDocument.create();
+  for (let n = 1; n <= count; n++) doc.addPage([100 + n, 200]);
+  return Buffer.from(await doc.save()).toString('base64');
+}
+
+// Widths of the pages of a PDF given as base64, in order.
+async function pageWidths(base64) {
+  const doc = await PDFDocument.load(Buffer.from(base64, 'base64'));
+  return doc.getPages().map((page) => page.getWidth());
+}
 
 let tmp;
 let server;
@@ -143,6 +159,44 @@ describe('vision bridge hook (Read of an image)', () => {
   it('changes nothing without a provider profile', async () => {
     const env = { PATH: process.env.PATH, HOME: join(tmp.dir, 'empty-home'), OMC_VISION_BRIDGE: '1' };
     const out = await runHook(env, READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+});
+
+describe('vision bridge hook (Read of a PDF)', () => {
+  // The PDF result of Read in the shape the hook accepts (assumed; the owner's probe C1-04a confirms it).
+  const pdfRead = async (count, toolInput = { file_path: '/project/doc.pdf' }) => ({
+    tool_name: 'Read',
+    tool_input: toolInput,
+    tool_response: { type: 'pdf', file: { filePath: '/project/doc.pdf', base64: await makePdfBase64(count) } },
+  });
+
+  it('replaces the PDF with the description of the pages Read was asked for, and sends only those pages', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(4, { file_path: '/project/doc.pdf', pages: '2-3' }));
+    const updated = out.hookSpecificOutput.updatedToolOutput;
+    expect(out.hookSpecificOutput.hookEventName).toBe('PostToolUse');
+    expect(updated.type).toBe('text');
+    expect(updated.file.filePath).toBe('/project/doc.pdf');
+    expect(updated.file.content).toContain('A red square');
+    expect(updated.file.content).toContain('--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---');
+    expect(JSON.stringify(updated)).not.toContain('"type":"pdf"');
+    expect(requests).toHaveLength(1);
+    const block = requests[0].messages[0].content[0];
+    expect(block.type).toBe('document');
+    expect(block.source.media_type).toBe('application/pdf');
+    expect(await pageWidths(block.source.data)).toEqual([102, 103]);
+  });
+
+  it('sends every page when Read names no pages and the PDF has 20 pages at most', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(3));
+    expect(out.hookSpecificOutput.updatedToolOutput.file.content).toContain('A red square');
+    expect(requests).toHaveLength(1);
+    expect(await pageWidths(requests[0].messages[0].content[0].source.data)).toEqual([101, 102, 103]);
+  });
+
+  it('keeps the result of a PDF with more than 20 pages that Read was not asked to limit', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(21));
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(0);
   });

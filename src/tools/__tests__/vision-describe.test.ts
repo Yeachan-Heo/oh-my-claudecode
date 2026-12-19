@@ -7,8 +7,14 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import pdfLib from 'pdf-lib';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { visionTools } from '../vision/index.js';
+
+const { PDFDocument } = pdfLib;
+const VISION_LIB = fileURLToPath(new URL('../../../scripts/provider/lib/vision.cjs', import.meta.url));
 
 const KEY = 'FAKE-KEY-VISION-0123456789';
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
@@ -61,6 +67,25 @@ function writeFile(name: string, bytes: Buffer): string {
   const file = join(tmp, name);
   writeFileSync(file, bytes);
   return file;
+}
+
+// A PDF of `count` pages; page n is 100 + n points wide, so a test can tell which pages were sent.
+async function makePdf(count: number): Promise<Buffer> {
+  const doc = await PDFDocument.create();
+  for (let n = 1; n <= count; n++) doc.addPage([100 + n, 200]);
+  return Buffer.from(await doc.save());
+}
+
+// Widths of the pages of the document block the fake received, in order.
+async function receivedPageWidths(request: Request): Promise<number[]> {
+  const block = request.messages[0].content.find((item) => item.type === 'document') as
+    | { source: { type: string; media_type: string; data: string } }
+    | undefined;
+  if (block === undefined) throw new Error('the request has no document block');
+  expect(block.source.type).toBe('base64');
+  expect(block.source.media_type).toBe('application/pdf');
+  const doc = await PDFDocument.load(Buffer.from(block.source.data, 'base64'));
+  return doc.getPages().map((page) => page.getWidth());
 }
 
 function imageRequestText(request: Request): string {
@@ -164,12 +189,91 @@ describe('vision_describe', () => {
     expect(requests).toHaveLength(0);
   });
 
-  it('refuses a PDF, since page rendering is not available', async () => {
-    const file = writeFile('doc.pdf', Buffer.from('%PDF-1.4\n%%EOF\n'));
+  it('sends the requested pages of a PDF as a document block and returns the answer inside the frame', async () => {
+    const file = writeFile('five.pdf', await makePdf(5));
+    const result = await describeTool.handler({ path: file, pages: '2-3,5' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('A red square');
+    expect(result.content[0].text).toContain('--- UNTRUSTED CLI RESPONSE (vision_describe:vision-model) ---');
+    expect(requests).toHaveLength(1);
+    expect(await receivedPageWidths(requests[0])).toEqual([102, 103, 105]);
+  });
+
+  it('sends 20 pages at most, the page count the request takes', async () => {
+    const file = writeFile('long.pdf', await makePdf(25));
+    const result = await describeTool.handler({ path: file, pages: '1-20' });
+    expect(result.isError).toBeFalsy();
+    expect(requests).toHaveLength(1);
+    expect(await receivedPageWidths(requests[0])).toHaveLength(20);
+  });
+
+  it('refuses a PDF without pages', async () => {
+    const file = writeFile('nopages.pdf', await makePdf(2));
     const result = await describeTool.handler({ path: file });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('PDF');
+    expect(result.content[0].text).toContain('pages');
     expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a page past the last page of the PDF', async () => {
+    const file = writeFile('short.pdf', await makePdf(5));
+    const result = await describeTool.handler({ path: file, pages: '1-6' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('out of range');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses more than 20 pages in one request', async () => {
+    const file = writeFile('many.pdf', await makePdf(25));
+    const result = await describeTool.handler({ path: file, pages: '1-21' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('at most 20 pages');
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each(['x', '0', '3-1', '1,,2', '1-'])('refuses malformed pages %j', async (pages) => {
+    const file = writeFile('malformed.pdf', await makePdf(3));
+    const result = await describeTool.handler({ path: file, pages });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('pages');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a PDF file that cannot be read, and sends nothing', async () => {
+    const file = writeFile('broken.pdf', Buffer.from('%PDF-1.4\n%%EOF\n'));
+    const result = await describeTool.handler({ path: file, pages: '1' });
+    expect(result.isError).toBe(true);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses pages for an image, since pages apply to PDF files only', async () => {
+    const file = writeFile('pages-on-image.png', PNG);
+    const result = await describeTool.handler({ path: file, pages: '1' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('PDF files only');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a PDF with a clear error when pdf-lib is not installed', () => {
+    // A preload makes the pdf-lib module unresolvable, as in an install without optional dependencies.
+    const preload = join(tmp, 'hide-pdf-lib.cjs');
+    writeFileSync(
+      preload,
+      `const Module = require('node:module');
+const resolve = Module._resolveFilename;
+Module._resolveFilename = function (request, ...rest) {
+  if (request === 'pdf-lib') {
+    const error = new Error("Cannot find module 'pdf-lib'");
+    error.code = 'MODULE_NOT_FOUND';
+    throw error;
+  }
+  return resolve.call(this, request, ...rest);
+};
+`,
+    );
+    const code = `require(${JSON.stringify(VISION_LIB)}).selectPdfPages(Buffer.from('%PDF-1.4'), '1').then(() => process.exit(0), (error) => { process.stdout.write(error.message); process.exit(0); });`;
+    const run = spawnSync(process.execPath, ['-r', preload, '-e', code], { encoding: 'utf8' });
+    expect(run.stdout).toContain('pdf-lib is not installed');
   });
 
   it('refuses a file that is not a PNG, JPEG, WebP or GIF image', async () => {
