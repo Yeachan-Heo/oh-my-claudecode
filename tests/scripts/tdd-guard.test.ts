@@ -129,6 +129,28 @@ describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production ho
     expect(PRE_EDIT('src/a.ts').denied, 'the source file is allowed after the test edit').toBe(false);
   });
 
+  it('after a successful PostToolUse MultiEdit of a test file the source file passes', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'MultiEdit',
+      tool_input: { file_path: 'src/a.test.ts', edits: [{ old_string: 'a', new_string: 'b' }] },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'MultiEdit is a write the guard counts: the source file is allowed').toBe(false);
+  });
+
+  it('after a successful PostToolUse NotebookEdit of a test notebook the source file passes', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'NotebookEdit',
+      tool_input: { notebook_path: 'tests/a.ipynb', new_source: 'x = 1' },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'NotebookEdit is a write the guard counts: the source file is allowed').toBe(false);
+  });
+
   it('allows a Markdown file, a file under test/ and vite.config.ts, and refuses none of them', () => {
     expect(PRE_EDIT('README.md').denied, 'README.md is not a source file').toBe(false);
     expect(PRE_EDIT('test/x.js').denied, 'test/x.js is a test path').toBe(false);

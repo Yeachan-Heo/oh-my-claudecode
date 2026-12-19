@@ -158,6 +158,31 @@ describe('session audit bundle', () => {
     expect(workspace.kind).toBe('git');
     expect(textOf(workspace.diff)).toContain('changed-file.txt');
   });
+
+  it('does not take the compact summary or a meta record for a user request', () => {
+    const sid = 'sess-compact';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), isCompactSummary: true, message: { role: 'user', content: 'This session is being continued from a previous conversation. Summary: ASSISTANT_SUMMARY_MARKER all tests pass.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), isMeta: true, message: { role: 'user', content: 'ASSISTANT_META_MARKER local command caveat' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: 'Prawdziwa prosba.' } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-compact') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(JSON.parse(text).userRequests.map((q) => textOf(q.text))).toEqual(['Prawdziwa prosba.']);
+    expect(text).not.toContain('ASSISTANT_SUMMARY_MARKER');
+    expect(text).not.toContain('ASSISTANT_META_MARKER');
+  });
+
+  it('refuses --out: the bundle is written only under the audit directory, and no file is written at the given path', () => {
+    const sid = 'sess-out';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Hej.' } }) + '\n');
+    const target = join(root, 'out-target', 'CLAUDE.md');
+    const r = run(['--session', sid, '--cwd', work, '--out', target], { env: { OMC_STATE_DIR: join(root, 'state-out') } });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/unknown argument: --out/);
+    expect(existsSync(target)).toBe(false);
+  });
 });
 
 // True when the file path lies under the directory (both resolved).
