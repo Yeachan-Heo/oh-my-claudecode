@@ -7,6 +7,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
+const { catalogEnabled, limitsFor, loadModelCatalog } = require('./model-catalog.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -211,7 +212,10 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  contextWindow: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
 };
+const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
 const SCHEMA = {
@@ -485,6 +489,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
+  profile.contextWindowExplicit = input.contextWindow !== undefined;
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -509,6 +515,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
+  if (catalogEnabled(env)) {
+    profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
+    profile.contextWindow = profile.windows[profile.models.default].contextWindow;
+  }
   return { name: chosen, file: path, profile, fromFile: true };
 }
 
@@ -520,6 +530,19 @@ function singleAccount(key) {
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
+}
+
+// Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// then the catalog entry of the tier's model id, then the profile default. A tier without its own entry (haiku) follows the sonnet entry.
+function resolveWindows(profile, catalogDoc) {
+  const windows = {};
+  for (const tier of TIERS) {
+    const entry = profile.models[tier] ?? profile.models.sonnet;
+    const known = limitsFor(catalogDoc, entry.id);
+    const explicit = entry.contextWindow ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined);
+    windows[tier] = { contextWindow: explicit ?? known?.context ?? profile.contextWindow };
+  }
+  return windows;
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with

@@ -23,7 +23,8 @@ const { chmodSync, readFileSync, writeFileSync } = require('node:fs');
 const { spawn } = require('node:child_process');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { basename, dirname, join } = require('node:path');
-const { ProfileError, loadProfile } = require('./lib/profile.cjs');
+const { ProfileError, loadProfile, stateDirOf } = require('./lib/profile.cjs');
+const { startCatalogRefresh } = require('./lib/model-catalog.cjs');
 const { executorEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -47,6 +48,8 @@ try {
   throw e;
 }
 const profile = loaded.profile;
+// The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start.
+startCatalogRefresh(process.env, stateDirOf(profile, process.env));
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);
