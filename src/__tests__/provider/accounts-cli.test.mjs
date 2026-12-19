@@ -330,6 +330,24 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       expect(run.text).toContain("--resume 'sess-7'");
     });
 
+    it('closing result: enable of a settings copy that does not exist is a usage error, not a resume command that fails later', () => {
+      const c = setup();
+      const file = join(c.dir, 'state', 'accounts', 'settings', 'missing-accounts.json');
+      expect(inProcess(['enable', '--settings', file], c.session('sess-7')).status).toBe(2);
+    });
+
+    it('closing result: a session copy (session-<pid>.json) is resumed without --settings, since the launcher makes a new copy for the resumed session', () => {
+      const c = setup();
+      const dir = join(c.dir, 'state', 'accounts', 'settings');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, 'session-4711.json');
+      writeFileSync(file, `${JSON.stringify({ env: {} })}\n`, { mode: 0o600 });
+      const run = inProcess(['enable', '--settings', file], c.session('sess-7'));
+      expect(run.status).toBe(0);
+      expect(run.text).toContain("--resume 'sess-7'");
+      expect(run.text).not.toContain('--settings');
+    });
+
     it('closing result: the resume command names the settings copy, so the resumed session keeps its own settings', () => {
       const c = setup();
       const file = settingsCopy(c);
