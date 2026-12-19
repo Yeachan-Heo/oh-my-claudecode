@@ -125,6 +125,8 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.called).toBe(false);
     expect(r.stderr).toMatch(/user settings file/);
     expect(existsSync(join(f.accountsDir, 'settings'))).toBe(false);
+  });
+
   it('(3d) an env block of the user settings that sets a credential variable: exit 2, claude not called (Claude Code applies that block over the process environment)', () => {
     const f = fixture();
     mkdirSync(join(f.home, '.claude'), { recursive: true });
