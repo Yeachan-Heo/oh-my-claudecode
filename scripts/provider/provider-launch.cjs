@@ -58,6 +58,7 @@ if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profil
 if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.models).some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
   fail(2, 'a model with wireApi other than anthropic is not allowed in the main session without OMC_PROVIDER_TRANSLATED_MAIN=1 (set by the tool-use probe for its own session); start aborted');
 }
+
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);

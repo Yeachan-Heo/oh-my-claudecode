@@ -66,6 +66,7 @@ const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const vision = require('./lib/vision.cjs');
+const clawrouter = require('./lib/clawrouter.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
@@ -218,6 +219,7 @@ function withExtraBody(method, pathOnly, payload, extra) {
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return payload;
   return Buffer.from(JSON.stringify({ ...parsed, ...extra }));
+
 }
 
 // Flat [name, value, ...] list of provider response headers without hop-by-hop headers.
@@ -1152,6 +1154,8 @@ function startServer(opts, auth, clientToken, onReady) {
   const models = opts.profile ? routeModels(opts.profile) : null;
   const extraBody = opts.profile ? opts.profile.extraBody : {};
   const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
+  // ClawRouter identity headers from the client's agent and session ids; only with quota.adapter clawrouter-usage.
+  const routerHeaders = (clientHeaders) => (opts.profile && opts.profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -1287,7 +1291,7 @@ function startServer(opts, auth, clientToken, onReady) {
         attempts = outcome.attempts;
         return;
       }
-      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders };
+      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders, ...routerHeaders(req.headers) };
       // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
       if (route || virtualModel !== null) headers['accept-encoding'] = 'identity';
 
@@ -1390,7 +1394,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
-    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders };
+    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...routerHeaders(req.headers) };
     // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
     if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
