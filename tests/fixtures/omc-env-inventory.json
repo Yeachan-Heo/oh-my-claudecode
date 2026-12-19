@@ -54,6 +54,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ARTIFACT_CF_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_BUCKET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_ENDPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PUBLIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_REGION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_VERCEL_API",
+      "class": "public"
+    },
+    {
       "name": "OMC_ASK_ADVISOR_SCRIPT",
       "class": "public"
     },
