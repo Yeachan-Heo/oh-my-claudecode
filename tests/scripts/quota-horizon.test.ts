@@ -75,7 +75,7 @@ describe('quota horizon switch', () => {
   it('writes nothing and returns no note without the switch', () => {
     writeHudCache('s1', 95, 30, Math.floor(Date.now() / 1000) + 600);
     const note = quotaHorizonNote({ omcRoot, sessionId: 's1', env: {} });
-    expect(note).toBe('');
+    expect(note).toBeNull();
     expect(existsSync(join(omcRoot, 'state', 'quota-horizon.json'))).toBe(false);
   });
 });
@@ -195,22 +195,23 @@ describe('quota horizon note', () => {
     writeGoals([{ id: 'g2', title: 'Write the importer', status: 'in_progress' }]);
     writeHudCache('s1', 78, 30, Math.floor(Date.now() / 1000) + 42 * 60);
     const first = quotaHorizonNote({ omcRoot, sessionId: 's1', env });
-    expect(first).toContain('[QUOTA HORIZON]');
-    const state = JSON.parse(readFileSync(join(omcRoot, 'state', 'quota-horizon.json'), 'utf-8')) as { basis: string };
+    expect(first?.text).toContain('[QUOTA HORIZON]');
+    first?.commit();
+    const state = JSON.parse(readFileSync(join(omcRoot, 'state', 'sessions', 's1', 'quota-horizon.json'), 'utf-8')) as { basis: string };
     expect(state.basis).toBe(currentHorizon({ omcRoot, sessionId: 's1' })?.basis);
-    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBe('');
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBeNull();
   });
 
   it('sends the packet again when the posture changes', () => {
     writeHudCache('s1', 78, 30, Math.floor(Date.now() / 1000) + 42 * 60);
-    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toContain('tight');
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.text).toContain('tight');
     writeHudCache('s1', 95, 30, Math.floor(Date.now() / 1000) + 42 * 60);
-    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toContain('critical');
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.text).toContain('critical');
   });
 
   it('stays silent while the quota is ample', () => {
     writeHudCache('s1', 10, 10, Math.floor(Date.now() / 1000) + 42 * 60);
-    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBe('');
-    expect(existsSync(join(omcRoot, 'state', 'quota-horizon.json'))).toBe(false);
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBeNull();
+    expect(existsSync(join(omcRoot, 'state', 'sessions', 's1', 'quota-horizon.json'))).toBe(false);
   });
 });
