@@ -191,7 +191,7 @@ function render(op: Operation, target: string, stdout: string): string {
     return [`${count} ${heading} "${symbol}":${note}`, ...list.map(refLine)].join('\n');
   }
   if (op === 'impact') {
-    const cut = data.truncated === true ? ' The CLI stopped at its safety budget, so these counts are partial.' : '';
+    const cut = data.truncated === true ? ' The result is truncated at the CLI safety budget, so these counts are partial.' : '';
     const header = `Impact of changing "${String(data.symbol ?? target)}" (depth ${String(data.depth)}): ${String(data.nodeCount)} node(s), ${String(data.edgeCount)} edge(s) affected.${cut}`;
     const affected = Array.isArray(data.affected) ? (data.affected as CodeRef[]) : [];
     return affected.length === 0 ? header : [header, 'Affected:', ...affected.map(refLine)].join('\n');
