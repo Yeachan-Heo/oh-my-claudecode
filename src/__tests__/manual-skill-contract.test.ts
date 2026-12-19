@@ -46,3 +46,23 @@ describe('manual skill contract', () => {
     });
   }
 });
+
+describe('actions-audit --report-only and decision log', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
+
+  it('writes the decision log under the OMC state root, only when .omc/ is ignored', () => {
+    expect(text).toContain('.omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git check-ignore -q .omc/');
+    expect(text).not.toContain('.omc/actions-audit/decisions.md');
+  });
+
+  it('skips the unstage and log steps under --report-only', () => {
+    expect(text).toContain('Without `--report-only`, unstage');
+    expect(text).toContain('Without `--report-only`, append');
+  });
+
+  it('rejects under --report-only when an item fails, and names no claude -p consumer', () => {
+    expect(text).toContain('when `--report-only` is set and any item fails');
+    expect(text).not.toContain('claude -p');
+  });
+});
