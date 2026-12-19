@@ -50,6 +50,7 @@ import {
   removeCodeBlocks,
   getAllKeywordsWithSizeCheck,
   applyRalplanGate,
+  sanitizeForRalplanGate,
   sanitizeForKeywordDetection,
   NON_LATIN_SCRIPT_PATTERN,
   parseExplicitWorkflowSlashInvocation,
@@ -1601,7 +1602,7 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     ...sizeCheckResult.keywords,
     ...sizeCheckResult.suppressedKeywords,
   ];
-  const gateResult = applyRalplanGate(fullKeywords, cleanedText);
+  const gateResult = applyRalplanGate(fullKeywords, sanitizeForRalplanGate(promptText));
 
   let keywords: typeof fullKeywords;
   if (gateResult.gateApplied) {
