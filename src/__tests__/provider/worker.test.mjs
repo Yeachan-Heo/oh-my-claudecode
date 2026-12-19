@@ -109,6 +109,24 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.env).toContain('ANTHROPIC_API_KEY');
   });
 
+  it('(1b) a profile with a subscription account and no gateway: exit 3, the key file is not read, claude not called, a row with the refusal', () => {
+    const f = fixture({ apiKey: undefined, accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: '/nonexistent/main.token' } }] });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/subscription account/);
+    expect(r.called).toBe(false);
+    expect(r.stderr).not.toContain('/nonexistent');
+    expect(f.rows().at(-1)?.result).toBe('aborted-bad-config');
+  });
+
+  it('(1c) a profile with an api-key account and a subscription account, no gateway: refused the same way (exit 3, claude not called), so the refusal covers every account of the profile', () => {
+    const f = fixture({ apiKey: undefined, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: '/nonexistent/main.key' } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: '/nonexistent/spare.token' } }] });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/subscription account/);
+    expect(r.called).toBe(false);
+  });
+
   it('(2) executor worker: --settings with the provider env, marker, PATH with the shims, Bash guard, --session-id, an event row with the provider, the key only in the process env (not in the file, the log or the output)', () => {
     const f = fixture();
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', CLAUDE_CODE_OAUTH_TOKEN: 'c' });
