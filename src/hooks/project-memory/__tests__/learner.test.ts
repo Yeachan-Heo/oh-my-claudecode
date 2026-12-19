@@ -154,6 +154,17 @@ describe('Project Memory Learner', () => {
       expect(updated?.customNotes[0].content).toBe('Python 3.11.4');
     });
 
+    it('should extract hints from a Bash result object by its stdout and stderr', async () => {
+      const memory = createBasicMemory();
+      await saveProjectMemory(tempDir, memory);
+
+      // The object shape Claude Code passes for a Bash result; scripts/post-tool-verifier.mjs reads the same stdout field.
+      await learnFromToolOutput('Bash', { command: 'node --version' }, { stdout: 'Node.js v20.11.0', stderr: 'Python 3.11.5' }, tempDir);
+
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes.map((note) => note.content)).toEqual(['Node.js v20.11.0', 'Python 3.11.5']);
+    });
+
     it('should extract Rust version from output', async () => {
       const memory = createBasicMemory();
       await saveProjectMemory(tempDir, memory);

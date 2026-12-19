@@ -100,6 +100,16 @@ describe('OMC_PRIVATE_TAGS in project memory learning', () => {
     expect(memory?.customNotes).toEqual([]);
   });
 
+  it('omits the environment hint from a Bash result object whose stdout holds a private block', async () => {
+    delete process.env.OMC_PRIVATE_TAGS;
+    await saveProjectMemory(tempDir, createBaseMemory(tempDir));
+
+    await learnFromToolOutput('Bash', {}, { stdout: '<private>Python 3.99.1</private>', stderr: '' }, tempDir);
+
+    const memory = await loadProjectMemory(tempDir);
+    expect(memory?.customNotes).toEqual([]);
+  });
+
   it('does not record a path whose tool input holds a private tag', async () => {
     process.env.OMC_PRIVATE_TAGS = '1';
     await saveProjectMemory(tempDir, createBaseMemory(tempDir));
