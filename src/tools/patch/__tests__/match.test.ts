@@ -83,6 +83,21 @@ describe('applyHunks', () => {
     ]);
   });
 
+  it('adds no carriage return to the last line of a CRLF file that has no final newline', () => {
+    expect(applyHunks(['a\r', 'b'], [hunk({ lines: [removed('b'), added('B')] })], 'f.txt', true, false)).toEqual([
+      'a\r',
+      'B',
+    ]);
+  });
+
+  it('gives the old last line of a CRLF file with no final newline a carriage return when a line follows it', () => {
+    expect(applyHunks(['a\r', 'b'], [hunk({ lines: [ctx('b'), added('c')] })], 'f.txt', true, false)).toEqual([
+      'a\r',
+      'b\r',
+      'c',
+    ]);
+  });
+
   it('refuses context whose indentation differs from the file', () => {
     expect(() => applyHunks(['    return x'], [hunk({ lines: [removed('  return x'), added('  return y')] })], 'f.py')).toThrow(
       'Failed to find context for hunk 1 in f.py',

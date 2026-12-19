@@ -71,4 +71,19 @@ describe('resolvePatchTarget', () => {
   it('refuses a new file under a symlinked directory that points outside the project', () => {
     expect(() => resolvePatchTarget('linkdir/new.txt', false)).toThrow('outside the project root');
   });
+
+  it('refuses a new file under a symlink that points into .git', () => {
+    mkdirSync(join(sandbox.root, '.git', 'hooks'));
+    symlinkSync(join(sandbox.root, '.git', 'hooks'), join(sandbox.root, 'hk'));
+    expect(() => resolvePatchTarget('hk/pre-commit', false)).toThrow('inside .git');
+  });
+
+  it('returns the real path of a new file under a symlinked directory inside the project', () => {
+    mkdirSync(join(sandbox.root, 'real'));
+    symlinkSync(join(sandbox.root, 'real'), join(sandbox.root, 'alias'));
+    expect(resolvePatchTarget('alias/new.txt', false)).toEqual({
+      path: join(sandbox.root, 'real', 'new.txt'),
+      exists: false,
+    });
+  });
 });

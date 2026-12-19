@@ -114,4 +114,16 @@ describe('planPatch', () => {
     const [change] = plan(['*** Update File: win.txt', '@@', ' a', '-b', '+B']);
     expect(change.after).toBe('a\r\nB\r\nc\r\n');
   });
+
+  it('writes no stray carriage return when a CRLF file without a final newline gets a new last line', () => {
+    writeFileSync(join(dir, 'win.txt'), 'a\r\nb');
+    const [change] = plan(['*** Update File: win.txt', '@@', ' a', '-b', '+B']);
+    expect(change.after).toBe('a\r\nB');
+  });
+
+  it('gives the old last line of a CRLF file without a final newline its line ending when a line is appended', () => {
+    writeFileSync(join(dir, 'win.txt'), 'a\r\nb');
+    const [change] = plan(['*** Update File: win.txt', '@@', ' b', '+c']);
+    expect(change.after).toBe('a\r\nb\r\nc');
+  });
 });

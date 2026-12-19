@@ -8,7 +8,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -104,6 +104,9 @@ function sandboxEnv(sb: Sandbox, extra: Record<string, string> = {}): Record<str
     FAKE_ROOT: sb.root,
     OMC_STATE_DIR: sb.state,
     CHROME_PATH: join(sb.bin, 'chrome'),
+    // The user config lives under the sandbox home on every platform (XDG on POSIX, APPDATA on Windows).
+    XDG_CONFIG_HOME: join(sb.home, '.config'),
+    APPDATA: join(sb.home, '.config'),
   };
   for (const [key, value] of Object.entries(extra)) env[key] = value;
   return env;
@@ -119,9 +122,9 @@ function launcher(sb: Sandbox, args: string[], extra: Record<string, string> = {
 }
 
 // A long-lived `run` session. The sh wrapper gives every session its own parent pid, which is the lease key.
-function startSession(sb: Sandbox, extra: Record<string, string>) {
+function startSession(sb: Sandbox, extra: Record<string, string>, cwd = sb.root) {
   const child = spawn('/bin/sh', ['-c', '"$0" "$@"; exit $?', process.execPath, SCRIPT, 'run'], {
-    cwd: sb.root,
+    cwd,
     env: sandboxEnv(sb, extra),
     stdio: 'ignore',
   });
@@ -157,8 +160,23 @@ function isAlive(pid: number): boolean {
   }
 }
 
+// Managed Chrome state lives beside the profile data, under the home directory, not under each repository.
+function browserStateDir(sb: Sandbox): string {
+  return join(sb.home, '.omc', 'browser', '.state');
+}
+
+function writeProjectConfig(sb: Sandbox, config: unknown): void {
+  mkdirSync(join(sb.root, '.claude'), { recursive: true });
+  writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify(config));
+}
+
+function writeUserConfig(sb: Sandbox, config: unknown): void {
+  mkdirSync(join(sb.home, '.config', 'claude-omc'), { recursive: true });
+  writeFileSync(join(sb.home, '.config', 'claude-omc', 'config.jsonc'), JSON.stringify(config));
+}
+
 function stateFile(sb: Sandbox, profile = 'omc'): { chromePid: number; webSocketDebuggerUrl: string } {
-  const path = join(sb.state, 'non-git', 'state', 'browser', `${profile}.json`);
+  const path = join(browserStateDir(sb), `${profile}.json`);
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
@@ -246,8 +264,8 @@ describe('endpoint shapes and redaction', () => {
     expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chromium'));
   });
 
-  it('rejects a profile with an unknown mode', () => {
-    expect(() => loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { mode: 'remote' } } } }))).toThrow(/mode/);
+  it('rejects a profile with an unknown mode', async () => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { mode: 'remote' } } } }))).rejects.toThrow(/mode/);
   });
 });
 
@@ -322,17 +340,107 @@ describe('launcher run, enable, disable, doctor', () => {
     expect(result.stdout).toMatch(/X11/);
   });
 
-  it('doctor masks the token of an attach endpoint in its output', () => {
+  it('doctor masks the token of an attach endpoint declared in the user config', () => {
     const sb = makeSandbox({ chrome: true });
-    mkdirSync(join(sb.root, '.claude'), { recursive: true });
-    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({
-      browser: { profiles: { remote: { mode: 'attach', cdpUrl: 'http://127.0.0.1:1/?token=SECRET' } } },
-    }));
+    writeUserConfig(sb, { browser: { profiles: { remote: { mode: 'attach', cdpUrl: 'http://127.0.0.1:1/?token=SECRET' } } } });
     const result = launcher(sb, ['doctor', '--profile', 'remote']);
     expect(result.status).toBe(1);
     expect(`${result.stdout}${result.stderr}`).toContain('token=***');
     expect(`${result.stdout}${result.stderr}`).not.toContain('SECRET');
   });
+
+  it('refuses an attach profile declared in the project file, which a cloned repository controls', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeProjectConfig(sb, { browser: { profiles: { remote: { mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' } } } });
+    const result = launcher(sb, ['doctor', '--profile', 'remote']);
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/attach.*user config/);
+  });
+
+  it('refuses dialogPolicy auto_accept in the project file', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeProjectConfig(sb, { browser: { profiles: { omc: { dialogPolicy: 'auto_accept' } } } });
+    const result = launcher(sb, ['doctor']);
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/auto_accept.*user config/);
+  });
+
+  it('two repositories on one profile share one managed Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const repoA = join(sb.root, 'repo-a');
+    const repoB = join(sb.root, 'repo-b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(repo);
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    }
+    const first = startSession(sb, { FAKE_NPX_ID: 'r1', FAKE_NPX_RELEASE: join(sb.root, 'release-r1') }, repoA);
+    await waitFor(() => existsSync(join(sb.root, 'npx-r1.json')));
+    const second = startSession(sb, { FAKE_NPX_ID: 'r2', FAKE_NPX_RELEASE: join(sb.root, 'release-r2') }, repoB);
+    await waitFor(() => existsSync(join(sb.root, 'npx-r2.json')));
+
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+    writeFileSync(join(sb.root, 'release-r1'), '');
+    writeFileSync(join(sb.root, 'release-r2'), '');
+    expect(await first.done).toBe(0);
+    expect(await second.done).toBe(0);
+  }, 90_000);
+
+  it('two run sessions under one parent keep the Chrome while the other session still runs', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // Both launchers are children of one shell, so they share the parent pid that the lease is keyed by.
+    const command = [
+      'FAKE_NPX_ID=pa FAKE_NPX_RELEASE="$ROOT/release-pa" "$NODE" "$SCRIPT" run & echo $! > "$ROOT/pid-a";',
+      'FAKE_NPX_ID=pb FAKE_NPX_RELEASE="$ROOT/release-pb" "$NODE" "$SCRIPT" run & echo $! > "$ROOT/pid-b";',
+      'wait',
+    ].join(' ');
+    const shell = spawn('/bin/sh', ['-c', command], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { NODE: process.execPath, SCRIPT, ROOT: sb.root }),
+      stdio: 'ignore',
+    });
+    const exited = new Promise<number | null>((resolveExit) => shell.on('exit', (code) => resolveExit(code)));
+    await waitFor(() => existsSync(join(sb.root, 'npx-pa.json')) && existsSync(join(sb.root, 'npx-pb.json')));
+    await waitFor(() => existsSync(join(sb.root, 'pid-a')) && existsSync(join(sb.root, 'pid-b')));
+    const chromePid = stateFile(sb).chromePid;
+    const pidA = Number(readFileSync(join(sb.root, 'pid-a'), 'utf8'));
+
+    writeFileSync(join(sb.root, 'release-pa'), '');
+    await waitFor(() => !isAlive(pidA));
+    await new Promise((resolveWait) => setTimeout(resolveWait, 1000));
+    expect(isAlive(chromePid)).toBe(true);
+
+    writeFileSync(join(sb.root, 'release-pb'), '');
+    await exited;
+    await waitFor(() => !isAlive(chromePid));
+  }, 90_000);
+
+  it.skipIf(process.platform === 'win32')('a recorded Chrome pid that another process reuses is not signalled', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    try {
+      // The state file written by an earlier launcher: its Chrome is gone and its pid now belongs to the bystander.
+      // The start time recorded for the old Chrome does not match the bystander's start time.
+      const state = JSON.stringify({
+        chromePid: bystander.pid,
+        chromeStart: 'start-time-of-a-process-that-no-longer-exists',
+        port: 18899,
+        webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+        startedAt: new Date().toISOString(),
+      });
+      mkdirSync(browserStateDir(sb), { recursive: true });
+      writeFileSync(join(browserStateDir(sb), 'omc.json'), state);
+      // The launcher before the fix kept its state under OMC_STATE_DIR; the same stale record is planted there too.
+      mkdirSync(join(sb.state, 'non-git', 'state', 'browser'), { recursive: true });
+      writeFileSync(join(sb.state, 'non-git', 'state', 'browser', 'omc.json'), state);
+
+      expect(launcher(sb, ['run'], { FAKE_NPX_ID: 'stale' }).status).toBe(0);
+      expect(isAlive(bystander.pid as number)).toBe(true);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
 });
 
 describe('dialog guard', () => {
@@ -451,12 +559,14 @@ describe('browser launcher repo and install rules', () => {
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
   }, 120_000);
 
-  // Plugin installs ship scripts/ without node_modules. Import the launcher modules from a copy of scripts/lib outside the repo tree.
-  function importWithoutPackages(file: string): ReturnType<typeof spawnSync> {
+  // Plugin installs ship scripts/ without node_modules. Copy the launcher and its lib modules outside the repo tree, so
+  // no package resolves, and run `body` against the copied module `m`.
+  function runWithoutPackages(file: string, body: string): ReturnType<typeof spawnSync> {
     const root = mkdtempSync(join(tmpdir(), 'omc-browser-plugin-'));
     cpSync(join(REPO, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
     const url = pathToFileURL(join(root, 'lib', file)).href;
-    return spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(url)})`], {
+    const code = `const m = await import(${JSON.stringify(url)});\n${body}`;
+    return spawnSync(process.execPath, ['--input-type=module', '-e', code], {
       cwd: root,
       env: { PATH: process.env.PATH ?? '' },
       encoding: 'utf8',
@@ -464,17 +574,52 @@ describe('browser launcher repo and install rules', () => {
     });
   }
 
-  it('the dialog guard fails with a message that names the missing ws package', () => {
-    const result = importWithoutPackages('browser-dialog-guard.mjs');
+  it('enable registers the server from a copy of the launcher without node_modules', () => {
+    const sb = makeSandbox({ chrome: true });
+    const copy = mkdtempSync(join(tmpdir(), 'omc-browser-plugin-'));
+    mkdirSync(join(copy, 'scripts'));
+    cpSync(join(REPO, 'scripts', 'lib'), join(copy, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(SCRIPT, join(copy, 'scripts', 'browser-mcp.mjs'));
+    const result = spawnSync(process.execPath, [join(copy, 'scripts', 'browser-mcp.mjs'), 'enable'], {
+      cwd: copy,
+      env: sandboxEnv(sb),
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    const calls = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].slice(0, 7)).toEqual(['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node']);
+    expect(calls[0][8]).toBe('run');
+  }, 60_000);
+
+  it('the dialog guard imports without packages and names the missing ws package when it starts', () => {
+    const imported = runWithoutPackages('browser-dialog-guard.mjs', '');
+    expect(imported.status, `${imported.stdout}${imported.stderr}`).toBe(0);
+    const result = runWithoutPackages(
+      'browser-dialog-guard.mjs',
+      'await m.startDialogGuard({ wsUrl: "ws://127.0.0.1:1/devtools/browser/x" });',
+    );
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "ws"');
   }, 60_000);
 
-  it('the profile loader fails with a message that names the missing jsonc-parser package', () => {
-    const result = importWithoutPackages('browser-profiles.mjs');
+  it('the profile loader imports without packages and names the missing jsonc-parser package when it reads a config', () => {
+    const imported = runWithoutPackages('browser-profiles.mjs', '');
+    expect(imported.status, `${imported.stdout}${imported.stderr}`).toBe(0);
+    const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{}");');
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "jsonc-parser"');
   }, 60_000);
+});
+
+describe('browser skill', () => {
+  it('runs the launcher through CLAUDE_PLUGIN_ROOT, as the other plugin skills do', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).not.toMatch(/node scripts\/browser-mcp\.mjs/);
+    expect(skill).not.toMatch(/`scripts\/browser-mcp\.mjs/);
+    expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs"');
+  });
 });
 
 describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)', () => {
