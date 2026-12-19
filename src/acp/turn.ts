@@ -13,6 +13,7 @@ import { AcpConnection } from './client.js';
 import { listenControl, type ControlServer } from './control.js';
 import { AcpError } from './jsonrpc.js';
 import type { PermissionContext } from './permissions.js';
+import { processStartedAt } from './process-identity.js';
 import { readSession, saveSession, socketPathFor, touch, type SessionRecord } from './registry.js';
 
 /** After a cancel the adapter gets this long to answer the prompt before the turn ends anyway. */
@@ -95,8 +96,9 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       ...(options.env ? { env: options.env } : {}),
       onUpdate: (params) => {
         appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
-        const update = (params as { update?: { sessionUpdate?: string; content?: { type?: string; text?: string } } })
-          .update;
+        // params may be missing in a malformed update: the optional chain keeps that from throwing into the stream.
+        const update = (params as { update?: { sessionUpdate?: string; content?: { type?: string; text?: string } } } | undefined)
+          ?.update;
         if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
           text += update.content.text ?? '';
         }
@@ -106,6 +108,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     const sessionId = resume
       ? await connection.resumeSession(resume.agentSessionId!, cwd)
       : await connection.newSession(cwd);
+    const adapterStartedAt = connection.pid !== undefined ? processStartedAt(connection.pid) : undefined;
     const running: SessionRecord = {
       ...base,
       agentSessionId: sessionId,
@@ -114,6 +117,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       status: 'running',
       ownerPid: process.pid,
       ...(connection.pid !== undefined ? { adapterPid: connection.pid } : {}),
+      ...(adapterStartedAt !== undefined ? { adapterStartedAt } : {}),
     };
     saveSession(touch(running));
     heartbeat = setInterval(() => {
@@ -167,6 +171,7 @@ function recordTurnEnd(cwd: string, base: SessionRecord, isSession: boolean, sto
   const next: SessionRecord = { ...latest, status: closed ? 'closed' : 'idle' };
   delete next.ownerPid;
   delete next.adapterPid;
+  delete next.adapterStartedAt;
   if (stopReason !== undefined) next.lastStopReason = stopReason;
   saveSession(touch(next));
 }

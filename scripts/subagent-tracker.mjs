@@ -135,6 +135,21 @@ async function agentYieldStructured(omcRoot, data) {
   return file ? structuredOf(readYieldRecord(file)) : undefined;
 }
 
+// The background jobs the subagent started, as the PreToolUse hook recorded them (OMC_BG_JOBS_GATE=1); the host confirms them at the stop.
+// The owned-jobs module is imported only with the switch on, and a failure yields no jobs (fail-open).
+async function ownedTasksOf(data) {
+  if (process.env.OMC_BG_JOBS_GATE !== '1') return [];
+  try {
+    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const { readOwnedJobs } = await import('./lib/owned-jobs.mjs');
+    const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
+    return readOwnedJobs(omcRoot, hookSessionId(data), data.agent_id);
+  } catch {
+    return [];
+  }
+}
+
 // Writes the result file of a stop. The text is the report the completion gate judged (resolveSubagentReport, the same source).
 async function saveAgentResult(omcRoot, data, result) {
   try {
@@ -190,7 +205,7 @@ async function main() {
       }
       const yieldPending = await agentYieldPending(data);
       try {
-        result = await handleSubagentStop(data, { yieldPending });
+        result = await handleSubagentStop(data, { yieldPending, ownedTasks: await ownedTasksOf(data) });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
         if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);

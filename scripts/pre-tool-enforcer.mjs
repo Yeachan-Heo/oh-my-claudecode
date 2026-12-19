@@ -2998,6 +2998,28 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
+// Opt-in (OMC_BG_JOBS_GATE=1): a background Bash or Agent call of a subagent is recorded for its SubagentStop gate, which holds the stop
+// while the host lists the job as running (scripts/lib/owned-jobs.mjs). The main thread's calls are not recorded. Fail-open.
+async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
+  if (process.env.OMC_BG_JOBS_GATE !== '1') return;
+  const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (!agentId || !sessionId || toolInput.run_in_background !== true) return;
+  const toolUseId = typeof data.tool_use_id === 'string' && data.tool_use_id.trim() !== '' ? data.tool_use_id : undefined;
+  let job;
+  if (toolName === 'Bash' && typeof toolInput.command === 'string') {
+    job = { id: toolUseId, type: 'shell', description: toolInput.command };
+  } else if ((toolName === 'Task' || toolName === 'Agent') && typeof toolInput.description === 'string') {
+    job = { id: toolUseId, type: 'task', description: toolInput.description };
+  } else {
+    return;
+  }
+  try {
+    const { recordOwnedJob } = await import('./lib/owned-jobs.mjs');
+    recordOwnedJob(omcRoot, sessionId, agentId, job);
+  } catch { /* fail-open: the stop then sees no owned job */ }
+}
+
 // Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
 // scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
 // passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
@@ -3664,6 +3686,7 @@ async function main() {
     }
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
+    await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
 
     // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
     // line in the handoff file every tool is refused (through the denial counter under the guard name `handoff`); from the

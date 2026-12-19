@@ -20,8 +20,7 @@ export function addBackgroundTask(
   description: string,
   agentType?: string,
   directory?: string,
-  sessionId?: string,
-  ownerAgentId?: string
+  sessionId?: string
 ): boolean {
   try {
     let state = readHudState(directory, sessionId) || createEmptyHudState();
@@ -33,7 +32,6 @@ export function addBackgroundTask(
       agentType,
       startedAt: new Date().toISOString(),
       status: 'running',
-      ...(ownerAgentId ? { ownerAgentId } : {}),
     };
 
     state.backgroundTasks.push(task);

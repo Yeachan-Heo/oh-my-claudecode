@@ -829,7 +829,7 @@ function hasRunningSubagent(trackingPath) {
 function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data) {
   // OMC_BG_JOBS_GATE=1: when the host lists its background jobs or session crons, the host decides. The HUD and the
   // tracker are read only when the host lists neither.
-  if (process.env.OMC_BG_JOBS_GATE === "1" && (Array.isArray(data.background_tasks) || Array.isArray(data.session_crons))) {
+  if (process.env.OMC_BG_JOBS_GATE === "1" && (listsHostWork(data.background_tasks) || listsHostWork(data.session_crons))) {
     return hostListsPendingWork(data);
   }
   return (
@@ -839,10 +839,14 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, dat
   );
 }
 
+// A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
+function listsHostWork(value) {
+  return (value !== null && typeof value === "object") || typeof value === "number";
+}
+
+// The host decides for the gate: the same reading of background_tasks and session_crons as the Stop wait (waitsOnBackgroundWork).
 function hostListsPendingWork(data) {
-  const jobs = Array.isArray(data.background_tasks) ? data.background_tasks : [];
-  const crons = Array.isArray(data.session_crons) ? data.session_crons : [];
-  return jobs.some((job) => job?.status === "running") || crons.length > 0;
+  return waitsOnBackgroundWork(data);
 }
 
 // Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.

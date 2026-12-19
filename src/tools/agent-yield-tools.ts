@@ -6,7 +6,7 @@
  */
 
 import { z } from 'zod';
-import { classifyYield } from '../../scripts/lib/agent-yield.mjs';
+import { classifyYield } from '../../scripts/lib/agent-yield-shape.mjs';
 
 const agentYieldSchema = {
   data: z.unknown().optional().describe('The output: the terminal result, a section named in type, or a workpool item. Never together with error.'),

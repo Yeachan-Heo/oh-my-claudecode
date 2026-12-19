@@ -27,6 +27,8 @@ export interface SessionRecord {
   /** Pid of the omc process that runs the turn, and of the adapter it started. */
   ownerPid?: number;
   adapterPid?: number;
+  /** Start time of the adapter process (see process-identity.ts); the reap signals adapterPid only while it still matches. */
+  adapterStartedAt?: string;
   createdAt: string;
   updatedAt: string;
   lastStopReason?: string;

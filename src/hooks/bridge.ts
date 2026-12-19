@@ -2725,7 +2725,6 @@ function processPreToolUse(input: HookInput): HookOutput {
         toolInput.subagent_type,
         directory,
         input.sessionId,
-        input.agent_id,
       );
     }
   }
@@ -2751,7 +2750,6 @@ function processPreToolUse(input: HookInput): HookOutput {
         "bash",
         directory,
         input.sessionId,
-        input.agent_id,
       );
     }
   }

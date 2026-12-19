@@ -17,6 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { classifyYield } from './agent-yield-shape.mjs';
 import { agentSessionFile, sessionDirPath } from './agent-result-store.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
@@ -38,60 +39,6 @@ export const YIELD_RECORD_SCHEMA = 'omc.agent_yield.v1';
 export const SCHEMA_RETRY_LIMIT = 3;
 /** The longest list of schema paths put in a refusal, in bytes. */
 export const SCHEMA_REASON_MAX_BYTES = 500;
-
-const RESULT_TYPE = 'result';
-
-const CONFLICT_MESSAGE =
-  'yield cannot contain both data and error. Resubmit exactly one outcome: `{"data": <your output>}` for success, or `{"error": "message"}` for failure.';
-
-/**
- * Classifies the input of one agent_yield call by its shape alone.
- * @param {unknown} input the tool arguments
- * @returns {{ ok: true, kind: 'terminal'|'section'|'result'|'item', failed: boolean, names?: string[], key?: number }
- *   | { ok: false, reason: string }}
- */
-export function classifyYield(input) {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    return refusalShape('yield takes an object: {"data": <your output>} or {"error": "message"}.');
-  }
-  const hasData = input.data !== undefined;
-  const hasError = input.error !== undefined;
-  if (hasData && hasError) return refusalShape(CONFLICT_MESSAGE);
-
-  if (input.key !== undefined) {
-    if (!Number.isInteger(input.key) || input.key < 1) {
-      return refusalShape('key is the 1-based number of a workpool item.');
-    }
-    if (input.type !== undefined) return refusalShape('a workpool item takes no type: send {"key": N, "data": ...}.');
-    if (!hasData && !hasError) return refusalShape(`workpool item ${input.key} needs data or error.`);
-    return { ok: true, kind: 'item', failed: hasError, key: input.key };
-  }
-
-  if (input.type === RESULT_TYPE) {
-    if (hasData || hasError) {
-      return refusalShape('type "result" finalizes the sections and takes no data or error. Send the whole result as data without type.');
-    }
-    return { ok: true, kind: 'result', failed: false };
-  }
-
-  if (input.type !== undefined) {
-    const names = typeof input.type === 'string' ? [input.type] : input.type;
-    const valid = Array.isArray(names) && names.length > 0 && names.every((name) => typeof name === 'string' && name.length > 0);
-    if (!valid) return refusalShape('type is a field name or a non-empty array of field names.');
-    if (hasError) return refusalShape('a section takes data; a failure is a terminal yield with error and no type.');
-    if (!hasData) return refusalShape(`section ${names.join(', ')} needs data.`);
-    return { ok: true, kind: 'section', failed: false, names };
-  }
-
-  if (!hasData && !hasError) {
-    return refusalShape('yield needs data or error: {"data": <your output>} for success, or {"error": "message"} for failure.');
-  }
-  return { ok: true, kind: 'terminal', failed: hasError };
-}
-
-function refusalShape(reason) {
-  return { ok: false, reason };
-}
 
 /** The record file of an agent in a session, or undefined when the session or the agent id is not safe for a file name. */
 export function yieldRecordFile(omcRoot, sessionId, agentId) {
@@ -492,6 +439,9 @@ export function parseAgentDeclaration(prompt) {
     if (!isStringList(items) || items.length === 0) {
       return { refusal: 'The ```omc-workpool block must be a JSON array of one or more non-empty item texts.' };
     }
+    if (declaration.schema !== undefined) {
+      return { refusal: 'An Agent call declares an ```omc-yield``` schema or an ```omc-workpool```, not both: a workpool result is its items, and no terminal result is checked against the schema.' };
+    }
     declaration.workpool = items;
   }
 
@@ -508,7 +458,7 @@ export function renderStep(declaration, index) {
   const structured = declaration.schema !== undefined || declaration.workpool !== undefined;
   const heading = `# Step ${index} of ${total}\n${declaration.steps[index - 1]}`;
   if (index === total) {
-    const finish = structured ? 'your terminal agent_yield' : 'your final message';
+    const finish = declaration.workpool !== undefined ? 'your workpool items' : structured ? 'your terminal agent_yield' : 'your final message';
     return `${heading}\n\nLast step: ${finish} is the result of the whole assignment and MUST cover every step.`;
   }
   return `${heading}\n\nDo ONLY this step, then end your turn with a short report. Step ${index + 1} arrives after; NEVER start it early.`;

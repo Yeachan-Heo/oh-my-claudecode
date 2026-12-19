@@ -123,7 +123,15 @@ export class JsonRpcPeer {
       const line = this.chunks.length > 0 ? Buffer.concat([...this.chunks, piece]) : piece;
       this.chunks = [];
       this.chunkBytes = 0;
-      if (line.length > 0) this.handleLine(line.toString('utf8'));
+      if (line.length > 0) {
+        // A handler that throws must not escape the stream listener: the peer fails and the host process stays alive.
+        try {
+          this.handleLine(line.toString('utf8'));
+        } catch (error) {
+          this.fail(new AcpError('ACP_PROTOCOL', `a handler of the agent message failed: ${error instanceof Error ? error.message : String(error)}`));
+          return;
+        }
+      }
       if (this.failed) return;
       start = newline + 1;
     }
@@ -140,7 +148,7 @@ export class JsonRpcPeer {
     }
     const { id, method, params } = message;
     if (typeof method === 'string' && (typeof id === 'number' || typeof id === 'string')) {
-      this.handlers.onRequest(method, params, id).then(
+      Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then(
         (result) => this.respond(id, result),
         (error: unknown) => this.respondError(id, -32603, error instanceof Error ? error.message : String(error)),
       );

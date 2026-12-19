@@ -14,17 +14,30 @@ const PROTOCOL_VERSION = 1;
 const STDERR_TAIL_CHARS = 2000;
 const KILL_ESCALATION_MS = 2000;
 
-/** Base environment names passed to an adapter; LC_* and XDG_* prefixes pass too. */
-const BASE_ENV_NAMES = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TMP', 'TEMP'];
+/** Base environment names passed to an adapter; LC_* and XDG_* prefixes pass too. The Windows names are needed to start a command there. */
+const BASE_ENV_NAMES = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
+];
 const BASE_ENV_PREFIXES = ['LC_', 'XDG_'];
 
-/** Environment for an adapter: the base names, the prefixes and the alias's envAllow names only. */
-export function adapterEnv(envAllow: string[], env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/**
+ * Environment for an adapter: the base names, the prefixes and the alias's envAllow names only. Windows env names are not case-sensitive
+ * (the process env may hold `Path`), so there the names are compared upper-cased; the original key is kept.
+ */
+export function adapterEnv(
+  envAllow: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const fold = (name: string) => (platform === 'win32' ? name.toUpperCase() : name);
+  const allowed = new Set(envAllow.map(fold));
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
-    const base = BASE_ENV_NAMES.includes(key) || BASE_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
-    if (base || envAllow.includes(key)) out[key] = value;
+    const name = fold(key);
+    const base = BASE_ENV_NAMES.includes(name) || BASE_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+    if (base || allowed.has(name)) out[key] = value;
   }
   return out;
 }
@@ -73,6 +86,9 @@ export class AcpConnection {
       env: adapterEnv(options.spec.envAllow, env),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      // Windows starts a command such as npx through its .cmd shim, which needs a shell (as in hooks/plugin-patterns). The command and
+      // its args come from the local config, never from the task: the task travels over the JSON-RPC stream.
+      ...(process.platform === 'win32' ? { shell: true } : {}),
       // Own process group, so close() can reach the adapter's children too.
       ...(process.platform === 'win32' ? {} : { detached: true }),
     });

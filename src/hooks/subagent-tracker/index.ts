@@ -30,7 +30,6 @@ import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { recordAgentStart, recordAgentStop, recordIntervention, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
-import { readHudState } from '../../hud/state.js';
 import {
   collectWorktreeDirtyEvidence,
   EVIDENCE_DEADLINE_MS,
@@ -40,7 +39,7 @@ import {
 import { subagentListBlock } from './task-list-stop.js';
 import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js';
-import { confirmedOwnedJobs, type HostBackgroundTask, type OwnedJob } from './owned-jobs.js';
+import { confirmedOwnedJobs, type HostBackgroundTask, type OwnedTask } from './owned-jobs.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 
@@ -165,6 +164,8 @@ export interface SubagentStopInput {
 export interface SubagentStopOptions {
   /** Clock in ms (test seam). Defaults to Date.now. */
   now?: () => number;
+  /** Jobs the stopping agent started, as the PreToolUse hook recorded them (OMC_BG_JOBS_GATE=1); the host confirms them. */
+  ownedTasks?: readonly OwnedTask[];
   /** The agent declared a structured result (OMC_AGENT_YIELD=1) that agent_yield has not submitted; read by the completion gate. */
   yieldPending?: boolean;
 }
@@ -1021,18 +1022,6 @@ function subagentTokenLimit(): number {
 }
 
 /**
- * Jobs the stopping agent still owns, confirmed by the host (see owned-jobs.ts). A HUD that cannot be read,
- * for example one outside the trusted root, yields no jobs, so the stop is never held back on a guess.
- */
-function ownedJobsAtStop(input: SubagentStopInput, sessionId: string | undefined): OwnedJob[] {
-  try {
-    return confirmedOwnedJobs(readHudState(input.cwd, sessionId)?.backgroundTasks ?? [], input.agent_id, input.background_tasks);
-  } catch {
-    return [];
-  }
-}
-
-/**
  * Process SubagentStop event
  */
 export function processSubagentStop(
@@ -1116,7 +1105,7 @@ export function processSubagentStop(
       if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
         const gated = state.agents[agentIndex];
         const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
-        const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? ownedJobsAtStop(input, sessionId) : [];
+        const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? confirmedOwnedJobs(options.ownedTasks ?? [], input.background_tasks) : [];
         const attempts = gated.stop_gate_attempts ?? 0;
         const verdict = evaluateStopGate({
           report: report.text,
