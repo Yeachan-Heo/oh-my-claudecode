@@ -21,6 +21,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { promisify } from 'node:util';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const execFileAsync = promisify(execFile);
 const JACCARD_THRESHOLD = 0.6;
