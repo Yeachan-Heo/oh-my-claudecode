@@ -1011,6 +1011,22 @@ describe('/dev guard: working directory and symbolic links', () => {
       expect(call(tool, field, `${join(dir, 'plainlink')}/f`, '/dev').decision, tool).toBe('allow');
     }
   });
+
+  it('refuses the edit_file tool on a /dev path that one of its sections names', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string, cwd?: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, cwd, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[/dev/null#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('deny');
+    expect(edit('[null#ABCD]\nPUT 1.=1:\n+x\n', '/dev').decision).toBe('deny');
+    expect(edit('[/tmp/x.txt#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('allow');
+  });
+
+  it('refuses an edit_file MV whose quoted destination is under /dev', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[notes.txt#ABCD]\nMV "/dev/null"').decision).toBe('deny');
+  });
 });
 
 // Round 6: wrapper directories, cd in pipelines and conditionals, abbreviated options, bsdtar members and options that do not follow a link. Text only, nothing is run.
