@@ -260,7 +260,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
   it('a missing price refuses the cost gate before the network', async () => {
     const noPrice = { ...env };
     delete noPrice.OMC_BATCH_INPUT_PRICE_PER_1M_USD;
-    const out = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env: noPrice });
+    const out = await run(['run', ctx.fresh, '--dry-run'], { cwd: project, env: noPrice });
     expect(out.status).toBe(2);
     expect(out.stderr).toContain('OMC_BATCH_INPUT_PRICE_PER_1M_USD');
   });
