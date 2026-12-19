@@ -4,7 +4,6 @@ import {
   chmodSync,
   existsSync,
   statSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,7 +14,7 @@ import {
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { profileCommand } from '../commands/profile.js';
-import { extractProfileFlag, launchCommand } from '../launch.js';
+import { extractProfileFlag, launchCommand, prepareOmcLaunchConfigDir } from '../launch.js';
 
 const ENV_KEYS = [
   'HOME',
@@ -188,7 +187,7 @@ describe('omc profile create --clone', () => {
     expect(existsSync(join(profileDir('kopia'), 'settings.json'))).toBe(true);
   });
 
-  it('copies a symlink in the source as a regular file', async () => {
+  it('refuses a symlink in the source with exit 1 and creates nothing', async () => {
     await runProfile(['create', 'praca']);
     const source = profileDir('praca');
     writeFileSync(join(tempRoot, 'real-memory.md'), '# linked');
@@ -196,10 +195,47 @@ describe('omc profile create --clone', () => {
 
     const result = await runProfile(['create', 'kopia', '--clone', 'praca']);
 
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/symbolic link/);
+    expect(existsSync(profileDir('kopia'))).toBe(false);
+  });
+
+  it('reports a dangling symlink in the source as exit 1 with a message, not a thrown error', async () => {
+    await runProfile(['create', 'praca']);
+    symlinkSync(join(tempRoot, 'missing'), join(profileDir('praca'), 'CLAUDE.md'));
+
+    const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).not.toBe('');
+    expect(existsSync(profileDir('kopia'))).toBe(false);
+  });
+
+  it('never copies the .omc-launch runtime dir that omc launch builds, with its credentials and projects', async () => {
+    await runProfile(['create', 'praca']);
+    seedSource();
+    writeFileSync(
+      join(profileDir('praca'), 'CLAUDE-omc.md'),
+      '<!-- OMC:START -->\nmemory\n<!-- OMC:END -->\n',
+    );
+    prepareOmcLaunchConfigDir(profileDir('praca'));
+    expect(existsSync(join(profileDir('praca'), '.omc-launch', '.credentials.json'))).toBe(true);
+
+    const cloned = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
+    expect(cloned.code).toBe(0);
+    expect(existsSync(join(profileDir('kopia'), '.omc-launch'))).toBe(false);
+    expect(existsSync(join(profileDir('kopia'), 'projects'))).toBe(false);
+  });
+
+  it('never copies .omc-config.json, which holds notification tokens and webhook URLs', async () => {
+    await runProfile(['create', 'praca']);
+    writeFileSync(join(profileDir('praca'), '.omc-config.json'), '{"telegram":{"token":"t"}}');
+
+    const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
     expect(result.code).toBe(0);
-    const copied = join(profileDir('kopia'), 'CLAUDE.md');
-    expect(lstatSync(copied).isSymbolicLink()).toBe(false);
-    expect(readFileSync(copied, 'utf8')).toBe('# linked');
+    expect(existsSync(join(profileDir('kopia'), '.omc-config.json'))).toBe(false);
   });
 
   it('refuses to overwrite an existing profile', async () => {
@@ -240,6 +276,62 @@ describe('omc profile export / import', () => {
     expect(imported.code).toBe(0);
     expect(existsSync(join(profileDir('druga'), 'settings.json'))).toBe(true);
     expect(existsSync(join(profileDir('druga'), '.credentials.json'))).toBe(false);
+  });
+
+  it('exports a profile that has run omc launch without its .omc-launch credentials or projects', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, '.credentials.json'), '{"claudeAiOauth":{"accessToken":"secret"}}');
+    mkdirSync(join(source, 'projects', 'x'), { recursive: true });
+    writeFileSync(join(source, 'projects', 'x', 'session.jsonl'), '{}');
+    writeFileSync(join(source, 'CLAUDE-omc.md'), '<!-- OMC:START -->\nmemory\n<!-- OMC:END -->\n');
+    prepareOmcLaunchConfigDir(source);
+    const archive = join(tempRoot, 'launched.tgz');
+
+    const exported = await runProfile(['export', 'praca', archive]);
+
+    expect(exported.code).toBe(0);
+    const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+    expect(entries).toContain('praca/CLAUDE-omc.md');
+    expect(entries).not.toContain('.omc-launch');
+    expect(entries).not.toContain('.credentials.json');
+    expect(entries).not.toContain('projects');
+  });
+
+  it('exports settings files with secret env values and apiKeyHelper removed', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(
+      join(source, 'settings.json'),
+      JSON.stringify({ a: 1, apiKeyHelper: '/bin/helper', env: { ANTHROPIC_AUTH_TOKEN: 'tok', KEEP: '1' } }),
+    );
+    writeFileSync(join(source, 'settings.local.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'key' } }));
+    const archive = join(tempRoot, 'redacted.tgz');
+
+    expect((await runProfile(['export', 'praca', archive])).code).toBe(0);
+    expect((await runProfile(['import', archive, '--name', 'druga'])).code).toBe(0);
+
+    const settings = JSON.parse(readFileSync(join(profileDir('druga'), 'settings.json'), 'utf8'));
+    expect(settings).toEqual({ a: 1, env: { KEEP: '1' } });
+    const local = JSON.parse(readFileSync(join(profileDir('druga'), 'settings.local.json'), 'utf8'));
+    expect(local).toEqual({ env: {} });
+  });
+
+  it('import drops .omc-launch and .omc-config.json from an archive', async () => {
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, 'praca', '.omc-launch'), { recursive: true });
+    writeFileSync(join(staging, 'praca', '.omc-launch', '.credentials.json'), '{}');
+    writeFileSync(join(staging, 'praca', '.omc-config.json'), '{}');
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    const archive = join(tempRoot, 'runtime.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+
+    const result = await runProfile(['import', archive]);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(join(profileDir('praca'), '.omc-launch'))).toBe(false);
+    expect(existsSync(join(profileDir('praca'), '.omc-config.json'))).toBe(false);
+    expect(existsSync(join(profileDir('praca'), 'settings.json'))).toBe(true);
   });
 
   it('refuses an archive that contains a symlink and writes nothing', async () => {
@@ -310,16 +402,59 @@ describe('omc profile use / rename / delete / show', () => {
 });
 
 describe('omc profile create --alias', () => {
-  it('writes an executable launcher script that sets CLAUDE_CONFIG_DIR and never overwrites', async () => {
+  it('writes an executable launcher script with a shebang that passes --profile by name', async () => {
     const bin = join(process.env.HOME!, '.local', 'bin');
     const created = await runProfile(['create', 'praca', '--alias']);
 
     expect(created.code).toBe(0);
     const script = join(bin, 'praca');
-    expect(readFileSync(script, 'utf8')).toBe(
-      `CLAUDE_CONFIG_DIR='${profileDir('praca')}' exec omc launch "$@"\n`,
-    );
+    expect(readFileSync(script, 'utf8')).toBe('#!/bin/sh\nexec omc launch --profile praca "$@"\n');
     expect(statSync(script).mode & 0o777).toBe(0o755);
+  });
+
+  it('runs the named profile when the launcher is executed, even with CLAUDE_CONFIG_DIR set', async () => {
+    const binDir = join(tempRoot, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'omc'), '#!/bin/sh\nprintf \'%s \' "$@" > "$OMC_TEST_OUT"\n');
+    chmodSync(join(binDir, 'omc'), 0o755);
+    process.env.PATH = `${binDir}${delimiter}${savedEnv.PATH ?? ''}`;
+    process.env.OMC_TEST_OUT = join(tempRoot, 'argv.txt');
+    await runProfile(['create', 'praca', '--alias']);
+    await runProfile(['use', 'praca']);
+
+    execFileSync(join(process.env.HOME!, '.local', 'bin', 'praca'), ['--print'], {
+      env: { ...process.env, CLAUDE_CONFIG_DIR: join(tempRoot, 'elsewhere') },
+    });
+
+    expect(readFileSync(process.env.OMC_TEST_OUT, 'utf8')).toBe('launch --profile praca --print ');
+  });
+
+  it('refuses reserved alias names and names already on PATH, creating no profile', async () => {
+    const binDir = join(tempRoot, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'kopia'), '#!/bin/sh\n');
+    chmodSync(join(binDir, 'kopia'), 0o755);
+    process.env.PATH = `${binDir}${delimiter}${savedEnv.PATH ?? ''}`;
+
+    const reserved = await runProfile(['create', 'claude', '--alias']);
+    const onPath = await runProfile(['create', 'kopia', '--alias']);
+
+    expect(reserved.code).toBe(1);
+    expect(onPath.code).toBe(1);
+    expect(existsSync(profileDir('claude'))).toBe(false);
+    expect(existsSync(profileDir('kopia'))).toBe(false);
+  });
+
+  it('leaves a dangling symlink at the alias path alone instead of writing through it', async () => {
+    const bin = join(process.env.HOME!, '.local', 'bin');
+    mkdirSync(bin, { recursive: true });
+    const target = join(tempRoot, 'missing-target');
+    symlinkSync(target, join(bin, 'praca'));
+
+    const result = await runProfile(['create', 'praca', '--alias']);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(target)).toBe(false);
   });
 
   it('does not overwrite an existing file at the alias path', async () => {
@@ -384,6 +519,18 @@ describe.skipIf(process.platform === 'win32')('omc launch with profiles', () => 
     await launchCommand(['--print']);
 
     expect(readFileSync(outFile, 'utf8')).toBe(profileDir('praca'));
+  });
+
+  it('an explicit CLAUDE_CONFIG_DIR wins over the sticky profile when no --profile is given', async () => {
+    await runProfile(['create', 'praca']);
+    await runProfile(['use', 'praca']);
+    const custom = join(tempRoot, 'custom');
+    mkdirSync(custom, { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = custom;
+
+    await launchCommand(['--print']);
+
+    expect(readFileSync(outFile, 'utf8')).toBe(custom);
   });
 
   it('--profile overrides the sticky profile for that launch only', async () => {
