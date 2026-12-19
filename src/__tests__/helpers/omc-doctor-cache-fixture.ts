@@ -40,10 +40,13 @@ export const CLAUDE_MD_OPTOUT = 'claude-md-optout';
 export const CLAUDE_MD_VERSION = 'claude-md-version';
 export const CACHE_VERSIONS = 'cache-versions';
 export const CONTAINED_FS = 'contained-fs';
+export const SECRET_SCAN_HINT = 'secret-scan-hint';
+// The first line of every block that runs the hint: the hint is opt-in, so the block ends before any call unless OMC_SECRET_HINT is 1.
+export const SECRET_GATE = '[ "${OMC_SECRET_HINT:-}" = 1 ] || exit 0';
 // The two cache commands: the outdated-plugin one and the stale-cache one.
 export const commands = ['cache-outdated', 'cache-stale'];
-// The eight commands, in the order the skill runs them.
-export const allCommands = [STEP1, NPM_LATEST, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, CACHE_VERSIONS, CONTAINED_FS, ...commands];
+// The nine commands, in the order the skill runs them.
+export const allCommands = [STEP1, NPM_LATEST, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, CACHE_VERSIONS, CONTAINED_FS, ...commands, SECRET_SCAN_HINT];
 
 // The code between the heading `// == <name> ==` of the script and the next heading, heading line included.
 export function scriptSection(name: string, text: string = scriptText): string {

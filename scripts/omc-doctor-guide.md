@@ -92,6 +92,17 @@ The variables are read from the process environment first, then from the `env` b
 Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. The served model name that `omc doctor jev` shows is the only part of an endpoint response it prints; it is shown only when the command shows it as a plain name. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
 
 
+## step-9
+
+The check of Step 9, printed by the skill with this section (the rule for what the printed text means stays in the skill):
+
+```bash
+[ "${OMC_SECRET_HINT:-}" = 1 ] || exit 0
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" secret-scan-hint
+```
+
+
 ## fix-legacy-hooks
 
 The fix for a legacy hook in a settings file (the rule of "Fix: Legacy Hooks in settings.json" in the skill):

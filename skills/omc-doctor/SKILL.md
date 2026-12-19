@@ -14,7 +14,7 @@ You are the OMC Doctor - diagnose and fix installation issues.
 
 ### Guide: the details on request
 
-This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-7`, `step-8`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
+This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-7`, `step-8`, `step-9`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
 
 ```bash
 # Print one section of the guide (cross-platform)
@@ -200,6 +200,16 @@ Print guide section `step-8` with the Guide block above, then run the Jev comman
 
 ---
 
+### Step 9: Check for a Secret Scanner
+
+Run this step only when `OMC_SECRET_HINT` is `1`; unset or any other value skips it. Print guide section `step-9` with the Guide block above, then run the secret-scan-hint command of that section and report what it prints, as it says.
+
+**Diagnosis**:
+- If it prints a recommendation: INFO - no trace of a secret scanner (pre-commit config, git hooks or baseline file) was found in the working directory's repository; show the printed text as it is. Never WARN or CRITICAL
+- If it prints nothing: OK (a scanner trace is there, or the directory is not a git repository)
+
+---
+
 ## Report Format
 
 After running all checks, output a report:
@@ -221,6 +231,7 @@ After running all checks, output a report:
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
+| Secret scanner hint (Step 9, only when run) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |
 | Legacy Commands (~/.claude/commands/) | OK/WARN | ... |
