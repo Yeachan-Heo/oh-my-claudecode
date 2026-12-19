@@ -7,9 +7,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import {
   causeWord,
-  changesOf,
   formatTime,
-  readJournal,
+  journalChanges,
   readState,
   sessionAccount,
   type AccountChange,
@@ -79,7 +78,7 @@ export function accountPoolView(
   if (sessionId === null) return { accountId: null, mode: 'auto', benched: null, lastChange: null, ...base };
   const state = readState(accountsDir);
   const view = sessionAccount(state, sessionId, now);
-  const changes = changesOf(readJournal(accountsDir), sessionId);
+  const { changes } = journalChanges(accountsDir, sessionId);
   const last = changes.length > 0 ? changes[changes.length - 1] : null;
   return {
     accountId: view.account,

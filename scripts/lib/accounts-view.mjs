@@ -1,11 +1,13 @@
 // Reads what the account pool writes (scripts/provider/lib/accounts.cjs) in one state directory: the state file and the journal. The
 // account notices (scripts/accounts-notice.mjs) and the HUD use the same reading. Ids, reasons and times only: nothing here reads a key,
 // a token or a credential file, and no label is produced.
-import { readFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 
 const STATE_FILE = 'state.json';
 const JOURNAL_FILE = 'journal.jsonl';
+// The HUD reads the end of the current journal only: this many bytes (see journalChanges).
+const JOURNAL_WINDOW_BYTES = 256 * 1024;
 // Journal reasons that name no account change and no bench: pins, leases and releases are session bookkeeping.
 const BOOKKEEPING = new Set(['pin', 'unpin', 'lease', 'release']);
 // Bench reasons in words for the notice. Keys are the reasons of scripts/provider/lib/vocab.cjs ACCOUNT_REASONS and the failure reasons.
@@ -32,6 +34,20 @@ export function readState(dir) {
   }
 }
 
+// The rows of journal text, one JSON object per line; a torn line is skipped.
+function parseRows(text, rows) {
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try {
+      const row = JSON.parse(line);
+      if (isPlain(row)) rows.push(row);
+    } catch {
+      // a partly written line
+    }
+  }
+  return rows;
+}
+
 // Journal rows, oldest first: the rotated file, then the current one. A torn last line is skipped.
 export function readJournal(dir) {
   const rows = [];
@@ -42,17 +58,34 @@ export function readJournal(dir) {
     } catch {
       continue;
     }
-    for (const line of text.split('\n')) {
-      if (!line) continue;
-      try {
-        const row = JSON.parse(line);
-        if (isPlain(row)) rows.push(row);
-      } catch {
-        // a partly written line
-      }
-    }
+    parseRows(text, rows);
   }
   return rows;
+}
+
+// The rows of the last JOURNAL_WINDOW_BYTES of one journal file, and whether that window is the whole file. A window that starts inside the file
+// drops its first line, which may be cut.
+function readJournalWindow(file) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    return { rows: [], whole: true };
+  }
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - JOURNAL_WINDOW_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    readSync(fd, buffer, 0, buffer.length, start);
+    let text = buffer.toString('utf8');
+    if (start > 0) {
+      const cut = text.indexOf('\n');
+      text = cut < 0 ? '' : text.slice(cut + 1);
+    }
+    return { rows: parseRows(text, []), whole: start === 0 };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // A row that moves a session from one account to another.
@@ -95,6 +128,18 @@ export function changesOf(rows, session) {
     });
   }
   return changes;
+}
+
+// The changes of one session as the HUD reads them, from the end of the journal: { changes, fullRead }. The window is the last JOURNAL_WINDOW_BYTES of
+// the current file. The HUD shows only the last change and its bench, and the window decides them when it holds a change of the session whose bench is
+// found in it (the newest bench in the window is the newest in the whole journal too); otherwise the full read runs (the rotated file and the whole file).
+export function journalChanges(dir, session) {
+  const current = readJournalWindow(join(dir, JOURNAL_FILE));
+  const windowed = changesOf(current.rows, session);
+  const last = windowed.length > 0 ? windowed[windowed.length - 1] : null;
+  const whole = current.whole && !existsSync(join(dir, `${JOURNAL_FILE}.1`));
+  if (last !== null && (whole || last.cause !== null)) return { changes: windowed, fullRead: false };
+  return { changes: changesOf(readJournal(dir), session), fullRead: true };
 }
 
 // Local date and time, minute precision: YYYY-MM-DD HH:MM.

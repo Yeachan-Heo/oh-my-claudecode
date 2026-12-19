@@ -30,7 +30,8 @@
             "timeout": 30,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "prompt"
             ]
           }
         ]
@@ -292,7 +293,8 @@
             "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "stop"
             ]
           }
         ]
@@ -308,7 +310,8 @@
             "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "failure"
             ]
           }
         ]

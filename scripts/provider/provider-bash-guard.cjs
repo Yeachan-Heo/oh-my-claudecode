@@ -371,11 +371,18 @@ const groupPathDenial = (plain) => {
 // a masked character may be a bracket with a dot, so it may start the name. A brace group that spells the dot of a name is not read here (residue in docs).
 const CREDENTIAL_FILE_NAMES = ['.credentials.json', '.claude.json'];
 const CREDENTIAL_GLOB_MESSAGE = 'a glob builds the name of a credential file (.credentials.json, .claude.json) in a member of a path (~/.claude/.cr*.json, ~/.c*.json), and the glob can read the login of the host, so the guard refuses it; instead name the file literally, or ask the lead for the value you need';
+// A listing (ls, stat) names the files a glob matches and prints no contents, so a glob that spells a credential name is ordinary work in such a statement.
+// Not when the text pipes or substitutes into another command (ls .c* | xargs cat reads the names), which is then judged as a whole.
+const LISTING_PROGRAMS = new Set(['ls', 'stat']);
 const credentialGlobDenial = (plain) => {
-  for (const word of maskGlobs(plain).split(/[\s;&|()<>{}`=]+/)) {
-    if (!/[\uE000\uE001]/.test(word)) continue;
-    for (const member of word.split(/[/\\]/)) {
-      if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
+  const listing = !/[|`]|\$\(|\bxargs\b/.test(plain);
+  for (const statement of plain.split(/&&|\|\||[;&\n()]/)) {
+    if (listing && LISTING_PROGRAMS.has(base(statement.trim().split(/\s+/)[0] ?? ''))) continue;
+    for (const word of maskGlobs(statement).split(/[\s;&|()<>{}`=]+/)) {
+      if (!/[\uE000\uE001]/.test(word)) continue;
+      for (const member of word.split(/[/\\]/)) {
+        if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
+      }
     }
   }
   return null;
@@ -677,7 +684,10 @@ const credentialEnvHit = (plain, quoted, depth = 0) => {
   return null;
 };
 // The text that reads the environment of the process of an interpreter (process.env, os.environ, ENVIRON, getenv), and the programs that run such text.
-const ENV_READER = /process\.env|Deno\.env|Bun\.env|os\.environ|\bENVIRON\b|\bgetenv\s*\(|\bENV\[|System\.getenv|\$ENV\{/i;
+const ENV_READER = /process\.env|Deno\.env|Bun\.env|os\.environ|\bENVIRON\b|\bgetenv\s*\(|\bENV\[|System\.getenv|\$ENV\{|\$_ENV\b/i;
+// An interpreter that reads the environment is judged per statement, read with its quotes: a quoted string is one word (a commit message or a printed
+// string does not split it), a quoted here-document is data, and only a statement whose program word is an interpreter and that names the environment counts.
+const interpreterReadsEnv = (quoted) => commandStatements(withoutQuotedHeredocs(quoted)).statements.some((statement) => ENV_READER.test(statement) && programWords(statement).some((w) => INTERPRETER_PROGRAM.test(base(w))));
 const INTERPRETER_PROGRAM = /^(?:node|nodejs|bun|deno|perl|ruby|php|lua|awk|gawk|mawk|pwsh|powershell|python[\d.]*)$/i;
 function credentialReason(raw, config) {
   const joined = raw.replace(/\\\n/g, '');
@@ -686,7 +696,7 @@ function credentialReason(raw, config) {
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
   if (psEnvironmentHit(plain, true)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
-  if (ENV_READER.test(plain) && programWords(plain).some((w) => INTERPRETER_PROGRAM.test(base(w)))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
+  if (interpreterReadsEnv(decodeAnsiC(joined))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
   // A glob or a brace in an argument is no command (ls src/s*, git add src/e*.ts): only the program position is read for the built names (programDenial).
   return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
 }

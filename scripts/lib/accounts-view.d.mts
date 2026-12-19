@@ -25,6 +25,7 @@ export interface SessionAccount {
 export declare function readState(dir: string): Record<string, unknown> | null;
 export declare function readJournal(dir: string): Record<string, unknown>[];
 export declare function changesOf(rows: Record<string, unknown>[], session: string): AccountChange[];
+export declare function journalChanges(dir: string, session: string): { changes: AccountChange[]; fullRead: boolean };
 export declare function formatTime(ms: number): string;
 export declare function causeWord(reason: string): string;
 export declare function changeText(change: AccountChange): string;
