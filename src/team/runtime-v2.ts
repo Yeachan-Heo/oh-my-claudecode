@@ -40,16 +40,6 @@ import {
 } from "./state-paths.js";
 import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
-import {
-  loadTeamRoutingState,
-  workerProfile,
-  type TeamRoutingState,
-} from "./routing-state.js";
-import {
-  trackRecordKey,
-  trustLevelFor,
-  type TrustLevel,
-} from "./track-record.js";
 import type {
   TaskAllocationInput,
   WorkerAllocationInput,
@@ -885,7 +875,7 @@ export async function reconcileCommittedTeamServices(
  * Resolve the leader's current branch via `git branch --show-current` from cwd.
  * Throws if not a git repo or HEAD is detached.
  */
-export function resolveLeaderBranch(cwd: string): string {
+function resolveLeaderBranch(cwd: string): string {
   const out = execFileSync("git", ["branch", "--show-current"], {
     cwd,
     encoding: "utf-8",
@@ -1446,8 +1436,6 @@ export interface StartTeamV2Config {
     depends_on?: string[];
     role?: string;
     delegation?: TeamTaskDelegationPlan;
-    /** Startup routing reads `metadata.risk`; other keys are not persisted. */
-    metadata?: Record<string, unknown>;
   }>;
   cwd: string;
   newWindow?: boolean;
@@ -6591,65 +6579,15 @@ function resolveWorkerBootstrapInstructions(
   return config.rolePrompt;
 }
 
-/** Inputs `resolveTeamStartupPlan` reads; the caller supplies them, so the plan touches no ambient state. */
-export interface TeamStartupPlanDeps {
-  pluginConfig: PluginConfig;
-  env: NodeJS.ProcessEnv;
-  resolveBinaryPath: (agentType: CliAgentType) => string;
-  resolveLeaderBranch: (cwd: string) => string;
-  /** Routing inputs read from disk; `undefined` when OMC_TEAM_TRACK_RECORD is off. */
-  routing?: TeamRoutingState;
-}
-
-/** One task-to-worker startup allocation; `taskIndex` is the zero-based index into `config.tasks`. */
-export interface StartupAllocation {
-  workerName: string;
-  taskIndex: number;
-  reason: string;
-}
-
-interface StartupAssignment {
-  agentType: CliAgentType;
-  model?: string;
-  reasoningEffort?: string;
-  role?: CanonicalTeamRole;
-}
-
-export interface TeamStartupPlan {
-  sanitizedTeamName: string;
-  instance: TeamInstanceBinding;
-  leaderCwd: string;
-  resolvedRouting: ReturnType<typeof buildResolvedRoutingSnapshot>;
-  externalModelsDefaults: ReturnType<typeof resolveExternalModelsDefaults>;
-  worktreeMode: TeamWorktreeMode;
-  autoMergeLeaderBranch: string | undefined;
-  workspaceMode: "single" | "worktree";
-  workerNames: string[];
-  dependencyByIndex: Map<number, string[]>;
-  /** Trust level per worker; empty when routing state is not loaded. */
-  workerTrust: ReadonlyMap<string, TrustLevel>;
-  startupAllocations: StartupAllocation[];
-  startupByWorker: Map<string, number>;
-  startupAssignments: Map<string, StartupAssignment>;
-  resolvedBinaryPaths: Partial<Record<CliAgentType, string>>;
-  missingBinaryReasons: Array<{ agentType: CliAgentType; reason: string }>;
-}
-
-function readWorktreeModeEnv(env: NodeJS.ProcessEnv): string | undefined {
-  return env.OMC_TEAM_WORKTREE_MODE;
-}
-
 /**
- * Resolve every startup decision that precedes the first team side effect:
- * input validation, instance binding, routing snapshot, worktree mode, startup
- * allocation, and provider binary paths. Reads only `config` and `deps` and
- * writes nothing. Missing binaries are reported in `missingBinaryReasons`; the
- * caller decides whether that is fatal.
+ * Start a team with the v2 event-driven runtime.
+ * Creates state directories, writes config + task files, spawns workers via
+ * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
+ * NO watchdog polling — the leader drives monitoring via monitorTeamV2().
  */
-export function resolveTeamStartupPlan(
+export async function startTeamV2(
   config: StartTeamV2Config,
-  deps: TeamStartupPlanDeps,
-): TeamStartupPlan {
+): Promise<TeamRuntimeV2> {
   if (!Array.isArray(config.agentTypes) || config.agentTypes.length === 0) {
     throw new Error("Invalid agent types. Expected at least one provider.");
   }
@@ -6697,10 +6635,10 @@ export function resolveTeamStartupPlan(
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
   // all read this snapshot and never re-resolve. Config edits mid-lifetime
   // do NOT change routing — user must recreate the team to pick up changes.
-  const pluginCfg = deps.pluginConfig;
+  const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
-    readWorktreeModeEnv(deps.env) ?? pluginCfg.team?.ops?.worktreeMode,
+    process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
   );
 
   // Auto-merge gate (M5 + M3 hardening). Forces worktreeMode='named' so each
@@ -6712,7 +6650,7 @@ export function resolveTeamStartupPlan(
         "auto-merge requires OMC_RUNTIME_V2=1 (this feature is v2-only).",
       );
     }
-    autoMergeLeaderBranch = deps.resolveLeaderBranch(leaderCwd);
+    autoMergeLeaderBranch = resolveLeaderBranch(leaderCwd);
     const stripped = autoMergeLeaderBranch
       .replace(/^refs\/heads\//i, "")
       .toLowerCase();
@@ -6733,12 +6671,12 @@ export function resolveTeamStartupPlan(
   const agentTypes = config.agentTypes as CliAgentType[];
   const externalModelsDefaults = resolveExternalModelsDefaults(
     pluginCfg.externalModels?.defaults,
-    deps.env,
+    process.env,
   );
   const resolveDefaultModel = (agentType: CliAgentType): string | undefined => {
     return resolveDefaultWorkerModel(
       agentType,
-      deps.env,
+      process.env,
       externalModelsDefaults,
     );
   };
@@ -6746,36 +6684,17 @@ export function resolveTeamStartupPlan(
   // Resolve the exact startup allocation before any side effects so preflight
   // covers only providers that can actually be launched. Explicit owners win;
   // the remaining tasks use the same role-aware allocator as startup below.
-  const startupAllocations: StartupAllocation[] = [];
+  const startupAllocations: Array<{ workerName: string; taskIndex: number }> =
+    [];
   const unownedTaskIndices: number[] = [];
   for (let i = 0; i < config.tasks.length; i++) {
     const dependencies = dependencyByIndex.get(i) ?? [];
     if (dependencies.length > 0) continue;
     const owner = config.tasks[i]?.owner;
     if (typeof owner === "string" && workerNameSet.has(owner)) {
-      startupAllocations.push({
-        workerName: owner,
-        taskIndex: i,
-        reason: "explicit owner",
-      });
+      startupAllocations.push({ workerName: owner, taskIndex: i });
     } else {
       unownedTaskIndices.push(i);
-    }
-  }
-  // Worker identity for allocation and trust: the fallback agent type and the configured role.
-  const workerIdentity = (i: number): { agentType: string; role: string } => {
-    const agentType = (agentTypes[i % agentTypes.length] ??
-      agentTypes[0] ??
-      "claude") as string;
-    return { agentType, role: config.workerRoles?.[i] ?? agentType };
-  };
-  const workerTrust = new Map<string, TrustLevel>();
-  if (deps.routing) {
-    for (let i = 0; i < workerNames.length; i++) {
-      const { agentType, role } = workerIdentity(i);
-      const completions =
-        deps.routing.trackRecord[trackRecordKey(agentType, role)]?.completions ?? 0;
-      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
     }
   }
   if (unownedTaskIndices.length > 0) {
@@ -6785,24 +6704,18 @@ export function resolveTeamStartupPlan(
         subject: config.tasks[idx].subject,
         description: config.tasks[idx].description,
         ...(config.tasks[idx].role ? { role: config.tasks[idx].role } : {}),
-        ...(typeof config.tasks[idx].metadata?.risk === "string"
-          ? { risk: config.tasks[idx].metadata!.risk as string }
-          : {}),
       }),
     );
     const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
-      (name, i) => {
-        const { agentType, role } = workerIdentity(i);
-        const profile = workerProfile(deps.routing, role, agentType);
-        const trust = workerTrust.get(name);
-        return {
-          name,
-          role,
-          currentLoad: 0,
-          ...(profile ? { profile } : {}),
-          ...(trust ? { trust } : {}),
-        };
-      },
+      (name, i) => ({
+        name,
+        role:
+          config.workerRoles?.[i] ??
+          ((agentTypes[i % agentTypes.length] ??
+            agentTypes[0] ??
+            "claude") as string),
+        currentLoad: 0,
+      }),
     );
     for (const r of allocateTasksToWorkers(
       allocationTasks,
@@ -6811,7 +6724,6 @@ export function resolveTeamStartupPlan(
       startupAllocations.push({
         workerName: r.workerName,
         taskIndex: Number(r.taskId),
-        reason: r.reason,
       });
     }
   }
@@ -6829,10 +6741,19 @@ export function resolveTeamStartupPlan(
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
   const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
+  const resolvedBinaryAttestations: Partial<
+    Record<CliAgentType, WorkerBinaryAttestation>
+  > = {};
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
   }> = [];
+  type StartupAssignment = {
+    agentType: CliAgentType;
+    model?: string;
+    reasoningEffort?: string;
+    role?: CanonicalTeamRole;
+  };
   const startupAssignments = new Map<string, StartupAssignment>();
   const effectiveAgentTypes = new Set<CliAgentType>();
   for (let i = 0; i < workerNames.length; i++) {
@@ -6871,78 +6792,19 @@ export function resolveTeamStartupPlan(
   for (const agentType of effectiveAgentTypes) {
     try {
       resolvedBinaryPaths[agentType] =
-        deps.resolveBinaryPath(agentType);
+        resolvePreflightBinaryPath(agentType).path;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       missingBinaryReasons.push({ agentType, reason });
     }
   }
-
-  return {
-    sanitizedTeamName: sanitized,
-    instance,
-    leaderCwd,
-    resolvedRouting,
-    externalModelsDefaults,
-    worktreeMode,
-    autoMergeLeaderBranch,
-    workspaceMode,
-    workerNames,
-    dependencyByIndex,
-    workerTrust,
-    startupAllocations,
-    startupByWorker,
-    startupAssignments,
-    resolvedBinaryPaths,
-    missingBinaryReasons,
-  };
-}
-
-/**
- * Start a team with the v2 event-driven runtime.
- * Creates state directories, writes config + task files, spawns workers via
- * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
- * NO watchdog polling — the leader drives monitoring via monitorTeamV2().
- */
-export async function startTeamV2(
-  config: StartTeamV2Config,
-): Promise<TeamRuntimeV2> {
-  const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
-  const plan = resolveTeamStartupPlan(config, {
-    pluginConfig: pluginCfg,
-    env: process.env,
-    resolveBinaryPath: (agentType) => resolvePreflightBinaryPath(agentType).path,
-    resolveLeaderBranch,
-    routing: await loadTeamRoutingState(resolve(config.cwd)),
-  });
-  if (plan.missingBinaryReasons.length > 0) {
-    const missing = plan.missingBinaryReasons
+  if (missingBinaryReasons.length > 0) {
+    const missing = missingBinaryReasons
       .map(({ agentType, reason }) => `${agentType}:${reason}`)
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
-  const {
-    sanitizedTeamName: sanitized,
-    instance,
-    leaderCwd,
-    resolvedRouting,
-    externalModelsDefaults,
-    worktreeMode,
-    autoMergeLeaderBranch,
-    workspaceMode,
-    workerNames,
-    dependencyByIndex,
-    startupByWorker,
-    startupAssignments,
-    resolvedBinaryPaths,
-  } = plan;
-  const agentTypes = config.agentTypes as CliAgentType[];
-  // Attest each resolved provider binary before any team state exists. The
-  // attestation is carried into every worker launch descriptor below.
-  const resolvedBinaryAttestations: Partial<
-    Record<CliAgentType, WorkerBinaryAttestation>
-  > = {};
-  for (const agentType of Object.keys(resolvedBinaryPaths) as CliAgentType[]) {
+  for (const agentType of effectiveAgentTypes) {
     const attestation = attestWorkerBinary(
       agentType,
       resolvedBinaryPaths[agentType]!,

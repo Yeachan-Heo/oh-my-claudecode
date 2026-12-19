@@ -34,9 +34,6 @@ const logEventAppendFailure = createSwallowedErrorLogger(
 const logCompletionMarkerFailure = createSwallowedErrorLogger(
   'team.state.tasks transitionTaskStatus completion marker failed',
 );
-const logTrackRecordFailure = createSwallowedErrorLogger(
-  'team.state.tasks transitionTaskStatus track record failed',
-);
 
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
@@ -318,8 +315,6 @@ interface TransitionDeps extends ClaimTaskDeps {
     cwd: string,
   ) => Promise<unknown>;
   markTaskCompleted: (teamName: string, taskId: string, cwd: string) => Promise<void>;
-  /** Records a terminal outcome for the task owner; failures are logged, never block the transition. */
-  recordOutcome: (outcome: { owner: string; outcome: 'completed' | 'failed'; durationMs: number }) => Promise<void>;
 }
 
 function hasValidLease(claim: TeamTaskV2['claim']): claim is NonNullable<TeamTaskV2['claim']> {
@@ -384,18 +379,6 @@ export async function transitionTaskStatus(
         : {}),
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
-
-    if (to === 'completed' || to === 'failed') {
-      try {
-        await deps.recordOutcome({
-          owner: v.owner,
-          outcome: to,
-          durationMs: Date.now() - Date.parse(v.created_at),
-        });
-      } catch (error) {
-        logTrackRecordFailure(error);
-      }
-    }
 
     let eventAppended = true;
     try {

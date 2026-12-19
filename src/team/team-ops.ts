@@ -78,8 +78,6 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
-import { isTeamRoutingEnabled } from './routing-state.js';
-import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
 export type {
@@ -742,13 +740,6 @@ export async function teamTransitionTaskStatus(
     writeAtomic,
     appendTeamEvent: teamAppendEvent,
     markTaskCompleted: teamMarkTaskCompleted,
-    recordOutcome: async ({ owner, outcome, durationMs }) => {
-      if (!isTeamRoutingEnabled()) return;
-      const config = await teamReadConfig(teamName, cwd);
-      const worker = config?.workers.find((candidate) => candidate.name === owner);
-      if (!worker?.worker_cli) return;
-      await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
-    },
   });
 }
 
