@@ -12,7 +12,9 @@ import {
   wikiListTool,
   wikiLintTool,
   wikiDeleteTool,
+  wikiLookupTool,
 } from '../wiki-tools.js';
+import { wikiGraphTool, wikiRelationAuditTool, wikiMergeTool } from '../wiki-graph-tools.js';
 
 function git(cwd: string, command: string): void {
   execSync(`git ${command}`, { cwd, stdio: 'pipe' });
@@ -28,6 +30,7 @@ async function invokeAllWikiTools(workingDirectory: string): Promise<Array<{ nam
     { name: 'wiki_list', result: await wikiListTool.handler({ workingDirectory }) },
     { name: 'wiki_lint', result: await wikiLintTool.handler({ workingDirectory }) },
     { name: 'wiki_delete', result: await wikiDeleteTool.handler({ page: 'aapanel-setup', workingDirectory }) },
+    { name: 'wiki_lookup', result: await wikiLookupTool.handler({ name: 'aapanel-setup', workingDirectory }) },
   ];
 }
 
@@ -129,6 +132,56 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(text).not.toContain('Wiki page not found');
   });
 
+  it('the graph tools reject a foreign-repository workingDirectory and write nothing to it', async () => {
+    const results = [
+      { name: 'wiki_graph', result: await wikiGraphTool.handler({ op: 'export', workingDirectory: foreignRepo }) },
+      { name: 'wiki_relation_audit', result: await wikiRelationAuditTool.handler({ workingDirectory: foreignRepo }) },
+      { name: 'wiki_merge', result: await wikiMergeTool.handler({ workingDirectory: foreignRepo }) },
+    ];
+
+    for (const { name, result } of results) {
+      expect(result.isError, name).toBe(true);
+      expect(result.content[0].text, name).toContain('belongs to a different repository');
+    }
+    expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'graph.json'))).toBe(false);
+    expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'log.md'))).toBe(false);
+    expect(existsSync(join(sessionRepo, '.omc', 'wiki'))).toBe(false);
+  });
+
+  it('wiki_graph with graph mode on but no Relations section returns an error that says so', async () => {
+    const previous = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      const result = await wikiGraphTool.handler({ op: 'neighbors', node: 'aapanel-setup' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('graph mode off');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previous;
+    }
+  });
+
+  it('wiki_graph export in the session repository writes graph.json and returns its path and size', async () => {
+    const previous = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      mkdirSync(join(sessionRepo, '.omc', 'wiki'), { recursive: true });
+      writeFileSync(
+        join(sessionRepo, '.omc', 'wiki', 'SCHEMA.md'),
+        '# Wiki Schema\n\n## Relations\n\n| Relation | From (tag) | To (tag) | Notes |\n|---|---|---|---|\n| CONTRIBUTED_TO | person | service | |\n',
+      );
+
+      const result = await wikiGraphTool.handler({ op: 'export', format: 'json' });
+      expect(result.isError).toBeFalsy();
+      const file = join(sessionRepo, '.omc', 'wiki', 'graph.json');
+      expect(existsSync(file)).toBe(true);
+      expect(result.content[0].text).toMatch(/^exported \d+ bytes to .*graph\.json$/);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previous;
+    }
+  });
+
   it('wiki_ingest rejects a foreign-repository workingDirectory and writes to neither repository', async () => {
     const before = {
       sessionWiki: existsSync(join(sessionRepo, '.omc', 'wiki')),
@@ -186,7 +239,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(listResult.content[0].text).toContain('belongs to a different repository');
   });
 
-  it('all seven wiki tools reject a relative foreign alias without leaking canonical paths or writing', async () => {
+  it('all eight wiki tools reject a relative foreign alias without leaking canonical paths or writing', async () => {
     const relativeAlias = join('..', 'foreign-vault');
     const canonicalForeign = realpathSync(foreignRepo);
     const canonicalSession = realpathSync(sessionRepo);
@@ -200,6 +253,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
       'wiki_list',
       'wiki_lint',
       'wiki_delete',
+      'wiki_lookup',
     ]);
 
     for (const { result } of results) {
@@ -231,7 +285,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'aapanel-setup.md'))).toBe(true);
   });
 
-  it('all seven wiki tools reject a non-git outside path without leaking the full trusted root', async () => {
+  it('all eight wiki tools reject a non-git outside path without leaking the full trusted root', async () => {
     const plainDir = join(tempDir, 'plain-notes');
     mkdirSync(plainDir, { recursive: true });
     const canonicalSession = realpathSync(sessionRepo);
@@ -248,7 +302,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     assertNoFallbackWrites(sessionRepo, foreignRepo);
   });
 
-  it('all seven wiki tools reject a superproject path from a submodule cwd', async () => {
+  it('all eight wiki tools reject a superproject path from a submodule cwd', async () => {
     const parentDir = join(tempDir, 'superproject');
     mkdirSync(parentDir, { recursive: true });
     git(parentDir, 'init');
@@ -279,7 +333,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(existsSync(join(parentDir, '.omc', 'wiki'))).toBe(false);
   });
 
-  it('all seven wiki tools reject a nested git probe failure before IO', async () => {
+  it('all eight wiki tools reject a nested git probe failure before IO', async () => {
     const nested = join(sessionRepo, 'vendor', 'nested-foreign');
     mkdirSync(nested, { recursive: true });
     git(nested, 'init');
