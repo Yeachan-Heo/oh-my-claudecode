@@ -9,7 +9,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { timeoutMs } from '../actions.js';
-import { debugTool, type DebugArgs } from '../tool.js';
+import { debugTool } from '../tool.js';
 import { currentSession, shutdownDebugSessions } from '../session.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { FAKE_ADAPTER } from './fake-dap-adapter.js';

@@ -18,10 +18,16 @@ const omcHome = join(work, 'omc-home');
 const emptyHome = join(work, 'home');
 const fakePath = join(work, 'fake-adapter.mjs');
 const pidFile = join(work, 'adapter.pid');
+const requestLog = join(work, 'requests.log');
 
 interface JsonRpcReply {
   id?: number;
   result?: { isError?: boolean; content?: Array<{ type: string; text: string }> };
+}
+
+interface LoggedRequest {
+  command: string;
+  arguments: Record<string, unknown> | null;
 }
 
 interface McpServer {
@@ -57,6 +63,7 @@ function startServer(): McpServer {
       HOME: emptyHome,
       XDG_DATA_HOME: join(emptyHome, 'data'),
       FAKE_DAP_PID_FILE: pidFile,
+      FAKE_DAP_LOG: requestLog,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -98,6 +105,14 @@ function startServer(): McpServer {
   };
   servers.push(server);
   return server;
+}
+
+function loggedRequests(): LoggedRequest[] {
+  if (!existsSync(requestLog)) return [];
+  return readFileSync(requestLog, 'utf8')
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as LoggedRequest);
 }
 
 async function readAdapterPid(): Promise<number> {
@@ -161,5 +176,9 @@ describe('standalone server shutdown with an open debug session', () => {
     // gracefulShutdown exits 0. A forced exit at its 5 s deadline exits 1, and a signal that was not handled gives null.
     expect(await exited).toBe(0);
     await vi.waitFor(() => expect(processAlive(adapterPid)).toBe(false), { timeout: 10_000, interval: 100 });
+    // The graceful path sends one disconnect that terminates the debuggee. The exit hook that backs it up only sends a
+    // signal, so the disconnect shows the shutdown path itself ran.
+    const disconnects = loggedRequests().filter((entry) => entry.command === 'disconnect');
+    expect(disconnects).toEqual([{ command: 'disconnect', arguments: { terminateDebuggee: true } }]);
   }, 90_000);
 });
