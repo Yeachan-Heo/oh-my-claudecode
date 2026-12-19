@@ -13,7 +13,7 @@
 //
 // Exit codes: 2 bad configuration or usage, 3 no gateway or cannot prepare the copy, 127 `claude` cannot be started, otherwise the exit code of
 // `claude` (128 + signal number after a signal).
-const { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
@@ -142,10 +142,7 @@ try {
     proxyDir: proxyDir(profile, process.env),
     guardPath: join(__dirname, 'provider-bash-guard.cjs'),
   });
-  withAccountsLock(accountsDir, () => {
-    writeFileSync(copy, `${JSON.stringify(full, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    chmodSync(copy, 0o600);
-  });
+  withAccountsLock(accountsDir, () => settingsLib.writeSettingsCopy(copy, full));
 } catch (e) {
   fail(3, `cannot prepare the account settings (${e.message}); start aborted`);
 }

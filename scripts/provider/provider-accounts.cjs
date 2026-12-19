@@ -8,11 +8,12 @@
 // a separate terminal. There, add prints one command that reads the token without echo into a 0600 file and then adds the
 // account, so the token never passes through an argument or the output.
 // Selector: the session of CLAUDE_CODE_SESSION_ID inside a session, --session <id> in a terminal. A session takes no --session.
-// enable and disable change the settings copy of a session that the launcher started: they add the account keys and the guard hook to it or remove
-// them. The copy holds the client token, so only a copy under the accounts settings directory is accepted; its path is printed (the resume command
-// names it), its content never is.
+// enable does not change a running session: it writes nothing and prints the command that resumes the session through the launcher with the copy.
+// disable removes the account keys and the guard hook from the copy; whether a running session re-reads the copy is not verified, and the command says so.
+// The copy holds the client token, so only a copy under the accounts settings directory is accepted; its path is printed (the resume command names it),
+// its content never is.
 'use strict';
-const { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, realpathSync } = require('node:fs');
 const { basename, dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { EXIT } = require('./lib/vocab.cjs');
@@ -179,22 +180,10 @@ function readCopy(file) {
   return data;
 }
 
-// The copy is replaced through a temporary file with mode 0600, so a session never reads half of it.
-function writeCopy(file, data) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  try {
-    renameSync(tmp, file);
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw error;
-  }
-}
-
 // Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
 function removeAccountKeys(profile, env, file) {
   return withAccountsLock(statePath(profile, env, 'accounts'), () => {
-    writeCopy(file, settingsLib.removeAccountsSession(readCopy(file)));
+    settingsLib.writeSettingsCopy(file, settingsLib.removeAccountsSession(readCopy(file)));
     return true;
   });
 }
