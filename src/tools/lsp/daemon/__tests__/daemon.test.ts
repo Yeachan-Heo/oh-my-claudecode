@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
+import { formatGroupedFiles, type OutputContext } from '../../../grouped-file-output.js';
 import { LSP_DAEMON_MAX_LINE_LENGTH, LineReader, type LspToolResult } from '../protocol.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
 import { LSP_DAEMON_IDLE_MS, startLspDaemonServer, type LspDaemonServer, type LspDaemonTool } from '../server.js';
@@ -24,7 +25,14 @@ import {
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
 
-type CallLspDaemon = (tool: string, args: Record<string, unknown>, cwd: string, timeoutMs?: number) => Promise<LspToolResult>;
+type CallLspDaemon = (
+  tool: string,
+  args: Record<string, unknown>,
+  context: OutputContext,
+  timeoutMs?: number,
+) => Promise<LspToolResult>;
+// The output settings of a caller that is not grouped, in /work.
+const CALLER: OutputContext = { cwd: '/work', groupedOutput: false };
 const SAVED_ENV = { ...process.env };
 
 let scratch: string;
@@ -155,8 +163,8 @@ describe('LSP daemon server and client', () => {
     const second = await connect(paths);
 
     const args = { file: '/work/a.ts', line: 1, character: 0 };
-    const a = await first.call('lsp_hover', args, { cwd: '/work' });
-    const b = await second.call('lsp_hover', args, { cwd: '/work' });
+    const a = await first.call('lsp_hover', args, { context: CALLER });
+    const b = await second.call('lsp_hover', args, { context: CALLER });
 
     expect(a.content[0].text).toBe(b.content[0].text);
     expect(starts).toBe(1);
@@ -167,7 +175,7 @@ describe('LSP daemon server and client', () => {
     await serve(paths, [hoverTool()]);
     const connection = await connect(paths);
 
-    const result = await connection.call('lsp_hover', { file: 'rel.ts' }, { cwd: '/work' });
+    const result = await connection.call('lsp_hover', { file: 'rel.ts' }, { context: CALLER });
 
     expect(result.content[0].text).toBe(`hover ${path.resolve('/work', 'rel.ts')}`);
   });
@@ -182,7 +190,7 @@ describe('LSP daemon server and client', () => {
     const connection = await connect(paths);
     const controller = new AbortController();
 
-    const pending = connection.call('lsp_hover', {}, { cwd: '/work', signal: controller.signal });
+    const pending = connection.call('lsp_hover', {}, { context: CALLER, signal: controller.signal });
     controller.abort();
 
     await expect(pending).rejects.toThrow('cancelled');
@@ -197,7 +205,7 @@ describe('LSP daemon server and client', () => {
     await serve(paths, [hanging]);
     const connection = await connect(paths);
 
-    await expect(connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 50 })).rejects.toThrow(
+    await expect(connection.call('lsp_hover', {}, { context: CALLER, timeoutMs: 50 })).rejects.toThrow(
       'timed out after 50 ms',
     );
   });
@@ -207,7 +215,7 @@ describe('LSP daemon server and client', () => {
     await serve(paths, [hoverTool()]);
     const connection = await connect(paths);
 
-    await expect(connection.call('nope', {}, { cwd: '/work' })).rejects.toThrow('Unknown LSP tool: nope');
+    await expect(connection.call('nope', {}, { context: CALLER })).rejects.toThrow('Unknown LSP tool: nope');
   });
 
   it('the daemon exits 30 minutes after the last lease closes and removes its socket', async () => {
@@ -299,11 +307,41 @@ describe('LSP daemon server and client', () => {
     };
     const server = await serve(paths, [hanging]);
     const connection = await connect(paths);
-    const pending = connection.call('lsp_hover', {}, { cwd: '/work' });
+    const pending = connection.call('lsp_hover', {}, { context: CALLER });
 
     await server.close();
 
     await expect(pending).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+  });
+
+  it('each call is answered with the output settings it carries, so two sessions on one daemon get their own output', async () => {
+    const paths = pathsIn('output-context');
+    const repo = path.resolve('repo-a');
+    const other = path.resolve('repo-b');
+    await serve(paths, [
+      {
+        name: 'lsp_shape',
+        handler: async (_args, output) => ({
+          content: [
+            {
+              type: 'text',
+              text: output.groupedOutput
+                ? formatGroupedFiles([{ file: path.join(output.cwd, 'src', 'a.ts'), body: 'A' }], { root: output.cwd })
+                : `${path.join(output.cwd, 'src', 'a.ts')}:A`,
+            },
+          ],
+        }),
+      },
+    ]);
+    const connection = await connect(paths);
+
+    const grouped = await connection.call('lsp_shape', {}, { context: { cwd: repo, groupedOutput: true } });
+    const flat = await connection.call('lsp_shape', {}, { context: { cwd: other, groupedOutput: false } });
+
+    expect(grouped.content[0].text).toBe(
+      formatGroupedFiles([{ file: path.join(repo, 'src', 'a.ts'), body: 'A' }], { root: repo }),
+    );
+    expect(flat.content[0].text).toBe(`${path.join(other, 'src', 'a.ts')}:A`);
   });
 
   it('a call before attach is answered with an error and the tool does not run', async () => {
@@ -348,10 +386,10 @@ describe('LSP daemon server and client', () => {
     ]);
     const connection = await connect(paths);
 
-    await expect(connection.call('lsp_circular', {}, { cwd: '/work', timeoutMs: 2_000 })).rejects.toThrow(
+    await expect(connection.call('lsp_circular', {}, { context: CALLER, timeoutMs: 2_000 })).rejects.toThrow(
       'cannot be encoded',
     );
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -364,10 +402,10 @@ describe('LSP daemon server and client', () => {
     ]);
     const connection = await connect(paths);
 
-    await expect(connection.call('lsp_nothing', {}, { cwd: '/work', timeoutMs: 2_000 })).rejects.toThrow(
+    await expect(connection.call('lsp_nothing', {}, { context: CALLER, timeoutMs: 2_000 })).rejects.toThrow(
       'returned no result',
     );
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -392,7 +430,7 @@ describe('LSP daemon start and attach failures', () => {
     ).rejects.toThrow();
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -407,7 +445,7 @@ describe('LSP daemon start and attach failures', () => {
 
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -420,7 +458,7 @@ describe('LSP daemon start and attach failures', () => {
       startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
     ).rejects.toThrow('already answers');
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -719,7 +757,7 @@ describe('LSP daemon shared connection', () => {
       },
     }));
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
     await shared.close();
@@ -736,14 +774,14 @@ describe('LSP daemon shared connection', () => {
         void serve(paths, [hoverTool()]);
       },
     }));
-    await shared.call('lsp_hover', { file: 'a.ts' }, '/work');
+    await shared.call('lsp_hover', { file: 'a.ts' }, CALLER);
     expect(spawns).toBe(1);
 
     await servers[0].close();
     // Wait until the client has seen the close, so the next call takes the reconnect path.
     await until(() => (shared as unknown as { sharedConnection: { isClosed: boolean } | null }).sharedConnection?.isClosed === true);
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
     expect(spawns).toBe(2);
@@ -781,11 +819,11 @@ describe('LSP daemon failure memo', () => {
       },
     }));
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(spawns).toBe(1);
 
     const started = Date.now();
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(spawns).toBe(1);
   }, 20_000);
@@ -804,9 +842,9 @@ describe('LSP daemon failure memo', () => {
       }),
       () => clock,
     );
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     clock += 60_000;
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(spawns).toBe(2);
   }, 30_000);
 
@@ -832,10 +870,10 @@ describe('LSP daemon failure memo', () => {
       () => clock,
     );
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     clock += 60_000;
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
     expect(spawns).toBe(1);
@@ -852,7 +890,7 @@ describe('LSP daemon failure memo', () => {
       },
     }));
 
-    const pending = shared.call('lsp_hover', { file: 'a.ts' }, '/work');
+    const pending = shared.call('lsp_hover', { file: 'a.ts' }, CALLER);
     await shared.close();
     await pending.catch(() => undefined);
 
@@ -873,11 +911,11 @@ describe('LSP daemon failure memo', () => {
       },
     }));
     try {
-      await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toThrow(
+      await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toThrow(
         'alive but its socket does not answer',
       );
       const started = Date.now();
-      await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
       expect(Date.now() - started).toBeLessThan(1_000);
       expect(spawns).toBe(0);
     } finally {
@@ -890,7 +928,7 @@ describe('LSP daemon call switch', () => {
   it('callLspDaemon refuses to run while OMC_LSP_DAEMON is not 1, and starts nothing', async () => {
     delete process.env.OMC_LSP_DAEMON;
 
-    await expect(callLspDaemon('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toThrow('OMC_LSP_DAEMON is not 1');
+    await expect(callLspDaemon('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toThrow('OMC_LSP_DAEMON is not 1');
   });
 });
 
@@ -949,9 +987,10 @@ describe('LSP tools routed through the daemon', () => {
     return hover as Handled;
   }
 
-  it('a tool call goes to the daemon with its name, arguments, working directory and timeout, and the daemon result is returned', async () => {
+  it('a tool call goes to the daemon with its name, arguments, output settings and timeout, and the daemon result is returned', async () => {
     process.env.OMC_LSP_DAEMON = '1';
     process.env.OMC_LSP_TIMEOUT_MS = '600000';
+    delete process.env.OMC_GROUPED_OUTPUT;
     vi.resetModules();
     const daemonResult: LspToolResult = { content: [{ type: 'text', text: 'from the daemon' }] };
     const callLspDaemon = vi.fn<CallLspDaemon>(async () => daemonResult);
@@ -961,12 +1000,24 @@ describe('LSP tools routed through the daemon', () => {
     await expect(hover.handler(args)).resolves.toBe(daemonResult);
 
     expect(callLspDaemon).toHaveBeenCalledTimes(1);
-    const [name, sentArgs, cwd, timeoutMs] = callLspDaemon.mock.calls[0];
+    const [name, sentArgs, context, timeoutMs] = callLspDaemon.mock.calls[0];
     expect(name).toBe('lsp_hover');
     expect(sentArgs).toEqual(args);
-    expect(cwd).toBe(process.cwd());
+    expect(context).toEqual({ cwd: process.cwd(), groupedOutput: false });
     // A daemon call may wait for a server start (the longest initialize timeout, 5 min for Kotlin) and then for one request.
     expect(timeoutMs).toBeGreaterThanOrEqual(2 * 600_000);
+  });
+
+  it('a routed call sends this session OMC_GROUPED_OUTPUT with the call', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    process.env.OMC_GROUPED_OUTPUT = '1';
+    vi.resetModules();
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => ({ content: [] }));
+    const hover = await routedHover(callLspDaemon);
+
+    await hover.handler({ file: 'a.ts', line: 1, character: 0 });
+
+    expect(callLspDaemon.mock.calls[0][2]).toEqual({ cwd: process.cwd(), groupedOutput: true });
   });
 
   it('the daemon call timeout is capped at the longest timer the runtime accepts', async () => {
