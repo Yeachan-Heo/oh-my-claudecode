@@ -148,6 +148,8 @@ export async function openArchive(path: string): Promise<OpenArchive> {
         size: record.size,
         read: async () => {
           if (record.isDirectory) throw new Error(`Archive path is a directory: ${record.path}`);
+          // The limit is checked when the entry is read, as for zip, so the listing and the other entries still work.
+          if (record.size > MAX_ENTRY_BYTES) throw entryLimitError(record.path);
           return container.subarray(record.dataStart, record.dataStart + record.size);
         },
       });
@@ -567,12 +569,13 @@ function parseTar(container: Buffer): TarRecord[] {
     }
     longName = undefined;
     const isRegular = typeFlag === TAR_TYPE_REGULAR || typeFlag === TAR_TYPE_REGULAR_OLD;
-    const isDirectory = typeFlag === TAR_TYPE_DIRECTORY;
+    // Older writers mark a directory as a regular entry whose name ends in '/', as zip does.
+    const trailingSlash = name.endsWith('/') || name.endsWith('\\');
+    const isDirectory = typeFlag === TAR_TYPE_DIRECTORY || (isRegular && trailingSlash);
     if (!isRegular && !isDirectory) continue;
     const path = normalizeEntryPath(name);
     if (path === '') continue;
     checkDepth(path);
-    if (isRegular && size > MAX_ENTRY_BYTES) throw entryLimitError(path);
     byPath.set(path, { path, isDirectory, size: isDirectory ? 0 : size, dataStart });
   }
   return [...byPath.values()];
