@@ -78,6 +78,13 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
+   Optional, for the final story: once its work is done and before its checkpoint, `omc ultragoal validation-plan --json`
+   lists the risk level, the lanes (`unit`, `types-lint`, `qa`, `code-review`, `architect-review`) and the changed paths.
+   Its lanes are added to the gates above, never instead of them: a level that returns only `qa` does not waive the
+   code-review, architect or ai-slop-cleaner gates. A docs-only change needs `qa`; a change under auth, migrations, data
+   deletion, public API or hook files needs all five. Pass `--risk` only to raise the level. If the plan carries a `note`,
+   no commit was counted (HEAD is already on the default branch): rerun it with `--base <commit before the story>`.
+
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```
    omc ultragoal record-review-blockers --goal-id G00X-... \

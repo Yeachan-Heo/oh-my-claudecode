@@ -111,12 +111,15 @@ const STATE_TOOL_MODES: [string, ...string[]] = [
   'skill-active',
   // Runtime guard mode for $ultragoal; not MODE_CONFIGS-backed (#3630).
   'ultragoal',
+  // Spec approval recorded by deep-interview's Crystallize step; kept apart from deep-interview state, whose release write replaces it.
+  'spec-approval',
 ];
 const STATE_WRITE_MODES: [string, ...string[]] = [
   ...EXECUTION_MODES,
   'ralplan',
   'omc-teams',
-  'skill-active'
+  'skill-active',
+  'spec-approval',
 ];
 const EXTRA_STATE_ONLY_MODES = ['ralplan', 'omc-teams', 'skill-active', 'ultragoal'] as const;
 type StateToolMode = typeof STATE_TOOL_MODES[number];
@@ -1323,6 +1326,10 @@ export const stateWriteTool: ToolDefinition<{
 
       if (isRetiredWorkflowMode(mode) && builtState.active === true) {
         throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
+      }
+      // The ralplan intent stage is opt-in: without OMC_RALPLAN_INTENT=1 the phase is refused, so the default flow never enters it.
+      if (mode === 'ralplan' && builtState.current_phase === 'intent' && process.env.OMC_RALPLAN_INTENT !== '1') {
+        throw new Error('the ralplan intent phase is opt-in: set OMC_RALPLAN_INTENT=1 to use the intent stage');
       }
 
       const requestedRunId = typeof builtState.workflowRunId === 'string' ? builtState.workflowRunId : undefined;

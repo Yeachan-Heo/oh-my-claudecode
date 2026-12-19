@@ -252,7 +252,30 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
 }
 
 
+// Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
+// the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
+function recordHookCrash(entry) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  try {
+    require('./lib/crash-log.cjs').recordCrash(entry);
+  } catch { /* fail-open */ }
+}
+
+function recordExitNonzero(targetPath, exitCode, error, stderrTail) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  if (exitCode === 0 || exitCode === 2) return;
+  const stack = (error && error.stack) || stderrTail || '';
+  recordHookCrash({
+    hook: basename(targetPath),
+    kind: 'exit-nonzero',
+    exitCode,
+    message: error ? error.message : '',
+    stack: String(stack),
+  });
+}
+
 function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink) {
+  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms` });
   const message = `[run.cjs] Hook ${basename(targetPath)} timed out after ${timeoutMs}ms; exiting fail-open.\n`;
   if (manifestHook?.event !== 'UserPromptSubmit' || isDebugHooksEnabled()) {
     if (sink) return sink.write(process.stderr, Buffer.from(message));
@@ -780,6 +803,10 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       detached: true,
     });
     sink.attachChild(child);
+    let stderrTail = Buffer.alloc(0);
+    if (process.env.OMC_CRASH_LOG === '1') {
+      child.stderr?.on('data', (chunk) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-4096); });
+    }
     childIdentity = child.pid ? captureProcessStartIdentity(child.pid) : null;
 
     // The generic child is detached into its own process group (POSIX). If the
@@ -853,6 +880,7 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
         }
         releaseGenericChild(child);
         const childStatus = typeof code === 'number' ? code : 0;
+        if (complete && !sink.hasClosedDestination()) recordExitNonzero(targetPath, childStatus, null, stderrTail.toString('utf8'));
         finish(complete ? (sink.hasClosedDestination() ? 0 : childStatus) : 1);
       });
     });
@@ -1000,6 +1028,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
       const finish = async (status, workerError) => {
         if (terminal) return;
         terminal = true;
+        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'));
         clearTimeout(timer);
         cleanupInput();
         if (worker) await waitForWorkerOutput();

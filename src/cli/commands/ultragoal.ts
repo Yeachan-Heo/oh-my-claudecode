@@ -22,6 +22,7 @@ import {
   ULTRAGOAL_DONE_LINE,
   UltragoalError,
 } from '../../ultragoal/artifacts.js';
+import { buildValidationPlan, type ValidationLevel } from '../../ultragoal/validation-policy.js';
 
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
 
@@ -34,6 +35,7 @@ Usage:
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
   omc ultragoal record-user-blocker --goal-id <id> --evidence <text> [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
+  omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
 
@@ -309,6 +311,23 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const instruction = buildClaudeGoalInstruction(result.goal, result.plan);
       if (json) printJson({ ok: true, resumed: result.resumed, goal: result.goal, instruction });
       else console.log(instruction);
+      return;
+    }
+
+    if (command === 'validation-plan') {
+      const risk = readValue(rest, '--risk');
+      if (risk !== undefined && !['low', 'medium', 'high'].includes(risk)) {
+        throw new UltragoalError(`Unknown --risk "${risk}"; use low, medium or high.`);
+      }
+      const plan = buildValidationPlan(cwd, { base: readValue(rest, '--base'), risk: risk as ValidationLevel | undefined });
+      if (json) printJson({ ok: true, ...plan });
+      else {
+        console.log(`validation level: ${plan.level}`);
+        console.log(`lanes: ${plan.lanes.join(', ')}`);
+        console.log(`base: ${plan.base}`);
+        if (plan.note) console.log(`note: ${plan.note}`);
+        for (const path of plan.paths) console.log(`path: ${path}`);
+      }
       return;
     }
 
