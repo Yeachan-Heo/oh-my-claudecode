@@ -543,9 +543,10 @@ function accountsOf(profile) {
   return profile.accounts;
 }
 
-// True when the profile has a subscription account (type oauth-token): its token must never be copied into a settings file.
-function hasSubscriptionAccount(profile) {
-  return accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -597,7 +598,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
-  hasSubscriptionAccount,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,
