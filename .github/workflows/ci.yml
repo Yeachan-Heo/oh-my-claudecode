@@ -98,6 +98,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check Team Git cancellation and retry on Windows
+        run: npx vitest run src/team/__tests__/drain-git.test.ts
+
+      - name: Check Team shallow lock ownership on Windows
+        run: npx vitest run src/team/__tests__/drain-git-hooks.test.ts -t shallow
+
       # Scoped to the cross-platform path/encoding suites on a real Windows
       # runner. The ubuntu-only `test` job exercises POSIX separators, so
       # forward-slash assumptions in project-dir encoding and worktree

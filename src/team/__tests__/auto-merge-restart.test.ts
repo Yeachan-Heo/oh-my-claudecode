@@ -5,101 +5,29 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import {
-  createGitFixture,
-  orchestratorEventLogPath,
-  readEventLog,
-  type GitFixture,
-} from './helpers/git-fixture.js';
-import {
-  startMergeOrchestrator,
-  recoverFromRestart,
-  type OrchestratorConfig,
-  type OrchestratorHandle,
-} from '../merge-orchestrator.js';
+import type { GitFixture } from './helpers/git-fixture.js';
+import { createMergeFixture } from './helpers/merge-fixture.js';
+import { recoverFromRestart, type OrchestratorConfig } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
 import { createWorkerWorktree } from '../git-worktree.js';
 
 describe('M6: restart recovery', () => {
+  const { setup, cleanup, start, drain, ancestryStatus, events, git, commit, installGitHook } = createMergeFixture();
   let fixture: GitFixture;
   let config: OrchestratorConfig;
   let persistedPath: string;
-  let active: OrchestratorHandle | undefined;
 
-  async function start(): Promise<OrchestratorHandle> {
-    active = await startMergeOrchestrator(config);
-    return active;
-  }
-
-  async function drain(handle: OrchestratorHandle) {
-    const result = await handle.drainAndStop();
-    active = undefined;
-    return result;
-  }
-
-  function ancestryStatus(sha: string, descendant = `refs/heads/${fixture.leaderBranch}`): number | null {
-    return spawnSync('git', [
-      'merge-base', '--is-ancestor', sha, descendant,
-    ], { cwd: fixture.repoRoot }).status;
-  }
-
-  function events() {
-    return readEventLog(orchestratorEventLogPath(fixture.repoRoot, fixture.teamName));
-  }
-
-  function git(cwd: string, ...args: string[]): string {
-    return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
-  }
-
-  function commit(cwd: string, path: string, content: string): string {
-    writeFileSync(join(cwd, path), content);
-    git(cwd, 'add', '--', path);
-    git(cwd, 'commit', '-m', 'Update ' + path);
-    return git(cwd, 'rev-parse', 'HEAD');
-  }
+  beforeEach(async () => {
+    ({ fixture, config, persistedPath } = await setup());
+  });
+  afterEach(cleanup);
 
   function savedState() {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as { lastShas: Record<string, string> };
   }
-
-  function installGitHook(name: string, command: string): string {
-    const hooks = join(config.repoRoot, 'fixture-hooks');
-    mkdirSync(hooks);
-    git(config.repoRoot, 'config', 'core.hooksPath', hooks);
-    const path = join(hooks, name);
-    writeFileSync(path, ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });
-    return path;
-  }
-
-  beforeEach(async () => {
-    vi.stubEnv('OMC_RUNTIME_V2', '1');
-    vi.stubEnv('OMC_STATE_DIR', undefined);
-    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
-    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
-    fixture = await createGitFixture({
-      workerCount: 2,
-      teamName: `restart-${randomUUID()}`,
-      keepLeaderBranchCheckedOut: true,
-    });
-    const { teamName, leaderBranch } = fixture;
-    const repoRoot = realpathSync(fixture.repoRoot);
-    config = { teamName, repoRoot, leaderBranch, cwd: repoRoot, pollIntervalMs: 60_000 };
-    persistedPath = join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json');
-  });
-
-  afterEach(async () => {
-    try {
-      await active?.drainAndStop();
-    } finally {
-      active = undefined;
-      vi.unstubAllEnvs();
-      await fixture.cleanup();
-    }
-  });
 
   it('recoverFromRestart delivers orphan-rebase mailbox to affected worker', async () => {
     // Simulate an orphaned rebase state for worker-1 using the real gitdir
@@ -196,39 +124,6 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it.each(['poll', 'drain', 'restart'])('uses the current leader merge attributes during %s', async (mode) => {
-    const { repoRoot, leaderBranch } = config;
-    const worker = fixture.workers[0];
-    const initial = await start();
-    await initial.registerWorker(worker.name);
-    if (mode === 'restart') expect(await drain(initial)).toEqual({ unmerged: [] });
-
-    const workerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
-    commit(repoRoot, 'README.md', '# leader edit\n');
-    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=ours\n');
-    expect(ancestryStatus(workerSha)).toBe(1);
-
-    if (mode === 'restart') {
-      const restarted = await start();
-      await restarted.registerWorker(worker.name);
-      expect(await drain(restarted)).toEqual({
-        unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
-      });
-      expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
-      expect(fixture.getBranchSha(worker.branch)).toBe(workerSha);
-      expect(ancestryStatus(workerSha)).toBe(1);
-      return;
-    }
-
-    if (mode === 'poll') {
-      await initial.pollOnce();
-      expect(ancestryStatus(workerSha)).toBe(0);
-    }
-    expect(await drain(initial)).toEqual({ unmerged: [] });
-    expect(ancestryStatus(workerSha)).toBe(0);
-    expect(git(repoRoot, 'show', `${leaderBranch}:README.md`)).toBe('# leader edit');
-  });
-
   it.each(['current', 'stale'])('skips a repeated merge with a %s observation on disk', async (state) => {
     const initial = await start();
     await initial.registerWorker('worker-1');
@@ -255,15 +150,6 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(mergedHead);
     expect(ancestryStatus(sha)).toBe(0);
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
-  });
-
-  it('drains a new commit on a registered worker without waiting for a poll', async () => {
-    const handle = await start();
-    await handle.registerWorker('worker-1');
-    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
-
-    expect(await drain(handle)).toEqual({ unmerged: [] });
-    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it.each(['both branches', 'worker only', 'leader only'])(
@@ -467,10 +353,10 @@ describe('M6: restart recovery', () => {
   it.each(['apply', 'merge'])('reports work in a recovered %s rebase even after the conflict disappears on leader',
     async (backend) => {
       const root = fixture.getBranchSha(config.leaderBranch);
-      config = { ...config, serviceGeneration: 1, serviceAttemptId: 'before-restart' };
+      Object.assign(config, { serviceGeneration: 1, serviceAttemptId: 'before-restart' });
       const { handle, worker, onto, workerSha } = await pauseFanout(backend);
       await drain(handle);
-      config = { ...config, serviceGeneration: 2, serviceAttemptId: 'after-restart' };
+      Object.assign(config, { serviceGeneration: 2, serviceAttemptId: 'after-restart' });
       const restarted = await start();
       if (backend === 'apply') rmSync(join(worker.worktreePath, '.hook-paused'));
       expect((await recoverFromRestart(config)).orphanedRebases).toContain(worker.name);
@@ -536,6 +422,34 @@ describe('M6: restart recovery', () => {
     expect(events()).toContainEqual(expect.objectContaining({
       type: 'merge_succeeded', worker: second.name, data: expect.objectContaining({ targetSha: rebased }),
     }));
+  });
+
+  it('drains both workers when shutdown interrupts fan-out base verification', async () => {
+    const [first, second] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(first.name);
+    await handle.registerWorker(second.name);
+    const merged = await fixture.commitFile(first.name, 'first.txt', 'first\n');
+    const original = await fixture.commitFile(second.name, 'second.txt', 'second\n');
+
+    let shutdown: ReturnType<typeof drain> | undefined;
+    const { repoRoot } = config;
+    // Intercept the first repo read after Git rewrites the second worker's tip.
+    Object.defineProperty(config, 'repoRoot', {
+      get() {
+        if (fixture.getBranchSha(second.branch) !== original) {
+          Object.defineProperty(config, 'repoRoot', { value: repoRoot });
+          queueMicrotask(() => { shutdown = drain(handle); });
+        }
+        return repoRoot;
+      },
+    });
+    await handle.pollOnce();
+    expect(await shutdown).toEqual({ unmerged: [] });
+    const rebased = fixture.getBranchSha(second.branch);
+    expect(rebased).not.toBe(original);
+    expect(ancestryStatus(merged)).toBe(0);
+    expect(ancestryStatus(rebased)).toBe(0);
   });
 
   it('merges new work when GC prunes the superseded fan-out base', async () => {

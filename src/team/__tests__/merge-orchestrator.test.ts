@@ -103,6 +103,19 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
+// Reuse the same Git scenarios for drain. Real subprocess lifetimes are tested in drain-git.test.ts.
+vi.mock('../drain-git.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../drain-git.js')>();
+  return {
+    ...actual,
+    createDrainGit: (...args: Parameters<typeof actual.createDrainGit>) => ({
+      ...actual.createDrainGit(...args),
+      git: async (cwd: string, ...args: string[]) =>
+        String(mocks.execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })).trim(),
+    }),
+  };
+});
+
 // ---------------------------------------------------------------------------
 // Imports of the SUT (after mocks are installed).
 // ---------------------------------------------------------------------------
@@ -798,6 +811,82 @@ describe('M1 existing-rebase short-circuit', () => {
   });
 });
 
+describe('successful rebase shutdown handoff', () => {
+  it('revalidates the onto SHA when shutdown interrupts tip verification after a leader reset', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let drain: ReturnType<Awaited<ReturnType<typeof startMergeOrchestrator>>['drainAndStop']> | undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      const aliceRef = 'refs/heads/omc-team/demo-team/alice';
+      const bobRef = 'refs/heads/omc-team/demo-team/bob';
+      const leaderRef = `refs/heads/${cfg.leaderBranch}`;
+      const onto = 'leader-with-alice';
+      let leader = leaderHeadSha;
+      let alice = leaderHeadSha;
+      let bob = 'bob-original';
+      let interrupt = false;
+      on(
+        (args) => args[0] === 'rev-parse' && [aliceRef, bobRef, leaderRef, 'HEAD'].includes(args[1]),
+        (args) => {
+          if (interrupt && args[1] === bobRef) {
+            interrupt = false;
+            drain = handle!.drainAndStop();
+          }
+          return args[1] === aliceRef ? alice : args[1] === bobRef ? bob : leader;
+        },
+      );
+      on(
+        (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
+        (args) => {
+          const [, , , ancestor, descendant] = args;
+          return ancestor === descendant || ancestor === leaderHeadSha
+            || (ancestor === 'alice-work' && descendant === onto)
+            || (ancestor === onto && descendant === 'bob-rebased')
+            ? '' : { throwStatus: 1 };
+        },
+      );
+      on(
+        (args) => args[0] === 'merge' && args[1] === '--no-ff',
+        () => { leader = onto; return ''; },
+      );
+      on(
+        (args) => args[0] === 'rebase',
+        () => {
+          bob = 'bob-rebased';
+          leader = leaderHeadSha;
+          interrupt = true;
+          return '';
+        },
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob', leaderHeadSha);
+      alice = 'alice-work';
+      await handle.pollOnce();
+
+      expect(drain).toBeDefined();
+      const result = await drain;
+      expect(result?.unmerged).toContainEqual({ workerName: 'bob', reason: 'worker-base-unknown' });
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge-base', '--is-ancestor', '--', onto, 'bob-rebased'],
+      }));
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge-base', '--is-ancestor', '--', onto, leaderHeadSha],
+      }));
+      const events = readFileSync(omcPath(repoRoot, 'state', 'team', cfg.teamName, 'orchestrator-events.jsonl'), 'utf-8')
+        .trim().split('\n').map((line) => JSON.parse(line) as { type: string; worker?: string });
+      expect(events.some((event) => event.type === 'merge_attempted' && event.worker === 'bob')).toBe(false);
+      expect(mocks.calls.filter((call) => call.args[0] === 'merge' && call.args[1] === '--no-ff')).toHaveLength(1);
+    } finally {
+      if (drain) await drain;
+      else await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('rebase conflict report', () => {
   it('lists every unmerged path, including modify/delete conflicts', async () => {
     const repoRoot = makeRepoRoot();
@@ -848,9 +937,6 @@ describe('rebase conflict report', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
-      await handle.drainAndStop();
-
       const eventLog = omcPath(
         repoRoot,
         'state',
@@ -858,11 +944,18 @@ describe('rebase conflict report', () => {
         sanitizeName(cfg.teamName),
         'orchestrator-events.jsonl',
       );
-      const conflict = readFileSync(eventLog, 'utf-8')
+      const readConflict = () => readFileSync(eventLog, 'utf-8')
         .trim()
         .split('\n')
         .map((l) => JSON.parse(l) as { type: string; worker?: string; data?: { conflictingFiles?: string[] } })
         .find((e) => e.type === 'rebase_conflict' && e.worker === 'bob');
+      try {
+        // Shutdown stops the watcher; wait for its rebase before draining.
+        await vi.waitFor(() => expect(readConflict()).toBeDefined(), { timeout: 3000 });
+      } finally {
+        await handle.drainAndStop();
+      }
+      const conflict = readConflict();
       expect(conflict?.data?.conflictingFiles).toEqual([
         'src/both-edited.ts',
         'src/deleted-upstream.ts',
@@ -1090,14 +1183,18 @@ describe('drainAndStop', () => {
     }
   });
 
-  it('audits unmerged workers when the drain timeout fires', async () => {
+  it.each([
+    [1, 'merge-conflict'],
+    [129, 'merge-conflict'], // Older Git uses the overlapping-files check.
+    [128, 'git-error'],
+  ] as const)('audits merge-tree exit %i as %s during drain', async (status, reason) => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = { ...defaultConfig(repoRoot), drainTimeoutMs: 50 };
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 60_000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       const branchName = `omc-team/demo-team/${sanitizeName('alice')}`;
-      // Alice has a SHA change on first poll, but the merge will conflict.
+      // The worker advances between registration and drain.
       let count = 0;
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
@@ -1107,24 +1204,15 @@ describe('drainAndStop', () => {
         },
       );
       on(
-        (args) => args[0] === 'merge-tree',
-        () => ({
-          throwStatus: 1,
-          stdout: 'CONFLICT (content): Merge conflict in foo.ts\n',
-        }),
+        args => args[0] === 'merge-tree',
+        () => ({ throwStatus: status, stdout: status === 1 ? 'CONFLICT (content): Merge conflict in foo.ts\n' : '' }),
       );
+      on(args => args[0] === 'diff', () => 'foo.ts\n');
 
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
-
-      // Wait long enough for the watcher to observe the SHA change & try to merge.
-      await new Promise((r) => setTimeout(r, 150));
-
-      const result = await handle.drainAndStop();
-      // Alice's lastObservedSha differs from lastMergedSha (merge conflict),
-      // so she's reported as unmerged.
-      expect(result.unmerged.length).toBeGreaterThanOrEqual(1);
-      expect(result.unmerged[0].workerName).toBe('alice');
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [{ workerName: 'alice', reason }] });
+      expect(mocks.calls.some(call => call.args[0] === 'diff')).toBe(status === 129);
 
       // Teardown audit row should have been written.
       const auditPath = omcPath(
@@ -1137,7 +1225,7 @@ describe('drainAndStop', () => {
       expect(existsSync(auditPath)).toBe(true);
       const auditContent = readFileSync(auditPath, 'utf-8');
       expect(auditContent).toContain('"type":"unmerged_at_shutdown"');
-      expect(auditContent).toContain('"worker":"alice"');
+      expect(JSON.parse(auditContent)).toMatchObject({ worker: 'alice', reason });
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
