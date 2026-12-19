@@ -5,7 +5,7 @@
  * nothing. An I/O error while the files are written can leave the sections written before it. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
  */
 
-import { closeSync, fstatSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
+import { closeSync, fstatSync, linkSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { z } from 'zod';
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
@@ -26,7 +26,7 @@ import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
-const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file.
+const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file (a Read shows it only with OMC_HASHLINE=1).
 
 Hashline operations (line numbers are the lines of that read; every number refers to the original file):
   PUT N.=M:  replace lines N..M with the + rows that follow
@@ -307,12 +307,11 @@ async function prepare(input: string): Promise<Plan[]> {
     seen.add(plan.real);
     plans.push(plan);
   }
+  // Two MV targets that differ only in case are refused. A target that names an existing entry is refused by destinationOf.
   for (const plan of plans) {
     if (plan.moveTo === null) continue;
     const folded = plan.moveTo.toLowerCase();
-    if (destinations.has(folded) || [...seen].some((path) => path.toLowerCase() === folded)) {
-      throw new EditError('path', `MV target ${plan.moveTo} is also named by another section`);
-    }
+    if (destinations.has(folded)) throw new EditError('path', `MV target ${plan.moveTo} is also named by another section`);
     destinations.add(folded);
   }
   return plans;
@@ -399,6 +398,22 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
 // Writes each changed file in place of its old one, keeping its mode, owner and BOM. The snapshot taken at the read refuses a file
 // that changed since.
 // A write error names the files that were already written: the validation passed for all of them, so they cannot be rolled back here.
+// A rename that never replaces an entry: a hard link to the target fails when the target exists, and only then is the old name
+// removed. renameSync would replace a target that appeared after the check.
+function moveWithoutReplace(from: string, to: string, path: string): void {
+  try {
+    linkSync(from, to);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new EditError('path', `MV target appeared after the check: ${to}`);
+    throw error;
+  }
+  try {
+    unlinkSync(from);
+  } catch (error) {
+    throw new EditError('path', `${path} was linked to ${to} but its old name could not be removed: ${(error as Error).message}`);
+  }
+}
+
 function writePlans(plans: Plan[]): void {
   const written: string[] = [];
   const fail = (error: unknown): never => {
@@ -412,10 +427,12 @@ function writePlans(plans: Plan[]): void {
       written.push(plan.path);
     }
     for (const plan of plans) {
-      if (plan.remove) unlinkSync(plan.real);
+      if (plan.remove) {
+        unlinkSync(plan.real);
+        written.push(`deleted ${plan.path}`);
+      }
       if (plan.moveTo !== null) {
-        if (occupied(plan.moveTo)) throw new EditError('path', `MV target appeared after the check: ${plan.moveTo}`);
-        renameSync(plan.real, plan.moveTo);
+        moveWithoutReplace(plan.real, plan.moveTo, plan.path);
         written.push(`${plan.path} -> ${plan.moveTo}`);
       }
     }
