@@ -51,6 +51,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `advisor.claudeBinary`, `advisor.commandName`, `advisor.defaultModel`, `advisor.models`, `advisor.timeoutSeconds`, `advisor.roleFile` | path or null, string, string, string[], integer, path or null | null, `provider-advisor`, `opus`, `["opus","sonnet","fable"]`, `600`, null | Advisor consultation (see the advisor chapter). |
 | `advisor.limits.perTask`, `advisor.limits.perGroup`, `advisor.limits.topSlots`, `advisor.limits.queueWaitMs` | integer | `4`, `4`, `2`, `15000` | Consultation limit per task and per group, top-model bucket slots and the wait in its queue. |
 | `rescue.mode`, `rescue.threshold`, `rescue.advisorLimit` | `off`, `shadow`, `active`; integers | `off`, `2`, `2` | Rescue hooks. |
+| `batch.baseUrl`, `batch.wireApi`, `batch.apiKeyEnv` | URL or null, string or null, variable name or null | null, null, null | Batch engine (see the batch chapter). |
 
 Key sources are read only by `provider-key-helper.cjs`, in memory, and are never printed. Error messages name fields, never key values or key file paths.
 
@@ -381,6 +382,17 @@ provider-accounts.cjs remove <id>
 - The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`. `pin --global` and `auto --global` need a terminal: the global pin reaches every session without a pin of its own.
 - `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
 - Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
+
+## Batch engine
+
+`scripts/provider/provider-batch.cjs` runs many independent single-turn requests through a provider's asynchronous batch API. It is off unless `OMC_BATCH=1`. Each plan item is one request: the plan's `shared` rules are the system prompt, the source file is the user message, and the answer is written to the item's `target` file. Paths are relative to the project, targets are never under a hidden path, and no file is overwritten. A target that already exists is refused by `run --dry-run`, by the real `run` and by `retry`, before anything is billed; the refusal names the targets. A target that appears after the preview holds its item (`target-conflict`). The answer of a held item is not stored in the task record, so it is lost and is not billed again: remove the target and run the plan again, which pays for the request again.
+
+- `run <plan> --dry-run` validates the plan, prints the worst-case cost and a snapshot digest, and sends nothing. `run <plan> --expect <digest>` submits only that snapshot; a plan, source or setting that changed since the preview is refused.
+- `collect <task> [--wait]` reads the batch and writes the deliverable answers. Only a stop reason of `end_turn` or `stop_sequence` delivers; `max_tokens` and `model_context_window_exceeded` fail the item as truncated, and any other stop reason (`refusal`, `pause_turn`, ...) fails it with that reason. `retry <task>` resubmits only failed items as a new attempt; a truncated item needs `--max-output-tokens` above the previous limit. `cancel`, `list`, `clean` and `check` (one list call, nothing billed) complete the set.
+- Every request is recorded as an attempt before it is sent. A lost create answer leaves the attempt `submit-unknown`; `collect` adopts the only batch of the same size created in the window around the intent, and holds the items when there are zero or several. Nothing is resubmitted blindly.
+- The cost gate uses `OMC_BATCH_INPUT_PRICE_PER_1M_USD` and `OMC_BATCH_OUTPUT_PRICE_PER_1M_USD` (dollars per million tokens, both required). The bound counts every input byte as one token and every output at `maxOutputTokens`, so it is never lower than the real cost.
+- Records live under the provider state directory (`batch/<task-id>/task.json`, mode 0600, directory 0700). They hold the endpoint, the key fingerprint (never the key), the shared system prompt and item metadata with source hashes; source text is not kept.
+- `batch.wireApi` selects the wire. `anthropic-batches` is the Anthropic Message Batches API: requests travel in the create body, and the key is read from `batch.apiKeyEnv` (default `ANTHROPIC_API_KEY`). A missing `wireApi` is a configuration error until a default wire is built in, and an unknown value is a configuration error too.
 
 ## Security notes
 

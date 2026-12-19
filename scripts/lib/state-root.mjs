@@ -221,3 +221,17 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
 }
+
+/**
+ * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
+ *
+ * Mirrors getProjectOmcDir() in src/lib/worktree-paths.ts for standalone scripts that cannot import the TypeScript source.
+ * For data that belongs to the project directory itself: it never follows OMC_STATE_DIR, never climbs to a git toplevel
+ * or workspace marker, and never falls back to the home directory.
+ *
+ * @param {string} dir - Project directory
+ * @returns {string} Absolute or relative `<dir>/.omc`, as given
+ */
+export function getProjectOmcDir(dir) {
+  return join(dir, '.omc');
+}

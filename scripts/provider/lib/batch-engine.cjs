@@ -1,0 +1,429 @@
+'use strict';
+// Batch engine: plan, submit, reconcile, collect, retry, cancel, list, clean, check. It talks to one wire
+// (lib/batch-client-*.cjs) and keeps every fact in the ledger (lib/batch-ledger.cjs) before it acts on it.
+// The design (ledger states, submit-unknown reconciliation, no-overwrite delivery, digest-pinned submission) is taken
+// from qwen-code docs/design/2026-09-23-batch-api-design.md (Apache-2.0). No text or code was copied.
+//
+// Invariants:
+// - The attempt is recorded as "intent" before the create request. A create answer that is lost, or a process that
+//   dies mid-request, leaves "intent" or "submit-unknown". Collect then looks for the batch in the provider list and
+//   adopts exactly one candidate; zero or several candidates hold the items. Nothing is resubmitted blindly.
+// - Results apply only to the attempt that owns the item. A duplicate or unknown result line is ignored.
+// - A target is written once. A target with other content is held, not overwritten. Symlinks are never followed.
+
+const { randomBytes } = require('node:crypto');
+const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
+const { join, resolve } = require('node:path');
+const { EXIT } = require('./vocab.cjs');
+const plan = require('./batch-plan.cjs');
+const ledger = require('./batch-ledger.cjs');
+
+const { BatchError } = plan;
+const RECONCILE_BEFORE_MS = 60 * 1000;
+const RECONCILE_AFTER_MS = 300 * 1000;
+const WAIT_FIRST_MS = 10 * 1000;
+const WAIT_MAX_MS = 60 * 1000;
+const HELD_AMBIGUOUS = 'submission-ambiguous';
+const HELD_SOURCE = 'source-changed';
+const DELIVERABLE_STOPS = Object.freeze(['end_turn', 'stop_sequence']);
+const TRUNCATING_STOPS = Object.freeze(['max_tokens', 'model_context_window_exceeded']);
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const lstatOrNull = (path) => {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+};
+const now = () => new Date().toISOString();
+const sumCounts = (counts) => Object.values(counts).reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
+
+function apiKeyOf(ctx) {
+  const name = ctx.profile.batch.apiKeyEnv ?? ctx.wire.defaultKeyEnv;
+  const value = String(ctx.env[name] ?? '').trim();
+  if (value === '') throw new BatchError(EXIT.MISSING, `${name} is not set; the batch key is read from that variable`);
+  return value;
+}
+
+// A short fingerprint of the key, stored in the record. The key itself is never stored or printed.
+const keyPinOf = (apiKey) => plan.sha256(apiKey).slice(0, 16);
+
+// Collect, retry and cancel act only on the endpoint, wire and key that created the task.
+function assertPinned(ctx, task, apiKey) {
+  if (task.wire !== ctx.wire.name || task.baseUrl !== ctx.baseUrl || task.keyPin !== keyPinOf(apiKey)) {
+    throw new BatchError(EXIT.CONFIG, `task ${task.id} was created with another endpoint, wire or key; refusing to act on it`);
+  }
+}
+
+function requestsFor(ctx, assembled, attemptNo, maxOutputTokens, system, model) {
+  return assembled.map((item) => {
+    const customId = `${item.id}#${attemptNo}`;
+    if (ctx.wire.customIdOf(customId).length > ctx.wire.customIdMax) {
+      throw new BatchError(EXIT.CONFIG, `custom_id too long (max ${ctx.wire.customIdMax} characters on ${ctx.wire.name}): item ${item.id}`);
+    }
+    return { customId, model, maxTokens: maxOutputTokens, system, text: item.text };
+  });
+}
+
+function readPlanFile(root, planFile) {
+  let raw;
+  try {
+    raw = readFileSync(resolve(root, planFile), 'utf8');
+  } catch {
+    throw new BatchError(EXIT.CONFIG, `plan file is not readable: ${planFile}`);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new BatchError(EXIT.CONFIG, `plan file is not valid JSON: ${planFile}`);
+  }
+}
+
+function newTaskId(store) {
+  for (;;) {
+    const id = randomBytes(8).toString('hex');
+    if (!existsSync(join(store, id))) return id;
+  }
+}
+
+// Records an attempt as intent, sends its requests, and records the outcome. Throws BatchError on any failure.
+async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOutputTokens) {
+  const requests = requestsFor(ctx, assembled, attemptNo, maxOutputTokens, task.system, task.model);
+  const byId = new Map(assembled.map((item) => [item.id, item]));
+  for (const item of task.items) {
+    const fresh = byId.get(item.id);
+    if (!fresh) continue;
+    Object.assign(item, { attempt: attemptNo, status: 'pending', reason: null, holdReason: null, sourceSha256: fresh.sourceSha256 });
+  }
+  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, requestCount: requests.length, remoteId: null, error: null };
+  task.attempts.push(attempt);
+  ledger.writeRecord(dir, task);
+
+  let created;
+  try {
+    created = await ctx.wire.submit({ baseUrl: ctx.baseUrl, apiKey, requests });
+  } catch (error) {
+    attempt.error = error.message;
+    if (error.definite === true) {
+      attempt.state = 'rejected';
+      for (const item of task.items) {
+        if (item.attempt === attemptNo) Object.assign(item, { status: 'failed', reason: `submission rejected: ${error.message}` });
+      }
+      ledger.writeRecord(dir, task);
+      throw new BatchError(EXIT.FAILURE, `task ${task.id}: submission rejected (${error.message}); nothing was created, retry is safe`);
+    }
+    attempt.state = 'submit-unknown';
+    ledger.writeRecord(dir, task);
+    throw new BatchError(EXIT.FAILURE, `task ${task.id}: submit-unknown (${error.message}); nothing was resubmitted; run "collect ${task.id}" to reconcile`);
+  }
+  attempt.state = 'submitted';
+  attempt.remoteId = created.remoteId;
+  ledger.writeRecord(dir, task);
+  return [`task ${task.id}: submitted ${requests.length} requests as ${created.remoteId}`];
+}
+
+// Targets that already exist, in any form. Checked before the paid submission, so an existing answer is refused here
+// instead of being held after the batch was billed.
+function occupiedTargets(realRoot, assembled) {
+  return assembled.filter((item) => lstatOrNull(join(realRoot, item.target)) !== null).map((item) => item.target);
+}
+
+function refuseOccupied(occupied) {
+  if (occupied.length > 0) {
+    throw new BatchError(EXIT.CONFIG, `targets already exist and would not be written: ${occupied.join(', ')}; remove them or change the plan`);
+  }
+}
+
+async function run(ctx, { planFile, expect, dryRun }) {
+  const realRoot = realpathSync(ctx.root);
+  const planDef = plan.validatePlan(readPlanFile(ctx.root, planFile));
+  const assembled = plan.assemble(planDef, realRoot, 1);
+  refuseOccupied(occupiedTargets(realRoot, assembled));
+  const prices = plan.readPrices(ctx.env);
+  const worst = plan.enforceCostGate(assembled, planDef, prices);
+  requestsFor(ctx, assembled, 1, planDef.maxOutputTokens, planDef.system, planDef.model);
+  const digest = plan.snapshotDigest({
+    wire: ctx.wire.name,
+    baseUrl: ctx.baseUrl,
+    model: planDef.model,
+    maxOutputTokens: planDef.maxOutputTokens,
+    system: planDef.system,
+    items: assembled,
+  });
+  const preview = [
+    `plan ok: ${assembled.length} items, model ${planDef.model}, wire ${ctx.wire.name}`,
+    `worst-case cost: $${worst.toFixed(4)} of maxCostUsd ${planDef.maxCostUsd} (input counted in bytes, output at the cap)`,
+    `snapshot digest: ${digest}`,
+  ];
+  if (dryRun) return [...preview, 'nothing was sent'];
+  if (expect === undefined) throw new BatchError(EXIT.CONFIG, 'run needs --expect <digest> from run --dry-run; nothing was sent');
+  if (expect !== digest) throw new BatchError(EXIT.CONFIG, 'the plan, a source or the settings changed since the preview; nothing was sent');
+
+  const apiKey = apiKeyOf(ctx);
+  ledger.ensurePrivateDir(ctx.store);
+  const id = newTaskId(ctx.store);
+  const dir = ledger.taskDir(ctx.store, id);
+  ledger.ensurePrivateDir(dir);
+  const task = {
+    id,
+    createdAt: now(),
+    root: realRoot,
+    wire: ctx.wire.name,
+    baseUrl: ctx.baseUrl,
+    keyPin: keyPinOf(apiKey),
+    model: planDef.model,
+    maxOutputTokens: planDef.maxOutputTokens,
+    maxCostUsd: planDef.maxCostUsd,
+    system: planDef.system,
+    items: assembled.map((item) => ({ id: item.id, source: item.source, target: item.target, sourceSha256: item.sourceSha256, attempt: 0, status: 'pending', reason: null, holdReason: null })),
+    attempts: [],
+  };
+  return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens);
+}
+
+// Looks for the batch of an unknown submission among the provider's batches created in the window around the intent.
+// Adopts it only when exactly one candidate matches; otherwise holds the items. Returns true when adopted.
+async function reconcile(ctx, task, attempt, apiKey, lines) {
+  const listed = await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey });
+  const at = Date.parse(attempt.intentAt);
+  const candidates = listed.filter((batch) => {
+    const created = Date.parse(batch.createdAt);
+    return created >= at - RECONCILE_BEFORE_MS && created <= at + RECONCILE_AFTER_MS && sumCounts(batch.requestCounts) === attempt.requestCount;
+  });
+  if (candidates.length === 1) {
+    attempt.state = 'submitted';
+    attempt.remoteId = candidates[0].remoteId;
+    attempt.error = null;
+    lines.push(`task ${task.id}: adopted batch ${attempt.remoteId}, the only one of ${attempt.requestCount} requests created in the window; nothing was resubmitted`);
+    return true;
+  }
+  attempt.state = 'held';
+  for (const item of task.items) {
+    if (item.attempt === attempt.n) Object.assign(item, { status: 'held', holdReason: HELD_AMBIGUOUS, reason: `${candidates.length} candidate batches in the window` });
+  }
+  lines.push(`task ${task.id}: ${candidates.length} candidate batches in the window; the items are held and nothing was resubmitted; check the provider console before any action`);
+  return false;
+}
+
+// Writes one target once. Returns null on success, or the reason it was held.
+function writeTarget(realRoot, rel, text) {
+  const parts = rel.split('/');
+  let dir = realRoot;
+  for (const part of parts.slice(0, -1)) {
+    dir = join(dir, part);
+    const stat = lstatOrNull(dir);
+    if (stat === null) mkdirSync(dir, { mode: 0o755 });
+    else if (stat.isSymbolicLink() || !stat.isDirectory()) return { holdReason: 'unsafe-target', reason: 'target path crosses a symlink or a non-directory' };
+  }
+  const file = join(dir, parts[parts.length - 1]);
+  const stat = lstatOrNull(file);
+  if (stat !== null) {
+    if (stat.isSymbolicLink()) return { holdReason: 'unsafe-target', reason: 'target is a symlink' };
+    let current = null;
+    try {
+      current = readFileSync(file, 'utf8');
+    } catch {
+      current = null;
+    }
+    if (current === text) return null;
+    return { holdReason: 'target-conflict', reason: 'target exists with other content' };
+  }
+  try {
+    writeFileSync(file, text, { flag: 'wx', mode: 0o644 });
+  } catch (error) {
+    if (error.code === 'EEXIST') return { holdReason: 'target-conflict', reason: 'target exists with other content' };
+    throw error;
+  }
+  return null;
+}
+
+// Classifies the result lines of the batch and writes the deliverable answers. Failed items keep a reason; held ones keep a hold reason.
+function applyResults(task, attempt, rows, lines) {
+  const realRoot = task.root;
+  const owned = new Map(task.items.filter((item) => item.attempt === attempt.n && item.status === 'pending').map((item) => [item.id, item]));
+  const byItem = new Map();
+  let ignored = 0;
+  for (const row of rows) {
+    const at = row.customId === null ? -1 : row.customId.lastIndexOf('#');
+    if (at < 0 || Number(row.customId.slice(at + 1)) !== attempt.n || !owned.has(row.customId.slice(0, at)) || byItem.has(row.customId.slice(0, at))) {
+      ignored += 1;
+      continue;
+    }
+    byItem.set(row.customId.slice(0, at), row);
+  }
+  for (const item of owned.values()) {
+    const row = byItem.get(item.id);
+    if (!row) {
+      Object.assign(item, { status: 'failed', reason: 'no result line' });
+      continue;
+    }
+    if (row.status !== 'succeeded') {
+      Object.assign(item, { status: 'failed', reason: row.error ? `${row.status}: ${row.error}` : row.status });
+      continue;
+    }
+    if (!DELIVERABLE_STOPS.includes(row.stopReason)) {
+      // The text of any other stop is partial or a refusal notice: never the deliverable. Cut-off answers keep the
+      // "truncated" prefix, which retry reads to ask for a larger output limit.
+      const label = row.stopReason ?? 'missing';
+      const reason = TRUNCATING_STOPS.includes(row.stopReason) ? `truncated: stop_reason ${label}` : `stop_reason ${label}`;
+      Object.assign(item, { status: 'failed', reason });
+      continue;
+    }
+    if (row.toolUse) {
+      Object.assign(item, { status: 'failed', reason: 'tool call instead of text' });
+      continue;
+    }
+    if (row.text.trim() === '') {
+      Object.assign(item, { status: 'failed', reason: 'empty answer' });
+      continue;
+    }
+    const sourceNow = plan.currentSourceSha(realRoot, item.source);
+    if (sourceNow !== item.sourceSha256) {
+      Object.assign(item, { status: 'held', holdReason: HELD_SOURCE, reason: 'source changed since submission; retry resubmits it against the new source' });
+      continue;
+    }
+    const outcome = writeTarget(realRoot, item.target, row.text);
+    if (outcome === null) Object.assign(item, { status: 'delivered', reason: null });
+    else Object.assign(item, { status: 'held', holdReason: outcome.holdReason, reason: outcome.reason });
+  }
+  if (ignored > 0) lines.push(`task ${task.id}: ${ignored} result lines ignored (unknown or duplicated custom_id)`);
+}
+
+function summaryOf(task, attempt) {
+  const items = task.items.filter((item) => item.attempt === attempt.n);
+  const count = (status) => items.filter((item) => item.status === status).length;
+  const delivered = count('delivered');
+  const failed = count('failed');
+  const held = count('held');
+  const head = `task ${task.id}: ${delivered} delivered, ${failed} failed${held > 0 ? `, ${held} held` : ''}`;
+  const detail = (item) => {
+    if (item.status === 'held') return ` (${item.holdReason}: ${item.reason})`;
+    return item.reason ? ` (${item.reason})` : '';
+  };
+  return [head, ...items.map((item) => `  ${item.id}: ${item.status}${detail(item)}`)];
+}
+
+// One pass over the task under its lock. Returns { settled, lines }.
+async function collectOnce(ctx, dir) {
+  const task = ledger.readRecord(dir);
+  const apiKey = apiKeyOf(ctx);
+  assertPinned(ctx, task, apiKey);
+  const attempt = task.attempts.at(-1);
+  const lines = [];
+  if (attempt.state === 'intent' || attempt.state === 'submit-unknown') {
+    await reconcile(ctx, task, attempt, apiKey, lines);
+    ledger.writeRecord(dir, task);
+  }
+  if (attempt.state === 'submitted') {
+    const status = await ctx.wire.status({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId });
+    if (status.processingStatus !== 'ended') {
+      lines.push(`task ${task.id}: batch ${attempt.remoteId} ${status.processingStatus ?? 'unknown'}`);
+      return { settled: false, lines };
+    }
+    if (!status.resultsUrl) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
+    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, resultsUrl: status.resultsUrl });
+    applyResults(task, attempt, rows, lines);
+    attempt.state = 'collected';
+    ledger.writeRecord(dir, task);
+  }
+  if (attempt.state === 'held') {
+    lines.push(`task ${task.id}: attempt ${attempt.n} is held; decide manually, retry is refused`);
+    return { settled: true, lines };
+  }
+  if (attempt.state === 'collected' || attempt.state === 'rejected') {
+    lines.push(...summaryOf(task, attempt));
+    return { settled: true, lines };
+  }
+  throw new BatchError(EXIT.FAILURE, `task ${task.id}: attempt ${attempt.n} is ${attempt.state}`);
+}
+
+async function collect(ctx, taskId, { wait, timeoutMs }) {
+  const dir = ledger.taskDir(ctx.store, taskId);
+  const started = Date.now();
+  let delay = WAIT_FIRST_MS;
+  for (;;) {
+    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir));
+    if (outcome.settled || !wait) return outcome.lines;
+    if (timeoutMs !== null && Date.now() - started >= timeoutMs) {
+      return [...outcome.lines, `task ${taskId}: still running after the timeout; collect again later`];
+    }
+    await sleep(delay);
+    delay = Math.min(delay * 2, WAIT_MAX_MS);
+  }
+}
+
+async function retry(ctx, taskId, { maxOutputTokens }) {
+  const dir = ledger.taskDir(ctx.store, taskId);
+  return ledger.withLock(dir, async () => {
+    const task = ledger.readRecord(dir);
+    const apiKey = apiKeyOf(ctx);
+    assertPinned(ctx, task, apiKey);
+    const last = task.attempts.at(-1);
+    if (last.state !== 'collected' && last.state !== 'rejected') {
+      const hint = last.state === 'held' ? ' (a held submission needs a manual decision)' : '';
+      throw new BatchError(EXIT.CONFIG, `task ${task.id}: attempt ${last.n} is ${last.state}; collect it first${hint}`);
+    }
+    const eligible = task.items.filter((item) => item.status === 'failed' || (item.status === 'held' && item.holdReason === HELD_SOURCE));
+    if (eligible.length === 0) return [`task ${task.id}: nothing to retry`];
+    const truncated = eligible.filter((item) => item.status === 'failed' && item.reason?.startsWith('truncated')).length;
+    if (truncated > 0 && maxOutputTokens === undefined) {
+      throw new BatchError(EXIT.CONFIG, `task ${task.id}: ${truncated} truncated items need --max-output-tokens above ${last.maxOutputTokens}`);
+    }
+    if (maxOutputTokens !== undefined && maxOutputTokens <= last.maxOutputTokens) {
+      throw new BatchError(EXIT.CONFIG, `task ${task.id}: --max-output-tokens must be above ${last.maxOutputTokens}`);
+    }
+    const limit = maxOutputTokens ?? last.maxOutputTokens;
+    const realRoot = task.root;
+    const assembled = plan.assemble({ items: eligible.map((item) => ({ id: item.id, source: item.source, target: item.target })) }, realRoot, last.n + 1);
+    refuseOccupied(occupiedTargets(realRoot, assembled));
+    plan.enforceCostGate(assembled, { system: task.system, maxOutputTokens: limit, maxCostUsd: task.maxCostUsd }, plan.readPrices(ctx.env));
+    return submitAttempt(ctx, task, dir, apiKey, assembled, last.n + 1, limit);
+  });
+}
+
+async function cancel(ctx, taskId) {
+  const dir = ledger.taskDir(ctx.store, taskId);
+  return ledger.withLock(dir, async () => {
+    const task = ledger.readRecord(dir);
+    const apiKey = apiKeyOf(ctx);
+    assertPinned(ctx, task, apiKey);
+    const last = task.attempts.at(-1);
+    if (last.state !== 'submitted') throw new BatchError(EXIT.CONFIG, `task ${task.id}: no active batch to cancel (attempt ${last.n} is ${last.state})`);
+    const result = await ctx.wire.cancel({ baseUrl: ctx.baseUrl, apiKey, remoteId: last.remoteId });
+    return [`task ${task.id}: batch ${last.remoteId} ${result.processingStatus ?? 'cancel requested'}; finished requests are still billed; collect to settle the items`];
+  });
+}
+
+// Local records only: no key is read and no network is used.
+function listTasks(ctx) {
+  const tasks = ledger.listTaskIds(ctx.store).map((id) => ledger.readRecord(ledger.taskDir(ctx.store, id)));
+  tasks.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  return tasks.map((task) => {
+    const last = task.attempts.at(-1);
+    const count = (status) => task.items.filter((item) => item.status === status).length;
+    return `${task.id}  ${last.state}  attempt ${last.n}  ${task.wire}  delivered ${count('delivered')}  failed ${count('failed')}  held ${count('held')}  pending ${count('pending')}`;
+  });
+}
+
+// Deletes the local record. Refused while a batch may still be open, unless forced. Cancels nothing.
+function clean(ctx, taskId, { force }) {
+  const dir = ledger.taskDir(ctx.store, taskId);
+  return ledger.withLock(dir, () => {
+    const task = ledger.readRecord(dir);
+    const last = task.attempts.at(-1);
+    if (!force && last.state !== 'collected' && last.state !== 'rejected') {
+      throw new BatchError(EXIT.CONFIG, `task ${task.id}: attempt ${last.n} is ${last.state}; a batch may still be open; use --force to delete the record anyway`);
+    }
+    ledger.rmTask(dir);
+    return [`task ${task.id}: record deleted; no batch was cancelled`];
+  });
+}
+
+async function check(ctx) {
+  const apiKey = apiKeyOf(ctx);
+  await ctx.wire.probe({ baseUrl: ctx.baseUrl, apiKey });
+  return [`ok: ${ctx.wire.name} at ${ctx.baseUrl} accepted the key; nothing was billed`];
+}
+
+module.exports = { run, collect, retry, cancel, listTasks, clean, check, BatchError };
