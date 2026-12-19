@@ -35,6 +35,7 @@ import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, is
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { offRecordCommand, setOffRecord } from './lib/off-record-gate.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
@@ -2336,6 +2337,15 @@ async function main() {
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    if (recordCommand) {
+      try {
+        setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
     }
 
     // Named profiles are an explicit command surface. Handle them before generic

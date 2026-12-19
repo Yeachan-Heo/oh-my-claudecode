@@ -53,6 +53,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -95,6 +96,8 @@ import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { sshCommand } from './commands/ssh.js';
+import { mcpCommand } from './commands/mcp-registry.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1799,6 +1802,19 @@ Examples:
     process.exit(exitCode);
   });
 
+doctorCmd
+  .command('grep-context')
+  .description('Show the state of the grep context hook: switches, ast-grep, CodeGraph binary and index, last search status')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor grep-context                     Show the state of the grep context hook
+  $ omc doctor grep-context --json              Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
 // Jev judgment points: the state of this machine, read from files only (no request is sent).
 const jevCmd = program
   .command('jev')
@@ -2186,6 +2202,8 @@ program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(sshCommand());
+program.addCommand(mcpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**

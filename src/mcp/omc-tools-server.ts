@@ -17,6 +17,7 @@ export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -43,7 +44,7 @@ const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 const sdkTools = enabledTools.map(t =>
   tool(
     t.name,
-    t.description,
+    t.describe?.() ?? t.description,
     t.schema as Parameters<typeof tool>[2],
     async (args: unknown) => await t.handler(args)
   )
