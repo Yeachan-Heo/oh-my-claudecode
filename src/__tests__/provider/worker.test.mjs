@@ -127,10 +127,10 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.called).toBe(false);
   });
 
-  it('(1d) the same subscription account with the account pool off: the refusal does not apply, the worker start is unchanged', () => {
+  it('(1d) a mixed profile (an api-key account and a subscription account) with the account pool off: the refusal does not apply, the worker start is unchanged', () => {
     const keyFile = join(tmp.dir, 'pool-off-main.token');
     writeFileSync(keyFile, PLACEHOLDER_KEY, { mode: 0o600 });
-    const f = fixture({ apiKey: undefined, accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }] });
+    const f = fixture({ apiKey: undefined, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: keyFile } }] });
     const r = f.run({ ...TEAM });
     expect(r.stderr).not.toMatch(/subscription account/);
     expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);

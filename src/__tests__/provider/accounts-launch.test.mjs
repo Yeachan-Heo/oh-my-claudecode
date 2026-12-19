@@ -107,13 +107,24 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).toMatch(/not defined/);
   });
 
-  it('(3) an apiKeyHelper in the settings file of the user: exit 2, claude not called (the helper turns the subscription login off)', () => {
+  it('(3) an apiKeyHelper in the --settings file: exit 2, claude not called (the helper turns the subscription login off)', () => {
     const f = fixture();
     writeFileSync(f.original, json({ apiKeyHelper: '/usr/bin/true', env: {} }));
     const r = f.run(['--bg', '--settings', f.original, 'prompt']);
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
     expect(r.stderr).toMatch(/apiKeyHelper/);
+  });
+
+  it('(3b) an apiKeyHelper in the settings file of the user (HOME/.claude/settings.json), no --settings: exit 2, claude not called, no settings copy', () => {
+    const f = fixture();
+    mkdirSync(join(f.home, '.claude'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), json({ apiKeyHelper: '/usr/bin/true' }));
+    const r = f.run(['--bg', 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/user settings file/);
+    expect(existsSync(join(f.accountsDir, 'settings'))).toBe(false);
   });
 
   it('(4) no running gateway and none that starts (a key file is missing): exit 3, claude not called, no settings copy', () => {
@@ -138,7 +149,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(statSync(copy).mode & 0o777).toBe(0o600);
       const settings = JSON.parse(readFileSync(copy, 'utf8'));
       const added = Object.keys(settings.env).filter((name) => name !== 'SESSION_ROLE').sort();
-      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
       expect(settings.env).toMatchObject({
         SESSION_ROLE: 'lane',
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
@@ -146,6 +157,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
         OMC_ACCOUNT_POOL: 'anthropic',
         OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
         OMC_ACCOUNTS_STATE_DIR: f.accountsDir,
+        OMC_ACCOUNTS_PROFILE: 'acme',
       });
       expect(JSON.parse(settings.env.OMC_ACCOUNTS_GUARD).blockedCommands).toContain('claude');
       expect(settings.apiKeyHelper).toBeUndefined();
@@ -340,13 +352,13 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     }
   });
 
-  it('(7c) a profile with an api-key and a subscription account, pool off and no gateway: provider-launch refuses the profile (exit 3, claude not called, no settings copy)', () => {
+  it('(7c) a profile with an api-key and a subscription account, pool off and no gateway: provider-launch does not refuse it for the subscription account (the start stops at the missing api-key file, claude not called)', () => {
     const f = fixture({ pool: false, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: '/nonexistent/main.key' } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: '/nonexistent/spare.token' } }] });
     const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
       env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
     });
+    expect(r.stderr).not.toMatch(/subscription account/);
     expect(r.status).toBe(3);
-    expect(r.stderr).toMatch(/subscription account/);
     expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
