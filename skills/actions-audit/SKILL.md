@@ -22,9 +22,9 @@ Audit the staged scripts and GitHub Actions workflows before they are committed.
 1. Read `git diff --staged` in full.
 2. Check every item in the checklist below against the staged change.
 3. For each failing item, fix the file in place. Without `--report-only`, stage that file with `git add <file>`.
-4. Unstage bot state and generated files with `git reset <file>` (item 12).
+4. Without `--report-only`, unstage bot state and generated files with `git reset <file>` (item 12). With `--report-only`, list the files you would unstage instead.
 5. Decide the verdict (see Verdict).
-6. Append the decision to `.omc/actions-audit/decisions.md`: date, files reviewed, items that failed, the fixes, and the verdict with its reason.
+6. Without `--report-only`, append the decision to `.omc/state/actions-audit/decisions.md` under the OMC state root (see `docs/REFERENCE.md`): date, files reviewed, items that failed, the fixes, and the verdict with its reason. Write it only when `git check-ignore -q .omc/` succeeds; otherwise give the decision in the response only.
 7. End the response with the verdict on the last line.
 
 ## Checklist
@@ -67,7 +67,7 @@ Check every workflow file in the diff against these four rules:
 
 ## Verdict
 
-- `[REJECTED]` when you are unsure, when the diff bundles two unrelated changes (item 13), when an item fails and cannot be fixed inside the staged diff, or when item 14 or 16 is found.
+- `[REJECTED]` when you are unsure, when the diff bundles two unrelated changes (item 13), when an item fails and cannot be fixed inside the staged diff, when item 14 or 16 is found, or when `--report-only` is set and any item fails, because nothing was fixed.
 - `[APPROVED]` when every item passes or was fixed inside the staged diff, and the change is a complete, incremental improvement that adds no spam or noise.
 
-Write the verdict string exactly as the last line of the response. The workflow reads that line with `claude -p` and decides whether to proceed. Do not create a pull request yourself.
+Write the verdict string exactly as the last line of the response. A caller may read that line. Do not create a pull request yourself.
