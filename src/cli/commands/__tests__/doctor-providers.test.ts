@@ -1,15 +1,23 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PluginConfig } from '../../../shared/types.js';
 import { TEAM_ROLE_PROVIDERS } from '../../../shared/types.js';
 
-const mocks = vi.hoisted(() => ({ loadConfig: vi.fn() }));
+const mocks = vi.hoisted(() => ({ loadConfig: vi.fn(), probeTeamCli: vi.fn(), probeCli: vi.fn() }));
 
 vi.mock('../../../config/loader.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../config/loader.js')>()),
   loadConfig: mocks.loadConfig,
+}));
+
+// The resolver refuses binaries under /tmp, where the fake CLIs live, so the probe is replaced here. The claude login check still
+// spawns the fake claude, and the codex and cursor checks still read the real files and variables.
+vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../team/cli-detection.js')>()),
+  probeTeamCli: mocks.probeTeamCli,
+  probeCli: mocks.probeCli,
 }));
 
 import { validateTeamConfig } from '../../../config/loader.js';
@@ -45,11 +53,18 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
       'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo \'{"authMethod":"claude.ai","loginExpiresAt":"2020-01-01T00:00:00Z"}\'; exit 0; fi\necho "claude 2.1.0"',
     );
     fakeCli(bin, 'codex', 'echo "codex-cli 0.3.0"');
+    const claudeBin = join(bin, 'claude');
+    const codexBin = join(bin, 'codex');
+    mocks.probeTeamCli.mockImplementation((provider: string) => {
+      if (provider === 'claude') return { found: true, path: claudeBin, version: 'claude 2.1.0' };
+      if (provider === 'codex') return { found: true, path: codexBin, version: 'codex-cli 0.3.0' };
+      return { found: false, error: 'not installed in this test' };
+    });
+    mocks.probeCli.mockReturnValue({ found: false, error: 'not installed in this test' });
     for (const key of Object.keys(process.env)) {
       if (key.startsWith('OMC_') || key === 'OPENAI_API_KEY' || key === 'CURSOR_API_KEY') delete process.env[key];
     }
     process.env.HOME = home;
-    process.env.PATH = `${bin}${delimiter}${savedEnv.PATH ?? ''}`;
     process.env.OPENAI_API_KEY = 'sk-test-123';
     process.env.OMC_PROVIDER_PROFILES_FILE = join(dir, 'missing-providers.jsonc');
     mocks.loadConfig.mockReturnValue({ team: { roleRouting: {}, providerMinVersions: { codex: '0.5.0' } } });
