@@ -41,7 +41,7 @@ const USAGE = [
   '  status [--json]          list learned skills with usage, flags and the planned decision',
   '  run [--dry-run]          plan a curation pass; without --dry-run archive the planned skills',
   '  pin <name> | unpin <name>      keep a skill out of curation runs',
-  '  lock <name> | unlock <name>    block edits of a skill (only the user unlocks it)',
+  '  lock <name> | unlock <name>    keep a skill out of curation runs, as pin does',
   '  adopt <name>             curate a manual skill',
   '  archive <name>           move a user skill to the archive now',
   '  restore <name>           move the latest archived copy back to its original path',

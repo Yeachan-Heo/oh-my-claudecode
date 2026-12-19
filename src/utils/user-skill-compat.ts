@@ -90,9 +90,27 @@ export function ensureClaudeCodeUserSkillCompat(
   }
 }
 
-/** Whether a file sits directly in the omc-learned directory, the directory the compat entries mirror. */
-export function isOmcLearnedUserSkillFile(path: string): boolean {
-  return dirname(path) === OMC_LEARNED_DIR && path.endsWith('.md');
+/**
+ * The compat skill name of a file in the omc-learned directory, in either form the compat entries mirror:
+ * `omc-learned/<name>.md` or `omc-learned/<name>/SKILL.md`. Null for any other path.
+ */
+export function omcLearnedCompatName(path: string): string | null {
+  if (dirname(path) === OMC_LEARNED_DIR && path.endsWith('.md')) return basename(path, '.md');
+  if (basename(path) === CLAUDE_SKILL_FILENAME && dirname(dirname(path)) === OMC_LEARNED_DIR) {
+    return basename(dirname(path));
+  }
+  return null;
+}
+
+/** Removes the directory of a nested omc-learned skill after its file moved away. Does nothing when it is not empty. */
+export function removeEmptyOmcLearnedSourceDir(path: string): void {
+  const dir = dirname(path);
+  if (dir === OMC_LEARNED_DIR) return;
+  try {
+    rmdirSync(dir);
+  } catch {
+    // Not empty, or already gone.
+  }
 }
 
 function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
