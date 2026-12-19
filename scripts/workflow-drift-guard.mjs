@@ -10,6 +10,7 @@
  * fails open for ambiguous/free-form cases.
  */
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { readPlanTurnState, recordPlanTurnBlock, shouldBlockPlanTurn } from './lib/plan-turn-guard.mjs';
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
@@ -1064,6 +1065,13 @@ async function main() {
   const message = lastAssistantMessage(input);
   if (shouldBlockStructuredDecision(message)) {
     console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] The final response contains a supported local selection fork that should be asked with structured AskUserQuestion. Continue by calling AskUserQuestion with 2-4 options and keep allowOther enabled unless free-form input is unsafe.')));
+    return;
+  }
+
+  // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): a plan-mode turn ends with AskUserQuestion or ExitPlanMode.
+  const planTurnState = await readPlanTurnState(input);
+  if (shouldBlockPlanTurn(input, planTurnState) && await recordPlanTurnBlock(input, planTurnState)) {
+    console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
     return;
   }
 
