@@ -113,7 +113,12 @@ describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
         expect((await split(index)).accepted).toBe(true);
       }
 
-      await expect(split(6)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
+      const goalsBefore = (await readUltragoalPlan(cwd)).goals.length;
+      const refused = await split(6);
+      expect(refused.accepted).toBe(false);
+      expect(refused.reasons.join(' ')).toContain('OMC_ULTRAGOAL_MAX_STEER_GOALS');
+      expect((await readUltragoalPlan(cwd)).goals).toHaveLength(goalsBefore);
+      expect((await ledgerEvents(cwd)).filter((entry) => entry.event === 'steering_rejected')).toHaveLength(1);
     });
   });
 
@@ -136,7 +141,12 @@ describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
       await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
       await addSubgoal(cwd, 1);
       await addSubgoal(cwd, 2);
-      await expect(addSubgoal(cwd, 3)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS=2/);
+      const refused = await addSubgoal(cwd, 3);
+      expect(refused.accepted).toBe(false);
+      expect(refused.reasons.join(' ')).toContain('OMC_ULTRAGOAL_MAX_STEER_GOALS=2');
+      // The refused steer leaves the plan at the two accepted subgoals plus the original goal, and writes one rejection row.
+      expect((await readUltragoalPlan(cwd)).goals).toHaveLength(3);
+      expect((await ledgerEvents(cwd)).filter((entry) => entry.event === 'steering_rejected')).toHaveLength(1);
     });
     process.env[CEILING_ENV] = '0';
     await withTempRepo(async (cwd) => {

@@ -88,6 +88,8 @@ function writeFakeProvider(dir: string, provider: string): string {
     "  if (mode === 'stop') lines.push('VERDICT: STOP', 'CONCERN 1: HIGH the first line is wrong', 'SOURCE: src/a.txt:1');",
     "  else if (mode === 'go-high') lines.push('VERDICT: GO', 'CONCERN 1: HIGH a claim', 'SOURCE: src/a.txt:1');",
     "  else if (mode === 'go-nosource') lines.push('VERDICT: GO');",
+    "  else if (mode === 'go-high-colon') lines.push('VERDICT: GO', 'CONCERN 1: HIGH: a claim', 'SOURCE: src/a.txt:1');",
+    "  else if (mode === 'go-unweighted') lines.push('VERDICT: GO', 'CONCERN 1: a claim without a weight', 'SOURCE: src/a.txt:1');",
     "  else lines.push('VERDICT: GO', 'SOURCE: src/a.txt:1');",
     "  lines.push('SUMMARY: reviewed');",
     '}',
@@ -112,7 +114,7 @@ function reviewEnv(binDir: string, extra: Record<string, string> = {}): Record<s
   return { PATH: `${binDir}${delimiter}${process.env.PATH || ''}`, ...extra };
 }
 
-function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }>; waivedSecrets: number } {
+function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }> } {
   // The state is read through `omc extragoal status`, so the tests do not depend on where the state file is kept.
   return JSON.parse(runCli(root, ['extragoal', 'status']).stdout);
 }
@@ -169,6 +171,8 @@ describe('omc extragoal review', () => {
     ['notoken', 'no TOKEN line'],
     ['go-nosource', 'GO without SOURCE'],
     ['go-high', 'GO with a HIGH concern'],
+    ['go-high-colon', 'GO with a HIGH concern written as HIGH:'],
+    ['go-unweighted', 'GO with a concern that has no weight'],
   ])('exits 11 for an invalid verdict (%s: %s) without using a round', (mode) => {
     withRepo((root, binDir) => {
       const result = review(root, binDir, [], { FAKE_MODE: mode });
@@ -370,7 +374,7 @@ describe('omc extragoal review', () => {
   }, REVIEW_TIMEOUT_MS);
 });
 
-describe('omc extragoal review, later rounds and secret waiver', () => {
+describe('omc extragoal review, later rounds and secrets', () => {
   it('takes round 2 after a fix commit and passes the previous concern as a fixed disposition', () => {
     withRepo((root, binDir, scratch) => {
       const promptCopy = join(scratch, 'prompt-round-2.txt');
@@ -386,16 +390,17 @@ describe('omc extragoal review, later rounds and secret waiver', () => {
     });
   }, REVIEW_TIMEOUT_MS * 2);
 
-  it('refuses with exit 14 when the waiver leaves the secret-matching file out, names it, and calls no provider', () => {
+  it('refuses with exit 12 when the diff holds a secret, calls no provider, and has no waiver', () => {
     withRepo((root, binDir, scratch) => {
       writeRepoFile(root, 'src/key.txt', '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n');
       git(root, 'add', '-A');
       git(root, 'commit', '-q', '-m', 'key');
       const calls = join(scratch, 'calls.txt');
-      const result = review(root, binDir, ['--waive-secrets'], { FAKE_MODE: 'go', FAKE_CALLS: calls });
-      expect(result.status).toBe(14);
-      expect(result.stderr).toContain('src/key.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_CALLS: calls });
+      expect(result.status).toBe(12);
+      expect(result.stderr).toContain('secret-like text');
       expect(existsSync(calls)).toBe(false);
+      expect(review(root, binDir, ['--waive-secrets'], { FAKE_MODE: 'go', FAKE_CALLS: calls }).status).toBe(2);
     });
   }, REVIEW_TIMEOUT_MS);
 });
