@@ -450,6 +450,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -640,6 +644,10 @@
     {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPO_MAP",
+      "class": "public"
     },
     {
       "name": "OMC_ROUTING_DEFAULT_TIER",
