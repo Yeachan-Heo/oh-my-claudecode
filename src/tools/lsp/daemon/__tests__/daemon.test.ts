@@ -10,6 +10,7 @@ import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
 import { LSP_DAEMON_IDLE_MS, startLspDaemonServer, type LspDaemonServer, type LspDaemonTool } from '../server.js';
 import {
   assertSocketOwner,
+  callLspDaemon,
   closeLspDaemonConnection,
   ensureLspDaemonConnection,
   readLspDaemonStatus,
@@ -20,6 +21,8 @@ import {
 } from '../ensure.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
+
+type CallLspDaemon = (tool: string, args: Record<string, unknown>, cwd: string, timeoutMs?: number) => Promise<LspToolResult>;
 const SAVED_ENV = { ...process.env };
 
 let scratch: string;
@@ -748,6 +751,14 @@ describe('LSP daemon failure memo', () => {
   }, 40_000);
 });
 
+describe('LSP daemon call switch', () => {
+  it('callLspDaemon refuses to run while OMC_LSP_DAEMON is not 1, and starts nothing', async () => {
+    delete process.env.OMC_LSP_DAEMON;
+
+    await expect(callLspDaemon('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toThrow('OMC_LSP_DAEMON is not 1');
+  });
+});
+
 describe('LSP tools switch', () => {
   it('with the switch unset, lspTools is the same table as the local tools', async () => {
     delete process.env.OMC_LSP_DAEMON;
@@ -788,13 +799,83 @@ describe('LSP tools switch', () => {
   });
 });
 
+describe('LSP tools routed through the daemon', () => {
+  type Handled = { name: string; handler: (args: Record<string, unknown>) => Promise<LspToolResult> };
+
+  afterEach(() => {
+    vi.doUnmock('../ensure.js');
+  });
+
+  async function routedHover(daemonCall: CallLspDaemon): Promise<Handled> {
+    vi.doMock('../ensure.js', () => ({ callLspDaemon: daemonCall }));
+    const lsp = await import('../../../lsp-tools.js');
+    const hover = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_hover');
+    expect(hover).toBeDefined();
+    return hover as Handled;
+  }
+
+  it('a tool call goes to the daemon with its name, arguments, working directory and timeout, and the daemon result is returned', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    process.env.OMC_LSP_TIMEOUT_MS = '600000';
+    vi.resetModules();
+    const daemonResult: LspToolResult = { content: [{ type: 'text', text: 'from the daemon' }] };
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => daemonResult);
+    const hover = await routedHover(callLspDaemon);
+    const args = { file: 'a.ts', line: 1, character: 0 };
+
+    await expect(hover.handler(args)).resolves.toBe(daemonResult);
+
+    expect(callLspDaemon).toHaveBeenCalledTimes(1);
+    const [name, sentArgs, cwd, timeoutMs] = callLspDaemon.mock.calls[0];
+    expect(name).toBe('lsp_hover');
+    expect(sentArgs).toEqual(args);
+    expect(cwd).toBe(process.cwd());
+    // A daemon call may wait for a server start (the longest initialize timeout, 5 min for Kotlin) and then for one request.
+    expect(timeoutMs).toBeGreaterThanOrEqual(2 * 600_000);
+  });
+
+  it('the daemon call timeout is capped at the longest timer the runtime accepts', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    process.env.OMC_LSP_TIMEOUT_MS = '2147483647';
+    vi.resetModules();
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => ({ content: [] }));
+    const hover = await routedHover(callLspDaemon);
+
+    await hover.handler({ file: 'a.ts', line: 1, character: 0 });
+
+    expect(callLspDaemon.mock.calls[0][3]).toBe(2_147_483_647);
+  });
+
+  it('an error raised by the daemon tool propagates, and the local tool does not run again', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    vi.resetModules();
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => {
+      throw new Error('tool failed in the daemon');
+    });
+    const hover = await routedHover(callLspDaemon);
+
+    // A local fallback would answer here; a rejection shows the error came from the daemon and was not retried locally.
+    await expect(hover.handler({ file: 'a.ts', line: 1, character: 0 })).rejects.toThrow('tool failed in the daemon');
+  });
+});
+
 describe('LSP daemon bundle', () => {
-  it('the build script writes bridge/lsp-daemon.cjs', () => {
-    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-lsp-daemon.mjs')], {
+  it('the bundle from the build script starts, and --status reports the daemon as not reachable', () => {
+    const bundle = path.join(REPO_ROOT, 'node_modules', '.cache', 'lsp-daemon-test', 'lsp-daemon.cjs');
+    // A stale bundle from an earlier build must not pass the check.
+    fs.rmSync(bundle, { force: true });
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-lsp-daemon.mjs'), bundle], {
       cwd: REPO_ROOT,
       stdio: 'ignore',
     });
+    expect(fs.existsSync(bundle)).toBe(true);
 
-    expect(fs.existsSync(path.join(REPO_ROOT, 'bridge', 'lsp-daemon.cjs'))).toBe(true);
+    const output = execFileSync(process.execPath, [bundle, '--status'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      env: { ...process.env, XDG_RUNTIME_DIR: scratch },
+    });
+
+    expect(JSON.parse(output)).toMatchObject({ reachable: false, pid: null, pidAlive: false });
   }, 120_000);
 });
