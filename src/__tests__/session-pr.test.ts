@@ -216,26 +216,33 @@ describe('omc pr command', () => {
 
 describe('omc session search --pr', () => {
   it('returns only hits from sessions bound to the pull request', async () => {
-    const repo = join(root, 'repo');
-    mkdirSync(repo);
-    execFileSync('git', ['init', '-q', repo]);
-    const projectDir = join(root, 'claude', 'projects', encodeProjectPath(repo));
-    writeTranscript(join(projectDir, 'S1.jsonl'), [
-      { sessionId: 'S1', cwd: repo, message: { role: 'assistant', content: 'deploy staging' } },
-    ]);
-    writeTranscript(join(projectDir, 'S2.jsonl'), [
-      { sessionId: 'S2', cwd: repo, message: { role: 'assistant', content: 'deploy production' } },
-    ]);
-    bindPullRequest({ directory: repo, sessionId: 'S1', reference: parsePrReference('123'), gh: ghStub() });
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-repo-')));
+    try {
+      execFileSync('git', ['init', '-q', repo]);
+      const projectDir = join(root, 'claude', 'projects', encodeProjectPath(repo));
+      writeTranscript(join(projectDir, 'S1.jsonl'), [
+        { sessionId: 'S1', cwd: repo, message: { role: 'assistant', content: 'deploy staging' } },
+      ]);
+      writeTranscript(join(projectDir, 'S2.jsonl'), [
+        { sessionId: 'S2', cwd: repo, message: { role: 'assistant', content: 'deploy production' } },
+      ]);
+      bindPullRequest({ directory: repo, sessionId: 'S1', reference: parsePrReference('123'), gh: ghStub() });
+      expect(listPullRequestBindings({ directory: repo, prNumber: 123 }).map((entry) => entry.sessionId)).toEqual(['S1']);
 
-    const report = await sessionSearchCommand(
-      'deploy',
-      { pr: 123, workingDirectory: repo, json: true },
-      { log: vi.fn() },
-    );
+      const baseline = await sessionSearchCommand('deploy', { workingDirectory: repo, json: true }, { log: vi.fn() });
+      expect(baseline.results.map((result) => result.sessionId).sort()).toEqual(['S1', 'S2']);
 
-    expect(report.results.map((result) => result.sessionId)).toEqual(['S1']);
-    expect(report.totalMatches).toBe(1);
+      const report = await sessionSearchCommand(
+        'deploy',
+        { pr: 123, workingDirectory: repo, json: true },
+        { log: vi.fn() },
+      );
+
+      expect(report.results.map((result) => result.sessionId)).toEqual(['S1']);
+      expect(report.totalMatches).toBe(1);
+    } finally {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 
   it('refuses --pr without OMC_SESSION_PR', async () => {
