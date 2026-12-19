@@ -568,10 +568,12 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
   describe('the CLAUDE.md fix and the stated rule', () => {
     const section = (name: string) => guideSection(name);
 
-    test('the CLAUDE.md fix copies an existing file to a new destination before it writes', () => {
+    test('the CLAUDE.md fix writes through the coordinator script, never from a download', () => {
       const fix = section('fix-missing-claude-md');
-      expect(fix).toContain('When that file exists, first copy it (`cp -n -p`) to a new `CLAUDE.md.bak-<UTC time>-<pid>` beside it and write only after the copy succeeded');
-      expect(fix).toContain('if it fails, leave CLAUDE.md as it is and say so');
+      expect(fix).not.toContain('WebFetch');
+      expect(fix).not.toContain('raw.githubusercontent.com');
+      expect(fix).toContain('bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global');
+      expect(fix).toContain('backs up an existing file to `CLAUDE.md.bak-<UTC time>-<pid>` before it changes it');
     });
 
     test('the legacy section names the rule once: a destination that does not exist yet, never a fixed .bak name', () => {
