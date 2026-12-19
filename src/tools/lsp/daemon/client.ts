@@ -20,11 +20,6 @@ export const LSP_DAEMON_CALL_TIMEOUT_MS = 120_000;
 /** How long an attach may take before the daemon counts as unavailable. */
 export const ATTACH_TIMEOUT_MS = 5_000;
 
-/** Whether LSP tools are routed through the shared daemon (OMC_LSP_DAEMON=1). */
-export function isLspDaemonEnabled(): boolean {
-  return process.env.OMC_LSP_DAEMON === '1';
-}
-
 /** Arguments that name a filesystem path. The client makes them absolute before sending, so the daemon's cwd is irrelevant. */
 const PATH_ARGUMENTS = ['file', 'directory'];
 
