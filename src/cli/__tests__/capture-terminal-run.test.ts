@@ -2,9 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { stripAnsi } from '../../utils/string-width.js';
 import { captureTerminalCommand } from '../commands/capture-terminal.js';
 
-const RUN_FILES = ['metadata.json', 'terminal-ansi.txt', 'terminal-raw.ansi', 'terminal.html', 'terminal.txt'];
+const RAW_FILE = 'terminal-raw.ansi';
+const RUN_FILES = ['metadata.json', 'terminal-ansi.txt', RAW_FILE, 'terminal.html', 'terminal.txt'];
 const TMUX_SUBCOMMANDS = [
   'new-session',
   'set-option',
@@ -31,11 +34,19 @@ interface FakeTools {
   chromeLog: string;
 }
 
+interface FakeToolOptions {
+  /** Seconds before the pipe's copy of the pane stream lands, as tmux writes it when the pane prints. Unset: before the call returns. */
+  streamDelay?: string;
+  /** `false`: the fake chrome exits 0 and writes no file. */
+  chromeWritesPng?: boolean;
+}
+
 /**
- * Put a fake `tmux` (and `chrome`) first on PATH. The fake logs every call, prints `screen` for capture-pane, and
- * copies `stream` into the pipe-pane target, as tmux would when the pane prints it.
+ * Put a fake `tmux` (and `chrome`) first on PATH. The fake logs every call and prints `screen` for capture-pane. For
+ * pipe-pane it runs the pipe command with `stream` on stdin, as tmux does when the pane prints, so `cat` appends the
+ * stream to terminal-raw.ansi.
  */
-function installTools(screen: string, stream: string): FakeTools {
+function installTools(screen: string, stream: string, options: FakeToolOptions = {}): FakeTools {
   const dir = tempDir();
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -46,6 +57,10 @@ function installTools(screen: string, stream: string): FakeTools {
   const streamFile = join(dir, 'stream.ansi');
   writeFileSync(screenFile, screen);
   writeFileSync(streamFile, stream);
+  const copy =
+    options.streamDelay === undefined
+      ? `sh -c "$last" < '${streamFile}'`
+      : `(sleep ${options.streamDelay}; sh -c "$last" < '${streamFile}') >/dev/null 2>&1 &`;
   writeFileSync(
     join(bin, 'tmux'),
     [
@@ -53,7 +68,10 @@ function installTools(screen: string, stream: string): FakeTools {
       `echo "$*" >> '${log}'`,
       'case "$*" in',
       '  *display-message*) echo "120 40" ;;',
-      `  *pipe-pane*) cat '${streamFile}' >> '${join(out, 'terminal-raw.ansi')}' ;;`,
+      '  *"cat >>"*)',
+      '    for last; do :; done',
+      `    ${copy}`,
+      '    ;;',
       `  *capture-pane*) cat '${screenFile}' ;;`,
       'esac',
       '',
@@ -64,11 +82,9 @@ function installTools(screen: string, stream: string): FakeTools {
     [
       '#!/bin/sh',
       `echo "$*" >> '${chromeLog}'`,
-      'for arg in "$@"; do',
-      '  case "$arg" in',
-      '    --screenshot=*) : > "${arg#--screenshot=}" ;;',
-      '  esac',
-      'done',
+      ...(options.chromeWritesPng === false
+        ? []
+        : ['for arg in "$@"; do', '  case "$arg" in', '    --screenshot=*) : > "${arg#--screenshot=}" ;;', '  esac', 'done']),
       '',
     ].join('\n'),
   );
@@ -86,6 +102,11 @@ function tmuxCalls(log: string): string[] {
 function subcommandOf(call: string): string {
   const args = call.split(' ');
   return args[args.indexOf('/dev/null') + 1] ?? '';
+}
+
+/** The text a reader sees in an evidence file: escape sequences and HTML tags removed. */
+function visibleText(file: string, text: string): string {
+  return file.endsWith('.html') ? text.replace(/<[^>]+>/g, '') : stripAnsi(text);
 }
 
 describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', () => {
@@ -208,6 +229,60 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(subcommands[subcommands.length - 1]).toBe('kill-server');
   });
 
+  it('sanitizes the pane stream when the run fails', async () => {
+    const { out } = installTools('idle\n', 'token=abc123secret99\n', { streamDelay: '0.3' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const code = await captureTerminalCommand({
+      run: 'sh',
+      input: ['{WaitFor:READY}'],
+      dwellMs: 0,
+      waitForTimeoutMs: 100,
+      browser: false,
+      redact: ['abc123secret99'],
+      out,
+    });
+    await sleep(500);
+
+    expect(code).toBe(1);
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).not.toContain('abc123secret99');
+  });
+
+  it('sanitizes the pane stream before a signal ends the process', async () => {
+    const { out } = installTools('idle\n', 'token=abc123secret99\n', { streamDelay: '0.2' });
+    const on = vi.spyOn(process, 'on');
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('exit');
+    }) as never);
+    const pending = captureTerminalCommand({ run: 'sh', dwellMs: 1500, browser: false, redact: ['abc123secret99'], out });
+    await sleep(500);
+    const onSignal = on.mock.calls.find(([event]) => event === 'SIGINT')?.[1] as (signal: NodeJS.Signals) => void;
+
+    expect(() => onSignal('SIGINT')).toThrow('exit');
+    expect(exit).toHaveBeenCalledWith(130);
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).not.toContain('abc123secret99');
+    await pending;
+  });
+
+  it('waits for the pane stream to finish before the final rewrite', async () => {
+    const { out } = installTools('ready\n', 'ready\nabc123secret99\n', { streamDelay: '0.3' });
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, browser: false, redact: ['abc123secret99'], out })).toBe(0);
+    await sleep(500);
+
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).not.toContain('abc123secret99');
+  });
+
+  it('redacts a secret that an escape sequence splits in the pane stream', async () => {
+    const { out } = installTools('hunter2\n', '\x1b[1mhun\x1b[0mter2\n');
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, browser: false, redact: ['hunter2'], out })).toBe(0);
+
+    for (const file of RUN_FILES) {
+      expect(visibleText(file, readFileSync(join(out, file), 'utf8')), file).not.toContain('hunter2');
+    }
+  });
+
   it('renders terminal.png with chrome in headless mode', async () => {
     const { out, chromeLog } = installTools('ready\n', 'ready\n');
 
@@ -219,6 +294,35 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(chromeArgs).toContain('--screenshot=');
     expect(existsSync(join(out, 'terminal.png'))).toBe(true);
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ png: true });
+  });
+
+  it('fails and records png: false with the reason when chrome writes no terminal.png', async () => {
+    const { out } = installTools('ready\n', 'ready\n', { chromeWritesPng: false });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, out })).toBe(1);
+
+    expect(existsSync(join(out, 'terminal.png'))).toBe(false);
+    const metadata = JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8')) as { png: boolean; png_error?: string };
+    expect(metadata.png).toBe(false);
+    expect(metadata.png_error).toContain('terminal.png');
+  });
+
+  it('runs chrome with a throwaway profile', async () => {
+    const { out, chromeLog } = installTools('ready\n', 'ready\n');
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, out })).toBe(0);
+
+    expect(readFileSync(chromeLog, 'utf8')).toMatch(/--user-data-dir=\S+/);
+  });
+
+  it('adds --no-sandbox to chrome when run as root', async () => {
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    const { out, chromeLog } = installTools('ready\n', 'ready\n');
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, out })).toBe(0);
+
+    expect(readFileSync(chromeLog, 'utf8')).toContain('--no-sandbox');
   });
 
   it('skips chrome and records png: false with --no-browser', async () => {
@@ -253,5 +357,26 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(await captureTerminalCommand({ pane: '%1', sourceLabel: 'x', out })).toBe(2);
     expect(await captureTerminalCommand({ pane: '%1', redactRegex: ['('], out })).toBe(2);
     expect(await captureTerminalCommand({ pane: '%1', redact: [''], out })).toBe(2);
+  });
+});
+
+describe('captureTerminalCommand --from-file redaction', () => {
+  afterEach(() => {
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    tempDirs = [];
+  });
+
+  it('redacts matches in an ANSI file without splitting or corrupting its escape sequences', async () => {
+    const dir = tempDir();
+    const input = join(dir, 'in.ans');
+    writeFileSync(input, '\x1b[31mhun\x1b[0mter2\x1b[32m 42\x1b[0m\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: input, redact: ['hunter2'], redactRegex: ['[0-9]+'], out })).toBe(0);
+
+    const ansi = readFileSync(join(out, 'terminal-ansi.txt'), 'utf8');
+    expect(stripAnsi(ansi)).not.toContain('hunter2');
+    expect(stripAnsi(ansi)).not.toContain('42');
+    expect(ansi).not.toContain('[***');
   });
 });

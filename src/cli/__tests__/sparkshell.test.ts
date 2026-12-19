@@ -105,4 +105,43 @@ describe('omc sparkshell', () => {
     expect(argv[argv.indexOf('--model') + 1]).toBe('haiku');
     expect(readFileSync(join(dir, 'disable-omc.txt'), 'utf8')).toBe('1');
   });
+
+  it('keeps the model summary when the output has many long failing lines', async () => {
+    const dir = fakeClaudeDir();
+    const script = "for (let i = 1; i <= 40; i++) console.log('FAIL case ' + i + ' ' + 'x'.repeat(100));";
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'ok'));
+
+    expect(result.stdout).toContain('Build ran.');
+    expect(Buffer.byteLength(result.stdout, 'utf8')).toBeLessThanOrEqual(1500);
+  });
+
+  it('keeps the newest tail lines when the model fails', async () => {
+    const dir = fakeClaudeDir();
+    const script = "for (let i = 1; i <= 40; i++) console.log('line ' + i + ' ' + 'x'.repeat(80));";
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'fail'));
+
+    expect(result.stdout).toContain('line 40 ');
+    expect(Buffer.byteLength(result.stdout, 'utf8')).toBeLessThanOrEqual(1500);
+  });
+
+  it('prints a failing line once when the model fails', async () => {
+    const dir = fakeClaudeDir();
+    const script = "for (let i = 1; i <= 5; i++) console.log('step ' + i); console.log('error TS1 bad');";
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'fail'));
+
+    expect(result.stdout.split('\n').filter((line) => line === 'error TS1 bad')).toHaveLength(1);
+    expect(result.stdout).not.toContain('step 5');
+  });
+
+  it('does not wait for a background process that keeps the output pipes open', async () => {
+    const dir = fakeClaudeDir();
+    const script =
+      "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit' }); console.log('started');";
+    const started = Date.now();
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'ok'));
+
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.stdout.startsWith('exit 0\n')).toBe(true);
+    expect(result.stdout).toContain('started');
+  });
 });
