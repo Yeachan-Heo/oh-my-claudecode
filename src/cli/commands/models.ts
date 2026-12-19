@@ -6,16 +6,15 @@
  */
 
 import { loadConfig } from '../../config/loader.js';
-import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../../config/models.js';
-import { codexModelListed, discoverCodexModels, type CodexModelDiscovery } from '../../lib/codex-model-discovery.js';
+import {
+  codexDefaultModel,
+  codexModelListed,
+  discoverCodexModels,
+  type CodexModelDiscovery,
+} from '../../lib/codex-model-discovery.js';
 import type { PluginConfig } from '../../shared/types.js';
-import { resolveDefaultWorkerModel } from '../../team/model-contract.js';
 
 export const MODELS_USAGE = 'Usage: omc models discover [codex] [--json]';
-
-function codexModel(cfg: PluginConfig): string {
-  return resolveDefaultWorkerModel('codex', process.env, cfg.externalModels?.defaults) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel;
-}
 
 function listedText(listed: boolean | null): string {
   if (listed === true) return 'listed';
@@ -39,7 +38,7 @@ export async function modelsCommand(args: string[]): Promise<number> {
     return 1;
   }
 
-  const model = codexModel(cfg);
+  const model = codexDefaultModel(cfg.externalModels?.defaults);
   const discovery = await discoverCodexModels();
   const listed = codexModelListed(discovery, model);
   if (json) {
@@ -61,7 +60,7 @@ export async function modelsCommand(args: string[]): Promise<number> {
  * or no list could be read. Warnings only; the config is not rejected.
  */
 export async function codexDiscoveryWarnings(cfg: PluginConfig): Promise<string[]> {
-  const model = codexModel(cfg);
+  const model = codexDefaultModel(cfg.externalModels?.defaults);
   const discovery: CodexModelDiscovery = await discoverCodexModels();
   if (discovery.reason !== undefined) {
     return [`codex model list unavailable (${discovery.reason}): ${discovery.message ?? ''}`.trimEnd()];

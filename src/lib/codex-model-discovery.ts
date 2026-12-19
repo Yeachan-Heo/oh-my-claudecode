@@ -14,6 +14,8 @@ import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../config/models.js';
+import type { ExternalModelsDefaults } from '../shared/types.js';
+import { resolveDefaultWorkerModel } from '../team/model-contract.js';
 import { getRuntimePackageVersion } from './version.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -81,6 +83,11 @@ export async function discoverCodexModels(options: CodexDiscoveryOptions = {}): 
     clearTimeout(timer);
     await stop(child);
   }
+}
+
+/** The codex model used when no role names one: the configured or environment default, else the built-in default. */
+export function codexDefaultModel(defaults?: ExternalModelsDefaults): string {
+  return resolveDefaultWorkerModel('codex', process.env, defaults) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel;
 }
 
 /** True when the list names `model`. Null when no list was obtained (the result has a reason). */
