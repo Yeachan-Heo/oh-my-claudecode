@@ -227,6 +227,15 @@ export function jevLogContextOf(source: unknown, env: NodeJS.ProcessEnv = proces
   return context;
 }
 
+// The session of the hook process, set once by the bridge entry. The recorders that judge a hook call pass no log
+// context, so the off-record gate reads this instead.
+let hookSessionId: string | undefined;
+
+/** Sets the session of the hook process for the off-record gate. An empty or non-string id clears it. */
+export function setJudgmentSessionId(sessionId: unknown): void {
+  hookSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
+}
+
 /** The session id of a hook input (snake or camel case), when it is a non-empty string. */
 function sessionIdOfLogContext(source: unknown): string | undefined {
   if (!source || typeof source !== 'object') return undefined;
@@ -351,7 +360,8 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
     return { answer: twinAnswer(), source: 'twin', mode };
   }
   // An off-record session (OMC_OFF_RECORD=1 and its marker): nothing is sent, the twin answers as with the point off.
-  if (offRecordMarkedSync(sessionIdOfLogContext(args.logContext))) {
+  // A call that carries no log context is judged for the session of this hook process (setJudgmentSessionId).
+  if (offRecordMarkedSync(sessionIdOfLogContext(args.logContext) ?? hookSessionId)) {
     return { answer: twinAnswer(), source: 'twin', mode: 'off' };
   }
   if (runtime.openCircuits.has(args.point)) {

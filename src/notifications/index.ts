@@ -138,7 +138,7 @@ export async function notify(
 
   try {
     // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
-    if (await isOffRecordEgress({ directory: data.projectPath ?? process.cwd(), sessionId: data.sessionId })) {
+    if (isOffRecordEgress({ sessionId: data.sessionId })) {
       return null;
     }
 

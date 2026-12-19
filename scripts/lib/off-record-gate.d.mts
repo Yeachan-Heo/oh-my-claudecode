@@ -8,23 +8,20 @@ export function offRecordSwitchOn(env?: Record<string, string | undefined>): boo
 /** "off" or "on" when the first line of the prompt is the switch command, else undefined. */
 export function offRecordCommand(prompt: unknown): "off" | "on" | undefined;
 
-/** The marker file of a session, or undefined when no home directory is known. */
+/** The marker file of a session, or undefined when no session id or no home directory is known. */
 export function offRecordMarkerPath(sessionId: string | undefined, env?: Record<string, string | undefined>): string | undefined;
 
 /** Synchronous egress check: the switch is on and the session's marker exists. */
 export function offRecordMarkedSync(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;
 
-/** Whether the session is recorded off-record in its state file. Not gated by the switch. Never throws. */
-export function isOffRecord(sessionId: string | undefined, directory: string): Promise<boolean>;
-
-/** Record the switch for a session: state file and marker. offRecord false removes both. */
+/** Write or remove the session's marker. Returns true when the marker now stands as asked. */
 export function setOffRecord(
-  input: { directory: string; sessionId: string | undefined; offRecord: boolean },
+  input: { sessionId: string | undefined; offRecord: boolean },
   env?: Record<string, string | undefined>,
-): Promise<void>;
+): boolean;
 
 /** Whether an event of this session must send nothing. */
 export function isOffRecordEgress(
-  input: { directory: string; sessionId: string | undefined; prompt?: unknown },
+  input: { sessionId: string | undefined; prompt?: unknown },
   env?: Record<string, string | undefined>,
-): Promise<boolean>;
+): boolean;

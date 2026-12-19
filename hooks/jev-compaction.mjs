@@ -8855,6 +8855,8 @@ async function ownThreshold($, e, next) {
     }
     const cfg = session.cachedConfig;
     if (cfg.mode !== 'active' || cfg.atPercent === undefined || (await blockedReason($, cfg, Date.now(), undefined))) return result;
+    // An off-record session sends nothing: no verdicts, no checkpoint and no request of this threshold (offRecordSession).
+    if (await offRecordSession($, cfg)) return result;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0) return result;

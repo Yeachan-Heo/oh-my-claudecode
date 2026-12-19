@@ -38,9 +38,9 @@ function indexAgeMinutes(cwd: string): number | null {
 }
 
 /** The CodeGraph binary runs when it starts; any exit code counts, because the probe passes no real command. */
-async function codegraphState(cwd: string): Promise<GrepContextReport['codegraph']> {
+async function codegraphState(): Promise<GrepContextReport['codegraph']> {
   try {
-    await runCodegraphCli(codegraphExecutable(), ['--version'], cwd, CODEGRAPH_PROBE_TIMEOUT_MS);
+    await runCodegraphCli(codegraphExecutable(), ['--version'], tmpdir(), CODEGRAPH_PROBE_TIMEOUT_MS);
     return { found: true, reason: null };
   } catch (error) {
     return { found: false, reason: error instanceof Error ? error.message : String(error) };
@@ -48,7 +48,7 @@ async function codegraphState(cwd: string): Promise<GrepContextReport['codegraph
 }
 
 function lastStatus(): GrepContextReport['last'] {
-  const file = join(tmpdir(), 'omc-grep-context', 'last.json');
+  const file = join(tmpdir(), `omc-grep-context-${typeof process.getuid === 'function' ? process.getuid() : 'user'}`, 'last.json');
   if (!existsSync(file)) return null;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as { status?: unknown; tool?: unknown; at?: unknown };
@@ -68,7 +68,7 @@ async function buildReport(cwd: string): Promise<GrepContextReport> {
   return {
     switches: { context: switchOn('OMC_GREP_CONTEXT'), graph: switchOn('OMC_GREP_GRAPH') },
     astGrep: ast.available ? { available: true, reason: null } : { available: false, reason: ast.reason },
-    codegraph: await codegraphState(cwd),
+    codegraph: await codegraphState(),
     indexAgeMinutes: indexAgeMinutes(cwd),
     last: lastStatus(),
   };

@@ -77,7 +77,7 @@ export const telegramTools: ToolDef[] = [
   {
     name: TOOL_NAME,
     description:
-      'Send a project file to the Telegram chat as a document. Needs Telegram configured (OMC_TELEGRAM_BOT_TOKEN, OMC_TELEGRAM_CHAT_ID or the notification config). Refused: files under .git, .omc or .claude, .env*, *.pem, id_rsa*, or over 50 MiB; other secret files are not.',
+      'Send a project file to the Telegram chat as a document. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID, or the notification config. Refused: files under .git, .omc or .claude, .env*, *.pem, id_rsa*, or over 50 MiB; other secret files are not.',
     annotations: { openWorldHint: true },
     schema: telegramSendFileSchema,
     handler,

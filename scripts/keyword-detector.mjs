@@ -2288,7 +2288,7 @@ async function main() {
     const recordCommand = offRecordCommand(prompt);
     if (recordCommand) {
       try {
-        await setOffRecord({ directory, sessionId, offRecord: recordCommand === 'off' });
+        setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
       } catch {
         // The switch stays as it was.
       }

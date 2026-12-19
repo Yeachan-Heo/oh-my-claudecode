@@ -964,6 +964,13 @@ function disableOmcPreCheck(targetPath, env = process.env) {
   return 0;
 }
 
+// post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
+// The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
+function grepContextPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
+  return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1099,7 +1106,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1166,6 +1173,7 @@ module.exports = {
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
+  grepContextPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

@@ -8,7 +8,7 @@
 // so a model that repeats it gets the raw result. The hook always exits 0 and answers with continue: true.
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -20,6 +20,7 @@ const BUDGET_MS = 2500;
 const MAX_LINES = 40;
 const BLOCK_MAX_BYTES = 2000;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
 const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
@@ -179,7 +180,9 @@ function indexTime(cwd) {
 async function cliRefs(tools, executable, op, name, cwd, timeoutMs) {
   let run;
   try {
-    run = await tools.runCodegraphCli(executable, [op, name, '--json', '--path', cwd], cwd, timeoutMs);
+    // The CLI runs from a neutral directory: on Windows a bare executable name is looked up in the working directory
+    // first, and the project is named by --path.
+    run = await tools.runCodegraphCli(executable, [op, name, '--json', '--path', cwd], tmpdir(), timeoutMs);
   } catch {
     return null;
   }
@@ -246,8 +249,40 @@ function blockOf(lines, graph) {
   return out.join('\n');
 }
 
+/** The state directory of this user, so another account cannot plant a file in it. */
 function stateDirectory() {
-  return join(tmpdir(), 'omc-grep-context');
+  const user = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return join(tmpdir(), `omc-grep-context-${user}`);
+}
+
+/** Creates the state directory with mode 0700; refuses one that is a link or belongs to another account. */
+function ensurePrivateDirectory(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const info = lstatSync(dir);
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('grep context state is not a directory');
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new Error('grep context state belongs to another user');
+  }
+}
+
+/** Writes a state file through a temporary file and a rename: a link at the path is replaced, never written through. */
+function writePrivateFile(file, text) {
+  ensurePrivateDirectory(dirname(file));
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, text, { mode: 0o600 });
+  renameSync(temp, file);
+}
+
+/** Removes the state files last written more than SWEEP_AGE_MS ago. Fails open. */
+function sweepOldFiles(dir, now) {
+  try {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (now - statSync(path).mtimeMs > SWEEP_AGE_MS) unlinkSync(path);
+    }
+  } catch {
+    // Housekeeping only: a failed sweep leaves the files for the next one.
+  }
 }
 
 function sessionFile(data) {
@@ -276,8 +311,8 @@ function rememberSearch(file, key, now) {
     const seen = readJson(file, {});
     const kept = Object.fromEntries(Object.entries(seen).filter(([, at]) => now - at < REPEAT_WINDOW_MS));
     kept[key] = now;
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(kept));
+    writePrivateFile(file, JSON.stringify(kept));
+    sweepOldFiles(stateDirectory(), now);
   } catch {
     // The repeat rule is a convenience; a failed write only lets the next repeat through.
   }
@@ -286,11 +321,7 @@ function rememberSearch(file, key, now) {
 /** Writes the status of the last search, read by `omc doctor grep-context`. Fails open. */
 function recordLast(status, toolName, now) {
   try {
-    mkdirSync(stateDirectory(), { recursive: true });
-    writeFileSync(
-      join(stateDirectory(), 'last.json'),
-      JSON.stringify({ status, tool: toolName, at: new Date(now).toISOString() }),
-    );
+    writePrivateFile(join(stateDirectory(), 'last.json'), JSON.stringify({ status, tool: toolName, at: new Date(now).toISOString() }));
   } catch {
     // Diagnostics only: a failed write leaves the previous status in place.
   }
