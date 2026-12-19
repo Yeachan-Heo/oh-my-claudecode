@@ -11,7 +11,7 @@ metadata:
     url: "https://github.com/QwenLM/qwen-code"
 ---
 
-<!-- Ported from qwen-code .qwen/skills/docs-audit-and-refresh/SKILL.md and references/audit-checklist.md (Apache-2.0). Upstream consumers replaced with OMC surfaces. -->
+<!-- Ported from qwen-code .qwen/skills/docs-audit-and-refresh/SKILL.md and its audit checklist (Apache-2.0). Upstream consumers replaced with OMC surfaces. -->
 
 # Docs Audit
 
