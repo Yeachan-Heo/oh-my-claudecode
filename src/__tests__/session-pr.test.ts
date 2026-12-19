@@ -40,6 +40,8 @@ function writeTranscript(filePath: string, entries: Array<Record<string, unknown
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-')));
+  // Non-git directories share a fallback state root; a repository keeps state under root/.omc.
+  execFileSync('git', ['init', '-q', root]);
   process.env.OMC_SESSION_PR = '1';
   process.env.OMC_STATE_DIR = '';
   process.env.OMC_DISABLE_MULTIREPO = '1';
