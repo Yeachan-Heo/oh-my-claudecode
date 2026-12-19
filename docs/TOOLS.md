@@ -1162,6 +1162,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `image` | `generate_image` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `custom` | the tools of the [custom tool directories](#custom-tools) |
 
 ### Binary analysis (`binary`)
 
@@ -1235,7 +1236,44 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `binary` | all `binary_*` tools |
+| `custom` | the tools of the custom tool directories |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
+
+## Custom Tools
+
+A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group, and they are read when the server starts. The directories are:
+
+- the global tools directory, `tools/` under the OMC config root (`~/.omc/tools`, or `OMC_HOME/tools`);
+- each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
+- `.omc/tools/` of the project, only when `OMC_TRUST_PROJECT_TOOLS=1`.
+
+A module file (`.mjs`) default-exports a factory `(api) => tool | tool[]`. `api` is `{ cwd, exec, logger, z }`. A tool is `{ name, description, schema, annotations?, handler }`:
+
+- `name` matches `^[a-z][a-z0-9_]{2,40}$` and is not the name of a built-in tool;
+- `schema` is a raw shape whose fields are built from `api.z` (a schema from another zod copy is refused);
+- `handler(args)` returns the result text. A throw is returned as an error result.
+
+A command file (`.json`) describes a tool that runs a shell command:
+
+```json
+{
+  "name": "count_chars",
+  "description": "Counts the bytes of WORD.",
+  "command": "printf '%s' \"$WORD\" | wc -c",
+  "params": { "WORD": { "type": "string", "description": "The text to count." } },
+  "timeoutMs": 5000
+}
+```
+
+`params` maps an uppercase variable name to `{ type: "string" | "number" | "boolean", description?, optional? }`. Each parameter reaches the command only as an environment variable, and the whole input as JSON on stdin. The command runs with `/bin/sh` in the server's working directory; `timeoutMs` (default 60000, at most 60000) stops it and its process group. The command text is checked when the file loads with the Bash rules, in the `verify` profile of the role Bash guard and with the `OMC_BASH_INTERCEPT` rules in force: a refused command is not registered, and the reason is logged. Command tools are marked `destructiveHint: true`, and they are not available on Windows.
+
+A result is capped at 64 KB and framed as untrusted output. A call that runs past 60 s returns an error. A file that does not load, and a tool that fails a check, is skipped; the reason is written to stderr as `rejected: <reason>`.
+
+The in-process server (`omcToolsServer`) does not load custom tools; only the standalone server does.
+
+#### `custom_tools_reload`
+
+Loads the custom tools again from their directories. Added, changed and removed files take effect at once, and the standalone server sends `notifications/tools/list_changed` to the host. Its capability is announced only while the `custom` group is enabled.

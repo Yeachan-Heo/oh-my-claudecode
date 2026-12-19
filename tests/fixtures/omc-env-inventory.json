@@ -110,6 +110,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CUSTOM_TOOLS_PATHS",
+      "class": "public"
+    },
+    {
       "name": "OMC_DAEMON_CONFIG_FILE",
       "class": "internal"
     },
@@ -999,6 +1003,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
     },
     {
