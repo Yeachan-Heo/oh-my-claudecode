@@ -177,7 +177,8 @@ describe.skipIf(!posix)('omc-doctor: the locator line finds the script, or says 
       ];
       for (const [label, env] of settings) {
         for (const command of allCommands) {
-          const result = locate(command, config, { ...stubbed, ...env }, base);
+          // The hint block ends before its locator unless OMC_SECRET_HINT is 1, so the switch is on for every block here.
+          const result = locate(command, config, { ...stubbed, OMC_SECRET_HINT: '1', ...env }, base);
           expect({ label, command, status: result.status, first: result.stdout.split('\n')[0].slice(0, MISSING.length) }).toEqual({ label, command, status: 1, first: MISSING });
           // The message names the way out, and nothing else is printed (the checks and the cache commands never started).
           expect(result.stdout).toContain('Reinstall or update the plugin (omc update, or claude plugin update oh-my-claudecode)');
