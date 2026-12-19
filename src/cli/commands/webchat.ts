@@ -12,6 +12,7 @@
 import { Command } from 'commander';
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
 import { probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { buildWebchatPack } from '../../features/webchat/pack.js';
 import { copyClipboardText, readClipboardText } from '../../features/webchat/clipboard.js';
@@ -64,9 +65,12 @@ function packOf(root: string, instructions: string, options: PackOptions) {
   };
 }
 
-/** Lines of standard input: read from the start, handed out one per call; null once the input has ended. */
-function stdinLines(): { next(): Promise<string | null>; close(): void } {
-  const reader = createInterface({ input: process.stdin, terminal: Boolean(process.stdin.isTTY) });
+/**
+ * Lines of an input: read from the start, handed out one per call; null once the input has ended.
+ * On a terminal a line typed before a call is dropped, so a stray Enter cannot answer a prompt the user has not seen yet.
+ */
+export function stdinLines(input: Readable, interactive: boolean): { next(): Promise<string | null>; close(): void } {
+  const reader = createInterface({ input, terminal: interactive });
   const queued: string[] = [];
   const waiting: Array<(line: string | null) => void> = [];
   let ended = false;
@@ -81,6 +85,7 @@ function stdinLines(): { next(): Promise<string | null>; close(): void } {
   });
   return {
     next: () => {
+      if (interactive) queued.length = 0;
       if (queued.length > 0) return Promise.resolve(queued.shift() as string);
       if (ended) return Promise.resolve(null);
       return new Promise((resolve) => waiting.push(resolve));
@@ -140,7 +145,7 @@ export function webchatCommand(): Command {
       const root = repositoryRoot(process.cwd());
       const env = process.env;
       const listed = [...options.add, ...options.read];
-      const lines = stdinLines();
+      const lines = stdinLines(process.stdin, Boolean(process.stdin.isTTY));
       try {
         await runWebchatLoop(
           root,

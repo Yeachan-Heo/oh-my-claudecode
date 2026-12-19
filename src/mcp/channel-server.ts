@@ -2,8 +2,10 @@ import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { registerStandaloneShutdownHandlers, type ShutdownProcessLike } from './standalone-shutdown.js';
 
 export const CHANNEL_CONTENT_MAX_BYTES = 2000;
+const POLL_INTERVAL_MS = 1000;
 
 const CHANNEL_NOTIFICATION = 'notifications/claude/channel';
 const META_KEY = /^[A-Za-z0-9_]+$/;
@@ -63,6 +65,50 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
     renameSync(path, join(doneDir, name));
   }
   return sent;
+}
+
+export interface RunChannelServerOptions {
+  server: Server;
+  transport: Parameters<Server['connect']>[0];
+  inboxDir: string;
+  pollIntervalMs?: number;
+  /** The process whose signals and stdin end the server; the current process when omitted. */
+  processRef?: ShutdownProcessLike;
+}
+
+/**
+ * Connects the server and delivers the inbox on every poll until a shutdown starts: SIGTERM, SIGINT,
+ * stdin ending (Claude Code closing the pipe) or the parent process going away. Resolves with the reason;
+ * the caller exits, since a registered SIGTERM listener no longer ends the process by itself.
+ */
+export async function runChannelServer(options: RunChannelServerOptions): Promise<string> {
+  const { server, inboxDir } = options;
+  let running = false;
+  let stop!: (reason: string) => void;
+  const stopped = new Promise<string>((resolve) => {
+    stop = resolve;
+  });
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    deliverChannelInbox(server, inboxDir)
+      .catch((error: unknown) => {
+        console.error(`[omc-channel] ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        running = false;
+      });
+  }, options.pollIntervalMs ?? POLL_INTERVAL_MS);
+
+  registerStandaloneShutdownHandlers({
+    processRef: options.processRef,
+    onShutdown: (reason) => {
+      clearInterval(timer);
+      stop(reason);
+    },
+  });
+  await server.connect(options.transport);
+  return stopped;
 }
 
 function parseInboxEntry(text: string): InboxEntry | null {
