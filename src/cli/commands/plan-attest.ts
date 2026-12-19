@@ -22,12 +22,13 @@ export interface PlanAttestRun {
 }
 
 /**
- * `omc plan attest [file] [--checkbox-only] [--show | --clear | --target <selector>]`.
+ * `omc plan attest [file] [--checkbox-only] [--show | --clear] [--target <selector>]`.
  * Without a file or `--target` the plan is the only PRD under `.omc/plans/`. Usage and selector errors exit 2.
  */
 export function runPlanAttest(options: PlanAttestOptions, cwd: string): PlanAttestRun {
-  const operations = [options.show === true, options.clear === true, options.target !== undefined].filter(Boolean).length;
-  if (operations > 1) return { exitCode: 2, output: 'choose one operation: --show, --clear or --target' };
+  if (options.show === true && options.clear === true) {
+    return { exitCode: 2, output: 'choose one operation: --show or --clear' };
+  }
   if (options.target !== undefined && options.file !== undefined) {
     return { exitCode: 2, output: 'give a file or --target, not both' };
   }

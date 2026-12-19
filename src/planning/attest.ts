@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { withFileLockSync } from '../lib/file-lock.js';
@@ -131,6 +131,25 @@ export class PlanAttestTargetError extends Error {}
 
 const PLAN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+function realPathOrSelf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Keep the first path of each file: a PRD symlinked into a second plans directory is one plan. */
+function uniqueByRealPath(paths: string[]): string[] {
+  const seen = new Set<string>();
+  return paths.filter((path) => {
+    const real = realPathOrSelf(path);
+    if (seen.has(real)) return false;
+    seen.add(real);
+    return true;
+  });
+}
+
 /**
  * Pick the plan file an attest operation acts on. `target` is `root` (the legacy single-plan brief), a plan id
  * (`.omc/ultragoal/plans/<id>/brief.md`), or undefined: the only PRD under the plans directory. With several PRDs
@@ -138,7 +157,7 @@ const PLAN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  */
 export function resolveAttestTarget(target: string | undefined, root: string = process.cwd()): string {
   if (target === undefined) {
-    const prds = readPlanningArtifacts(root).prdPaths;
+    const prds = uniqueByRealPath(readPlanningArtifacts(root).prdPaths);
     if (prds.length === 1) return resolve(prds[0]);
     if (prds.length === 0) {
       throw new PlanAttestTargetError('no PRD found in the plans directories: pass a file or --target');

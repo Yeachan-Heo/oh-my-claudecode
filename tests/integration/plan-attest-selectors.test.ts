@@ -1,6 +1,15 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -129,6 +138,34 @@ describe('plan attest selectors (E20-03)', () => {
 
     expect(run.exitCode).toBe(2);
     expect(run.output).toContain('choose one operation');
+  });
+
+  it('--show and --clear accept --target and act on that plan only', () => {
+    const project = makeProject();
+    const legacyBrief = write(join(project, '.omc', 'ultragoal', 'brief.md'), '# legacy\n');
+    const p1Brief = write(join(project, '.omc', 'ultragoal', 'plans', 'p1', 'brief.md'), '# p1\n');
+    runPlanAttest({ target: 'root' }, project);
+    runPlanAttest({ target: 'p1' }, project);
+
+    const shown = runPlanAttest({ show: true, target: 'p1' }, project);
+    expect(shown.exitCode).toBe(0);
+    expect(shown.output).toContain(sha256(readFileSync(p1Brief, 'utf8')));
+
+    expect(runPlanAttest({ clear: true, target: 'p1' }, project).exitCode).toBe(0);
+    expect(checkPlanAttestation(p1Brief, project)).toBe('none');
+    expect(checkPlanAttestation(legacyBrief, project)).toBe('match');
+  });
+
+  it('a PRD linked into a second plans directory is one plan, not several', () => {
+    const project = makeProject();
+    const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n');
+    mkdirSync(join(project, '.omx', 'plans'), { recursive: true });
+    symlinkSync(prd, join(project, '.omx', 'plans', 'prd-a.md'));
+
+    const run = runPlanAttest({}, project);
+
+    expect(run.exitCode).toBe(0);
+    expect(Object.keys(registryPlans(project))).toHaveLength(1);
   });
 
   it('an edit after attestation reads as changed until the plan is attested again', () => {
