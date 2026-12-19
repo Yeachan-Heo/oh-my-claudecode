@@ -17,7 +17,7 @@
 //   cache-stale        the same cleanup for a stale cache with several versions
 //   guide <section>    prints one section of omc-doctor-guide.md, the details the skill leaves out
 //   secret-scan-hint [dir]  prints the recommendation to add a secret scanner when the repository of dir (the working directory by
-//                      default) shows no trace of one; prints nothing otherwise and with OMC_SECRET_HINT=0
+//                      default) shows no trace of one; prints nothing otherwise, and nothing unless OMC_SECRET_HINT=1 (opt-in)
 //
 // Everything is plain Node (no shell), so it runs the same on Windows and POSIX. The sections below hold the code
 // the commands share: each of them exists once, here.
@@ -28,6 +28,16 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+
+// == windows exe search ==
+// On win32 a bare-name child (git, npm) is looked up in the current directory first, so a planted git.exe in a checked-out
+// repository would run. The same logic as scripts/lib/windows-search.mjs, inline because this file imports node: modules only.
+if (process.platform === 'win32') {
+  for (const key of Object.keys(process.env)) {
+    if (key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH') delete process.env[key];
+  }
+  process.env.NoDefaultCurrentDirectoryInExePath = '1';
+}
 
 // == config dir ==
 // CLAUDE_CONFIG_DIR expanded like getClaudeConfigDir() in scripts/lib/config-dir.mjs: surrounding spaces are
@@ -1796,17 +1806,25 @@ const SECRET_FILES = [
 const SECRET_BY_NAME = new Set(['.secrets.baseline', '.gitleaks.toml']);
 // Scanner names looked for in the text of a file (lower case).
 const SECRET_SCANNERS = ['detect-secrets', 'gitleaks', 'trufflehog', 'ggshield', 'git-secrets', 'secretlint'];
-// The text of a file, or null when it cannot be read (missing, a directory, no permission).
+// Whether file is a regular file: a missing file, a directory or a special file is not (a link is followed).
+const isRegularFile = (file) => {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+// The text of a regular file, or null when it is not one or cannot be read.
 const secretText = (file) => {
   try {
-    return fs.readFileSync(file, 'utf8');
+    return readFile(file);
   } catch {
     return null;
   }
 };
 // Whether the repository of root shows a trace of a scanner: null when root is not in a git repository, otherwise true or false.
 const secretScanTrace = (root) => {
-  const result = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const result = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
   if (result.error || result.status !== 0) return null;
   const hooks = path.resolve(root, result.stdout.trim());
   const files = [
@@ -1814,21 +1832,21 @@ const secretScanTrace = (root) => {
     { file: path.join(hooks, 'pre-commit'), byName: false },
   ];
   return files.some(({ file, byName }) => {
+    if (byName) return isRegularFile(file);
     const text = secretText(file);
     if (text === null) return false;
-    if (byName) return true;
     const lower = text.toLowerCase();
     return SECRET_SCANNERS.some((scanner) => lower.includes(scanner));
   });
 };
 const secretScanHint = () => {
-  if (process.env.OMC_SECRET_HINT === '0') return;
+  // Opt-in: the hint is printed only with OMC_SECRET_HINT=1, so the default output of deepinit and the doctor is unchanged.
+  if (process.env.OMC_SECRET_HINT !== '1') return;
   // Printed only in a git repository whose trace check found nothing (null is no repository, true a trace).
   if (secretScanTrace(path.resolve(process.argv[3] || '.')) !== false) return;
   process.stdout.write(
     'No trace of a secret scanner found in this repository (pre-commit config, git hooks or .secrets.baseline). Consider adding one before ' +
-      'committing: detect-secrets (https://github.com/Yelp/detect-secrets) or gitleaks (https://github.com/gitleaks/gitleaks). ' +
-      'Set OMC_SECRET_HINT=0 to hide this.\n',
+      'committing: detect-secrets (https://github.com/Yelp/detect-secrets) or gitleaks (https://github.com/gitleaks/gitleaks).\n',
   );
 };
 

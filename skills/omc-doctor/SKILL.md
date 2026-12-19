@@ -206,7 +206,7 @@ Print guide section `step-9` with the Guide block above, then run the secret-sca
 
 **Diagnosis**:
 - If it prints a recommendation: INFO - no trace of a secret scanner (pre-commit config, git hooks or baseline file) was found in the working directory's repository; show the printed text as it is. Never WARN or CRITICAL
-- If it prints nothing: OK (a scanner trace is there, the directory is not a git repository, or `OMC_SECRET_HINT=0` is set)
+- If it prints nothing: OK (a scanner trace is there, the directory is not a git repository, or `OMC_SECRET_HINT` is not `1`, the default)
 
 ---
 
