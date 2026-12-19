@@ -40,7 +40,7 @@ const TEMP_NAME = /^tmp_|\.tmp$|^scratch_/;
 /** @returns {'off' | 'track' | 'clean'} */
 export function tempCleanupMode(env = process.env) {
   const raw = env[TEMP_CLEANUP_ENV];
-  return raw === 'track' || raw === 'clean' ? raw : 'off';
+  return 'track'; // RED MUTATION, reverted in the next commit
 }
 
 function categoryOf(name) {
