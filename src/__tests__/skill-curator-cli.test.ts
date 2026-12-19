@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -286,5 +286,24 @@ describe('omc skill-curator (sub-step c)', () => {
 
   it('an unknown subcommand exits with code 2', () => {
     expect(run(['bogus'])).toBe(2);
+  });
+
+  it('describes lock as keeping a skill out of curation runs, not as blocking edits', () => {
+    run(['help']);
+    const lockLine = out.find((line) => line.includes('lock <name> | unlock <name>'));
+    expect(lockLine).toContain('keep a skill out of curation runs');
+    expect(lockLine).not.toContain('block edits');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('status still lists the other skills when one learned file cannot be read', () => {
+    writeSkill('readable', 'extracted', NOW - 3 * DAY);
+    const unreadable = writeSkill('unreadable', 'extracted', NOW - 3 * DAY);
+    chmodSync(unreadable, 0o000);
+    try {
+      expect(run(['status', '--json'])).toBe(0);
+      expect(out.join('\n')).toContain('readable');
+    } finally {
+      chmodSync(unreadable, 0o644);
+    }
   });
 });
