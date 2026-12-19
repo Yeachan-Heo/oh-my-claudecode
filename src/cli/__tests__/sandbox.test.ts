@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -95,5 +95,76 @@ describe('omc sandbox', () => {
     expect(logs).toEqual([]);
     expect(errors.join('\n')).toContain('OMC_SANDBOX=1');
     expect(process.exitCode).toBe(1);
+  });
+
+  it('says when a destroy or release removed nothing, and does not claim it did', async () => {
+    await run('destroy', '000000000000');
+    expect(logs.join('\n')).toContain('Branch 000000000000 not found: nothing destroyed.');
+    expect(logs.join('\n')).not.toMatch(/^Branch \S+ destroyed\.$/m);
+    expect(process.exitCode).toBeUndefined();
+
+    await run('release', 'ffffffffffff');
+    expect(logs.join('\n')).toContain('nothing released.');
+    expect(logs.join('\n')).not.toMatch(/^Snapshot \S+ released\.$/m);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('keeps .omc/ out of a snapshot taken after a fork, when .omc is not ignored', async () => {
+    await run('snapshot');
+    const first = /Snapshot ([0-9a-f]{12}) created/.exec(logs.join('\n'))?.[1] as string;
+    await run('fork', first);
+
+    await run('snapshot');
+    const second = /Snapshot ([0-9a-f]{12}) created/.exec(logs.join('\n'))?.[1] as string;
+    await run('fork', second);
+    const location = /Branch [0-9a-f]{12} at (.+)$/m.exec(logs.join('\n'))?.[1] as string;
+
+    expect(existsSync(join(location, '.omc'))).toBe(false);
+    expect(git(location, ['ls-files']).split('\n').sort()).toEqual(['a.txt', 'b.txt']);
+  });
+
+  it('shows and releases only the snapshots of the repository it runs in', async () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-ws-cli-')));
+    try {
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      const repoA = join(workspace, 'a');
+      const repoB = join(workspace, 'b');
+      for (const dir of [repoA, repoB]) {
+        mkdirSync(dir);
+        git(dir, ['init', '-q']);
+        git(dir, ['config', 'user.email', 'owner@example.invalid']);
+        git(dir, ['config', 'user.name', 'owner']);
+        writeFileSync(join(dir, 'a.txt'), 'original\n');
+        git(dir, ['add', 'a.txt']);
+        git(dir, ['commit', '-q', '-m', 'init']);
+      }
+
+      process.chdir(repoA);
+      await run('snapshot');
+      const snapshotId = /Snapshot ([0-9a-f]{12}) created/.exec(logs.join('\n'))?.[1] as string;
+
+      process.chdir(repoB);
+      await run('list');
+      expect(logs.join('\n')).toBe('No sandbox snapshots or branches.');
+      await run('release', snapshotId);
+      expect(logs.join('\n')).toContain('nothing released.');
+
+      process.chdir(repoA);
+      await run('list');
+      expect(logs.join('\n')).toContain(snapshotId);
+    } finally {
+      process.chdir(previousCwd);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('is registered in the omc program', async () => {
+    const { buildProgram } = await import('../index.js');
+    expect(buildProgram().commands.some((command) => command.name() === 'sandbox')).toBe(true);
+
+    logs = [];
+    errors = [];
+    await buildProgram().parseAsync(['node', 'omc', 'sandbox', 'list']);
+    expect(logs.at(-1)).toBe('No sandbox snapshots or branches.');
   });
 });
