@@ -5,8 +5,12 @@
  */
 import { renderUnits, type Document } from './units.js';
 
-/** The most text one page holds, before the frame of the tool. */
+/** The most text one page holds, footer lines included, before the frame of the tool. */
 export const PAGE_BYTES = 40 * 1024;
+/** The room kept for the footer lines of a page: its unit range and the offset of the next page. */
+const FOOTER_BYTES = 256;
+/** The most Markdown of the units one page holds, so that the page and its footer stay within PAGE_BYTES. */
+const TEXT_BYTES = PAGE_BYTES - FOOTER_BYTES;
 
 export interface Page {
   /** The Markdown of the units from `from` up to `to`. */
@@ -32,7 +36,7 @@ export function pageOf(doc: Document, offset: number, limit: number | undefined)
 }
 
 function fits(doc: Document, from: number, to: number): boolean {
-  return Buffer.byteLength(renderUnits(doc, from, to)) <= PAGE_BYTES;
+  return Buffer.byteLength(renderUnits(doc, from, to)) <= TEXT_BYTES;
 }
 
 /**
@@ -64,8 +68,8 @@ function largestFit(doc: Document, from: number, maxEnd: number): number {
   return fitting;
 }
 
-/** The first PAGE_BYTES bytes of a unit that is larger than a page, on a character boundary, and the mark of the cut. */
+/** The first TEXT_BYTES bytes of a unit that is larger than a page, on a character boundary, and the mark of the cut. */
 function cutUnit(text: string): string {
-  const head = Buffer.from(text).subarray(0, PAGE_BYTES).toString('utf8').replace(/\uFFFD$/, '');
-  return `${head}\n\n[unit cut at ${PAGE_BYTES} bytes]`;
+  const head = Buffer.from(text).subarray(0, TEXT_BYTES).toString('utf8').replace(/\uFFFD$/, '');
+  return `${head}\n\n[unit cut at ${TEXT_BYTES} bytes]`;
 }
