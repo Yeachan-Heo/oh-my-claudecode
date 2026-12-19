@@ -73,6 +73,18 @@ jobs:
       - name: Run functional tests
         run: npm test -- --run
 
+      - name: Check native capability contract
+        run: npm run check:native-fusion
+
+      - name: Check native guidance projections
+        run: npm run native-guidance:check
+
+      - name: Run native Node test suites
+        run: npm run test:native-fusion
+
+      - name: Run native resync tests
+        run: npm run test:native-resync
+
       - name: Run subagent-lock performance test
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 

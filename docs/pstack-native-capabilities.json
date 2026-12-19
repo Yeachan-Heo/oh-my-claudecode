@@ -8994,17 +8994,23 @@
       },
       {
         "sourcePath": "skills/show-me-your-work/references/decision-log-template.tsv",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/decision-trail/index.ts",
+          "skills/show-me-your-work/SKILL.md"
+        ],
         "owner": "show-me-your-work",
-        "reason": "The show-me-your-work workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "The distinct native decision-trail writer owns the helper role and five-column header instead of carrying the upstream shell helper or six-column template. This is a structural rewrite only; behavior, concurrency and live evidence remain unproven."
       },
       {
         "sourcePath": "skills/show-me-your-work/scripts/log.sh",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/decision-trail/index.ts",
+          "skills/show-me-your-work/SKILL.md"
+        ],
         "owner": "show-me-your-work",
-        "reason": "The show-me-your-work workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "The distinct native decision-trail writer owns the helper role and five-column header instead of carrying the upstream shell helper or six-column template. This is a structural rewrite only; behavior, concurrency and live evidence remain unproven."
       },
       {
         "sourcePath": "skills/statechart/SKILL.md",
