@@ -9,7 +9,9 @@
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
  * OMC_GIT_GUARDRAILS=0 always wins over both. Without either, the hook
- * exits silently.
+ * exits silently. A team worker under OMC_TEAM_PR_FLOW=1 is held to the PR
+ * flow whatever OMC_GIT_GUARDRAILS says: it pushes only its own branch and
+ * never merges (scripts/lib/pr-flow-guard.mjs).
  *
  * Blocked operations (exit code 2, stderr shown to the model):
  *   git push                      - publishing history is not an agent decision
@@ -35,6 +37,10 @@ import {
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import { prFlowContext, prFlowMessage, prFlowViolation, pushAllowed } from './lib/pr-flow-guard.mjs';
+
+// The PR flow context of this call (scripts/lib/pr-flow-guard.mjs), set by main when a team worker runs under OMC_TEAM_PR_FLOW=1.
+let activePrFlow = null;
 
 const LABELS = {
   push: 'git push',
@@ -859,6 +865,8 @@ function destructiveLabel(tokens) {
   if (DESTRUCTIVE_SUBCOMMANDS.has(subcommand) && args.some((arg) => arg.includes(UNDECODED))) return UNDECODED_LABEL;
 
   if (subcommand === 'push') {
+    // Under the team PR flow the worker's own branch is pushed by design; main has already refused every other push.
+    if (activePrFlow && pushAllowed(args, activePrFlow)) return null;
     const options = optionsBeforeSeparator(args, [
       '--repo',
       '--push-option',
@@ -1157,7 +1165,8 @@ function snapshotTarget(target, directory, cleanLabel) {
 async function main() {
   const guard = process.env.OMC_GIT_GUARDRAILS;
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
-  if (guard === '0' && preserve === 'off') process.exit(0);
+  const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
+  if (guard === '0' && preserve === 'off' && !prFlowRequested) process.exit(0);
 
   const raw = await readStdin(3000);
   let payload = null;
@@ -1174,6 +1183,18 @@ async function main() {
   if (!command) process.exit(0);
   const data = payload && typeof payload === 'object' ? payload : {};
   const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+
+  // The team PR flow is enforced for workers whatever OMC_GIT_GUARDRAILS says.
+  const prFlow = prFlowContext(process.env, directory);
+  if (prFlow) {
+    const reason = prFlowViolation(command, prFlow);
+    if (reason) {
+      process.stderr.write(`${prFlowMessage(reason)}\n`);
+      process.exit(2);
+    }
+    activePrFlow = prFlow;
+  }
+
   const target = destructiveCommandLabel(command, directory);
   if (!target) process.exit(0);
   const { label } = target;

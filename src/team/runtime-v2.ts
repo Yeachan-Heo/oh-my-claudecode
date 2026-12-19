@@ -168,6 +168,7 @@ import {
   installWorktreeRootAgents,
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
+  resolveLeaderBranch,
 } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
@@ -866,24 +867,6 @@ export async function reconcileCommittedTeamServices(
   }
 }
 
-/**
- * Resolve the leader's current branch via `git branch --show-current` from cwd.
- * Throws if not a git repo or HEAD is detached.
- */
-function resolveLeaderBranch(cwd: string): string {
-  const out = execFileSync("git", ["branch", "--show-current"], {
-    cwd,
-    encoding: "utf-8",
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-  }).trim();
-  if (!out) {
-    throw new Error(
-      "auto-merge requires a non-detached leader branch (git branch --show-current returned empty)",
-    );
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------------------
 // Feature flag
@@ -6621,6 +6604,19 @@ export async function startTeamV2(
     process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
   );
 
+  // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
+  // against the leader branch. Auto-merge would merge those branches itself, so the two are exclusive.
+  const prFlow = process.env.OMC_TEAM_PR_FLOW === "1";
+  if (prFlow && config.autoMerge) {
+    throw new Error(
+      "PR flow excludes auto-merge: unset OMC_TEAM_PR_FLOW or drop autoMerge",
+    );
+  }
+  const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
+  if (prFlow && worktreeMode !== "named") {
+    worktreeMode = "named";
+  }
+
   // Auto-merge gate (M5 + M3 hardening). Forces worktreeMode='named' so each
   // worker has a real branch the orchestrator can merge from.
   let autoMergeLeaderBranch: string | undefined;
@@ -6894,7 +6890,18 @@ export async function startTeamV2(
       }
 
       try {
+        const resumeBranch = process.env.OMC_TEAM_RESUME_BRANCH;
+        if (resumeBranch && worktreeMode === "disabled") {
+          throw new Error(
+            "OMC_TEAM_RESUME_BRANCH needs a worktree mode other than disabled",
+          );
+        }
         if (worktreeMode !== "disabled") {
+          if (resumeBranch && workerNames.length > 1) {
+            throw new Error(
+              "OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it",
+            );
+          }
           for (const workerName of workerNames) {
             const worktree = ensureWorkerWorktree(
               sanitized,
@@ -6903,6 +6910,7 @@ export async function startTeamV2(
               {
                 mode: worktreeMode,
                 requireCleanLeader: true,
+                ...(resumeBranch ? { resumeBranch } : {}),
               },
             );
             if (worktree) workerWorktrees.set(workerName, worktree);
@@ -7018,6 +7026,7 @@ export async function startTeamV2(
           shouldInjectContract(prepared.role, prepared.agentType)
             ? { reviewerRole: true }
             : {}),
+          ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {

@@ -56,6 +56,12 @@ Config, manifest, worker identity, and status surfaces should expose the same lo
 
 Human status output should also surface the mode and worktree path/branch details enough for users to understand where worker changes live and whether cleanup preserved a dirty worktree.
 
+## Team PR flow and branch resume
+
+- `OMC_TEAM_PR_FLOW=1` (leader environment, off by default) turns on the team PR flow. The leader forces named worktrees, refuses to start with auto-merge (`PR flow excludes auto-merge`), and passes the switch to each worker through the worker environment. The worker overlay then asks the worker to push `omc-team/<team>/<worker>`, open or reuse a pull request with `gh pr create --fill --base <leader branch>`, and report `PR: <url>` in its completion result. A completion without a `PR: https://` line is refused by `transition-task-status`.
+- In worker Claude sessions the `PreToolUse` git guardrail enforces the flow whatever `OMC_GIT_GUARDRAILS` says. A worker pushes only its own branch, with `HEAD` or that branch as the refspec, and no force, delete, `--mirror`, `--all`, `--tags` or `git -C` push. `gh pr merge`, and any push to another branch, exit 2. Codex and Gemini workers get the publication step from the overlay text only.
+- `OMC_TEAM_RESUME_BRANCH=<branch>` (leader environment) makes the worker worktree check out that branch: an existing branch is used as it is, a missing one is created from the base ref. It names one branch, so it works with a single worker; the leader refuses to start more. The guard still expects the worker branch `omc-team/<team>/<worker>` under the PR flow, so a resumed branch is refused for pushes.
+
 ## Verification checklist for changes
 
 Use the source PRD/test-spec checklist when modifying this area. At minimum, changes should cover:
