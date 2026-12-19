@@ -65,7 +65,7 @@ function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: stri
   return { runner, calls, labels, comments };
 }
 
-const SETTINGS = { maxRounds: 8, autoReleaseDays: 3 };
+const SETTINGS = { maxRounds: 8 };
 
 describe('PR fleet record', () => {
   let root: string;
@@ -297,7 +297,7 @@ describe('PR fleet registry under concurrent writers', () => {
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
     state.prs['o/r#9'] = {
       repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
-      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null, releasedAt: null,
+      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(path, JSON.stringify(state));
@@ -340,9 +340,9 @@ describe('PR fleet settings and switch', () => {
   });
 
   it('takes the defaults when unset and refuses malformed values', () => {
-    expect(readFleetSettings({})).toEqual({ maxRounds: 8, autoReleaseDays: 3 });
-    expect(readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '5', OMC_FLEET_AUTO_RELEASE_DAYS: '0.5' })).toEqual({ maxRounds: 5, autoReleaseDays: 0.5 });
+    expect(readFleetSettings({})).toEqual({ maxRounds: 8 });
+    expect(readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '5' })).toEqual({ maxRounds: 5 });
     expect(() => readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '2.5' })).toThrow(/OMC_FLEET_MAX_ROUNDS/);
-    expect(() => readFleetSettings({ OMC_FLEET_AUTO_RELEASE_DAYS: 'soon' })).toThrow(/OMC_FLEET_AUTO_RELEASE_DAYS/);
+    expect(() => readFleetSettings({ OMC_FLEET_MAX_ROUNDS: 'soon' })).toThrow(/OMC_FLEET_MAX_ROUNDS/);
   });
 });
