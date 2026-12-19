@@ -135,10 +135,12 @@ node "$S" cache-stale
 
 The fix for a missing or outdated CLAUDE.md (the rule of "Fix: Missing/Outdated CLAUDE.md" in the skill, whose condition the skill keeps):
 
-Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script of the active plugin, never from a download. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. The script writes the plugin's own `docs/CLAUDE.md` block (`global` is the overwrite style: the text of the file outside the OMC block stays), backs up an existing file to `CLAUDE.md.bak-<UTC time>-<pid>` before it changes it, and refuses a symlinked target. It also installs the `wiki` skill into the configuration directory, as the setup does. Run this block whole, in one Bash call:
+Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script of the active plugin, never from a download. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. The script writes the plugin's own `docs/CLAUDE.md` block. The block keeps the layout the configuration directory already has: when `CLAUDE-omc.md` exists (the file-split layout that Step 4 accepts), the script runs in `preserve` style, which writes the block to `CLAUDE-omc.md` and keeps the text of CLAUDE.md and its `@CLAUDE-omc.md` import; otherwise it runs in `overwrite` style, which keeps the text of the file outside the OMC block and deletes no file. The script backs up an existing file before it changes it, and its `Coordinator backup:` lines give each path. It refuses a symlinked target. It also installs the `wiki` skill into the configuration directory, as the setup does. Run this block whole, in one Bash call:
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
-bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global
+. "$H/config-dir.sh" || exit 1
+STYLE=overwrite; if [ -e "$C/CLAUDE-omc.md" ] || [ -L "$C/CLAUDE-omc.md" ]; then STYLE=preserve; fi
+bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global "$STYLE"
 ```
 Report the script's output as it is: its `Coordinator backup:` lines name the backups. If it exits with 1, do not retry it and do not copy or write CLAUDE.md by hand; its `Coordinator rollback path:` lines say what it restored.
 
