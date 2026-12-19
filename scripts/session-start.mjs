@@ -25,6 +25,9 @@ import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// Detached skill-curator run (OMC_SKILL_CURATOR=1): argv flag and the child's overall deadline.
+const SKILL_CURATOR_FLAG = '--run-skill-curator';
+const SKILL_CURATOR_DEADLINE_MS = 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1473,6 +1476,40 @@ async function refreshUpdateCacheAndExit() {
   process.exit(0);
 }
 
+// Skill curator (OMC_SKILL_CURATOR=1): a detached child checks the run schedule and, when a pass is due, runs it. The
+// session start neither waits for the child nor adds any context.
+function runSkillCuratorInBackground() {
+  if (process.env.OMC_SKILL_CURATOR !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, SKILL_CURATOR_FLAG], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The curator is best-effort and must never affect hook output.
+  }
+}
+
+// Detached child entrypoint: one schedule check and at most one curation pass, then exit.
+async function runSkillCuratorAndExit() {
+  const deadline = setTimeout(() => process.exit(0), SKILL_CURATOR_DEADLINE_MS);
+  deadline.unref();
+  try {
+    const { runSkillCuratorAtSessionStart } = await import(
+      pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'curator-scan.js')).href
+    );
+    runSkillCuratorAtSessionStart(Date.now());
+  } catch {
+    // dist/ is missing or the pass failed: a detached child has nowhere to report it.
+  }
+  clearTimeout(deadline);
+  process.exit(0);
+}
+
 // Check if HUD is properly installed (with retry for race conditions)
 async function checkHudInstallation(retryCount = 0) {
   const hudDir = join(configDir, 'hud');
@@ -1758,6 +1795,7 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      runSkillCuratorInBackground();
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -1784,6 +1822,7 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    runSkillCuratorInBackground();
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2379,6 +2418,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, toolFailureCleanupMaxLifetimeMs(stabilizationMs, Number(process.argv[5])))
     .catch(() => {})
     .finally(() => process.exit(0));
+} else if (process.argv[2] === SKILL_CURATOR_FLAG) {
+  runSkillCuratorAndExit();
 } else {
   main();
 }

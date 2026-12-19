@@ -1,9 +1,9 @@
 /**
- * Hook side of the skill curator: the lock guard of scripts/pre-tool-enforcer.mjs (sub-step d). Every hook run gets its
- * own temporary home and OMC_HOME.
+ * Hook side of the skill curator: the lock guard of scripts/pre-tool-enforcer.mjs (sub-step d) and the switch that keeps
+ * the session-start trigger silent (sub-step e). Every hook run gets its own temporary home and OMC_HOME.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -16,6 +16,9 @@ import { spawnSync } from 'child_process';
 import { setSkillFlag } from '../hooks/learner/curator.js';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
+const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
+const SKILL_CURATOR_CHILD_FLAG = '--run-skill-curator';
+const DIST_CURATOR_SCAN = join(process.cwd(), 'dist', 'hooks', 'learner', 'curator-scan.js');
 
 let tmp = '';
 let homeDir = '';
@@ -148,4 +151,104 @@ describe('multi-repo path gate (scripts/lib/skill-curator-lock.mjs)', () => {
     expect(`${gate.stdout}${gate.stderr}`).toMatch(/multirepo-paths gate: (OK|FAIL)/);
     expect(gate.stderr).not.toMatch(/skill-curator-lock\.mjs/);
   });
+});
+
+describe('skill curator session-start trigger (sub-step e)', () => {
+  it('writes no curator state when OMC_SKILL_CURATOR is off', () => {
+    const payload = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ses-off', cwd: tmp });
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT], {
+      input: payload,
+      env: hookEnv({ OMC_SKILL_CURATOR: undefined }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(omcHome, 'state', 'skill-curator', 'state.json'))).toBe(false);
+  });
+});
+
+describe('skill curator session-start trigger with the switch on', () => {
+  // The detached child loads dist/hooks/learner/curator-scan.js. A fresh checkout has no dist/, so it is built here.
+  beforeAll(() => {
+    if (existsSync(DIST_CURATOR_SCAN)) return;
+    const build = spawnSync(process.execPath, [join(process.cwd(), 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.build.json'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 600000,
+      windowsHide: true,
+    });
+    expect(build.status, `${build.stdout}${build.stderr}`).toBe(0);
+    expect(existsSync(DIST_CURATOR_SCAN)).toBe(true);
+  }, 600000);
+
+  it('the detached child records the start of an observation run', () => {
+    const home = join(tmp, 'omc-home-child-on');
+    const before = Date.now();
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT, SKILL_CURATOR_CHILD_FLAG], {
+      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    const stateFile = join(home, 'state', 'skill-curator', 'state.json');
+    expect(existsSync(stateFile), 'the child wrote no curator state').toBe(true);
+    const schedule = JSON.parse(readFileSync(stateFile, 'utf8'));
+    expect(schedule.trackingStartedAt).toBeGreaterThanOrEqual(before);
+    expect(schedule.trackingStartedAt).toBeLessThanOrEqual(Date.now());
+    expect(schedule.sessionStartAt).toBe(schedule.trackingStartedAt);
+  }, 60000);
+
+  it('the detached child writes nothing when the switch is off', () => {
+    const home = join(tmp, 'omc-home-child-off');
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT, SKILL_CURATOR_CHILD_FLAG], {
+      env: hookEnv({ OMC_SKILL_CURATOR: undefined, OMC_HOME: home }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(home, 'state', 'skill-curator', 'state.json'))).toBe(false);
+  }, 60000);
+
+  // A SessionStart payload reaches the child through runSkillCuratorInBackground(). The child is detached, so the test
+  // polls for its state file within a bounded wait.
+  async function sessionStartWithSwitchOn(cwd: string, home: string): Promise<boolean> {
+    const payload = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ses-on', cwd });
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT], {
+      input: payload,
+      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const stateFile = join(home, 'state', 'skill-curator', 'state.json');
+    const deadline = Date.now() + 30000;
+    while (!existsSync(stateFile) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return existsSync(stateFile);
+  }
+
+  it('a SessionStart outside a workspace starts the curator child', async () => {
+    // No .git or .omc-workspace marker: the no-workspace branch of main() runs runSkillCuratorInBackground().
+    const cwd = join(tmp, 'no-workspace');
+    mkdirSync(cwd, { recursive: true });
+
+    expect(await sessionStartWithSwitchOn(cwd, join(tmp, 'omc-home-start-nows'))).toBe(true);
+  }, 60000);
+
+  it('a SessionStart inside a workspace starts the curator child', async () => {
+    // A .git marker is the workspace anchor validateCwd accepts (see session-start-cache-cleanup.test.ts).
+    const cwd = join(tmp, 'workspace');
+    mkdirSync(join(cwd, '.git'), { recursive: true });
+    mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
+
+    expect(await sessionStartWithSwitchOn(cwd, join(tmp, 'omc-home-start-ws'))).toBe(true);
+  }, 60000);
 });
