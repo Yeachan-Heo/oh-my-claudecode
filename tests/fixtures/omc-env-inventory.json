@@ -890,6 +890,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -967,10 +971,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
