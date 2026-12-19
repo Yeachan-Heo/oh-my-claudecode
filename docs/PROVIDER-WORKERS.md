@@ -54,6 +54,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `advisor.limits.perTask`, `advisor.limits.perGroup`, `advisor.limits.topSlots`, `advisor.limits.queueWaitMs` | integer | `4`, `4`, `2`, `15000` | Consultation limit per task and per group, top-model bucket slots and the wait in its queue. |
 | `rescue.mode`, `rescue.threshold`, `rescue.advisorLimit` | `off`, `shadow`, `active`; integers | `off`, `2`, `2` | Rescue hooks. |
 | `batch.baseUrl`, `batch.wireApi`, `batch.apiKeyEnv` | URL or null, string or null, variable name or null | null, null, null | Batch engine (see the batch chapter). |
+| `router.enabled`, `router.module`, `router.virtualModels`, `router.timeoutMs` | boolean; absolute path or null; model ids; integer | `false`, `null`, `[]`, `2000` | Request router for virtual model ids, see "Request router". |
 
 Key sources are read only by `provider-key-helper.cjs`, in memory, and are never printed. Error messages name fields, never key values or key file paths.
 
@@ -64,6 +65,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | Variable | Default | Scope |
 |---|---|---|
 | `OMC_PROVIDER_PROFILES_FILE` | `$XDG_CONFIG_HOME/claude-omc/providers.jsonc`, else `$HOME/.config/claude-omc/providers.jsonc` | All tools: path of the profiles file. |
+| `OMC_PROVIDER_ROUTER` | off | Profile loader: `1` sets `router.enabled`. |
 | `OMC_PROVIDER_PROFILE` | `defaultProfile`, else the only profile | All tools: name of the profile. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |
 | `OMC_PROVIDER_SETTINGS_FILE` | unset | Set by the session settings: the `--settings` copy of the session. |
@@ -512,6 +514,10 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - Subagents: an account may list `roles` (for example `["executor"]`). A request of a subagent whose role (`accounts/agents/<session>/<agent>.json` in the profile state directory, written by its start hook) is listed by some account takes the first free account that lists it; this writes no session entry. A subagent of a pinned session (its own pin or the global one) keeps the pin and takes no role account. A subagent with no role file, or with no free account of its role, takes the session's account. The role file is named by the `agent_id` of the SubagentStart hook, and the gateway matches it against the request header `x-claude-code-agent-id`. That the two ids are equal is an assumption that is not verified on a real host. To check it: start the gateway with `--record-headers-file <file>` (the pool records its answers too), run a provider session that starts subagents, then run `node scripts/provider/probe-agent-id.cjs <file> <state dir>/accounts/agents/<session id>`. The verdict `equal` confirms the mapping; `affix` means the gateway must normalize the id; `none` means no link, so every subagent takes its session's account and roles do nothing.
 - Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
 - `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
+
+### Request router
+
+With `router.enabled` (or `OMC_PROVIDER_ROUTER=1`) a request whose `model` is one of `router.virtualModels` goes to the module at `router.module` (an absolute path to a CommonJS file that exports `route(request, ctx)`). Put a virtual id in `models.<tier>.id` so that Claude Code sends it. Other requests pass unchanged, byte for byte. The module answers `{ model, effort?, state? }`: `model` is the id of a tier model of the profile, `effort` is `low`, `medium`, `high`, `xhigh` or `max`, and `state` is given back to the module on the next request of the same session. `request` holds `model`, `effort` (the client's), `reason` (`user`; `continuation` for a tool result; `retry` for the same body within 60 seconds; `direct` for a request without tools), `previous` (the model routed last in the session), `state`, `sessionId`, `agentId`, `messages` and `hasImages`. `ctx.models` maps the tiers to their ids. The answer must arrive within `router.timeoutMs`. A missing, malformed or late answer gets 502 `api_error` and no request reaches the provider. The provider's answer to a routed request names the virtual id to the client: the `message_start` event of a stream and the top-level `model` of a JSON answer are set back to the id the client sent. The session state is kept in `<state dir>/route/<session>.json` (0600, forgotten after 7 days); a `direct` request does not write it. `route/journal.jsonl` gets one row per decision with no request content, and `/health` counts `routes`.
 
 ### Limits of what the proxy guarantees
 

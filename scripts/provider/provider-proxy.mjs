@@ -69,6 +69,7 @@ const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 const wire = require('./lib/wire.cjs');
+const routerLib = require('./lib/router.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
@@ -1005,6 +1006,39 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
+// Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
+// (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
+// again, and an answer whose text cannot be rewritten is sent as it came.
+function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
+  const statusCode = upstreamRes.statusCode;
+  if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
+    return new Promise((done) => {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.flushHeaders();
+      pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
+    });
+  }
+  return collectBody(upstreamRes, maxBytes).then((buffer) => {
+    if (buffer === null) {
+      sendJson(res, 502, errorBody('upstream answer is too large or broke off'));
+      return;
+    }
+    const decoded = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    const isStream = String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream');
+    const rewritten = decoded === null ? null : (isStream
+      ? routerLib.rewriteFirstEvent(decoded, virtualModel)
+      : routerLib.rewriteJsonModel(decoded, virtualModel));
+    if (rewritten === null) {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.end(buffer);
+      return;
+    }
+    const out = Buffer.from(rewritten, 'utf8');
+    res.writeHead(statusCode, upstreamRes.statusMessage, [...keptHeaders(upstreamRes.rawHeaders), 'content-length', String(out.length)]);
+    res.end(out);
+  });
+}
+
 // auth: { key } for a single key source, or { pool, env } for the account pool (opts.pool).
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
@@ -1014,6 +1048,11 @@ function startServer(opts, auth, clientToken, onReady) {
   // Every text the log may print is redacted against the keys of the pools in use and the client token.
   const secretsOf = () => (pool ? [...pool.secrets, ...(fallback ? fallback.pool.secrets : [])] : [key, clientToken]);
   const logger = createLogger(stateDir, opts.logMaxBytes, secretsOf);
+  // The router of the profile (router.enabled): answers the model of a virtual model request, see lib/router.cjs.
+  const router = opts.routerModule ? routerLib.createRouter({
+    stateDir, mod: opts.routerModule, virtualModels: opts.profile.router.virtualModels, timeoutMs: opts.profile.router.timeoutMs,
+    models: opts.profile.models, logger,
+  }) : null;
   // Pool: all accounts share one global limit (per-account limit times the accounts) and each account has its own limit.
   const gate = createGate(pool ? () => perAccount * Math.max(1, pool.accountCount()) : opts.maxConcurrency);
   // One gate per account of a pool, `limitPerAccount` requests at a time.
@@ -1041,7 +1080,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, routes: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -1059,6 +1098,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
   const writeCounters = () => {
     try {
@@ -1081,6 +1121,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
 
   function clearIdle() {
@@ -1181,21 +1222,43 @@ function startServer(opts, auth, clientToken, onReady) {
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
       }
+      // The router goes first: the model it names decides the account route and the wire translation below.
+      let clientBody = body.body;
+      let virtualModel = null;
+      if (router) {
+        let routed = null;
+        try {
+          routed = await router.route(body.body, {
+            method: req.method, pathOnly, session: req.headers['x-claude-code-session-id'], agentId: req.headers['x-claude-code-agent-id'],
+          });
+        } catch (error) {
+          logger.line(`route refused: ${error.code ?? 'error'}`);
+          status = 502;
+          sendJson(res, 502, wireErrorBody(502, 'the request could not be routed'));
+          return;
+        }
+        if (routed) {
+          clientBody = routed.body;
+          virtualModel = routed.from;
+          counters.routes++;
+        }
+      }
       let route = null;
       try {
-        route = wireRoute(models, req.method, pathOnly, body.body, toolIdsFor(req.headers));
+        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
       } catch (error) {
         if (!(error instanceof wire.WireError)) throw error;
         status = error.status;
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
-      const payload = route ? route.body : body.body;
+      if (route && virtualModel !== null) route.model = virtualModel;
+      const payload = route ? route.body : clientBody;
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target };
       if (pool) {
         const outcome = await poolRequest({
           req, res, body: payload, xlate: route, route: mainRoute, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
-          agent: req.headers['x-claude-code-agent-id'],
+          agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
         attempts = outcome.attempts;
@@ -1224,6 +1287,7 @@ function startServer(opts, auth, clientToken, onReady) {
             status = code;
             if (wasRetried) counters.retry_successes++;
             if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
+            else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, opts.maxBufferedBodyBytes);
             else await forward(res, upstreamRes, [], false);
             return;
           }
@@ -1300,7 +1364,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
-  async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env }) {
+  async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
     const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
     if (xlate) headers['accept-encoding'] = 'identity';
@@ -1320,6 +1384,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (code >= 200 && code < 400) {
       accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
       if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secretsOf());
+      else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, options.maxBufferedBodyBytes);
       else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
@@ -1446,7 +1511,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // twice on the account, then once on the next account without a bench, then answered. When no account is free, the request
   // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. `xlate` is
   // the translation of the request (null when it goes to the provider unchanged). Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, xlate, ctx, abort, session, agent, route, allowFallback = true }) {
+  async function poolRequest({ req, res, body, xlate, ctx, abort, session, agent, virtualModel = null, route, allowFallback = true }) {
     // env is the environment of the route: the fallback profile's own when the request is on the fallback route.
     const { pool, gateOf, env } = route;
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1473,7 +1538,7 @@ function startServer(opts, auth, clientToken, onReady) {
         const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session, req) : null;
         if (via) {
           const nested = await poolRequest({
-            req, res, body: via.body, xlate: via.xlate, ctx: via.ctx, abort, session, agent, route: via.route, allowFallback: false,
+            req, res, body: via.body, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
           });
           return { ...nested, attempts: attempts + nested.attempts };
         }
@@ -1491,7 +1556,7 @@ function startServer(opts, auth, clientToken, onReady) {
       attempts += 1;
       let outcome;
       try {
-        outcome = await oneAttempt({ req, res, body, xlate, ctx, abort, key: pool.key(account), account, session, pool, env });
+        outcome = await oneAttempt({ req, res, body, xlate, ctx, abort, key: pool.key(account), account, session, pool, env, virtualModel });
       } finally {
         slot();
       }
@@ -1708,6 +1773,14 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.profile && opts.profile.router.enabled) {
+    try {
+      opts.routerModule = routerLib.loadModule(opts.profile.router.module);
+    } catch (error) {
+      process.stderr.write(`provider-proxy: the router module cannot be loaded: ${error.code ?? 'error'}\n`);
+      return EXIT.CONFIG;
+    }
+  }
   if (opts.pool) {
     const pool = createAccountPool(opts.profile, env, token, (line) => process.stderr.write(`provider-proxy: ${line}\n`));
     if (pool.usableCount() === 0) {
