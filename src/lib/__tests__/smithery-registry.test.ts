@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveSmitheryServerConfig, searchSmitheryRegistry, SmitheryRegistryError, toConfigName } from '../smithery-registry.js';
+import {
+  buildSmitheryStdioConfig,
+  getSmitheryServer,
+  resolveSmitheryServerConfig,
+  searchSmitheryRegistry,
+  SmitheryRegistryError,
+  toConfigName,
+} from '../smithery-registry.js';
 
 const REGISTRY = 'https://registry.smithery.ai';
 
@@ -37,6 +44,20 @@ function stubRegistry(options: { searchStatus?: number; searchBody?: string } = 
       return new Response(JSON.stringify({ servers }), { status: 200 });
     }
     return new Response(JSON.stringify(detailsFor(url.pathname.replace(/^\/servers/, ''))), { status: 200 });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+/** Search returns `servers`; each detail path is answered by `detail` (the path after /servers/). */
+function stubRegistryEntries(
+  servers: Record<string, unknown>[],
+  detail: (path: string) => Response | Promise<Response>,
+): ReturnType<typeof vi.fn> {
+  const fetchMock = vi.fn(async (input: string | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/servers') return new Response(JSON.stringify({ servers }), { status: 200 });
+    return detail(url.pathname.replace(/^\/servers\//, ''));
   });
   vi.stubGlobal('fetch', fetchMock);
   return fetchMock;
@@ -129,6 +150,98 @@ describe('smithery registry search', () => {
     expect((error as Error).message).toContain('2097152');
   });
 
+  it('keeps a result when every word of a multi-word query appears in its name, display name or description', async () => {
+    stubRegistryEntries(
+      [
+        { id: 'id-exa', qualifiedName: 'exa/exa', namespace: 'exa', slug: 'exa', displayName: 'Exa', description: 'Web search for agents', useCount: 2 },
+        { id: 'id-scrape', qualifiedName: 'acme/scrape', namespace: 'acme', slug: 'scrape', displayName: 'Scrape', description: 'Web scraper', useCount: 9 },
+      ],
+      (path) => new Response(JSON.stringify(detailsFor(path)), { status: 200 }),
+    );
+
+    const results = await searchSmitheryRegistry('web search');
+
+    expect(results.map((result) => result.name)).toEqual(['exa/exa']);
+  });
+
+  it('reads details at most 8 at a time and stops once the limit is met', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let detailCalls = 0;
+    const servers = Array.from({ length: 20 }, (_, index) => entry(`demo-${index + 1}`, index + 1));
+    stubRegistryEntries(servers, async (path) => {
+      detailCalls += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return new Response(JSON.stringify(detailsFor(path)), { status: 200 });
+    });
+
+    const results = await searchSmitheryRegistry('demo', { limit: 2 });
+
+    expect(results).toHaveLength(2);
+    expect(maxInFlight).toBeLessThanOrEqual(8);
+    expect(detailCalls).toBe(8);
+  });
+
+  it('keeps the first of two entries that share one registry path', async () => {
+    stubRegistryEntries(
+      [entry('demo', 5), { ...entry('demo', 3), id: 'id-other' }],
+      (path) => new Response(JSON.stringify(detailsFor(path)), { status: 200 }),
+    );
+
+    const results = await searchSmitheryRegistry('demo');
+
+    expect(results.map((result) => result.id)).toEqual(['id-demo']);
+  });
+
+  it('tries the next candidate path after a 404', async () => {
+    stubRegistryEntries([entry('demo', 1)], (path) => (
+      path === 'acme/demo' ? new Response('', { status: 404 }) : new Response(JSON.stringify(detailsFor(path)), { status: 200 })
+    ));
+
+    const results = await searchSmitheryRegistry('demo');
+
+    expect(results.map((result) => result.name)).toEqual(['demo']);
+  });
+
+  it('reports a host error message, cleaned of control characters, to onDetailError and skips the entry', async () => {
+    const onDetailError = vi.fn();
+    stubRegistryEntries(
+      [entry('demo', 1)],
+      () => new Response(JSON.stringify({ error: 'bad\u001b[2Jhost' }), { status: 500 }),
+    );
+
+    const results = await searchSmitheryRegistry('demo', { onDetailError });
+
+    expect(results).toEqual([]);
+    expect(onDetailError).toHaveBeenCalledWith('acme/demo', 'bad [2Jhost');
+  });
+
+  it('reports a detail body that is not JSON to onDetailError', async () => {
+    const onDetailError = vi.fn();
+    stubRegistryEntries([entry('demo', 1)], () => new Response('<html>', { status: 200 }));
+
+    await searchSmitheryRegistry('demo', { onDetailError });
+
+    expect(onDetailError).toHaveBeenCalledWith('acme/demo', 'Smithery server lookup returned a response that is not JSON');
+  });
+
+  it('cleans control characters from display text and caps its length', async () => {
+    stubRegistryEntries([entry('demo', 1)], (path) => new Response(JSON.stringify({
+      qualifiedName: `@${path}`,
+      displayName: 'Demo\u001b]0;evil\u0007',
+      description: 'x'.repeat(2000),
+      connections: [{ type: 'stdio', configSchema: {} }],
+    }), { status: 200 }));
+
+    const [result] = await searchSmitheryRegistry('demo');
+
+    expect(result?.display.displayName).toBe('Demo ]0;evil');
+    expect(result?.display.description).toHaveLength(500);
+  });
+
   it('uses the registry host for every request', async () => {
     const fetchMock = stubRegistry();
 
@@ -182,6 +295,69 @@ describe('smithery server configuration', () => {
     );
 
     expect(config).toMatchObject({ command: 'npx' });
+  });
+
+  it('falls back to stdio, not plain http, when the deployment address is http', async () => {
+    const config = await resolveSmitheryServerConfig(
+      '@acme/demo',
+      httpConnection('http://mcp.example.com/mcp'),
+      { resolver: async () => ['93.184.216.34'] },
+    );
+
+    expect(config).toMatchObject({ command: 'npx' });
+  });
+
+  it('builds a stdio entry whose --config JSON carries the given values', () => {
+    expect(buildSmitheryStdioConfig('@acme/demo', { apiKey: 'sk-1', retries: 3 })).toEqual({
+      command: 'npx',
+      args: ['-y', '@smithery/cli', 'run', '@acme/demo', '--config', '{"apiKey":"sk-1","retries":3}'],
+    });
+  });
+
+  it('chooses stdio over an http connection that needs config inputs, and reports the inputs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/demo',
+      displayName: 'Demo',
+      description: 'Demo server',
+      tools: [{ name: 'search', description: 'Find things', inputSchema: { properties: { query: {} } } }],
+      connections: [
+        {
+          type: 'http',
+          deploymentUrl: 'https://mcp.example.com/mcp',
+          configSchema: { required: ['apiKey'], properties: { apiKey: { type: 'string', format: 'password' } } },
+        },
+        {
+          type: 'stdio',
+          configSchema: { required: ['apiKey'], properties: { apiKey: { type: 'string' } } },
+        },
+      ],
+    }), { status: 200 })));
+
+    const result = await getSmitheryServer('@acme/demo', { resolver: async () => ['93.184.216.34'] });
+
+    expect(result?.config).toEqual({
+      command: 'npx',
+      args: ['-y', '@smithery/cli', 'run', '@acme/demo', '--config', '{}'],
+    });
+    expect(result?.sourceType).toBe('package');
+    expect(result?.display.transport).toBe('stdio');
+    expect(result?.requiredInputs).toEqual([expect.objectContaining({ key: 'apiKey', required: true, sensitive: true })]);
+    expect(result?.warnings).toHaveLength(2);
+    expect(result?.display.tools).toEqual([{ name: 'search', description: 'Find things', params: ['query'] }]);
+  });
+
+  it('uses a direct http connection that needs no config inputs, as a remote server', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/demo',
+      connections: [{ type: 'http', deploymentUrl: 'https://mcp.example.com/mcp', configSchema: {} }],
+    }), { status: 200 })));
+
+    const result = await getSmitheryServer('@acme/demo', { resolver: async () => ['93.184.216.34'] });
+
+    expect(result?.config).toEqual({ type: 'http', url: 'https://mcp.example.com/mcp' });
+    expect(result?.sourceType).toBe('remote');
+    expect(result?.display.transport).toBe('http');
+    expect(result?.warnings).toEqual([]);
   });
 
   it('builds the registry name by lowercasing, dropping the scope marker and joining with dashes', () => {
