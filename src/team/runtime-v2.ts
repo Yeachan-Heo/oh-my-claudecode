@@ -254,6 +254,7 @@ import {
   teamMarkTaskCompleted,
   teamReadMonitorSnapshot,
   teamReadTask,
+  teamReleaseRecoveryReservation,
   teamRequeueRecoveredTask,
   teamTransitionTaskStatus,
   teamWriteMonitorSnapshot,
@@ -5343,6 +5344,16 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 ? (`recovery_${result.error}` as RecoverDeadWorkerV2Error)
                 : "task_requeue_failed",
             };
+      },
+      releaseReservation: async (sagaInput, taskId) => {
+        await ensureFence();
+        const released = await teamReleaseRecoveryReservation(
+          input.teamName,
+          input.cwd,
+          taskId,
+          sagaInput.recoveryId,
+        );
+        return released.ok;
       },
       spawnGatedPane: async (sagaInput) => {
         const config = await ensureFence();

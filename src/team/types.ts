@@ -223,6 +223,10 @@ export type TaskRecoveryRequeueResult =
   | { ok: true; task: TeamTaskV2; reservation: TeamTaskRecoveryReservation; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'task_requeue_failed' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' | 'claim_conflict' };
 
+export type TaskRecoveryReleaseResult =
+  | { ok: true; task: TeamTaskV2 }
+  | { ok: false; error: 'task_not_found' | 'claim_conflict' };
+
 export type TaskRecoveryAdoptionResult =
   | { ok: true; task: TeamTaskV2; claimToken: string; checkpoint: TaskRecoveryCheckpoint; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' };
