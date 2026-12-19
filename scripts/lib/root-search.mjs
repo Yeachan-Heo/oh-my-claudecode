@@ -13,6 +13,13 @@ const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // The characters that make a path segment a glob rather than a name.
 const GLOB_CHARACTER = /[*?[\]{}]/;
+// A search limited to this many levels or fewer is not recursive in the sense of the guard (find -maxdepth, tree -L, du and rg or fd -d).
+const SHALLOW_DEPTH = 3;
+// Words the shell reads before the command it runs (if, then, do...): the command after them is the one that runs.
+const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '!', '{', '}']);
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+// These read standard input when they get no path, so a command fed by a pipe does not search the working directory.
+const STDIN_SEARCHERS = new Set(['rg', 'ag', 'ack']);
 // $HOME and ${HOME}, bare or in double quotes, with an optional slash: the home directory in a word the shell expands.
 const HOME_VARIABLE = /^"?\$\{?HOME\}?\/?"?$/;
 // A short option cluster (-r, -rn, -R) or a long one written with its dashes.
@@ -41,7 +48,8 @@ function homeOf(home) {
 // when tilde is true (a Bash word that starts with an unquoted ~, and the path fields of the tools).
 function absolutePath(text, ctx, tilde) {
   if (tilde && (text === '~' || text.startsWith('~/'))) return ctx.home === null ? null : resolve(ctx.home, text.slice(2));
-  return isAbsolute(text) ? text : resolve(ctx.cwd, text);
+  if (isAbsolute(text)) return text;
+  return ctx.cwd === null ? null : resolve(ctx.cwd, text);
 }
 
 function refusalText(root, home) {
@@ -67,26 +75,28 @@ function searchPath(path, ctx) {
   return absolutePath(path, ctx, true);
 }
 
-// The literal directory an absolute or ~ Glob pattern starts from, when the pattern has a ** segment: the segments before the first
-// glob segment. /**/x gives /, /home/*\/** gives /home, ~/**\/x gives ~. Null for a relative pattern or one without **.
-function globRootOf(pattern) {
-  if (!(isAbsolute(pattern) || pattern === '~' || pattern.startsWith('~/'))) return null;
-  const segments = pattern.split('/');
-  if (!segments.includes('**')) return null;
+// The literal directory a Glob pattern starts from: the segments before the first glob segment. /**/x gives '', ~/**\/x gives ~,
+// projekty/*\/**\/x gives projekty.
+function globLiteralOf(pattern) {
   const literal = [];
-  for (const segment of segments) {
+  for (const segment of pattern.split('/')) {
     if (GLOB_CHARACTER.test(segment)) break;
     literal.push(segment);
   }
-  return literal.join('/') || '/';
+  return literal.join('/');
 }
 
-// The Glob path is judged as the directory the pattern starts from when that is broad, otherwise as the path field (or the working
-// directory when the field is missing).
+// A Glob with a ** segment reads every file below the directory its pattern starts from: an absolute or ~ pattern names it, and a relative
+// one is below the path field (or the working directory when the field is missing). A pattern without ** reads one level and is not judged.
 function globTarget(input, ctx) {
-  const root = typeof input.pattern === 'string' ? globRootOf(input.pattern) : null;
-  const found = root === null ? null : rootAt(absolutePath(root, ctx, true), ctx);
-  return found ?? rootAt(searchPath(input.path, ctx), ctx);
+  if (typeof input.pattern !== 'string') return rootAt(searchPath(input.path, ctx), ctx);
+  if (!input.pattern.split('/').includes('**')) return null;
+  const literal = globLiteralOf(input.pattern);
+  if (isAbsolute(input.pattern) || input.pattern === '~' || input.pattern.startsWith('~/')) {
+    return rootAt(absolutePath(literal || '/', ctx, true), ctx);
+  }
+  const base = searchPath(input.path, ctx);
+  return rootAt(literal === '' ? base : resolve(base, literal), ctx);
 }
 
 // The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME} (with the quotes and the slash it may have);
@@ -98,16 +108,19 @@ function bashOperand(word, src, ctx) {
   return absolutePath(wordValue(word, src), ctx, tilde);
 }
 
-// The simple commands of a token list, each as its word tokens. A redirection leaves out its target word, a here-document has none.
+// The simple commands of a token list, each as its word tokens and whether a pipe feeds it. A redirection leaves out its target word,
+// a here-document has none.
 function simpleCommands(tokens) {
   const commands = [];
   let words = [];
+  let piped = false;
   let skipTarget = false;
   for (const token of tokens) {
     if (token.type === 'op') {
-      if (words.length > 0) commands.push(words);
+      if (words.length > 0) commands.push({ words, piped });
       words = [];
       skipTarget = false;
+      piped = token.value === '|' || token.value === '|&';
     } else if (token.type === 'redir') {
       if (token.target === undefined) skipTarget = true;
     } else if (token.type === 'word') {
@@ -115,7 +128,7 @@ function simpleCommands(tokens) {
       else words.push(token);
     }
   }
-  if (words.length > 0) commands.push(words);
+  if (words.length > 0) commands.push({ words, piped });
   return commands;
 }
 
@@ -142,11 +155,32 @@ function findOperands(args) {
 
 const positionals = (args) => args.filter((arg) => !isOption(arg.text));
 
+// The option letter of a short cluster that takes a value (the -t of -tpy, the -A of -A2): its value is the rest of the word, or the next word.
+const valueLetter = (text, valued) => [...text.slice(1)].find((letter) => valued.short.includes(letter));
+
+// The arguments without the values of the options that take one. The options themselves stay, so the flags are still read.
+function withoutOptionValues(args, valued) {
+  const kept = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const { text } = args[i];
+    kept.push(args[i]);
+    if (text.startsWith('--')) {
+      if (!text.includes('=') && valued.long.includes(text)) i += 1;
+    } else if (isShortCluster(text)) {
+      const letter = valueLetter(text, valued);
+      if (letter !== undefined && text.indexOf(letter) === text.length - 1) i += 1;
+    }
+  }
+  return kept;
+}
+
 // The operands of a pattern search (grep, rg, ag, ack): the first operand is the pattern, unless -e or -f gives one, or --files
 // lists files without a pattern.
-function patternOperands(args) {
-  const paths = positionals(args);
-  const patternGiven = args.some((arg) => /^(-e|-f|--regexp|--file)(=|$)/.test(arg.text));
+function patternOperands(args, valued) {
+  const paths = positionals(withoutOptionValues(args, valued));
+  const patternGiven = args.some(
+    (arg) => /^--(regexp|file)(=|$)/.test(arg.text) || (isShortCluster(arg.text) && ['e', 'f'].includes(valueLetter(arg.text, valued))),
+  );
   const noPattern = args.some((arg) => arg.text === '--files');
   return patternGiven || noPattern ? paths : paths.slice(1);
 }
@@ -155,20 +189,90 @@ const recursiveGrep = (arg) =>
   arg.text === '--recursive' || arg.text === '--dereference-recursive' || (isShortCluster(arg.text) && /[rR]/.test(arg.text));
 const recursiveLs = (arg) => isShortCluster(arg.text) && arg.text.includes('R');
 
+// The options that take a value, per searcher (see withoutOptionValues). Their values are not operands. Long names take the value
+// as the next word unless written with =.
+const FD_VALUES = {
+  short: 'dtEeSojc',
+  long: [
+    '--base-directory', '--changed-before', '--changed-within', '--color', '--exclude', '--extension', '--format',
+    '--ignore-file', '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--owner', '--path-separator',
+    '--search-path', '--size', '--threads', '--type',
+  ],
+};
+const VALUE_OPTIONS = {
+  rg: {
+    short: 'ABCdEefgjmMrtT',
+    long: [
+      '--after-context', '--before-context', '--color', '--colors', '--context', '--context-separator', '--dfa-size-limit',
+      '--encoding', '--engine', '--field-context-separator', '--field-match-separator', '--file', '--glob', '--hostname-bin',
+      '--hyperlink-format', '--iglob', '--ignore-file', '--max-columns', '--max-count', '--max-depth', '--max-filesize',
+      '--path-separator', '--pre', '--pre-glob', '--regex-size-limit', '--regexp', '--replace', '--sort', '--sortr', '--threads',
+      '--type', '--type-add', '--type-clear', '--type-not',
+    ],
+  },
+  grep: {
+    short: 'ABCDdefm',
+    long: [
+      '--after-context', '--before-context', '--binary-files', '--context', '--devices', '--directories', '--exclude',
+      '--exclude-dir', '--exclude-from', '--file', '--group-separator', '--include', '--label', '--max-count', '--regexp',
+    ],
+  },
+  ag: {
+    short: 'ABCGgmpW',
+    long: ['--depth', '--file-search-regex', '--ignore', '--path-to-ignore', '--pager'],
+  },
+  ack: {
+    short: 'ABC',
+    long: [
+      '--after-context', '--before-context', '--context', '--ignore-dir', '--ignore-directory', '--ignore-file', '--match',
+      '--pager', '--type', '--type-add', '--type-set',
+    ],
+  },
+  fd: FD_VALUES,
+  fdfind: FD_VALUES,
+  ls: {
+    short: 'IwT',
+    long: ['--block-size', '--format', '--hide', '--ignore', '--sort', '--tabsize', '--time-style', '--width'],
+  },
+  tree: { short: 'LPIHTo', long: ['--charset', '--filelimit', '--timefmt'] },
+  du: { short: 'BtdX', long: ['--block-size', '--exclude', '--exclude-from', '--files0-from', '--max-depth', '--threshold', '--time-style'] },
+};
+
 // The operands each recursive search reads, from the arguments after its name ({ word, text } items); null when it does not recurse.
 // fd takes its pattern first, and the operands after it are the paths. tree and du always recurse.
 const SEARCHERS = {
-  find: findOperands,
-  fd: (args) => positionals(args).slice(1),
-  fdfind: (args) => positionals(args).slice(1),
+  find: (args) => findOperands(args),
+  fd: (args, valued) => positionals(withoutOptionValues(args, valued)).slice(1),
+  fdfind: (args, valued) => positionals(withoutOptionValues(args, valued)).slice(1),
   rg: patternOperands,
   ag: patternOperands,
   ack: patternOperands,
-  grep: (args) => (args.some(recursiveGrep) ? patternOperands(args) : null),
-  ls: (args) => (args.some(recursiveLs) ? positionals(args) : null),
-  tree: positionals,
-  du: positionals,
+  grep: (args, valued) => (args.some(recursiveGrep) ? patternOperands(args, valued) : null),
+  ls: (args, valued) => (args.some(recursiveLs) ? positionals(withoutOptionValues(args, valued)) : null),
+  tree: (args, valued) => positionals(withoutOptionValues(args, valued)),
+  du: (args, valued) => positionals(withoutOptionValues(args, valued)),
 };
+
+// The flags of each searcher that give its depth limit: find -maxdepth N, tree -L N, du, fd and rg -d N.
+const DEPTH_FLAGS = {
+  find: ['-maxdepth'],
+  tree: ['-L'],
+  du: ['-d', '--max-depth'],
+  fd: ['-d', '--max-depth'],
+  fdfind: ['-d', '--max-depth'],
+  rg: ['-d', '--max-depth'],
+};
+
+// True when the search is limited to SHALLOW_DEPTH levels or fewer.
+function isShallow(name, args) {
+  const flags = Object.hasOwn(DEPTH_FLAGS, name) ? DEPTH_FLAGS[name] : [];
+  return args.some((arg, i) => {
+    const flag = flags.find((f) => arg.text === f || arg.text.startsWith(`${f}=`));
+    if (flag === undefined) return false;
+    const value = arg.text === flag ? args[i + 1]?.text : arg.text.slice(flag.length + 1);
+    return /^\d+$/.test(value ?? '') && Number(value) <= SHALLOW_DEPTH;
+  });
+}
 
 // The index of the word after the wrapper at values[at]: its options, the value of each option that takes one, and the operands
 // that the wrapper skips (timeout's duration).
@@ -186,8 +290,9 @@ function wrapperEnd(values, at, spec) {
   return i + (spec.skip ?? 0);
 }
 
-// The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run.
-function commandTarget(words, src, ctx) {
+// The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run. piped: a pipe
+// feeds the command its input.
+function commandTarget(words, src, ctx, piped) {
   const values = words.map((word) => wordValue(word, src));
   let allowed = false;
   let i = 0;
@@ -199,14 +304,26 @@ function commandTarget(words, src, ctx) {
       i += 1;
       continue;
     }
+    if (CONTROL_WORDS.has(text)) {
+      i += 1;
+      continue;
+    }
     const name = commandName(text);
-    if (Object.hasOwn(SEARCHERS, name)) {
+    if (SHELLS.has(name)) {
+      // bash -c 'script' (and -lc, -xc...) runs the script as a command line of its own.
       if (allowed) return null;
+      let k = i + 1;
+      while (k < values.length && isOption(values[k]) && !(isShortCluster(values[k]) && values[k].includes('c'))) k += 1;
+      const runsScript = k + 1 < values.length && isShortCluster(values[k]) && values[k].includes('c');
+      return runsScript ? bashTarget(values[k + 1], ctx) : null;
+    }
+    if (Object.hasOwn(SEARCHERS, name)) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
-      const operands = SEARCHERS[name](args);
+      if (allowed || isShallow(name, args)) return null;
+      const operands = SEARCHERS[name](args, VALUE_OPTIONS[name]);
       if (operands === null) return null;
-      const hits = operands.length === 0 ? [rootAt(ctx.cwd, ctx)] : operands.map((arg) => rootAt(bashOperand(arg.word, src, ctx), ctx));
-      return hits.find(Boolean) ?? null;
+      if (operands.length === 0) return piped && STDIN_SEARCHERS.has(name) ? null : rootAt(ctx.cwd, ctx);
+      return operands.map((arg) => rootAt(bashOperand(arg.word, src, ctx), ctx)).find(Boolean) ?? null;
     }
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
     // A wrapper whose options are scanned (su, sg, strace...) is not read here: the command it runs is unknown.
@@ -215,13 +332,27 @@ function commandTarget(words, src, ctx) {
   }
 }
 
+// The context after a cd: the directory the commands that follow it in the same list run in, null when its target is unknown. undefined
+// when the command is not a cd.
+function afterCd(words, src, ctx) {
+  let k = 0;
+  while (k < words.length && CONTROL_WORDS.has(wordValue(words[k], src))) k += 1;
+  if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
+  const args = words.slice(k + 1).filter((word) => !isOption(wordValue(word, src)));
+  if (args.length === 0) return { ...ctx, cwd: ctx.home };
+  if (wordValue(args[0], src) === '-') return { ...ctx, cwd: null };
+  return { ...ctx, cwd: bashOperand(args[0], src, ctx) };
+}
+
 function bashTarget(command, ctx) {
   if (typeof command !== 'string') return null;
   const { tokens } = tokenizeBash(command);
   for (const list of tokenLists(tokens, command)) {
-    for (const words of simpleCommands(list.tokens)) {
-      const hit = commandTarget(words, list.src, ctx);
+    let scope = ctx;
+    for (const { words, piped } of simpleCommands(list.tokens)) {
+      const hit = commandTarget(words, list.src, scope, piped);
       if (hit) return hit;
+      scope = afterCd(words, list.src, scope) ?? scope;
     }
   }
   return null;

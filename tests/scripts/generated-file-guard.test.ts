@@ -121,8 +121,13 @@ describe('generated-file guard through the production hook entry', () => {
     expect(run.reason).toContain('Cannot modify auto-generated file');
   });
 
-  it('without the variable the same five payloads are not refused', () => {
-    const calls = [EDIT('api.pb.go'), EDIT('a.ts'), EDIT('b.ts'), EDIT('c.py'), WRITE('fresh.ts')];
+  it('without the variable none of the payloads is refused, edit_file included', () => {
+    const editFile = (input: string) => ({ tool_name: 'mcp__plugin_oh-my-claudecode_t__edit_file', tool_input: { input } });
+    const calls = [
+      EDIT('api.pb.go'), EDIT('a.ts'), EDIT('b.ts'), EDIT('c.py'), WRITE('fresh.ts'),
+      editFile('[api.pb.go#ABCD]\nPUT 1.=1:\n+x\n'), editFile('[src/a.ts#ABCD]\nPUT 1.=1:\n+x\n'),
+      editFile('[review-records.jsonl#ABCD]\nPUT 1.=1:\n+x\n'), editFile('[notes.txt#ABCD]\nMV "api.pb.go"'),
+    ];
     const refused = calls.map((call) => runHook(call)).filter((run) => run.denied);
     expect(refused.map((run) => run.reason), 'refusals with the variable unset').toEqual([]);
   });
