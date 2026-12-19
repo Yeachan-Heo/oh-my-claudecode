@@ -483,13 +483,16 @@ function diffRows(before, after, top) {
 /**
  * Per-class rows. One snapshot: count and self size. Two snapshots (before,
  * after): growth between them, largest count increase first.
+ * Each source is a function that returns one snapshot's text. Sources are read
+ * in turn and reduced to class totals, so a text is unreferenced before the next
+ * one is read.
  */
-export function summarizeHeap(texts, { top = 15 } = {}) {
+export function summarizeHeap(sources, { top = 15 } = {}) {
   if (!Number.isInteger(top) || top < 1 || top > 50) fail('top must be an integer from 1 to 50');
-  if (!Array.isArray(texts) || texts.length < 1 || texts.length > 2) fail('heap needs one or two snapshots');
-  const graphs = texts.map(parseHeapGraph);
-  if (graphs.length === 1) return singleRows(classTotals(graphs[0]), top);
-  return diffRows(classTotals(graphs[0]), classTotals(graphs[1]), top);
+  if (!Array.isArray(sources) || sources.length < 1 || sources.length > 2) fail('heap needs one or two snapshots');
+  const totals = sources.map((source) => classTotals(parseHeapGraph(source())));
+  if (totals.length === 1) return singleRows(totals[0], top);
+  return diffRows(totals[0], totals[1], top);
 }
 
 // Reverse index of strong edges: head[node] starts a list of edges that point
@@ -516,38 +519,50 @@ function retainerIndex(graph) {
   return { head, next, from };
 }
 
+function retainerCount(index, node) {
+  let count = 0;
+  for (let flat = index.head[node]; flat !== -1; flat = index.next[flat]) count += 1;
+  return count;
+}
+
 // Breadth-first search from the instance toward a synthetic root (GC roots),
-// so the first chain found is a shortest one. Only the first RETAINER_DEPTH hops
-// are searched. When no root is found, the chain ends at the deepest node reached.
-function retainerChain(graph, index, target) {
+// so the first chain found is a shortest one. The search stops at `depth` hops.
+// Stopped without a root, the chain ends at the depth-limit node with the most
+// retainers. A search that runs out of nodes ends at the deepest node reached.
+function retainerChain(graph, index, target, depth) {
   const toward = new Map([[target, null]]); // node -> { child, label } toward the target
-  const depth = new Map([[target, 0]]);
+  const hops = new Map([[target, 0]]);
   const queue = [target];
   let root;
   let deepest = target;
-  let truncated = false;
+  let frontier;
+  let frontierRetainers = -1;
   search: for (let next = 0; next < queue.length; next++) {
     const node = queue[next];
     for (let flat = index.head[node]; flat !== -1; flat = index.next[flat]) {
       const parent = index.from[flat];
       if (toward.has(parent)) continue;
-      const hops = depth.get(node) + 1;
+      const distance = hops.get(node) + 1;
       toward.set(parent, { child: node, label: edgeLabel(graph, flat) });
       if (nodeTypeName(graph, parent) === 'synthetic') {
         root = parent;
         break search;
       }
-      if (hops < RETAINER_DEPTH) {
-        depth.set(parent, hops);
+      if (distance < depth) {
+        hops.set(parent, distance);
         queue.push(parent);
         deepest = parent;
       } else {
-        truncated = true;
+        const retainers = retainerCount(index, parent);
+        if (retainers > frontierRetainers) {
+          frontier = parent;
+          frontierRetainers = retainers;
+        }
       }
     }
   }
   const chain = [];
-  let node = root ?? deepest;
+  let node = root ?? frontier ?? deepest;
   while (node !== target) {
     const step = toward.get(node);
     chain.push({ name: nodeName(graph, node), edge: step.label });
@@ -556,24 +571,25 @@ function retainerChain(graph, index, target) {
   chain.push({ name: nodeName(graph, target) });
   let end = 'no_strong_retainer';
   if (root !== undefined) end = 'root';
-  else if (truncated) end = 'depth_limit';
+  else if (frontier !== undefined) end = 'depth_limit';
   return { chain, end };
 }
 
 /**
  * Retainer chains for the first three instances of `className`, root-first.
  * Each entry except the last carries `edge`, the edge from it to the next entry.
- * `end` is root, depth_limit (no root within six hops; chain is partial) or
+ * `end` is root, depth_limit (no root within `depth` hops; chain is partial) or
  * no_strong_retainer (only weak edges or no edges reach the instance).
  */
-export function retainerReport(text, className) {
+export function retainerReport(text, className, { depth = RETAINER_DEPTH } = {}) {
   requireText(className, 'class');
+  if (!Number.isInteger(depth) || depth < 1) fail('depth must be a positive integer');
   const graph = parseHeapGraph(text);
   const index = retainerIndex(graph);
   const samples = [];
   for (let i = 0; i < graph.nodeCount && samples.length < 3; i++) {
     if (HEAP_CLASS_TYPES.has(nodeTypeName(graph, i)) && nodeName(graph, i) === className) {
-      samples.push(retainerChain(graph, index, i));
+      samples.push(retainerChain(graph, index, i, depth));
     }
   }
   return { class: className, samples };

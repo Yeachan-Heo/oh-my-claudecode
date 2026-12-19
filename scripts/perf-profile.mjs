@@ -30,7 +30,7 @@ const USAGE = [
   'Usage: perf-profile.mjs <command> [options]',
   '  plan --tool <pyinstrument|py-spy|memray|node-cpu|node-heap> --command-json <json-array> --output-directory <dir>',
   '  inspect --profile-json <file> [--top N]',
-  '  heap <snapshot> [<snapshot>] [--top N] [--retainers CLASS] [--max-mb N] [--json]',
+  '  heap <snapshot> [<snapshot>] [--top N] [--retainers CLASS [--depth N]] [--max-mb N] [--json]',
 ].join('\n');
 
 class UsageError extends Error {}
@@ -89,12 +89,13 @@ function runInspect(args) {
   return summarizeProfile(profile, { top });
 }
 
-// Reads one snapshot after the size check; an oversized file is never read.
-function readHeapSnapshot(path, maxMb) {
-  if (statSync(path).size > maxMb * 1024 * 1024) {
-    throw new PerformanceInputError(`heap snapshot exceeds --max-mb ${maxMb}; not analyzed`);
+// The limit covers the snapshots that are read, together, because each one is
+// parsed into memory. It is checked before any snapshot is read.
+function checkHeapBudget(paths, maxMb) {
+  const bytes = paths.reduce((sum, path) => sum + statSync(path).size, 0);
+  if (bytes > maxMb * 1024 * 1024) {
+    throw new PerformanceInputError(`combined heap snapshot size exceeds --max-mb ${maxMb}; not analyzed`);
   }
-  return readFileSync(path, 'utf8');
 }
 
 // Returns a result object, or text unless --json is given.
@@ -102,16 +103,25 @@ function runHeap(args) {
   const { values, positionals } = parseOptions(args, {
     top: { type: 'string' },
     retainers: { type: 'string' },
+    depth: { type: 'string' },
     'max-mb': { type: 'string' },
     json: { type: 'boolean' },
   }, true);
   if (positionals.length < 1 || positionals.length > 2) throw new UsageError('heap takes one or two snapshot files');
+  if (values.depth !== undefined && values.retainers === undefined) throw new UsageError('--depth needs --retainers');
   const maxMb = values['max-mb'] === undefined ? HEAP_MAX_MB : Number(values['max-mb']);
   if (!Number.isFinite(maxMb) || maxMb <= 0) throw new UsageError('--max-mb must be a positive number');
-  const texts = positionals.map((path) => readHeapSnapshot(path, maxMb));
-  const result = values.retainers === undefined
-    ? summarizeHeap(texts, { top: values.top === undefined ? 15 : Number(values.top) })
-    : retainerReport(texts.at(-1), values.retainers);
+  if (values.retainers === undefined) {
+    checkHeapBudget(positionals, maxMb);
+    const sources = positionals.map((path) => () => readFileSync(path, 'utf8'));
+    const result = summarizeHeap(sources, { top: values.top === undefined ? 15 : Number(values.top) });
+    return values.json ? result : formatHeapText(result);
+  }
+  // --retainers reads only the last snapshot; the others are not budgeted.
+  const last = positionals.at(-1);
+  checkHeapBudget([last], maxMb);
+  const depth = values.depth === undefined ? undefined : Number(values.depth);
+  const result = retainerReport(readFileSync(last, 'utf8'), values.retainers, { depth });
   return values.json ? result : formatHeapText(result);
 }
 

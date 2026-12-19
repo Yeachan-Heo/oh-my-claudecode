@@ -29,7 +29,7 @@ The first row is the class whose instance count rose most between the two files.
 node "${CLAUDE_PLUGIN_ROOT}/scripts/perf-profile.mjs" heap snap-3.heapsnapshot --retainers <Class>
 ```
 
-Each chain runs from a GC root (`end: root`) down to the instance, shortest first. Edges marked `weak` are skipped because they do not keep an object alive. The search covers six hops. `end: depth_limit` means no root was found in that range and the chain is partial. `end: no_strong_retainer` means only weak edges or no edges hold the instance.
+Each chain runs from a GC root (`end: root`) down to the instance, shortest first. Edges marked `weak` are skipped because they do not keep an object alive. The search covers six hops by default; `--depth N` searches up to N hops. `end: depth_limit` means no root was found in that range; the chain is partial and ends at the depth-limit node with the most retainers. `end: no_strong_retainer` means only weak edges or no edges hold the instance.
 
 ## Verify the fix
 
