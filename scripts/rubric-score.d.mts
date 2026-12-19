@@ -1,12 +1,6 @@
-export interface RubricSubcriterion {
-  name: string;
-  points: number;
-}
-
 export interface RubricCriterion {
   name: string;
   weight: number;
-  subcriteria?: RubricSubcriterion[];
 }
 
 export interface RubricsFile {
