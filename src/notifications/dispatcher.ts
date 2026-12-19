@@ -43,6 +43,8 @@ import {
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
+/** Idle limit for the answer to a document upload, which starts once the whole file is sent. */
+const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
 const DISPATCH_TIMEOUT_MS = 15_000;
@@ -614,20 +616,49 @@ export async function sendTelegramDocument(
       },
     );
 
-    req.on("error", (e) => resolve(fail(e.message)));
+    // Every path that ends the upload stops the file read too, so a failed request does not leave the file open.
+    const fileStream = createReadStream(input.filePath, { start: 0, end: size - 1 });
+    let readBytes = 0;
+    fileStream.on("data", (chunk: Buffer) => {
+      readBytes += chunk.length;
+    });
+
+    req.on("error", (e) => {
+      fileStream.destroy();
+      resolve(fail(e.message));
+    });
     req.on("timeout", () => {
+      fileStream.destroy();
       req.destroy();
       resolve(fail("Request timeout"));
     });
+    // A response that ends before its body is complete never emits end: resolve on the abort instead.
+    const onResponseAborted = (): void => {
+      req.destroy();
+      resolve(fail("Response aborted"));
+    };
+    req.on("response", (res) => {
+      res.on("aborted", onResponseAborted);
+      res.on("error", onResponseAborted);
+    });
 
-    const file = createReadStream(input.filePath);
-    file.on("error", (e) => {
+    fileStream.on("error", (e) => {
       req.destroy();
       resolve(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
     });
-    file.on("end", () => req.end(tail));
+    fileStream.on("end", () => {
+      // The file changed size between the stat and the read: the declared Content-Length would not match the body.
+      if (readBytes !== size) {
+        req.destroy();
+        resolve(fail("File changed while reading"));
+        return;
+      }
+      // The upload is done. Telegram can take longer than the idle limit to answer a large document.
+      req.setTimeout(DOCUMENT_RESPONSE_TIMEOUT_MS);
+      req.end(tail);
+    });
     req.write(head);
-    file.pipe(req, { end: false });
+    fileStream.pipe(req, { end: false });
   });
 }
 
