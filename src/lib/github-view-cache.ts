@@ -1,0 +1,218 @@
+/**
+ * Memory of the github_view results: one JSON file per view, in the plugin data directory (outside a plugin, in the OMC
+ * state directory). The file name is a hash of the credential fingerprint, the repository, the kind, the number and the
+ * comments flag, so neither a token nor the gh hosts file is ever written. Ported from the view cache of gajae-code
+ * (packages/coding-agent/src/tools/github-cache.ts, MIT): the TTL rules, the single background refresh per view and the
+ * freshness notes follow it. The store is JSON files, not SQLite, because the plugin may run without better-sqlite3.
+ */
+
+import { createHash } from 'crypto';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
+import { atomicWriteJsonSync } from './atomic-write.js';
+import { getGlobalOmcStatePath } from '../utils/paths.js';
+
+export type ViewKind = 'issue' | 'pr' | 'pr-diff';
+export type ViewStatus = 'fresh' | 'stale' | 'miss' | 'disabled';
+
+export interface ViewRequest {
+  repo: string;
+  kind: ViewKind;
+  number: number;
+  comments: boolean;
+  refresh: boolean;
+  /** Fetches the view text from gh. Rejects when gh fails. */
+  fetchView: () => Promise<string>;
+}
+
+export interface ViewResult {
+  text: string;
+  status: ViewStatus;
+  fetchedAt: number;
+}
+
+interface StoredView {
+  fetchedAt: number;
+  text: string;
+}
+
+const DEFAULT_SOFT_TTL_SEC = 300;
+const DEFAULT_HARD_TTL_SEC = 7 * 24 * 60 * 60;
+const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
+const VIEW_FILE = /^[0-9a-f]{64}\.json$/;
+
+let lastSweepAt: number | undefined;
+// One background refresh per view file: a second stale read while it runs does not start another.
+const refreshing = new Map<string, Promise<void>>();
+
+const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** A TTL variable in seconds: a non-negative number, anything else (unset, empty, negative, not a number) means the default. */
+function ttlMs(value: string | undefined, fallbackSec: number): number {
+  const sec = value === undefined || value.trim() === '' ? Number.NaN : Number(value);
+  return (Number.isFinite(sec) && sec >= 0 ? sec : fallbackSec) * 1000;
+}
+
+function softTtlMs(): number {
+  return ttlMs(process.env.OMC_GITHUB_CACHE_SOFT_TTL_SEC, DEFAULT_SOFT_TTL_SEC);
+}
+
+function hardTtlMs(): number {
+  return ttlMs(process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC, DEFAULT_HARD_TTL_SEC);
+}
+
+function cacheDir(): string {
+  const pluginData = process.env.CLAUDE_PLUGIN_DATA;
+  return pluginData ? join(pluginData, 'github-cache') : getGlobalOmcStatePath('github-cache');
+}
+
+function ghConfigDir(): string {
+  if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
+  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
+  return join(homedir(), '.config', 'gh');
+}
+
+function readHostsFile(): string | undefined {
+  try {
+    return readFileSync(join(ghConfigDir(), 'hosts.yml'), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fingerprint of the gh credentials in use, or undefined when there is none, and then nothing is stored. It hashes the
+ * host, the token variables and the gh hosts file, so a stored view is handed out only to the same credentials. The gh
+ * account is not asked: that call would cost a round trip on every read from memory.
+ */
+export function credentialAuthKey(): string | undefined {
+  const parts = [`host:${process.env.GH_HOST || 'github.com'}`];
+  let found = false;
+  for (const name of TOKEN_VARIABLES) {
+    const value = process.env[name];
+    if (value) {
+      found = true;
+      parts.push(`${name}=${value}`);
+    }
+  }
+  const hosts = readHostsFile();
+  if (hosts !== undefined) {
+    found = true;
+    parts.push(`hosts:${hosts}`);
+  }
+  if (!found) return undefined;
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+/** The file that holds one view: a hash of `authKey|owner/name|kind|number|comments`. */
+export function viewFileName(authKey: string, repo: string, kind: ViewKind, number: number, comments: boolean): string {
+  return `${createHash('sha256').update(`${authKey}|${repo}|${kind}|${number}|${comments}`).digest('hex')}.json`;
+}
+
+function isStoredView(value: unknown): value is StoredView {
+  const view = value as Partial<StoredView> | null;
+  return typeof view === 'object' && view !== null && typeof view.fetchedAt === 'number' && typeof view.text === 'string';
+}
+
+function readStoredView(dir: string, file: string): StoredView | undefined {
+  try {
+    const value: unknown = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+    return isStoredView(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Best effort: a view that cannot be stored is still returned, and the reason goes to stderr. */
+function writeStoredView(dir: string, file: string, view: StoredView): void {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    atomicWriteJsonSync(join(dir, file), view);
+  } catch (error) {
+    console.error(`github_view: the view was not stored: ${message(error)}`);
+  }
+}
+
+function removeStoredView(dir: string, file: string): void {
+  try {
+    rmSync(join(dir, file), { force: true });
+  } catch (error) {
+    console.error(`github_view: could not remove a stored view: ${message(error)}`);
+  }
+}
+
+/** Removes the stored views past the hard TTL (and unreadable ones) at most once per SWEEP_INTERVAL_MS in this process. */
+function sweepIfDue(dir: string, hardMs: number, now: number): void {
+  if (lastSweepAt !== undefined && now - lastSweepAt < SWEEP_INTERVAL_MS) return;
+  lastSweepAt = now;
+  let files: string[];
+  try {
+    files = readdirSync(dir);
+  } catch {
+    return; // no directory yet: nothing is stored
+  }
+  for (const file of files) {
+    if (!VIEW_FILE.test(file)) continue;
+    const stored = readStoredView(dir, file);
+    if (stored === undefined || now - stored.fetchedAt > hardMs) removeStoredView(dir, file);
+  }
+}
+
+function scheduleRefresh(dir: string, file: string, fetchView: () => Promise<string>): void {
+  if (refreshing.has(file)) return;
+  const job = fetchView()
+    .then((text) => {
+      writeStoredView(dir, file, { fetchedAt: Date.now(), text });
+    })
+    .catch((error: unknown) => {
+      console.error(`github_view: background refresh failed: ${message(error)}`);
+    })
+    .finally(() => {
+      refreshing.delete(file);
+    });
+  refreshing.set(file, job);
+}
+
+/** The first line of a view: how old the text is. Shown outside the untrusted frame. */
+export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: number = Date.now()): string {
+  if (status === 'miss') return 'Fetched live';
+  if (status === 'disabled') return 'Cache disabled; fetched live';
+  const ageSec = Math.max(0, Math.round((now - fetchedAt) / 1000));
+  const human = ageSec < 60 ? `${ageSec}s ago` : ageSec < 3600 ? `${Math.round(ageSec / 60)}m ago` : `${Math.round(ageSec / 3600)}h ago`;
+  if (status === 'stale') return `Cached: ${human} (refreshing in background)`;
+  return `Cached: ${human}`;
+}
+
+/**
+ * The view of the request: from memory when a stored view is within the soft TTL; a stored view past the soft TTL but
+ * within the hard TTL is returned at once and refreshed in the background; otherwise it is fetched now. Nothing is read
+ * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
+ */
+export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
+  const authKey = credentialAuthKey();
+  if (authKey === undefined) {
+    return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
+  }
+  const dir = cacheDir();
+  const now = Date.now();
+  const hardMs = hardTtlMs();
+  sweepIfDue(dir, hardMs, now);
+  const file = viewFileName(authKey, request.repo, request.kind, request.number, request.comments);
+  if (!request.refresh) {
+    const stored = readStoredView(dir, file);
+    if (stored !== undefined && now - stored.fetchedAt <= hardMs) {
+      if (now - stored.fetchedAt <= softTtlMs()) {
+        return { text: stored.text, status: 'fresh', fetchedAt: stored.fetchedAt };
+      }
+      scheduleRefresh(dir, file, request.fetchView);
+      return { text: stored.text, status: 'stale', fetchedAt: stored.fetchedAt };
+    }
+  }
+  const text = await request.fetchView();
+  const fetchedAt = Date.now();
+  writeStoredView(dir, file, { fetchedAt, text });
+  return { text, status: 'miss', fetchedAt };
+}
