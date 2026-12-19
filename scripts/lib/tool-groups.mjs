@@ -35,6 +35,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'path': 'path',
   'geoip': 'geoip',
+  'binary': 'binary',
   'artifact': 'artifact',
 };
 
@@ -53,6 +54,7 @@ const OPT_IN_GROUPS = [
   'image',
   'path',
   'geoip',
+  'binary',
   'artifact',
 ];
 

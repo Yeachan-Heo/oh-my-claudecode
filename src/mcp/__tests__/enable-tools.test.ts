@@ -84,6 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   path: 3000,
   geoip: 600,
+  binary: 2500,
   artifact: 1800,
 };
 
