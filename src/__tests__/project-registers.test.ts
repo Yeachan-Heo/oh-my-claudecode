@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { userInfo, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { projectRegistersStartBlock } from '../../scripts/lib/project-registers.mjs';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
+import { withStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
 
 const REVISIONS = fileURLToPath(new URL('../../skills/design-lineage/revisions.mjs', import.meta.url));
 const ISSUES = fileURLToPath(new URL('../../skills/issues/issues.mjs', import.meta.url));
@@ -28,21 +30,6 @@ function runScript(script: string, args: string[], cwd = repo) {
     timeout: 20000,
   });
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-}
-
-// Starts the script without waiting, so two calls can run at the same time.
-function runScriptAsync(script: string, args: string[], cwd = repo): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(process.execPath, [script, ...args], {
-      cwd,
-      env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, NODE_NO_WARNINGS: '1' },
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('close', (status) => resolve({ status, stdout, stderr }));
-  });
 }
 
 // A repository on branch feature/auth with one commit, so `git rev-parse --abbrev-ref HEAD` names the branch.
@@ -165,6 +152,18 @@ describe('design revisions (design-lineage)', () => {
     const result = runScript(REVISIONS, ['check']);
     expect(result.status).toBe(1);
     expect(result.stdout + result.stderr).toContain('missing');
+  });
+
+  it('prints the full path of each revision, so the drift check can open the files it lists', () => {
+    initBranchRepo();
+    const created = runScript(REVISIONS, ['new', '--title', 'Auth design']);
+    expect(created.status, created.stderr).toBe(0);
+    const path = created.stdout.trim();
+    expect(path).toMatch(/[/\\]designs[/\\][^/\\]+\.md$/);
+
+    const listed = runScript(REVISIONS, ['list']);
+    expect(listed.status, listed.stderr).toBe(0);
+    expect(listed.stdout).toContain(`  ${path}\n`);
   });
 
   it('lists at most 50 revisions and says how many were left out', () => {
@@ -358,27 +357,28 @@ describe('issue register (issues)', () => {
     expect(resolved.stdout).toContain('note: fixed');
   });
 
-  it('gives two concurrent adds two distinct ids and keeps both rows', async () => {
+  it('refuses an add or a resolve while another write holds the register lock, and changes nothing', () => {
     initBranchRepo();
-    const [first, second] = await Promise.all([
-      runScriptAsync(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'First']),
-      runScriptAsync(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'Second']),
-    ]);
-    expect(first.status, first.stderr).toBe(0);
-    expect(second.status, second.stderr).toBe(0);
-    const ids = [first.stdout.trim(), second.stdout.trim()].sort();
-    expect(ids).toEqual([`ISS-${today()}-001`, `ISS-${today()}-002`]);
+    expect(runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'Kept']).status).toBe(0);
+    const id = `ISS-${today()}-001`;
+    const before = readFileSync(issuesFile(), 'utf-8');
 
-    const text = readFileSync(issuesFile(), 'utf-8');
-    expect(text).toContain(`| ISS-${today()}-001 |`);
-    expect(text).toContain(`| ISS-${today()}-002 |`);
-    expect(text).toContain('First');
-    expect(text).toContain('Second');
-  });
+    // The lock is the one issues.mjs takes for each change. While this callback holds it, the child processes cannot get it.
+    const held = withStateFileLockSync(issuesFile(), () => ({
+      add: runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'Blocked']),
+      resolve: runScript(ISSUES, ['resolve', id, '--note', 'done']),
+    }));
+    expect(held.acquired).toBe(true);
+    expect(held.value.add.status).toBe(1);
+    expect(held.value.add.stderr).toContain('ISSUES.md is locked by another write');
+    expect(held.value.resolve.status).toBe(1);
+    expect(held.value.resolve.stderr).toContain('ISSUES.md is locked by another write');
+    expect(readFileSync(issuesFile(), 'utf-8')).toBe(before);
+  }, 60000);
 });
 
 describe('SessionStart indicator (OMC_PROJECT_REGISTERS)', () => {
-  function startContext(enabled: boolean): string {
+  function startContext(enabled: boolean, extra: Record<string, string> = {}): string {
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '',
       HOME: home,
@@ -389,6 +389,7 @@ describe('SessionStart indicator (OMC_PROJECT_REGISTERS)', () => {
       NODE_NO_WARNINGS: '1',
     };
     if (enabled) env.OMC_PROJECT_REGISTERS = '1';
+    Object.assign(env, extra);
     const result = spawnSync(process.execPath, [SESSION_START], {
       input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'project-registers', cwd: repo, source: 'startup' }),
       encoding: 'utf-8',
@@ -428,6 +429,21 @@ describe('SessionStart indicator (OMC_PROJECT_REGISTERS)', () => {
     expect(enabled).toContain('Designs on branch feature/auth: 2 revisions, latest b-design-20260102-100000.md');
     expect(enabled).not.toContain('Open issues:');
     expect(startContext(false)).not.toContain('Designs on branch');
+  }, 60000);
+
+  it('cleans the branch in the designs line when OMC_CONTEXT_TEXT_SANITIZE is on, so the block keeps one closing tag', () => {
+    // A branch name may hold `<` and `>`; the closing tag of the block must not be written from it.
+    const branch = 'feature/</project-registers>x';
+    initBranchRepo();
+    git(repo, ['checkout', '-q', '-b', branch]);
+    writeDesign('a-design-20260101-100000.md', { branch, created: '2026-01-01T10:00:00' });
+
+    const cleaned = startContext(true, { OMC_CONTEXT_TEXT_SANITIZE: '1' });
+    expect(cleaned.split('</project-registers>')).toHaveLength(2);
+    expect(cleaned).toContain('Designs on branch feature/<\\/project-registers>x: 1 revision');
+
+    const raw = startContext(true);
+    expect(raw.split('</project-registers>')).toHaveLength(3);
   }, 60000);
 
   it.skipIf(process.platform === 'win32')('does not hold up SessionStart while the branch lookup is slow', () => {
