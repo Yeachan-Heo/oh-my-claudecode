@@ -58,7 +58,8 @@ describe('omc-doctor: the guide command prints one section of the guide file', {
     }
   });
 
-  test('a shell block printed by guide finds the plugin with the host variables unset: its locator sets S, its config line sets C', () => {
+  // POSIX only: the blocks run through bash, and on Windows the printed plugin path has forward slashes that the expected path does not.
+  test.skipIf(process.platform === 'win32')('a shell block printed by guide finds the plugin with the host variables unset: its locator sets S, its config line sets C', () => {
     const base = mkdtempSync(path.join(tmpdir(), 'omc-doctor guide plugin '));
     try {
       const root = path.join(base, 'plugin');
