@@ -55,8 +55,9 @@ export function runWikiRelationAudit(root: string, input: { verdicts?: WikiRelat
   }
 
   const correct = input.verdicts.filter(v => v.correct).length;
-  const percent = Math.round((correct / sample.length) * 100);
-  const belowTarget = percent < TARGET_PRECISION_PERCENT;
+  // Compared without rounding: 26 of 29 (89.66%) is below target. The shown figure rounds down, so it never exceeds the true one.
+  const belowTarget = correct * 100 < TARGET_PRECISION_PERCENT * sample.length;
+  const percent = Math.floor((correct * 100) / sample.length);
   const summary = `Relation audit: ${correct}/${sample.length} correct (${percent}%)${belowTarget ? ', below target' : ''}`;
   appendLog(root, {
     timestamp: new Date().toISOString(),

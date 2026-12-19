@@ -273,8 +273,9 @@ function toGraphML(graph: WikiGraph, pages: WikiPage[]): string {
 }
 
 function toJsonLd(graph: WikiGraph, pages: WikiPage[]): string {
+  // Relation names are not defined terms; @vocab maps each of them to an IRI, so a JSON-LD processor keeps the edges.
   const document = {
-    '@context': { title: 'http://schema.org/name', tags: 'http://schema.org/keywords' },
+    '@context': { '@vocab': 'urn:omc-wiki:', title: 'http://schema.org/name', tags: 'http://schema.org/keywords' },
     '@graph': pages.map(page => {
       const node: Record<string, unknown> = {
         '@id': page.filename,

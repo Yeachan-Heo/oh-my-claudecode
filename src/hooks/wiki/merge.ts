@@ -113,8 +113,12 @@ function isAcronymOf(alias: string, name: string): boolean {
   return true;
 }
 
+/**
+ * Name key: compatibility forms folded (NFKC) and case folded, with spaces and common separators dropped. Letters and digits
+ * of every script stay, and so do other symbols, so "C++" and "C#" are different names.
+ */
 function normalizeName(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return text.normalize('NFKC').toLowerCase().replace(/[\s\-_.,:;!?'"’()]+/gu, '');
 }
 
 /** Filenames of the pages a page links to: [[links]] and typed relations. Inbound links are added by the caller. */

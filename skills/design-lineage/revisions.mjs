@@ -105,7 +105,7 @@ async function commandList(options) {
     return 0;
   }
   const shown = onBranch.slice(-LIST_LIMIT).reverse();
-  for (const revision of shown) process.stdout.write(`${revision.created}  ${revision.name}\n`);
+  for (const revision of shown) process.stdout.write(`${revision.created}  ${join(designsRoot(omcRoot), revision.name)}\n`);
   const hidden = onBranch.length - shown.length;
   if (hidden > 0) {
     process.stdout.write(`${hidden} older revision${hidden === 1 ? '' : 's'} not shown (limit ${LIST_LIMIT}).\n`);
