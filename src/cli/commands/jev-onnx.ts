@@ -67,6 +67,7 @@ function modelOrReport(id: string, io: JevOnnxIo): ModelPreset | undefined {
 export function jevOnnxModelsCommand(options: { omcRoot?: string; io?: JevOnnxIo } = {}): number {
   const io = options.io ?? CONSOLE_IO;
   const onnxRoot = rootOf(options.omcRoot);
+  io.out(`onnx root: ${onnxRoot}`);
   for (const model of MODELS) {
     const source = model.source.kind === 'hub' ? 'download' : 'local export';
     const present = existsSync(modelDirOf(onnxRoot, model)) ? 'present' : 'absent';
@@ -234,6 +235,8 @@ export async function jevOnnxServeCommand(options: JevOnnxServeOptions): Promise
   }
   const models = options.models.length > 0 ? options.models : [DEFAULT_MODEL_ID];
   const onnxRoot = rootOf(options.omcRoot);
+  // The model root is per repository (the state directory of the working project): say which one this server reads.
+  io.out(`onnx root: ${onnxRoot}`);
   const makeClassifier = options.makeClassifier ?? createClassifier;
   let classifier: ReturnType<typeof createClassifier>;
   try {
