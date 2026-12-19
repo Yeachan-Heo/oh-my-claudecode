@@ -26,11 +26,15 @@ function ralplanStatePath(directory: string): string {
   return join(directory, '.omc', 'state', 'sessions', SESSION_ID, 'ralplan-state.json');
 }
 
+// session restore reads a top-level session_id and a start time, which state_write does not set from its session_id
+// argument, so the test passes them as state fields.
 function writeIntentPhase(directory: string) {
   return stateWriteTool.handler({
     mode: 'ralplan',
     active: true,
     current_phase: 'intent',
+    started_at: new Date().toISOString(),
+    state: { session_id: SESSION_ID },
     session_id: SESSION_ID,
     workingDirectory: directory,
   });
