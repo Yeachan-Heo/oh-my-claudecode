@@ -70,7 +70,7 @@ export interface UltragoalPlan {
 }
 export interface UltragoalLedgerEntry {
     ts: string;
-    event: 'plan_created' | 'goal_started' | 'goal_resumed' | 'goal_completed' | 'goal_blocked' | 'goal_failed' | 'goal_retried' | 'aggregate_completed' | 'goal_added' | 'final_review_failed' | 'goal_review_blocked';
+    event: 'plan_created' | 'goal_started' | 'goal_resumed' | 'goal_completed' | 'goal_blocked' | 'goal_failed' | 'goal_retried' | 'aggregate_completed' | 'goal_added' | 'final_review_failed' | 'goal_review_blocked' | 'goal_user_blocked';
     goalId?: string;
     status?: UltragoalStatus;
     message?: string;
@@ -130,6 +130,11 @@ export interface AddUltragoalGoalOptions {
 export interface RecordFinalReviewBlockersOptions extends AddUltragoalGoalOptions {
     goalId: string;
     claudeGoal?: unknown;
+}
+export interface RecordUserBlockerOptions {
+    goalId: string;
+    evidence: string;
+    planId?: string;
 }
 export interface UltragoalQualityGate {
     aiSlopCleaner: {
@@ -201,5 +206,13 @@ export declare function recordFinalReviewBlockers(cwd: string, options: RecordFi
     plan: UltragoalPlan;
     blockedGoal: UltragoalItem;
     addedGoal: UltragoalItem;
+}>;
+/**
+ * Records in the ledger that only the user can unblock the goal, before the agent asks one question. The goal status is
+ * not changed, so the run stays in progress and the row stays visible to the final review.
+ */
+export declare function recordUserBlocker(cwd: string, options: RecordUserBlockerOptions): Promise<{
+    plan: UltragoalPlan;
+    goal: UltragoalItem;
 }>;
 export declare function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string;
