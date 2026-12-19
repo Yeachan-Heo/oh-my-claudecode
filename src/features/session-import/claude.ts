@@ -30,7 +30,8 @@ export function parseClaudeCodeTranscript(text: string): ParsedImport {
       builder.quarantineRecord(recordNumber, line, 'invalid_json');
       continue;
     }
-    if (typeof record.sessionId === 'string' && !sourceSessionId) sourceSessionId = builder.redact(record.sessionId);
+    // Identifiers are kept as written: the masking rules would turn a UUID into *** and every conversation into one file.
+    if (typeof record.sessionId === 'string' && !sourceSessionId) sourceSessionId = record.sessionId;
     if (typeof record.cwd === 'string' && !cwd) cwd = builder.redact(record.cwd);
 
     switch (record.type) {
@@ -53,15 +54,33 @@ export function parseClaudeCodeTranscript(text: string): ParsedImport {
       }
       case 'system':
       case 'file-history-snapshot':
+      case 'file-history-delta':
       case 'queue-operation':
       case 'attachment':
       case 'progress':
       case 'permission-mode':
+      case 'mode':
       case 'ai-title':
       case 'custom-title':
+      case 'agent-name':
+      case 'agent-setting':
       case 'last-prompt':
       case 'pr-link':
-        // Provider hooks and bookkeeping are not conversation content.
+      case 'session-owner':
+      case 'atis-latch':
+      case 'bridge-session':
+      case 'relocated':
+      case 'worktree-state':
+      case 'cost-state':
+      case 'tools-used':
+      case 'derived-from':
+      case 'api-request':
+      case 'api-request-blob':
+      case 'api-request-route':
+      case 'api-request-shape':
+      case 'data-flow-records':
+      case 'data-flow-incomplete':
+        // Provider hooks, request metadata and bookkeeping are not conversation content.
         builder.mapped++;
         break;
       default:
@@ -134,7 +153,7 @@ export function parseClaudeExport(text: string, conversationId: string | undefin
   const builder = new ConversationBuilder();
   let sourceSessionId: string | undefined;
   let title: string | undefined;
-  if (typeof selected.uuid === 'string') sourceSessionId = builder.redact(selected.uuid);
+  if (typeof selected.uuid === 'string') sourceSessionId = selected.uuid;
   if (typeof selected.name === 'string' && selected.name.trim()) title = builder.redact(selected.name).trim();
   const chatMessages = Array.isArray(selected.chat_messages) ? selected.chat_messages : [];
   for (let index = 0; index < chatMessages.length; index++) {

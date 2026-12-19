@@ -1,7 +1,12 @@
 /**
- * Redaction of imported session text. Every string that leaves a source record passes through here: the
- * masking rules of the Jev pipeline (`maskSecrets`, git hashes kept) and then the token rules of
- * notifications/redact.ts. Adds no rules of its own.
+ * Redaction of imported session text. Every string that leaves a source record passes through here: the token rules of
+ * notifications/redact.ts in prose mode (the Bot and Bearer scheme words only where an Authorization header names them),
+ * then the masking rules of the Jev pipeline (`maskSecrets`, git hashes kept). The header rule runs first, because the
+ * masking rules would take the scheme word of `Authorization: Bot <token>` and leave the token behind.
+ *
+ * The Jev long-string rule also masks any identifier of 32 or more letters and digits in the text, UUIDs and 32-character
+ * hashes included. That is the wide profile's deliberate trade-off: a credential is never left readable in a transcript.
+ * Identifiers that the import itself needs (the session id) are not passed through here.
  */
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { redactTokens } from '../../notifications/redact.js';
@@ -17,6 +22,6 @@ function markerCount(text: string): number {
  * already held is not counted.
  */
 export function redactImportedText(text: string): { value: string; redactions: number } {
-  const masked = redactTokens(maskSecrets(text, { keepGitHashes: true }));
+  const masked = maskSecrets(redactTokens(text, { prose: true }), { keepGitHashes: true });
   return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(text)) };
 }

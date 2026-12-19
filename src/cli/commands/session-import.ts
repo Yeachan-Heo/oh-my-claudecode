@@ -25,9 +25,10 @@ const USAGE = [
 
 const USAGE_CODES = new Set(['unsupported_format', 'format_mismatch', 'conversation_required', 'invalid_request']);
 
-function printResult(result: SessionImportResult, json: boolean | undefined): void {
+/** With --json, stdout is one JSON object: the queue state is a field of it, not a line after it. */
+function printResult(result: SessionImportResult, json: boolean | undefined, queued: boolean): void {
   if (json) {
-    console.log(JSON.stringify(result));
+    console.log(JSON.stringify({ ...result, queued }));
     return;
   }
   console.log(
@@ -36,6 +37,7 @@ function printResult(result: SessionImportResult, json: boolean | undefined): vo
   console.log(`Document: ${result.documentPath}`);
   console.log(`Provenance: ${result.provenancePath}`);
   if (result.quarantinePath) console.log(`Quarantine: ${result.quarantinePath}`);
+  if (queued) console.log('Queued: the next session start points to this import.');
 }
 
 function printDiscovered(sessions: DiscoveredSession[], json: boolean | undefined): void {
@@ -76,9 +78,9 @@ export async function sessionImportCommand(
       provider: options.provider,
       conversationId: options.conversationId,
     });
-    if (options.nextSession) queuePendingImport(importsDir, basename(result.documentPath));
-    printResult(result, options.json);
-    if (options.nextSession) console.log('Queued: the next session start points to this import.');
+    const queued = options.nextSession === true;
+    if (queued) queuePendingImport(importsDir, basename(result.documentPath));
+    printResult(result, options.json, queued);
     return 0;
   } catch (error) {
     if (error instanceof SessionImportError) {

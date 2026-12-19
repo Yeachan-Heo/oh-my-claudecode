@@ -63,11 +63,17 @@ try {
 }
 
 /**
- * A top-level session: neither a subagent nor a team worker. The startup extras for the user's own session (the star request
- * and the queued import pointer) run only for it, so a worker never takes or clears them.
+ * Entrypoints of Claude Code runs that no user reads: `claude -p` (print mode) reports `sdk-cli`, and the OMC helper that
+ * runs `claude -p` for a session summary sets `session-summary`. The interactive CLI reports `cli`.
+ */
+const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'session-summary']);
+
+/**
+ * A top-level session: neither a subagent, a team worker nor a headless run. The startup extras for the user's own session (the
+ * star request and the queued import pointer) run only for it, so no other run takes or clears them.
  */
 function isTopLevelSession(data) {
-  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER;
+  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);
 }
 
 // Read JSON file safely
