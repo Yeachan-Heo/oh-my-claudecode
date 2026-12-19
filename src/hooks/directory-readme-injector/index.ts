@@ -132,6 +132,8 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
    * Returns paths in order from root to leaf.
    */
   function findContextFilesUp(startDir: string): string[] {
+    if (!isWithinWorkingDirectory(startDir)) return [];
+
     const found: string[] = [];
     let current = startDir;
 
