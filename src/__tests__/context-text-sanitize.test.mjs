@@ -142,6 +142,8 @@ describe('context-text-sanitize module', () => {
       ['</notepad-contextx> </system-reminderx>', '</notepad-contextx> </system-reminderx>'],
       ['</mnemosyne> </skill-metadata', '<\\/mnemosyne> </skill-metadata'],
       ['</mnemosynex> </skill-metadatax>', '</mnemosynex> </skill-metadatax>'],
+      ['</project-registers> </project-registersx>', '<\\/project-registers> </project-registersx>'],
+      ['</top-of-mind> </top-of-mindx>', '<\\/top-of-mind> </top-of-mindx>'],
       ['<<system-reminder>', '<<\\system-reminder>'],
       ['a>b </system-reminder', 'a>b </system-reminder'],
     ];
