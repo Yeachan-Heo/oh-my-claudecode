@@ -181,7 +181,7 @@ describe('tasksCommand gated tasks', () => {
       env(),
     );
     const path = L.listPath(sid, L.MAIN, env()) as string;
-    L.setGateStates(path, (gate) => (gate.type === 'gh_run' ? 'failed' : gate.number === 8 ? 'satisfied' : undefined), env());
+    L.setGateStates(path, (gate) => (gate.type === 'gh_run' ? 'failed' : gate.type === 'gh_pr' && gate.number === 8 ? 'satisfied' : undefined), env());
 
     const text = (await run({ session: sid })).stdout;
 
