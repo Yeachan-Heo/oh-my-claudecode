@@ -85,6 +85,60 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
     expect(parsed?.frontmatter.merged_from).toEqual(['seu.md']);
   });
 
+  it('keeps the blank lines inside an unknown block scalar and writes them back', () => {
+    const raw = [
+      '---',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      'notes: |',
+      '  para one',
+      '',
+      '  para two',
+      '---',
+      '',
+      '# Alice',
+      '',
+    ].join('\n');
+
+    const parsed = parseFrontmatter(raw);
+
+    expect(parsed?.frontmatter.extra).toEqual(['notes: |', '  para one', '', '  para two']);
+    expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
+  });
+
+  it('keeps a hand-written merged_from line as an unknown line, since no operation writes that key', () => {
+    const raw = [
+      '---',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      'merged_from: ["seu.md"]',
+      '---',
+      '',
+      '# Alice',
+      '',
+    ].join('\n');
+
+    const parsed = parseFrontmatter(raw);
+
+    expect(parsed?.frontmatter).not.toHaveProperty('merged_from');
+    expect(parsed?.frontmatter.extra).toEqual(['merged_from: ["seu.md"]']);
+    expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
+  });
+
   it('keeps a malformed relations line as an unknown line instead of dropping it', () => {
     const raw = [
       '---',
@@ -838,6 +892,26 @@ describe('wiki_graph queries (sub-step e)', () => {
     expect(xml).not.toContain('Quote & <b>');
   });
 
+  it('replaces the control characters that XML 1.0 forbids, so the GraphML file still parses', () => {
+    // Pasted terminal output: the ESC of an ANSI colour code is not allowed in XML 1.0, even as a character reference.
+    const evidence = 'Pasted \u001b[31mred\u001b[0m output';
+    writePage(tempDir, {
+      filename: 'quote.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Quote',
+        relations: [{ rel: 'DEPENDS_ON', to: 'db.md', source: 'raw/quote.md', evidence }],
+      },
+      content: `\n# Quote\n\n${evidence}.\n`,
+    });
+
+    runWikiGraph(tempDir, { op: 'export', format: 'graphml' });
+    const xml = readFileSync(path.join(tempDir, '.omc', 'wiki', 'graph.graphml'), 'utf-8');
+
+    expect(xml).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
+    expect(xml).toContain('Pasted \uFFFD[31mred\uFFFD[0m output');
+  });
+
   it('exports JSON-LD whose context defines the relations, so they survive expansion', () => {
     const text = runWikiGraph(tempDir, { op: 'export', format: 'jsonld' });
     const file = path.join(tempDir, '.omc', 'wiki', 'graph.jsonld');
@@ -898,15 +972,37 @@ describe('wiki_graph queries (sub-step e)', () => {
     expect(kept.every(line => line.endsWith('"'))).toBe(true);
     expect(text).not.toContain('\uFFFD');
   });
+
+  it('cuts a long multi-byte result between characters, within the byte cap', () => {
+    // One edge line of 3-byte characters with no line break before the cut, so the cut falls inside the evidence.
+    const evidence = '漢字'.repeat(1000);
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Alice',
+        tags: ['person'],
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/facts.md', evidence }],
+      },
+      content: `\n# Alice\n\n${evidence}.\n`,
+    });
+
+    const text = runWikiGraph(tempDir, { op: 'neighbors', node: 'alice' });
+    const marker = '\n[truncated at 4096 bytes]';
+
+    expect(text.endsWith(marker)).toBe(true);
+    expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + marker.length);
+    expect(text).not.toContain('\uFFFD');
+  });
 });
 
 describe('wiki_graph tool registration', () => {
-  it('lists wiki_graph only when OMC_WIKI_GRAPH=1', () => {
+  it.each(['wiki_graph', 'wiki_relation_audit', 'wiki_merge'])('lists %s only when OMC_WIKI_GRAPH=1', (name) => {
     const names = (env: Record<string, string>) =>
       buildListToolsResponse(undefined, buildAllTools(env)).tools.map(tool => tool.name);
 
-    expect(names({})).not.toContain('wiki_graph');
-    expect(names({ OMC_WIKI_GRAPH: '1' })).toContain('wiki_graph');
+    expect(names({})).not.toContain(name);
+    expect(names({ OMC_WIKI_GRAPH: '1' })).toContain(name);
   });
 });
 
@@ -1236,6 +1332,23 @@ describe('wiki_merge propose (sub-step g)', () => {
     const text = runWikiMerge(tempDir);
 
     expect(text.split('\n').some(line => line.includes('acme-c.md') && line.includes('acme-d.md') && line.includes('shared neighbours: directory.md'))).toBe(true);
+  });
+
+  it('proposes a stub that links only to the page it names', () => {
+    writePage(tempDir, {
+      filename: 'seu-y.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Seu Y', tags: ['org'], aliases: ['SEU'], links: ['southeast-y.md'] },
+      content: '\n# Seu Y\n',
+    });
+    writePage(tempDir, {
+      filename: 'southeast-y.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Southeast Y University', tags: ['org'] },
+      content: '\n# Southeast Y University\n',
+    });
+
+    const text = runWikiMerge(tempDir);
+
+    expect(text.split('\n').some(line => line.includes('seu-y.md') && line.includes('southeast-y.md'))).toBe(true);
   });
 
   it('proposes a same-name pair with shared neighbours at high confidence', () => {
