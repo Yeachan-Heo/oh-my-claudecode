@@ -167,6 +167,56 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context.length).toBeLessThanOrEqual(6000);
   }, 15_000);
 
+  it('keeps the other session-start context when the audit pointer cannot be written after /clear', () => {
+    // A git workspace: outside one, session-start returns before the /clear pointer block.
+    const dir = fixture();
+    const scripts = join(dir, 'scripts');
+    const home = join(dir, 'home');
+    mkdirSync(home, { recursive: true });
+    cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
+    writeFileSync(join(scripts, 'stale-run-reporter.mjs'), `
+      export async function staleRunContext() {
+        return '[STALE RUN] advisory kept after the pointer failed';
+      }
+    `);
+    writeFileSync(join(scripts, 'runs-reconciler.mjs'), `
+      export async function runsReconciliationContext() {
+        return null;
+      }
+    `);
+    // takeAuditPointer reads latest.json and then fails to write it (EACCES, a full disk): the same throw as the real module.
+    writeFileSync(join(scripts, 'lib', 'session-audit-pointer.mjs'), `
+      export function takeAuditPointer() {
+        throw new Error('EACCES: latest.json is not writable');
+      }
+    `);
+
+    const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
+      cwd: dir,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'clear', session_id: 'pointer-failure', cwd: dir }),
+      encoding: 'utf8',
+      timeout: 10_000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        XDG_CONFIG_HOME: join(home, '.config'),
+        OMC_STATE_DIR: join(dir, 'omc-state'),
+        OMC_DISABLE_MULTIREPO: '1',
+        OMC_NOTIFY: '0',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+      },
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout.trim());
+    expect(output.continue).toBe(true);
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('[STALE RUN] advisory kept after the pointer failed');
+  }, 15_000);
+
   it('reads both advisories from the home checkout rather than non-git', () => {
     const home = fixture();
     const cwd = join(home, 'nested');
