@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { Command } from "commander";
 import { registerVoiceCommand } from "../../cli/commands/voice.js";
+import { recordUtterance } from "../record.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", () => ({
@@ -128,5 +129,58 @@ describe("omc voice listen", () => {
 
     expect(process.exitCode).toBe(1);
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe("recordUtterance without OMC_VOICE_REC_CMD", () => {
+  let dir: string;
+  let bin: string;
+  let stdinTTY: PropertyDescriptor | undefined;
+
+  function writeExe(name: string, body: string): void {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "voice-record-"));
+    bin = join(dir, "bin");
+    mkdirSync(bin);
+    stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    // The fallback to ffmpeg waits for ENTER on a terminal; the tests run without one.
+    Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+  });
+
+  afterEach(() => {
+    if (stdinTTY) Object.defineProperty(process.stdin, "isTTY", stdinTTY);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("runs SoX rec with the 30 second limit and the silence stop", async () => {
+    writeExe("rec", `printf '%s\\n' "$@" > "${join(dir, "argv")}"`);
+    await recordUtterance(join(dir, "a.wav"), { env: { PATH: bin }, platform: "linux" });
+    const args = readFileSync(join(dir, "argv"), "utf8").split("\n");
+    expect(args).toEqual(expect.arrayContaining(["-q", "-r", "16000", "trim", "0", "30", "silence"]));
+  });
+
+  it("falls back to ffmpeg when rec is missing, and refuses to wait for ENTER without a terminal", async () => {
+    writeExe("ffmpeg", "exit 0");
+    await expect(recordUtterance(join(dir, "a.wav"), { env: { PATH: bin }, platform: "linux" })).rejects.toThrow(
+      "needs a terminal",
+    );
+  });
+
+  it("names the missing recorder on a platform without a default one", async () => {
+    await expect(recordUtterance(join(dir, "a.wav"), { env: { PATH: bin }, platform: "win32" })).rejects.toThrow(
+      "no recorder on win32",
+    );
+  });
+
+  it("reports a recorder that exits non-zero", async () => {
+    writeExe("rec", "exit 3");
+    await expect(recordUtterance(join(dir, "a.wav"), { env: { PATH: bin }, platform: "linux" })).rejects.toThrow(
+      "ended with exit code 3",
+    );
   });
 });
