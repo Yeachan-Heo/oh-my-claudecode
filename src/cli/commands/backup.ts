@@ -8,7 +8,7 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getConfigPaths } from '../../config/loader.js';
-import { MAX_ARCHIVE_BYTES, MAX_STATE_BYTES } from '../../features/backup/constants.js';
+import { MAX_ARCHIVE_BYTES } from '../../features/backup/constants.js';
 import {
   CONFIG_PREFIX,
   checkRestoreDestination,
@@ -17,7 +17,9 @@ import {
   digestsOfArchive,
   digestsOfDirectory,
   encodeBackup,
+  isSameOrInside,
   parseBackup,
+  resolveThroughLinks,
   restoreBackupFiles,
   restoreState,
   type BackupLocations,
@@ -68,13 +70,18 @@ export function resolveBackupLocations(scope: BackupScope = {}): BackupLocations
 
 /**
  * `omc backup export --out <file>`: writes a new archive (mode 0600); an existing file is not overwritten.
- * It fails, and writes nothing, when the state root holds no state file: a missing root must not
- * produce an archive that holds only the configuration.
+ * It fails, and writes nothing, when the state root holds no state file (a missing root must not
+ * produce an archive that holds only the configuration), when `--out` is inside the state root, and
+ * when the state or the archive would be over its limit (MAX_STATE_BYTES, MAX_ARCHIVE_BYTES).
  */
 export async function backupExportCommand(options: BackupExportOptions): Promise<number> {
   try {
     const env = options.env ?? process.env;
     const locations = resolveBackupLocations(options);
+    // An archive written inside the state root would be read back as a state file by the next export, and grow with every export.
+    if (isSameOrInside(resolveThroughLinks(options.out), resolveThroughLinks(locations.omcRoot))) {
+      throw new Error(`${options.out} is inside the state root ${locations.omcRoot}; write the archive outside it`);
+    }
     const files = collectBackupFiles(locations, {
       includeLogs: options.includeLogs ?? false,
       includeSecrets: options.includeSecrets ?? false,
@@ -84,14 +91,6 @@ export async function backupExportCommand(options: BackupExportOptions): Promise
       throw new Error(
         `no state files under ${locations.omcRoot}; nothing to back up from this state root. ` +
           'If the state lives in a centralized directory, set OMC_STATE_DIR in the environment of this command',
-      );
-    }
-    // Checked before anything is encoded: the state over the limit fails at once, with nothing written (see MAX_STATE_BYTES).
-    const stateBytes = files.reduce((sum, file) => sum + file.data.length, 0);
-    if (stateBytes > MAX_STATE_BYTES) {
-      throw new Error(
-        `the files to back up are ${stateBytes} bytes, over the archive limit of ${MAX_STATE_BYTES} bytes; ` +
-          'back up the largest files another way, and leave out --include-logs if the logs are the large part',
       );
     }
     const encoded = encodeBackup(

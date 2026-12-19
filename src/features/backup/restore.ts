@@ -28,7 +28,7 @@ function existsNoFollow(path: string): boolean {
  * existing ancestor is resolved and the rest of the path is appended. A dangling link is not
  * skipped, so its resolution fails rather than letting a write follow it.
  */
-function resolveThroughLinks(path: string): string {
+export function resolveThroughLinks(path: string): string {
   const absolute = resolve(path);
   let existing = absolute;
   while (!existsNoFollow(existing) && dirname(existing) !== existing) existing = dirname(existing);

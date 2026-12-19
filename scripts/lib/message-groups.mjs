@@ -3,7 +3,7 @@
  * Message groups of a conversation, the units the /cut command of the Jev compaction module removes.
  *
  * A group is a user row with text and every row after it up to the next such row: the answer, its tool
- * calls, their results and errors. A row that holds only tool results does not open a group. A group is
+ * calls, their results and errors. A row that holds tool results does not open a group, even when it also has text (a host or an earlier compaction can add text to such a row; it stays with the group of its call). A group is
  * locked, so it cannot be cut, when it holds the first row, when it is the last group, or when a call and
  * its result are not both inside it (a pair must never be split).
  *
@@ -17,7 +17,7 @@
 
 const PREVIEW_CHARS = 80;
 
-const opensGroup = (row) => row?.role === 'user' && typeof row.text === 'string' && row.text.trim().length > 0;
+const opensGroup = (row) => row?.role === 'user' && (row.toolResults ?? []).length === 0 && typeof row.text === 'string' && row.text.trim().length > 0;
 
 const rowChars = (row) => {
   let n = typeof row.text === 'string' ? row.text.length : 0;

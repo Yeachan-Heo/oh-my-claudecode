@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BACKUP_FORMAT, PART_BYTES } from './constants.js';
+import { BACKUP_FORMAT, MAX_ARCHIVE_BYTES, PART_BYTES } from './constants.js';
 import type { BackupFile, BackupHeader, EncodedBackup, ParsedBackup } from './types.js';
 
 export function sha256Hex(data: Buffer | string): string {
@@ -12,10 +12,22 @@ export function sha256Hex(data: Buffer | string): string {
  * Every line after the header carries `prev`, the SHA-256 of the line before it, so each record
  * commits to everything before it. The seal's `chain_sha256` is the SHA-256 of the last record
  * line, which commits to the whole chain; it is also the archive's `archive_sha256`.
+ *
+ * The archive is refused, before the lines are joined into one string, when its text would be over `maxBytes` (the archive limit by default):
+ * verify, restore and compare refuse such a file, so export must not write it.
  */
-export function encodeBackup(header: BackupHeader, files: BackupFile[]): EncodedBackup {
+export function encodeBackup(header: BackupHeader, files: BackupFile[], maxBytes = MAX_ARCHIVE_BYTES): EncodedBackup {
+  const lines: string[] = [];
+  let bytes = 0;
+  const push = (line: string): void => {
+    bytes += Buffer.byteLength(line) + 1; // the newline that ends each line
+    if (bytes > maxBytes) {
+      throw new Error(`the archive would be over the archive limit of ${maxBytes} bytes; back up less state, or back it up in parts`);
+    }
+    lines.push(line);
+  };
   const headerLine = JSON.stringify({ format: BACKUP_FORMAT, ...header });
-  const lines = [headerLine];
+  push(headerLine);
   let prev = sha256Hex(headerLine);
   let records = 0;
   for (const file of files) {
@@ -32,12 +44,12 @@ export function encodeBackup(header: BackupHeader, files: BackupFile[]): Encoded
         data_b64: chunk.toString('base64'),
         prev,
       });
-      lines.push(line);
+      push(line);
       prev = sha256Hex(line);
       records++;
     }
   }
-  lines.push(JSON.stringify({ kind: 'seal', records, chain_sha256: prev }));
+  push(JSON.stringify({ kind: 'seal', records, chain_sha256: prev }));
   return { text: `${lines.join('\n')}\n`, archiveSha256: prev, records };
 }
 

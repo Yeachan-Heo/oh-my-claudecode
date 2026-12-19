@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseJsonc } from '../../utils/jsonc.js';
-import { CONFIG_PREFIX, REDACTED_VALUE, SECRET_KEY_CONTAINS, SECRET_KEY_SUFFIX, SECRET_KEYS } from './constants.js';
+import { CONFIG_PREFIX, MAX_STATE_BYTES, REDACTED_VALUE, SECRET_KEY_CONTAINS, SECRET_KEY_SUFFIX, SECRET_KEYS } from './constants.js';
 import type { BackupFile, BackupLocations, CollectOptions } from './types.js';
 
 /** Temporary files written by atomic-write: `.<name>.tmp.<id>`. */
@@ -32,6 +32,30 @@ export function readStableFile(path: string): { data: Buffer; mode: number } {
   throw new Error(`${path} changed while it was being read`);
 }
 
+/** The bytes of the files one export has read so far, checked against MAX_STATE_BYTES (see readCounted). */
+interface ReadBudget {
+  bytes: number;
+}
+
+function overStateLimit(relPath: string): Error {
+  return new Error(
+    `the files to back up are over the archive limit of ${MAX_STATE_BYTES} bytes (at ${relPath}); ` +
+      'back up the largest files another way, and leave out --include-logs if the logs are the large part',
+  );
+}
+
+/**
+ * Reads a file for a backup and counts its bytes against MAX_STATE_BYTES. The size comes from the file system before the read, so a file that
+ * takes the total over the limit is refused before any of it is read; the count is then corrected to the bytes actually read.
+ */
+function readCounted(path: string, relPath: string, budget: ReadBudget): { data: Buffer; mode: number } {
+  if (budget.bytes + statSync(path).size > MAX_STATE_BYTES) throw overStateLimit(relPath);
+  const stable = readStableFile(path);
+  budget.bytes += stable.data.length;
+  if (budget.bytes > MAX_STATE_BYTES) throw overStateLimit(relPath);
+  return stable;
+}
+
 /** Lock files, rollback leftovers, atomic-write temporaries, the mutation-lock database, and logs unless requested. */
 export function isExcluded(name: string, relPath: string, includeLogs: boolean): boolean {
   if (name.endsWith('.lock') || name.includes('.rollback.') || TEMP_FILE.test(name)) return true;
@@ -56,16 +80,16 @@ function configFileExists(path: string): boolean {
 }
 
 /** Copies the state root: regular files only, symbolic links are not followed. */
-function walkStateRoot(root: string, relDir: string, options: CollectOptions, out: BackupFile[]): void {
+function walkStateRoot(root: string, relDir: string, options: CollectOptions, out: BackupFile[], budget: ReadBudget): void {
   const dir = relDir === '' ? root : join(root, relDir);
   const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
   for (const entry of entries) {
     const relPath = relDir === '' ? entry.name : `${relDir}/${entry.name}`;
     if (isExcluded(entry.name, relPath, options.includeLogs)) continue;
     if (entry.isDirectory()) {
-      walkStateRoot(root, relPath, options, out);
+      walkStateRoot(root, relPath, options, out, budget);
     } else if (entry.isFile()) {
-      out.push({ path: relPath, ...readStableFile(join(root, relPath)) });
+      out.push({ path: relPath, ...readCounted(join(root, relPath), relPath, budget) });
     }
   }
 }
@@ -101,7 +125,8 @@ function maskedConfig(raw: Buffer, file: string): Buffer {
  */
 export function collectBackupFiles(locations: BackupLocations, options: CollectOptions): BackupFile[] {
   const files: BackupFile[] = [];
-  if (existsSync(locations.omcRoot)) walkStateRoot(locations.omcRoot, '', options, files);
+  const budget: ReadBudget = { bytes: 0 };
+  if (existsSync(locations.omcRoot)) walkStateRoot(locations.omcRoot, '', options, files, budget);
 
   const configs: Array<[string, string]> = [
     [`${CONFIG_PREFIX}user-config.jsonc`, locations.userConfigFile],
@@ -110,7 +135,7 @@ export function collectBackupFiles(locations: BackupLocations, options: CollectO
   ];
   for (const [path, file] of configs) {
     if (!configFileExists(file)) continue;
-    const stable = readStableFile(file);
+    const stable = readCounted(file, path, budget);
     files.push({
       path,
       mode: stable.mode,

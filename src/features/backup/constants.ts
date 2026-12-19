@@ -9,11 +9,15 @@ export const PART_BYTES = 4 * 1024 * 1024;
 
 /**
  * The most state, in bytes before encoding, that one export archives. An archive is built and read as one JS string, and V8 limits a
- * string to about 512 MiB; base64 makes the archive about four thirds of this. An export over the limit fails before it encodes anything.
+ * string to about 512 MiB; base64 makes the archive about four thirds of this. An export fails before it reads the file that takes the state over
+ * the limit, so nothing is read past it and nothing is encoded.
  */
 export const MAX_STATE_BYTES = 128 * 1024 * 1024;
 
-/** The largest archive file verify, restore and compare read (see MAX_STATE_BYTES). A larger file fails before it is read. */
+/**
+ * The largest archive file: verify, restore and compare refuse a larger one before they read it, and export refuses to write one (its size
+ * counts the records and the base64 text, not only the state, see MAX_STATE_BYTES).
+ */
 export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 
 /** Written at the top of a restore destination before any file is written. */
@@ -42,9 +46,9 @@ export const SECRET_KEY_CONTAINS = /webhook/i;
 
 /**
  * Key names that end in a credential word, so `botToken`, `appSecret`, `signingSecret`, `apiKey`, `AWS_SECRET_ACCESS_KEY`,
- * `privateKey`, `secretKey`, `cookie`, `connectionString`, `DATABASE_URL` and `GITHUB_TOKEN` are masked. `maxTokens` is not.
+ * privateKey`, `secretKey`, `apiKeys`, `secrets`, `passphrase`, `dsn`, `cookie`, `connectionString`, `DATABASE_URL` and `GITHUB_TOKEN` are masked. `maxTokens` is not.
  * Masking is by key name only: a secret inside a value under a name that is not listed (an `args` entry such as `--api-key`,
  * or a password inside a URL under any other name) is not masked; docs/REFERENCE.md states this limit.
  */
 export const SECRET_KEY_SUFFIX =
-  /(token|secret|password|passwd|passphrase|key|credentials?|authorization|cookie|dsn|connection[-_]?string|(database|db)[-_]?url)$/i;
+  /(token|secrets?|password|passwd|passphrase|key|api[-_]?keys|credentials?|authorization|cookie|dsn|connection[-_]?string|(database|db)[-_]?url)$/i;
