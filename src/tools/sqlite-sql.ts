@@ -1,6 +1,7 @@
 /**
- * SQL checks for the sqlite_read tool. Ported from packages/coding-agent/src/tools/sqlite-reader.ts of gajae-code (MIT):
- * the where-clause and raw-query rules and the order clause. Shared by the tool and the worker task.
+ * Pure SQL checks for the SQLite reader: the where-clause and raw-query rules and the order clause. Ported from
+ * packages/coding-agent/src/tools/sqlite-reader.ts of gajae-code (MIT). Nothing calls these functions in this commit;
+ * they are inert until the SQLite worker task uses them.
  *
  * The checks read SQL with quoted text removed, so a keyword, a semicolon or a comment inside a string or a quoted
  * identifier is data, not syntax.
@@ -9,11 +10,13 @@
 const QUOTE_CLOSERS = new Map<string, string>([
   ["'", "'"],
   ['"', '"'],
+  ['`', '`'],
+  ['[', ']'],
 ]);
 
-const WHERE_FORBIDDEN_KEYWORDS = /\b(limit|offset|union|attach)\b/i;
+const WHERE_FORBIDDEN_KEYWORDS = /\b(limit|offset|union|intersect|except|attach|detach|pragma)\b/i;
 const COMMENT_OR_SEPARATOR = /--|\/\*|\*\/|;/;
-const BOUND_PARAMETER = /[?:]/;
+const BOUND_PARAMETER = /[?@$:]/;
 
 const RAW_QUERY_ERROR = 'SQLite raw queries must contain exactly one SELECT statement, without comments or bound parameters';
 const WHERE_SEPARATOR_ERROR =
