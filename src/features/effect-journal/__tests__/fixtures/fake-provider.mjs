@@ -6,6 +6,7 @@
 // with output that is not JSON), bad_shape (accept exits 0 with an answer that has no receipt_id).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout } from 'node:timers';
 
 const dir = process.argv[2];
 const modePath = join(dir, 'mode');
