@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -21,10 +21,16 @@ interface Seen { method: string; path: string; cookie: string | undefined; body:
 let server: Server;
 let base: string;
 let dir: string;
+let project: string;
+let state: string;
 let cookiePath: string;
 let widePath: string;
 let imagePath: string;
 let logPath: string;
+let secretPath: string;
+let dotPath: string;
+let statePath: string;
+let leakPath: string;
 let page: string;
 let seen: Seen[];
 
@@ -86,6 +92,8 @@ async function run(argv: string[], env: Record<string, string> = {}) {
     argv,
     env: { OMC_PR_EVIDENCE_UPLOAD: '1', OMC_GH_WEB_COOKIE_FILE: cookiePath, ...env },
     baseUrl: base,
+    cwd: project,
+    stateRoot: state,
     stdout: { write: (chunk: string) => out.push(chunk) },
     stderr: { write: (chunk: string) => err.push(chunk) },
   });
@@ -97,16 +105,30 @@ beforeAll(async () => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   dir = mkdtempSync(join(tmpdir(), 'pr-evidence-upload-'));
+  project = join(dir, 'project');
+  state = join(dir, 'state');
+  const outside = join(dir, 'outside');
+  mkdirSync(join(project, '.ssh'), { recursive: true });
+  mkdirSync(state);
+  mkdirSync(outside);
   cookiePath = join(dir, 'cookie.txt');
   writeFileSync(cookiePath, `${COOKIE}\n`, { mode: 0o600 });
   chmodSync(cookiePath, 0o600);
   widePath = join(dir, 'wide-cookie.txt');
   writeFileSync(widePath, `${COOKIE}\n`);
   chmodSync(widePath, 0o644);
-  imagePath = join(dir, 'a.png');
+  imagePath = join(project, 'a.png');
   writeFileSync(imagePath, Buffer.alloc(12, 7));
-  logPath = join(dir, 'log.txt');
+  logPath = join(project, 'log.txt');
   writeFileSync(logPath, `build token ${TOKEN}\nCookie: a=b\nplain line\n`);
+  secretPath = join(outside, 'secret.txt');
+  writeFileSync(secretPath, 'OUTSIDE-SECRET-FILE');
+  dotPath = join(project, '.ssh', 'config.txt');
+  writeFileSync(dotPath, 'DOT-DIRECTORY-FILE');
+  statePath = join(state, 'evidence.txt');
+  writeFileSync(statePath, 'STATE-DIRECTORY-FILE');
+  leakPath = join(project, 'leak.txt');
+  symlinkSync(secretPath, leakPath);
 });
 
 afterAll(async () => {
@@ -149,6 +171,35 @@ describe('pr evidence upload', () => {
     expect(uploaded).toContain('plain line');
     expect(uploaded).not.toContain(TOKEN);
     expect(uploaded).not.toContain('a=b');
+  });
+
+  it('refuses a file outside the project and the state directory (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, secretPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('outside the project');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a file under a dot directory of the project (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, dotPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('dot directory');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a symlink in the project whose target leaves the project (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, leakPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('outside the project');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('uploads a file inside the OMC state directory', async () => {
+    const result = await run([`${base}/o/r/pull/1`, statePath]);
+    expect(result.code).toBe(0);
+    expect(seen.find((s) => s.path === '/s3')?.body).toContain('STATE-DIRECTORY-FILE');
   });
 
   it('refuses a cookie file that is readable by others (exit 4) before any request', async () => {

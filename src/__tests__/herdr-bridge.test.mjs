@@ -13,8 +13,10 @@ import {
   sanitizeMessage,
 } from '../../scripts/lib/herdr-bridge.mjs';
 
-const REPORT_SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts', 'herdr-report.mjs');
+const SCRIPTS_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts');
+const REPORT_SCRIPT = join(SCRIPTS_DIR, 'herdr-report.mjs');
 const PANE_ENV = { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', OMC_HERDR_BRIDGE: '1' };
+const HOOK_TEST_TIMEOUT_MS = 60_000;
 
 let dir;
 let stateRoot;
@@ -117,7 +119,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
         });
         child.on('error', reject);
         child.on('exit', (code) => resolve(code));
-        child.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', cwd: dir }));
+        child.stdin.end(JSON.stringify({ hook_event_name: 'Notification', notification_type: 'permission_prompt', cwd: dir }));
       }));
       expect(await Promise.all(children)).toEqual(Array(20).fill(0));
     } finally {
@@ -233,6 +235,105 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(rollup.state).toBe('working');
     expect(rollupTeamState({ workers: [{ id: 'a', state: 'done' }], runTerminal: true }).state).toBe('idle');
   });
+});
+
+// Runs one real hook script with the bridge switched on. The payload is the stdin; the state root is under the test directory.
+function runHookScript(script, payload) {
+  const env = { ...process.env, ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: join(dir, 'omc-state') };
+  for (const key of ['CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS', 'HERDR_SOCKET_PATH']) delete env[key];
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(SCRIPTS_DIR, script)], { cwd: dir, env });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stdin.on('error', () => {});
+    child.on('error', reject);
+    child.on('exit', (code) => resolve({ code, stdout }));
+    child.stdin.end(JSON.stringify({ cwd: dir, ...payload }));
+  });
+}
+
+// The last line of a hook's stdout is its JSON output.
+function hookOutput(stdout) {
+  return JSON.parse(stdout.trim().split('\n').at(-1));
+}
+
+describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on)', () => {
+  it('keyword-detector reports working on UserPromptSubmit', async () => {
+    await runHookScript('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's1', prompt: 'plain request' });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('post-tool-verifier reports working on PostToolUse', async () => {
+    await runHookScript('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'echo ok' },
+      tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false },
+    });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('session-start reports working on SessionStart', async () => {
+    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('session-end releases the pane on SessionEnd when no workflow is active', async () => {
+    await runHookScript('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' });
+    expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq 1']);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('persistent-mode reports working when its Stop output blocks the stop', async () => {
+    // An active ralph loop without a session id blocks the stop; the bridge reads the block as working.
+    const stateDir = join(dir, 'omc-state', 'non-git', 'state');
+    mkdirSync(stateDir, { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
+      active: true,
+      iteration: 1,
+      max_iterations: 10,
+      started_at: now,
+      last_checked_at: now,
+      prompt: 'finish the task',
+    }));
+    const { stdout } = await runHookScript('persistent-mode.mjs', { hook_event_name: 'Stop' });
+    expect(hookOutput(stdout).decision).toBe('block');
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('persistent-mode reports idle when its Stop output lets the stop through', async () => {
+    const { stdout } = await runHookScript('persistent-mode.mjs', { hook_event_name: 'Stop' });
+    expect(hookOutput(stdout).decision).toBeUndefined();
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('permission-handler reports blocked on PermissionRequest', async () => {
+    await runHookScript('permission-handler.mjs', {
+      hook_event_name: 'PermissionRequest',
+      tool_name: 'Bash',
+      tool_input: { command: 'git status' },
+    });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state blocked --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('herdr-report reports idle on an idle Notification when the user registers it', async () => {
+    await runHookScript('herdr-report.mjs', { hook_event_name: 'Notification', notification_type: 'idle_prompt' });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
 });
 
 describe('herdr lifecycle bridge: message sanitizing', () => {
