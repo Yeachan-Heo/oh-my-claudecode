@@ -318,6 +318,22 @@ function validateOutgoingContracts(
       }
       continue;
     }
+    if (node.kind === "gate") {
+      const fixedEdges = edges.filter((edge) => edge.kind === "fixed");
+      const gateFailedEdges = edges.filter(
+        (edge) => edge.kind === "conditional" && edge.route === "gate_failed",
+      );
+      if (
+        fixedEdges.length !== 1 ||
+        gateFailedEdges.length > 1 ||
+        fixedEdges.length + gateFailedEdges.length !== edges.length
+      ) {
+        issues.push(
+          `gate node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route gate_failed`,
+        );
+      }
+      continue;
+    }
     if (node.kind === "join") {
       if (edges.length !== 1 || edges[0].kind !== "fixed") {
         issues.push(
@@ -637,6 +653,7 @@ export function validateGraphDescriptor(
 ): GraphDescriptor {
   const issues: string[] = [];
 
+
   for (const node of descriptor.nodes) {
     if (node.kind === "human-ask") validateHumanAskNode(node, issues);
   }
@@ -784,19 +801,20 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
 }
 
 /**
- * The switch gates creating a graph with a human-ask node (draft parse and seal). Reading a
+ * The switch gates creating a graph with a human-ask or gate node (draft parse and seal). Reading a
  * stored run does not need it: `omc graph status` and `gc` must classify a suspended run
  * whatever the shell exports.
  */
 function requireWaitsSwitch(descriptor: GraphDescriptor): void {
-  if (
-    descriptor.nodes.some((node) => node.kind === "human-ask") &&
-    process.env.OMC_GRAPH_WAITS !== "1"
-  ) {
-    throw new GraphDescriptorValidationError([
-      "human-ask nodes require OMC_GRAPH_WAITS=1",
-    ]);
+  if (process.env.OMC_GRAPH_WAITS === "1") return;
+  const issues: string[] = [];
+  if (descriptor.nodes.some((node) => node.kind === "human-ask")) {
+    issues.push("human-ask nodes require OMC_GRAPH_WAITS=1");
   }
+  if (descriptor.nodes.some((node) => node.kind === "gate")) {
+    issues.push("gate nodes require OMC_GRAPH_WAITS=1");
+  }
+  if (issues.length > 0) throw new GraphDescriptorValidationError(issues);
 }
 
 /**

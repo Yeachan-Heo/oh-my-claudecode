@@ -23,6 +23,7 @@ import {
 import type { HumanAskRequest, RunOptions, RunResult } from '../graph/runtime/types.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
 import {
+  createGatePrompter,
   createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
@@ -259,12 +260,29 @@ async function runAction(
     },
   });
 
+  // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
+  const gatePrompter = createGatePrompter({
+    runsRoot,
+    runId: sealed.run_id,
+    notifier: async (message) => {
+      const { notify } = await import('../notifications/index.js');
+      await notify('approval-request', {
+        sessionId: sealed.run_id,
+        question: message,
+        message,
+        projectPath: process.cwd(),
+        reason: 'graph gate',
+      });
+    },
+  });
+
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
     executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
     prompter,
     askPrompter,
+    gatePrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
     // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).

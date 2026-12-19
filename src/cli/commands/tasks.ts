@@ -58,11 +58,17 @@ function compareKeys(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
+/** `blocked: <type>` for a task whose gate is not satisfied yet; '' otherwise. */
+function gateBlock(item: TaskListItem): string {
+  const gate = (item as { gate?: { type?: string; state?: string } }).gate;
+  return gate !== undefined && gate.state !== 'satisfied' ? `  blocked: ${gate.type}` : '';
+}
+
 function renderList(record: TaskListRecord): string {
   const done = record.items.filter((item: TaskListItem) => item.status === 'completed').length;
   const header = `${record.agent}  agent_type: ${record.agent_type ?? '-'}  updated: ${record.updated}  Tasks ${done}/${record.items.length} done`;
   const rows = record.items.map(
-    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}`,
+    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}${gateBlock(item)}`,
   );
   return [header, ...rows].join('\n');
 }

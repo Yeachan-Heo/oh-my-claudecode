@@ -351,12 +351,24 @@ const refOf = (value, byText) => {
 };
 
 // One item: { content, status, note?, phase?, id? } or null when the content is missing.
+// The gate of a task, in the form the task list tool takes: a timer until a time, a GitHub Actions run, or a pull request (graph gate nodes).
+// The state a gate gets from `omc gate check --tasks` is not read from a call, so an agent cannot mark its own gate satisfied.
+export function gateOf(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.type === 'timer' && typeof raw.until === 'string' && raw.until.length <= 64) return { type: 'timer', until: raw.until };
+  if (raw.type === 'gh_run' && typeof raw.id === 'string' && /^\d{1,18}$/.test(raw.id)) return { type: 'gh_run', id: raw.id };
+  if (raw.type === 'gh_pr' && Number.isInteger(raw.number) && raw.number >= 1) return { type: 'gh_pr', number: raw.number };
+  return null;
+}
+
 function itemOf(raw, noteField) {
   if (!raw || typeof raw !== 'object') return null;
   const content = cut(raw.content ?? raw.subject ?? '', CONTENT_MAX);
   if (!content) return null;
   const status = STATUSES.has(raw.status) ? raw.status : 'pending';
   const item = { content, status };
+  const gate = gateOf(raw.gate);
+  if (gate) item.gate = gate;
   const note = noteField ? raw[noteField] : undefined;
   if (typeof note === 'string' && note.trim()) item.note = cut(note, NOTE_MAX);
   // the phase of a task is kept with the note: only by the task list tool (noteField), never by TodoWrite or the Task* tools
@@ -833,9 +845,15 @@ function boundedValue(value) {
   if (Array.isArray(value)) return value.map(boundedValue);
   return value === null || typeof value !== 'object' ? value : null;
 }
-const boundedTask = (raw) => (raw && typeof raw === 'object' && !Array.isArray(raw)
-  ? Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])]))
-  : boundedValue(raw));
+// A gate is an object, which boundedValue does not keep, so it is kept in the validated form gateOf gives (the same form the list stores).
+const boundedTask = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return boundedValue(raw);
+  const gate = gateOf(raw.gate);
+  return {
+    ...Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])])),
+    ...(gate ? { gate } : {}),
+  };
+};
 
 // The input of a list call as its event keeps it, small enough for the reader (RECORD_MAX_BYTES). The call changes the list as it did
 // before: more than ITEMS_MAX items make task_list and update_plan refuse the call, so the first ITEMS_MAX + 1 are enough to refuse it

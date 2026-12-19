@@ -20,6 +20,7 @@ import {
 } from "../descriptor.js";
 import {
   GraphSchedulerError,
+  applyGateResult,
   applyHumanAnswer,
   applyHumanApproval,
   applyNodeResult,
@@ -28,6 +29,7 @@ import {
   isGraphSucceeded,
   listReadyApprovalActivations,
   listReadyExecutableActivations,
+  listReadyGateActivations,
   listReadyHumanAskActivations,
   listReadyJoinActivations,
   resolveJoin,
@@ -48,6 +50,8 @@ import { EXIT_CODES, FenceError, JournalCorruptionError } from "./types.js";
 import { STREAM_TAIL_CHARS } from "./executors/command.js";
 import type {
   ApprovalRequest,
+  GatePrompter,
+  GateRequest,
   HumanAskPrompter,
   HumanAskRequest,
   JournalRecord,
@@ -63,6 +67,7 @@ import type {
   GraphEdge,
   GraphHumanAnswer,
   GraphNodeResult,
+  GateOutcome,
   GraphSchedulerProjection,
   SchedulerTransitionIdentities,
   SealedGraphDescriptor,
@@ -78,6 +83,13 @@ const COMMAND_STDOUT_MARKER = "stdout tail: ";
 const COMMAND_STDERR_MARKER = "; stderr tail: ";
 
 const DEFAULT_ASK_POLL_INTERVAL_MS = 2_000;
+
+/** A gate the runner is waiting on. */
+interface PendingGate {
+  readonly request: GateRequest;
+  readonly prompter: GatePrompter;
+  readonly pollMs: number;
+}
 
 /** A human-ask question the runner is waiting on. */
 interface PendingAsk {
@@ -452,7 +464,11 @@ function buildReplayApprovalIdentities(
 function buildReplayAnswerIdentities(
   transition: GraphCommittedTransition,
 ): SchedulerTransitionIdentities | undefined {
-  if (transition.outcome !== "answered" && transition.outcome !== "expired") {
+  if (
+    transition.outcome !== "answered" &&
+    transition.outcome !== "expired" &&
+    transition.outcome !== "gated"
+  ) {
     return undefined;
   }
   const edgeId = transition.selected_edge_ids[0];
@@ -543,6 +559,14 @@ function foldOneRecord(
         transition_id: transition.transition_id,
         answer:
           transition.outcome === "answered" ? transition.answer : null,
+        identities: buildReplayAnswerIdentities(transition),
+      });
+      break;
+    case "gated":
+      applied = applyGateResult(descriptor, projection, {
+        activation_id: transition.activation_id,
+        transition_id: transition.transition_id,
+        outcome: transition.gate_outcome,
         identities: buildReplayAnswerIdentities(transition),
       });
       break;
@@ -675,6 +699,7 @@ export function idleOutcome(
     ) ||
     listReadyApprovalActivations(sealed, projection).length > 0 ||
     listReadyHumanAskActivations(sealed, projection).length > 0 ||
+    listReadyGateActivations(sealed, projection).length > 0 ||
     listReadyJoinActivations(sealed, projection).length > 0;
   return hasWork ? "open" : "failed";
 }
@@ -1232,9 +1257,97 @@ export async function runGraph(
       return false;
     };
 
-    /** Sleeps until an inflight execution settles or the next human-ask poll tick. */
+    /** Gates waiting on an outside event, by activation id. */
+    const pendingGates = new Map<string, PendingGate>();
+
+    /** Commits a satisfied gate on its fixed edge, or a failed or expired one on gate_failed, then retires it. */
+    const commitGateResult = async (
+      activationId: string,
+      pending: PendingGate,
+      outcome: GateOutcome,
+    ): Promise<void> => {
+      const outgoing = outgoingEdgesOf(sealed, pending.request.node_id);
+      const edge = outgoing.find((candidate) =>
+        outcome === "satisfied"
+          ? candidate.kind === "fixed"
+          : candidate.kind === "conditional" && candidate.route === "gate_failed",
+      );
+      const applied = applyGateResult(sealed, projection, {
+        activation_id: activationId,
+        transition_id: transitionIdFor(activationId, 0),
+        outcome,
+        identities:
+          edge === undefined
+            ? undefined
+            : {
+                next_activation_ids: {
+                  [edge.id]: nextActivationIdFor(projection, edge.to),
+                },
+              },
+      });
+      projection = applied.projection;
+      emit({ type: "node_result", node_id: pending.request.node_id, outcome: "gated" });
+      await persistTransition(applied.transition);
+      pendingGates.delete(activationId);
+      pending.prompter.close(pending.request);
+    };
+
+    /**
+     * Opens newly ready gates, then commits the first settled outcome.
+     * Never waits: other branches keep dispatching meanwhile.
+     * Returns true when a transition was committed.
+     */
+    const serviceGates = async (): Promise<boolean> => {
+      const ready = listReadyGateActivations(sealed, projection);
+      const readyIds = new Set(ready.map((activation) => activation.activation_id));
+      for (const activationId of [...pendingGates.keys()]) {
+        if (!readyIds.has(activationId)) pendingGates.delete(activationId);
+      }
+      for (const activation of ready) {
+        if (pendingGates.has(activation.activation_id)) continue;
+        const node = sealed.nodes.find((candidate) => candidate.id === activation.node_id);
+        if (node === undefined || node.kind !== "gate") {
+          throw new Error(
+            `ready gate activation ${activation.activation_id} is not a gate node`,
+          );
+        }
+        const prompter = options.gatePrompter;
+        if (prompter === undefined) {
+          throw new Error(`gate node ${node.id} requires a gatePrompter`);
+        }
+        const request: GateRequest = {
+          run_id: runId,
+          node_id: node.id,
+          activation_id: activation.activation_id,
+          title: node.title,
+          gate: node.gate,
+          timeout_ms: node.timeout_ms,
+          escalate: node.escalate,
+        };
+        prompter.open(request, now());
+        pendingGates.set(activation.activation_id, {
+          request,
+          prompter,
+          pollMs: options.gatePollIntervalMs ?? node.poll_interval_ms,
+        });
+      }
+      for (const [activationId, pending] of pendingGates) {
+        const outcome = pending.prompter.poll(pending.request, now());
+        if (outcome !== null) {
+          await commitGateResult(activationId, pending, outcome);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    /** Sleeps until an inflight execution settles or the next human-ask or gate poll tick. */
     const waitForWork = async (): Promise<void> => {
-      const tick = pendingAsks.size > 0 ? sleepCancelable(askPollIntervalMs) : undefined;
+      const pollMs = [
+        ...(pendingAsks.size > 0 ? [askPollIntervalMs] : []),
+        ...[...pendingGates.values()].map((pending) => pending.pollMs),
+      ];
+      const tick = pollMs.length > 0 ? sleepCancelable(Math.min(...pollMs)) : undefined;
       try {
         await Promise.race([
           ...inflight.map((entry) => entry.promise),
@@ -1290,10 +1403,13 @@ export async function runGraph(
       if (await serviceHumanAsks()) {
         continue;
       }
+      if (await serviceGates()) {
+        continue;
+      }
 
       // Wait for an inflight execution to settle or a human-ask poll tick,
       // then drain all settled entries (several may complete together).
-      if (inflight.length > 0 || pendingAsks.size > 0) {
+      if (inflight.length > 0 || pendingAsks.size > 0 || pendingGates.size > 0) {
         if (inflight.length === 0 && options.suspendWhenBlocked === true) {
           if (nextSeq === 0) {
             // Nothing is committed yet and nothing has run: mark the initial
