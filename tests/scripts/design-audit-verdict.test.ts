@@ -72,6 +72,17 @@ describe('design-audit verdict: the rule read off the scores', () => {
     expect(verdictOf(scorecard(uniform(0), { designExists: false })).verdict).toBe('NEW');
     expect(verdictOf(scorecard(uniform(3), { designExists: false })).verdict).toBe('NEW');
   });
+
+  it('designExists false needs no scores or evidence: NEW with a null total', () => {
+    expect(verdictOf({ designExists: false, scores: {}, evidence: {} })).toEqual({
+      total: null,
+      verdict: 'NEW',
+      zeros: [],
+      keep: [],
+      note: null,
+    });
+    expect(verdictOf({ designExists: false })).toMatchObject({ total: null, verdict: 'NEW' });
+  });
 });
 
 describe('design-audit verdict: invalid scorecards exit 1 and name the principle', () => {

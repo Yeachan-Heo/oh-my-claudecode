@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { nextDelay } from '../../skills/release-watch/scripts/release-watch.mjs';
 
 const SCRIPT = join(import.meta.dirname, '..', '..', 'skills', 'release-watch', 'scripts', 'release-watch.mjs');
+const GATE = join(import.meta.dirname, '..', '..', 'scripts', 'ci', 'check-multirepo-paths.mjs');
 const SHA = 'a'.repeat(40);
 const TAG = 'v1.2.3';
 const HOUR_MS = 3_600_000;
@@ -100,8 +101,9 @@ function fakeNpm(opts: FakeNpm): void {
   fakeBin('npm', body);
 }
 
+// The state root is OMC_STATE_DIR/non-git: the test directory is not a git repository (see runScript).
 function statePathOf(tag: string): string {
-  return join(work, '.omc', 'release-watch', `${tag}.json`);
+  return join(work, 'omc-state', 'non-git', 'release-watch', `${tag}.json`);
 }
 
 function writeState(overrides: Record<string, unknown>): void {
@@ -114,15 +116,17 @@ function writeState(overrides: Record<string, unknown>): void {
     window_hours: 24,
     probes: [],
     started_at: hoursAgo(0),
+    commit: SHA,
     next_check_at: null,
     last_delay_seconds: 45,
     missed_checks: 0,
     unsettled: false,
     done: false,
     history: [],
+    triaged_issues: [],
     ...overrides,
   };
-  mkdirSync(join(work, '.omc', 'release-watch'), { recursive: true });
+  mkdirSync(join(work, 'omc-state', 'non-git', 'release-watch'), { recursive: true });
   writeFileSync(statePathOf(TAG), JSON.stringify(state));
 }
 
@@ -130,7 +134,7 @@ function runScript(args: string[]) {
   return spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd: work,
     encoding: 'utf8',
-    env: { PATH: bin },
+    env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
     timeout: 60_000,
   });
 }
@@ -159,6 +163,7 @@ describe('nextDelay', () => {
 
 describe('start', () => {
   it('writes the state file once and refuses a second start', () => {
+    fakeGit();
     const first = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
     expect(first.status, first.stderr).toBe(0);
     const state = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as Record<string, unknown>;
@@ -172,6 +177,8 @@ describe('start', () => {
       probes: [],
       missed_checks: 0,
       done: false,
+      commit: SHA,
+      triaged_issues: [],
     });
     expect(state.next_check_at).not.toBeNull();
 
@@ -184,6 +191,21 @@ describe('start', () => {
     expect(runScript(['start', '--repo', 'o/r', '--tag', 'release-1', '--package', 'example-pkg']).status).toBe(2);
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--probe-json', '"not-an-array"']).status).toBe(2);
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--bogus']).status).toBe(2);
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+  });
+
+  it('pins the commit the tag resolves to, and writes under the OMC state root, not the working directory', () => {
+    fakeGit();
+    expect(runScript(['start', '--repo', 'o/r', '--tag', TAG]).status).toBe(0);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8'))).toMatchObject({ commit: SHA });
+    expect(existsSync(join(work, '.omc'))).toBe(false);
+  });
+
+  it('refuses a tag that does not resolve to a commit and writes no state', () => {
+    fakeBin('git', ['echo "fatal: bad revision" >&2', 'exit 128']);
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('does not resolve to a commit');
     expect(existsSync(statePathOf(TAG))).toBe(false);
   });
 });
@@ -326,5 +348,55 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.next_delay_seconds).toBe(45);
     expect(out.done).toBe(false);
     expect(readFileSync(join(work, 'gh.log'), 'utf8')).toContain('created:>=');
+  });
+
+  it('a tag that moved after start is a failed source-ci that names both commits', () => {
+    fakeGit();
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ commit: 'b'.repeat(40), started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const ci = surfaceOf(out, 'source-ci');
+    expect(ci.status).toBe('fail');
+    expect(ci.evidence).toContain('b'.repeat(40));
+    expect(ci.evidence).toContain(SHA);
+    expect(out.done).toBe(false);
+  });
+
+  it('an untriaged issue stays pending; triage settles the surface and the window can close', () => {
+    fakeGit();
+    fakeGh({ runs: GREEN_RUNS, issues: JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]) });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const first = JSON.parse(runScript(['sweep', TAG]).stdout) as SweepOutput;
+    expect(surfaceOf(first, 'new-issues').status).toBe('pending');
+    expect(first.done).toBe(false);
+
+    const triaged = runScript(['triage', TAG, '7']);
+    expect(triaged.status, triaged.stderr).toBe(0);
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const second = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(second, 'new-issues').status).toBe('ok');
+    expect(second.done).toBe(true);
+  });
+
+  it('triage takes a tag and positive issue numbers, and writes nothing when one is malformed', () => {
+    writeState({});
+    const r = runScript(['triage', TAG, 'seven']);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('ISSUE must be a positive issue number');
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([]);
+  });
+});
+
+describe('multirepo-paths gate', () => {
+  it('finds no raw .omc construction in release-watch.mjs', () => {
+    const dir = join(import.meta.dirname, '..', '..', 'skills', 'release-watch', 'scripts');
+    const r = spawnSync(process.execPath, [GATE, '--root', dir], { encoding: 'utf8', timeout: 120_000 });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
   });
 });

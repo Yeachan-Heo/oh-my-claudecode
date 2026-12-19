@@ -1,6 +1,7 @@
 // Tests of scripts/lib/beads-detect.mjs and of its SessionStart wiring in scripts/session-start.mjs. The hint is off unless
 // OMC_BEADS_DETECT=1, and it is shown only when the working directory or the git root has a .beads directory. The
-// integration cases run the hook in a child process with HOME and the config directory in a temporary directory.
+// integration cases run the hook in a child process with HOME and the config directory in a temporary directory. Their
+// repository is a git repository, so the hook takes its workspace path (a .git marker), as it does in a real repository.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,6 +29,7 @@ function tempDir(prefix: string): string {
 function repoWithBeads(prefix: string): string {
   const dir = tempDir(prefix);
   mkdirSync(join(dir, '.beads'));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
   return dir;
 }
 
@@ -64,6 +66,10 @@ function runSessionStart(cwd: string, source: string, extraEnv: Record<string, s
   return result.stdout.trim();
 }
 
+function additionalContextOf(stdout: string): string {
+  return JSON.parse(stdout).hookSpecificOutput.additionalContext as string;
+}
+
 describe('beadsDetectMessage', () => {
   it('returns the hint with the start, claim and conflict pointers under 800 bytes when the switch is 1 and .beads/ exists', async () => {
     const dir = repoWithBeads('on');
@@ -89,7 +95,6 @@ describe('beadsDetectMessage', () => {
 
   it('finds .beads/ at the git root when the working directory is a subdirectory of the repository', async () => {
     const repo = repoWithBeads('root');
-    execFileSync('git', ['init', '-q'], { cwd: repo });
     const sub = join(repo, 'src', 'deep');
     mkdirSync(sub, { recursive: true });
     expect(await beadsDetectMessage({ cwd: sub, env: { OMC_BEADS_DETECT: '1' } })).not.toBeNull();
@@ -97,16 +102,28 @@ describe('beadsDetectMessage', () => {
 });
 
 describe('session-start with the beads hint', () => {
-  it('adds the hint to additionalContext on startup when the switch is 1', () => {
+  it('adds the hint as the last section of additionalContext on startup when the switch is 1', async () => {
     const dir = repoWithBeads('start-on');
-    const out = JSON.parse(runSessionStart(dir, 'startup', { OMC_BEADS_DETECT: '1' }));
-    expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
+    const hint = await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } });
+    const context = additionalContextOf(runSessionStart(dir, 'startup', { OMC_BEADS_DETECT: '1' }));
+    expect(context).toContain('bd prime');
+    expect(context.endsWith(hint as string)).toBe(true);
   }, 120_000);
 
-  it('adds the hint to additionalContext after compaction when the switch is 1', () => {
+  it('adds the hint as the last section of additionalContext after compaction when the switch is 1', async () => {
     const dir = repoWithBeads('compact-on');
-    const out = JSON.parse(runSessionStart(dir, 'compact', { OMC_BEADS_DETECT: '1' }));
-    expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
+    const hint = await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } });
+    const context = additionalContextOf(runSessionStart(dir, 'compact', { OMC_BEADS_DETECT: '1' }));
+    expect(context).toContain('bd prime');
+    expect(context.endsWith(hint as string)).toBe(true);
+  }, 120_000);
+
+  it('cuts the hint under a small context budget that the default budget does not cut', () => {
+    const dir = repoWithBeads('budget');
+    const on = { OMC_BEADS_DETECT: '1' };
+    expect(additionalContextOf(runSessionStart(dir, 'startup', on))).toContain('bd prime');
+    const cut = additionalContextOf(runSessionStart(dir, 'startup', { ...on, OMC_SESSION_START_CONTEXT_BUDGET: '150' }));
+    expect(cut).not.toContain('bd prime');
   }, 120_000);
 
   it('adds no hint when the switch is unset', () => {

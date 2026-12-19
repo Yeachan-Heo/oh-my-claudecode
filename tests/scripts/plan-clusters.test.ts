@@ -96,13 +96,16 @@ function run(args: string[], fixture: Fixture) {
       PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
       FAKE_GH_FIXTURE: fixturePath,
       FAKE_GH_LOG: logPath,
+      OMC_STATE_DIR: join(dir, 'omc-state'),
+      CLAUDE_PLUGIN_ROOT: '',
     },
   });
   const calls: string[][] = readFileSync(logPath, 'utf8')
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, calls };
+  // The directory is not a git repository, so the OMC state root is OMC_STATE_DIR/non-git.
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, stateRoot: join(dir, 'omc-state', 'non-git'), calls };
 }
 
 function searchQueries(calls: string[][]): string[] {
@@ -128,9 +131,9 @@ describe('plan-clusters issues-snapshot: complete snapshot', () => {
     const pageCalls = r.calls.filter((c) => c[0] === 'api').map((c) => new URL(c[1], 'https://api.github.test/').searchParams.get('page'));
     expect(pageCalls).toEqual(expect.arrayContaining(['1', '2']));
 
-    const dateDirs = readdirSync(join(r.cwd, '.omc', 'plan-clusters'));
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters'));
     expect(dateDirs).toHaveLength(1);
-    const data = JSON.parse(readFileSync(join(r.cwd, '.omc', 'plan-clusters', dateDirs[0], 'issues.json'), 'utf8'));
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', dateDirs[0], 'issues.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([1, 2, 3]);
     for (const item of data.items) {
       expect(Array.isArray(item.comments)).toBe(true);
@@ -158,7 +161,22 @@ describe('plan-clusters issues-snapshot: incomplete snapshot', () => {
 
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('incomplete: 2 of 3');
-    expect(existsSync(join(r.cwd, '.omc', 'plan-clusters'))).toBe(false);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: search cap', () => {
+  it('stops paging at the 1000-result cap, so the documented incomplete message is what the user sees', () => {
+    const fixture: Fixture = {
+      items: Array.from({ length: 25 }, (_, i) => issue(i + 1)),
+      total_count: 1200,
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete: 20 of 1200');
+    expect(searchQueries(r.calls)).toHaveLength(10);
   });
 });
 
@@ -189,9 +207,18 @@ describe('plan-clusters issues-snapshot: --prs', () => {
     expect(r.status, r.stderr).toBe(0);
     expect(searchQueries(r.calls).every((q) => q.includes('is:pr'))).toBe(true);
     expect(r.calls.some((c) => c[0] === 'pr' && c[1] === 'view' && c[2] === '7')).toBe(true);
-    const dateDirs = readdirSync(join(r.cwd, '.omc', 'plan-clusters'));
-    const data = JSON.parse(readFileSync(join(r.cwd, '.omc', 'plan-clusters', dateDirs[0], 'prs.json'), 'utf8'));
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters'));
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', dateDirs[0], 'prs.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([7]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: multirepo-paths gate', () => {
+  it('finds no raw .omc construction in the script', () => {
+    const gate = fileURLToPath(new URL('../../scripts/ci/check-multirepo-paths.mjs', import.meta.url));
+    const dir = fileURLToPath(new URL('../../skills/plan-clusters/scripts', import.meta.url));
+    const r = spawnSync(process.execPath, [gate, '--root', dir], { encoding: 'utf8', timeout: 120_000 });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
   });
 });
 
