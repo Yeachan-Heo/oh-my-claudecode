@@ -52,6 +52,12 @@ def fail(msg):
     sys.exit(2)
 
 
+def fs_text(value):
+    """A string read from JSON as the file system of this platform spells it (what argv gives too): a path with non-ASCII letters is opened
+    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems)."""
+    return os.fsdecode(value.encode('utf-8', 'surrogatepass')) if isinstance(value, str) else value
+
+
 CFG = {}
 if A.config:
     try:
@@ -59,6 +65,7 @@ if A.config:
             CFG = json.load(f)
         if not isinstance(CFG, dict):
             raise ValueError('not a JSON object')
+        CFG = {key: fs_text(value) for key, value in CFG.items()}
     except Exception as e:
         fail(f'cannot read configuration {A.config}: {e!r}')
 
@@ -174,7 +181,7 @@ def probe_hook(with_log=True):
         try:
             p = subprocess.Popen(['sh', '-c', probe_command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         except OSError as e:
-            fail(f'the hook entry cannot be run through the shell: {e!r}; `add` needs a POSIX sh on the PATH of the process that runs it (run it from Git Bash, or put the usr\bin directory of Git for Windows on PATH)')
+            fail(f'the hook entry cannot be run through the shell: {e!r}; `add` needs a POSIX sh on the PATH of the process that runs it (run it from Git Bash, or put the usr\\bin directory of Git for Windows on PATH)')
         try:
             try:
                 p.stdin.write(b'{"session_id": "probe0001", "tool_name": "Bash"}')

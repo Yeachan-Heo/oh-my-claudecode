@@ -73,7 +73,9 @@ export function killChildren(): void {
 process.on('exit', killChildren);
 export function cleanup(): void {
   killChildren();
-  rmSync(TMP, { recursive: true, force: true });
+  // a process killed just before (on Windows SIGKILL is TerminateProcess) can still hold a file of TMP for a moment: `force` does not cover
+  // EBUSY or EPERM, so the removal is retried for those
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 
 export interface Proc {

@@ -78,7 +78,8 @@ const LOCK_DRIVER = [
   "            raise PermissionError(13, 'in use', str(path))",
   '    return real_unlink(path, *args, **kwargs)',
   'def replace(src, dst, *args, **kwargs):',
-  "    if mode == 'replace' and os.path.abspath(str(dst)) == os.path.abspath(target):",
+  // the tool replaces the file that settings.json resolves to, which is not the path it was given when a link or a short name is on the way
+  "    if mode == 'replace' and os.path.realpath(str(dst)) == os.path.realpath(target):",
   "        raise PermissionError(13, 'in use', str(dst))",
   '    return real_replace(src, dst, *args, **kwargs)',
   'os.unlink = unlink',

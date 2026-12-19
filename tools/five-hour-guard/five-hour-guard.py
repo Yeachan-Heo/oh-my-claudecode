@@ -136,6 +136,12 @@ def load_json(f):
     return json.loads(raw)
 
 
+def fs_text(value):
+    """A string read from JSON as the file system of this platform spells it (what argv gives too): a path with non-ASCII letters is opened
+    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems)."""
+    return os.fsdecode(value.encode('utf-8', 'surrogatepass')) if isinstance(value, str) else value
+
+
 def load_config(path):
     if not path:
         return {}
@@ -146,7 +152,7 @@ def load_config(path):
         fail(f'cannot read configuration {path}: {e!r}')
     if not isinstance(cfg, dict):
         fail(f'configuration {path} is not a JSON object')
-    return cfg
+    return {key: fs_text(value) for key, value in cfg.items()}
 
 
 CFG = load_config(A.config)
@@ -1026,6 +1032,9 @@ ANSI_C_SINGLE = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f', 'n':
 ANSI_C_NUMBER = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
 
 
+GETTEXT_QUOTE = re.compile(r'(?<!\\)\$"')   # a Bash gettext quote `$"` that a backslash does not escape
+
+
 class LocaleQuote(ScanIncomplete):
     def __init__(self, reason, decoded):
         super().__init__(reason)
@@ -1762,12 +1771,22 @@ def windows_literal_entries(command, env, recovered, search=()):
             yield OTHER_PROGRAM, path
             if len(recovered) >= MAX_COMMAND_PROGRAMS:
                 return
+    # A joined name that does not exist is kept only where it is one of the files the guard writes, once its links are resolved (path_key,
+    # as same_file compares them): a file that exists can be a hard link of one, and nothing else can be the same file. The look is done
+    # once per directory, not once per name.
+    written = {path_key(path) for _, path in written_files() if path}
+    resolved = {}
     for word in words:
         if word and not os.path.dirname(word) and not is_operator(word):
             for directory in directories:
                 path = os.path.join(directory, word)
                 if path in recovered:
                     continue
+                if not os.path.lexists(path):
+                    if directory not in resolved:
+                        resolved[directory] = os.path.realpath(directory)
+                    if os.path.normcase(os.path.join(resolved[directory], word)) not in written:
+                        continue
                 recovered.add(path)
                 yield OTHER_PROGRAM, path
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
@@ -1829,9 +1848,10 @@ def registered_runtime_files():
                     # Keep the unread record for other locales, but also scan
                     # the untranslated gettext or UTF-8 Unicode interpretation.
                     found += unread_entries(f'{e}: {command[:60]}', command)
-                    # A recursive -c scan retries only its inner command.
                     found.extend(windows_literal_entries(command, env, recovered))
-                    scan_text = e.decoded
+                    # The whole command is scanned again with its gettext quotes read as plain quotes, so that a nested `bash -c`
+                    # holding one does not hide the words of the command around it (e.decoded is the inner command only, when the quote is nested).
+                    scan_text = GETTEXT_QUOTE.sub('"', command)
                     found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
