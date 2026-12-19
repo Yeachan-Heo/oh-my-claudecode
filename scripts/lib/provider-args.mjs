@@ -87,3 +87,56 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
   }
   return pipePromptViaStdin ? ['-p'] : ['-p', prompt];
 }
+
+const SHOULD_USE_WINDOWS_SHELL = process.platform === 'win32';
+
+// Whether the prompt goes to the provider over stdin instead of argv. Shared by omc ask and omc council.
+export function shouldPipePromptViaStdin(provider, prompt) {
+  if (provider === 'codex' || provider === 'gemini') {
+    if (typeof prompt === 'string' && (prompt.includes('\n') || prompt.length > 500)) {
+      return true;
+    }
+
+    return SHOULD_USE_WINDOWS_SHELL;
+  }
+
+  // antigravity (`agy`): `-p` requires its prompt as an arg value and errors if
+  // the prompt is piped via stdin, so it never uses the stdin pipe path. Long /
+  // multiline prompts are safe as a single argv value (spawn without a shell).
+
+  // #3221: long/multiline/frontmatter prompts must not be passed to Claude as a
+  // raw argv value. Claude's CLI parses a leading `-`/`--`/`---` (YAML
+  // frontmatter) token as an option and either errors out or drops the prompt.
+  // Route those over stdin (`claude -p` reads the prompt from stdin). Short,
+  // single-line, non-option prompts keep the existing `-p <prompt>` behavior.
+  if (provider === 'claude') {
+    if (typeof prompt !== 'string') {
+      return false;
+    }
+
+    return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
+  }
+
+  // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
+  // provider never pipe the prompt.
+  return false;
+}
+
+// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
+const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
+  'CLAUDECODE',
+  'CLAUDE_SESSION_ID',
+  'CLAUDECODE_SESSION_ID',
+  'CLAUDE_CODE_ENTRYPOINT',
+]);
+const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
+
+export function buildProviderEnv(provider, env = process.env) {
+  const strippedEnvVars = provider === 'codex'
+    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
+    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
+
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
+  );
+}

@@ -402,6 +402,23 @@ When the profile has `accountPool.enabled` set to `true`, every Claude role of a
 
 Both transports set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` for the child. The scrub drops `CLAUDE_CONFIG_DIR`, so the wrapper also sets `OMC_CLAUDE_CONFIG_DIR` to the config directory of the child, and the hooks of the child read that directory (`scripts/lib/config-dir.mjs`, `src/utils/config-dir.ts`: `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then `~/.claude`).
 
+## External review gate (`omc extragoal`)
+
+`omc extragoal review --base <branch> --provider <codex|gemini>` judges a finished branch against its merge-base. A reviewer from another model family runs in a fresh read-only session (`omc ask <provider> --read-only`). The command builds the input itself, with the `final` profile of the advisor (`GO` or `STOP`, the control token, and `file:line` citations that must point at shown lines). The verdict is read from the captured stdout of the provider, not from the Markdown artifact.
+
+Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need `--dispositions <file.json>` with a `fixed` commit or a `rebutted` text for every earlier concern. The state is kept under `.omc/state/extragoal/<branch>.json`; `omc extragoal status` prints it.
+
+| Exit | Meaning |
+|---|---|
+| 0 | approved: GO with at least one valid citation |
+| 2 | configuration error: bad arguments, default branch, uncommitted changes, missing dispositions, provider not allowed |
+| 10 | changes requested: STOP |
+| 11 | no valid verdict: format, token, citations, or a stale diff (the reviewer changed the tree); the round is not used |
+| 12 | secret-like text in the diff: the provider was not called (`--waive-secrets` records a waiver in the state) |
+| 13 | round limit reached: escalate to the user |
+
+Providers: `codex` and `gemini` have a verified read-only mode. `claude` is the authoring family and needs `--allow-same-family`; other providers need `--allow-unverified-provider`. The prompt is passed as one argument and is capped at 100 000 bytes including the reviewer role.
+
 ## Model gate and loopback proxy port
 
 Two small opt-in changes outside `scripts/provider/` let a provider session work with the rest of OMC:

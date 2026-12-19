@@ -86,6 +86,54 @@
       "class": "public"
     },
     {
+      "name": "OMC_COUNCIL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_CHAIR_FALLBACK_MAX",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_DIFF_BASE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL_CLAUDE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL_CODEX",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_MAX_PARALLEL_GEMINI",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_PROVIDER_MAX_PARALLEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_QUOTE_VERIFY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_REQUIRE_CONTEXT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_COUNCIL_ROSTER",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
     },
@@ -923,6 +971,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {
