@@ -16,7 +16,7 @@ const RUN = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
 const HOOK = fileURLToPath(new URL('../../../scripts/vision-bridge.mjs', import.meta.url));
 const KEY = 'FAKE-KEY-VISION-0123456789';
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
-// The image result of Read in the shape the hook accepts (assumed; the owner's probe C1-04a confirms it).
+// The image result of Read in the shape the hook accepts (assumed; the owner's shape probe confirms it).
 const IMAGE_RESULT = { type: 'image', file: { base64: PNG_BASE64, type: 'image/png' } };
 const READ_INPUT = { tool_name: 'Read', tool_input: { file_path: '/project/red.png' }, tool_response: IMAGE_RESULT };
 
@@ -165,7 +165,7 @@ describe('vision bridge hook (Read of an image)', () => {
 });
 
 describe('vision bridge hook (Read of a PDF)', () => {
-  // The PDF result of Read in the shape the hook accepts (assumed; the owner's probe C1-04a confirms it).
+  // The PDF result of Read in the shape the hook accepts (assumed; the owner's shape probe confirms it).
   const pdfRead = async (count, toolInput = { file_path: '/project/doc.pdf' }) => ({
     tool_name: 'Read',
     tool_input: toolInput,

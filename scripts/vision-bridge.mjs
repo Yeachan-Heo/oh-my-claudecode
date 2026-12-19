@@ -21,7 +21,7 @@ const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 
 /**
  * The image of a Read result as { media_type, data } (the image block form), or null when the result has another shape.
- * The known shape is { type: 'image', file: { base64, type } }. It is assumed: the owner's shape probe (C1-04a) has not confirmed it yet.
+ * The known shape is { type: 'image', file: { base64, type } }. It is assumed: the owner's shape probe has not confirmed it yet.
  */
 export function imageOfReadResult(toolResponse) {
   if (toolResponse === null || typeof toolResponse !== 'object') return null;
@@ -34,7 +34,7 @@ export function imageOfReadResult(toolResponse) {
 
 /**
  * The PDF of a Read result as base64, or null when the result has another shape. The known shape is { type: 'pdf', file: { base64 } }.
- * It is assumed, like the image shape: the owner's shape probe (C1-04a) has not confirmed it yet.
+ * It is assumed, like the image shape: the owner's shape probe has not confirmed it yet.
  */
 export function pdfOfReadResult(toolResponse) {
   if (toolResponse === null || typeof toolResponse !== 'object') return null;
