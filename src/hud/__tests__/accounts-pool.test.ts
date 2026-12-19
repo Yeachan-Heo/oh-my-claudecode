@@ -87,6 +87,22 @@ describe('accountPoolView and renderAccountPool', () => {
     expect(renderAccountPool(view)).toBe('pool: no account yet · auto · account gateway down');
   });
 
+  it('shows the global pin for a session that has no pin of its own, soft or strict', () => {
+    writePid(`${process.pid}\n`);
+    writeJournal([]);
+    writeState({ sessions: { fresh: { account: 'a', lastSeen: T0 } }, globalPin: { account: 'a', strict: false }, bench: { accounts: {}, models: {} } });
+    expect(accountPoolView(accounts, 'fresh', T0, {}).mode).toBe('soft');
+    writeState({ sessions: { fresh: { account: 'b', lastSeen: T0 } }, globalPin: { account: 'b', strict: true }, bench: { accounts: {}, models: {} } });
+    expect(accountPoolView(accounts, 'fresh', T0, {}).mode).toBe('hard');
+  });
+
+  it('shows the session pin over the global pin', () => {
+    writePid(`${process.pid}\n`);
+    writeJournal([]);
+    writeState({ sessions: { s1: { account: 'a', lastSeen: T0, pin: { account: 'a', strict: false } } }, globalPin: { account: 'b', strict: true }, bench: { accounts: {}, models: {} } });
+    expect(accountPoolView(accounts, 's1', T0, {}).mode).toBe('soft');
+  });
+
   it('treats a missing or invalid pid file as a dead gateway', () => {
     writeState({ sessions: {}, bench: { accounts: {}, models: {} } });
     writeJournal([]);

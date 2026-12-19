@@ -324,6 +324,17 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     }
   });
 
+  it('(7c) a profile with an api-key and a subscription account, pool off and no gateway: provider-launch refuses the profile (exit 3, claude not called, no settings copy)', () => {
+    const f = fixture({ pool: false, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: '/nonexistent/main.key' } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: '/nonexistent/spare.token' } }] });
+    const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+      env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+    });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/subscription account/);
+    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+  });
+
   it('(7) a profile with a subscription account and no gateway: provider-launch refuses before it reads a key (exit 3, claude not called)', () => {
     const f = fixture();
     const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
