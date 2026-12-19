@@ -10,6 +10,7 @@ import { ensureSkillsDir, getSkillsDir } from './finder.js';
 import { generateSkillFrontmatter } from './parser.js';
 import { validateExtractionRequest } from './validator.js';
 import { DEBUG_ENABLED } from './constants.js';
+import { isSkillCuratorEnabled, isSkillLocked } from './curator.js';
 import { ensureClaudeCodeUserSkillCompat } from '../../utils/user-skill-compat.js';
 import type { SkillMetadata, SkillExtractionRequest, QualityValidation } from './types.js';
 
@@ -101,6 +102,15 @@ ${request.solution}
   const filename = `${safeSkillName}.md`;
   const skillsDir = getSkillsDir(request.targetScope, projectRoot || undefined);
   const filePath = join(skillsDir, filename);
+
+  // A skill the user locked with `omc skill-curator lock` is never overwritten by the learner.
+  if (isSkillCuratorEnabled() && existsSync(filePath) && isSkillLocked(filePath)) {
+    return {
+      success: false,
+      error: `Skill file is locked: ${filename}`,
+      validation,
+    };
+  }
 
   // Check for duplicates
   if (existsSync(filePath)) {

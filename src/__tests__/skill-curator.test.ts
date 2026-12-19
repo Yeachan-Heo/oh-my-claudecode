@@ -1,5 +1,5 @@
 /**
- * Skill curator core: usage counter (bridge), curation plan and apply, lock state, run schedule, restore and archive.
+ * Skill curator core: usage counter (bridge), curation plan and apply, lock state, writer refusal, run schedule, restore and archive.
  * Every test runs with its own OMC_HOME and project directory. OMC_SKILL_CURATOR=1 is set unless a test says otherwise.
  */
 
@@ -28,6 +28,7 @@ import {
   type SkillUsageMap,
 } from '../hooks/learner/curator.js';
 import { runSkillCuratorAtSessionStart, scanCuratorSkills } from '../hooks/learner/curator-scan.js';
+import { writeSkill } from '../hooks/learner/writer.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
@@ -188,7 +189,7 @@ describe('curation plan and apply (sub-step b)', () => {
   });
 });
 
-describe('lock state (sub-step d)', () => {
+describe('lock state and writer refusal (sub-step d)', () => {
   it('setSkillFlag stores the flag and isSkillLocked reads it', () => {
     const path = writeUserSkill('locked', 'extracted', NOW);
 
@@ -199,6 +200,41 @@ describe('lock state (sub-step d)', () => {
     expect(isSkillLocked(path)).toBe(false);
   });
 
+  it('writeSkill refuses to overwrite a locked file with the word locked', () => {
+    const request = {
+      problem: 'Parser fails on empty input',
+      solution: 'Guard the empty case',
+      triggers: ['empty input'],
+      targetScope: 'project' as const,
+    };
+    const first = writeSkill(request, projectRoot, 'empty-parser');
+    expect(first.success).toBe(true);
+    const path = first.path as string;
+    setSkillFlag(path, 'locked', true, NOW);
+
+    const second = writeSkill(request, projectRoot, 'empty-parser');
+
+    expect(second.success).toBe(false);
+    expect(second.error).toMatch(/locked/);
+    expect(readFileSync(path, 'utf8')).toContain('Parser fails on empty input');
+  });
+
+  it('writeSkill ignores the lock without OMC_SKILL_CURATOR=1', () => {
+    const request = {
+      problem: 'Parser fails on empty input',
+      solution: 'Guard the empty case',
+      triggers: ['empty input'],
+      targetScope: 'project' as const,
+    };
+    const first = writeSkill(request, projectRoot, 'switch-off-skill');
+    const path = first.path as string;
+    setSkillFlag(path, 'locked', true, NOW);
+    delete process.env.OMC_SKILL_CURATOR;
+
+    const second = writeSkill(request, projectRoot, 'switch-off-skill');
+
+    expect(second.error).not.toMatch(/locked/);
+  });
 });
 
 describe('run schedule (sub-step e)', () => {
