@@ -133,7 +133,7 @@ describe('accountPoolView and renderAccountPool', () => {
   it('reports a live pid whose command line is not the gateway as down (a recycled pid is no gateway)', () => {
     writePid(`${process.pid}\n`);
     writeJournal([]);
-    expect(accountPoolView(accounts, null, T0, {}).gatewayDown).toBe(true);
+    expect(accountPoolView(accounts, null, T0, { OMC_ACCOUNT_POOL: 'anthropic' }).gatewayDown).toBe(true);
   });
 
   it('reports a gateway pid that has exited as down', async () => {
