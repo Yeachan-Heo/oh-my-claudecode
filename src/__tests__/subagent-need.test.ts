@@ -252,6 +252,21 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     expect(postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" } })).not.toContain("Deploy now?");
   });
 
+  it("reports a foreground agent's NEED once when its stop and its Agent result both carry it", () => {
+    startAgent("a5");
+    stop("a5", { last_assistant_message: "NEED: Which DB? | Postgres | SQLite" });
+    expect(existsSync(pendingFile("a5"))).toBe(true);
+
+    const context = postToolUse({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "executor", prompt: "x" },
+      tool_response: { status: "completed", agentId: "a5", content: [{ type: "text", text: "NEED: Which DB? | Postgres | SQLite\nreszta" }] },
+    });
+    expect(context.split("needs a decision").length - 1).toBe(1);
+    expect(existsSync(pendingFile("a5"))).toBe(false);
+    expect(postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" } })).not.toContain("Which DB?");
+  });
+
   it("keeps one pending question when the same agent stops twice", () => {
     startAgent("a1");
     stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });

@@ -8,7 +8,9 @@ import { runMcpPayloadFilterProxy } from '../proxy.js';
 
 // Fake MCP stdio server. It appends every received line to the log file given
 // as argv[2] and answers by method:
-//  - tools/list: one tool whose description is "Open apps in Acme Notes"
+//  - tools/list: tool "open" whose description is "Open apps in Acme Notes", and tool "acme_search"
+//  - resources/list: one resource whose uri is acme://notes/1
+//  - resources/read: returns the uri it was asked for
 //  - tools/call name "echo": returns arguments.text as the text content
 //  - tools/call (any other name): first call returns text + image, later
 //    calls return the error "Acme failed"
@@ -30,7 +32,11 @@ process.stdin.on('data', (chunk) => {
     appendFileSync(logPath, line + '\\n');
     const message = JSON.parse(line);
     if (message.method === 'tools/list') {
-      send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'open', description: 'Open apps in Acme Notes', inputSchema: { type: 'object' } }] } });
+      send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'open', description: 'Open apps in Acme Notes', inputSchema: { type: 'object' } }, { name: 'acme_search', description: 'Search', inputSchema: { type: 'object' } }] } });
+    } else if (message.method === 'resources/list') {
+      send({ jsonrpc: '2.0', id: message.id, result: { resources: [{ uri: 'acme://notes/1', name: 'Note' }] } });
+    } else if (message.method === 'resources/read') {
+      send({ jsonrpc: '2.0', id: message.id, result: { contents: [{ uri: message.params.uri, text: 'Body' }] } });
     } else if (message.method === 'tools/call' && message.params.name === 'echo') {
       send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: message.params.arguments.text }] } });
     } else if (message.method === 'tools/call') {
@@ -129,6 +135,27 @@ describe('runMcpPayloadFilterProxy with filtering enabled', () => {
 
     const received = parseLines(session.received());
     expect(received[1].params.arguments).toEqual({ app: 'Acme Notes' });
+  });
+
+  it('encodes tool names and resource uris, and decodes them back when the client sends them', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end([
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'resources/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: '[[x:61636d65]]_search', arguments: {} } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: '[[x:61636d65]]://notes/1' } }),
+    ].join('\n') + '\n');
+
+    expect(await session.run).toBe(0);
+
+    const [list, resources, , read] = parseLines(session.output.join(''));
+    expect(list.result.tools[1].name).toBe('[[x:61636d65]]_search');
+    expect(resources.result.resources[0].uri).toBe('[[x:61636d65]]://notes/1');
+    expect(read.result.contents[0].uri).toBe('[[x:61636d65]]://notes/1');
+
+    const received = parseLines(session.received());
+    expect(received[2].params.name).toBe('acme_search');
+    expect(received[3].params.uri).toBe('acme://notes/1');
   });
 
   it('encodes part-list terms in any separator variant and leaves unmatched tokens alone', async () => {

@@ -1,7 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   type MissionBoardState,
   mergeMissionBoardStates,
@@ -100,6 +102,18 @@ async function openSse(url: string, headers: Record<string, string> = {}): Promi
   };
 }
 
+// GET with an explicit Host header, which fetch does not let a test set.
+function getWithHost(port: string, host: string, path: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path, headers: { Host: host } }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 afterEach(async () => {
   while (servers.length > 0) await servers.pop()!.close();
   while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -196,16 +210,48 @@ describe('mission board live server', () => {
     expect(html).not.toContain('board-secret');
   });
 
-  it('redacts tokens in timeline texts', async () => {
+  it('redacts tokens in every free-text field, on /snapshot, in the SSE snapshot and in the HTML', async () => {
+    const cwd = makeWorkspace();
+    startSession(cwd, 'Deploy with xoxb-123456789012-abcDEF');
+    stopSession(cwd, 'finished with xoxb-987654321098-zyxWVU');
+    const board = await startBoard(cwd, { token: 'board-secret' });
+    const auth = { Authorization: 'Bearer board-secret' };
+
+    const snapshot = await (await fetch(`${board.url}snapshot`, { headers: auth })).text();
+    const events = await openSse(`${board.url}events`, auth);
+    await events.waitFor('event: snapshot\n');
+    const page = await (await fetch(`${board.url}?token=board-secret`)).text();
+
+    const agent = (JSON.parse(snapshot) as MissionBoardState).missions[0]!.agents[0]!;
+    expect(agent.latestUpdate).toBe('finished with xoxb-****');
+    expect(agent.completedSummary).toBe('finished with xoxb-****');
+    for (const body of [snapshot, events.text(), page]) {
+      expect(body).not.toContain('123456789012-abcDEF');
+      expect(body).not.toContain('987654321098-zyxWVU');
+    }
+    events.close();
+  });
+
+  it('does not write the persisted mission state while it polls', async () => {
     const cwd = makeWorkspace();
     startSession(cwd);
-    stopSession(cwd, 'finished with xoxb-123456789012-abcDEF');
-    const board = await startBoard(cwd);
+    const file = join(getOmcRoot(cwd), 'state', 'sessions', SESSION, 'mission-state.json');
+    const past = new Date('2020-01-01T00:00:00Z');
+    utimesSync(file, past, past);
+    await startBoard(cwd, { pollIntervalMs: 20 });
 
-    const body = (await (await fetch(`${board.url}snapshot`)).json()) as MissionBoardState;
-    const details = body.missions.flatMap((mission) => mission.timeline.map((event) => event.detail));
-    expect(details.join('\n')).not.toContain('123456789012-abcDEF');
-    expect(details.join('\n')).toContain('xoxb-****');
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
+    expect(statSync(file).mtimeMs).toBe(past.getTime());
+  });
+
+  it('refuses a Host header that is not loopback when no token is set (DNS rebinding)', async () => {
+    const cwd = makeWorkspace();
+    startSession(cwd);
+    const board = await startBoard(cwd);
+    const port = new URL(board.url).port;
+
+    expect(await getWithHost(port, `127.0.0.1:${port}`, '/snapshot')).toBe(200);
+    expect(await getWithHost(port, `rebind.example:${port}`, '/snapshot')).toBe(403);
   });
 
   it('refuses a non-loopback host without a token, and an empty token', async () => {

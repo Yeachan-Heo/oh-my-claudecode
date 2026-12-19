@@ -9,11 +9,15 @@ import { buildAllTools, buildListToolsResponse, type ToolDef } from '../mcp/tool
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { lintPromptText, type PromptLintRule } from '../lib/prompt-lint.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { needReminder, NEED_START_HINT } from '../../scripts/lib/subagent-need.mjs';
 
 /** Byte budget of the ListTools entries of the default surface (no opt-in group enabled): 31172 B measured, plus 10 percent. */
 const SURFACE_BUDGET_BYTES = 34290;
 
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
+
+/** The environment the surface is linted with: every opt-in group the server can enable. */
+const LINT_ENV = { OMC_ENABLE_TOOLS: ALL_GROUPS };
 
 /**
  * Existing texts the lint flags. Their wording is changed by a separate draft; no other exception is allowed.
@@ -76,8 +80,13 @@ function fakeTool(description: string, schema: z.ZodRawShape = {}): ToolDef {
 
 describe('tool surface lint', () => {
   it('finds no flagged text in tool descriptions, schema fields and instructions with every group enabled', () => {
-    const env = { OMC_ENABLE_TOOLS: ALL_GROUPS };
+    const env = LINT_ENV;
     expect(surfaceViolations(buildAllTools(env), optInInstructions(env))).toEqual([]);
+  });
+
+  it('lints the desktop tools too', () => {
+    const names = buildAllTools(LINT_ENV).map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(['desktop_observe', 'desktop_act']));
   });
 
   it('names the tool and the rules it breaks, for the description and for a schema field', () => {
@@ -87,6 +96,18 @@ describe('tool surface lint', () => {
       { target: 'fake_tool', rule: 'doubt', detail: 'MAYBE' },
       { target: 'schema:fake_tool.field', rule: 'caps', detail: 'MUST' },
     ]);
+  });
+
+  it('lists the real hook texts: the NEED hint and a rendered NEED reminder', () => {
+    const reminder = needReminder({ agentId: 'a1', question: 'Which DB?', options: ['Postgres', 'SQLite'] });
+    expect(HOOK_TEXTS).toEqual(expect.arrayContaining([NEED_START_HINT, reminder]));
+  });
+
+  it('flags a directive word and an oversize text when they are linted as hook texts', () => {
+    const flagged = lintPromptText('IMPORTANT NEVER stop', { hook: true }).filter((result) => !result.ok).map((result) => result.rule);
+    expect(flagged).toEqual(['caps']);
+    const long = lintPromptText('a'.repeat(600), { hook: true }).filter((result) => !result.ok).map((result) => result.rule);
+    expect(long).toEqual(['length']);
   });
 
   it('lints each listed hook text as a hook text', () => {

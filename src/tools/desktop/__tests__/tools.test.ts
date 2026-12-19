@@ -160,6 +160,12 @@ describe('desktop_observe and desktop_act', () => {
     }
   });
 
+  it('states what the token check covers: the last observation, and key input goes to the focused window', () => {
+    const [, act] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
+    expect(act.description).toContain('last observation');
+    expect(act.description).toContain('focused window');
+  });
+
   it('declares the tools in the desktop category with the hints that match what they do', () => {
     const [observe, act] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
     expect(observe).toMatchObject({ name: 'desktop_observe', category: 'desktop', annotations: { readOnlyHint: true } });
