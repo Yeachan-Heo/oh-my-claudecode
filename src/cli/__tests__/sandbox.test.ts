@@ -76,6 +76,11 @@ describe('omc sandbox', () => {
 
     await run('destroy', branchId);
     expect(process.exitCode).toBeUndefined();
+
+    await run('release', snapshotId as string);
+    expect(process.exitCode).toBeUndefined();
+    await run('list');
+    expect(logs.at(-1)).toBe('No sandbox snapshots or branches.');
   });
 
   it('fails with snapshot_not_found and exit code 1 for an unknown snapshot', async () => {

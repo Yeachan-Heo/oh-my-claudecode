@@ -2,9 +2,11 @@
  * Effect journal: one record per effect key, written under a lock before the provider is called.
  */
 
+import { spawn } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   beginEffect,
@@ -18,6 +20,35 @@ import {
 const BINDING_A = sha256Hex('binding-a');
 const BINDING_B = sha256Hex('binding-b');
 const RECEIPT = { receipt_id: 'r-1', decision: 'accepted' as const, projection: { tag: 'v1' }, source: 'provider' as const };
+const JOURNAL_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'journal.ts')).href;
+// One process: wait until START_AT, then begin the key once and print the status.
+const RACE_CHILD = `
+const { beginEffect } = await import(process.env.JOURNAL_URL);
+await new Promise((resolve) => setTimeout(resolve, Number(process.env.START_AT) - Date.now()));
+process.stdout.write(beginEffect({ stateDir: process.env.STATE_DIR, scope: 'release', key: 'race', bindingSha256: process.env.BINDING_SHA256 }).status);
+`;
+
+function beginInChild(env: Record<string, string>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', RACE_CHILD], {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`child exited with ${code}: ${stderr}`));
+    });
+  });
+}
 
 let tmp = '';
 let stateDir = '';
@@ -63,13 +94,25 @@ describe('effect journal records', () => {
     expect(readEffectRecord(stateDir, 'release', 'e1')?.binding_sha256).toBe(BINDING_A);
   });
 
-  it('creates one record when two begins for one key run together', async () => {
-    const results = await Promise.all(
-      [1, 2].map(async () => beginEffect({ stateDir, scope: 'release', key: 'e2', bindingSha256: BINDING_A })),
-    );
+  it('creates one record when two begins for one key run in turn', () => {
+    const results = [1, 2].map(() => beginEffect({ stateDir, scope: 'release', key: 'e2', bindingSha256: BINDING_A }));
     expect(results.filter((result) => result.status === 'created')).toHaveLength(1);
     expect(results.every((result) => result.record.state === 'intent')).toBe(true);
   });
+
+  it('creates one record when several processes begin one key at the same time', async () => {
+    const raceDir = join(tmp, 'race-state');
+    const env = {
+      JOURNAL_URL,
+      STATE_DIR: raceDir,
+      BINDING_SHA256: BINDING_A,
+      START_AT: String(Date.now() + 5_000),
+    };
+    const statuses = await Promise.all(Array.from({ length: 6 }, () => beginInChild(env)));
+    expect(statuses.filter((status) => status === 'created')).toHaveLength(1);
+    expect(statuses.filter((status) => status === 'existing')).toHaveLength(5);
+    expect(readEffectRecord(raceDir, 'release', 'race')?.state).toBe('intent');
+  }, 60_000);
 
   it('moves a non-terminal record forward with its receipt and keeps a terminal record unchanged', () => {
     const dispatched = transitionEffect({ stateDir, scope: 'release', key: 'e1', bindingSha256: BINDING_A, to: 'dispatched' });

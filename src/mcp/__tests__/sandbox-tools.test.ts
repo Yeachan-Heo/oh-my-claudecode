@@ -5,7 +5,7 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildAllTools } from '../tool-registry.js';
 
-const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_snapshot'];
+const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_snapshot'];
 
 function sandboxToolNames(env: Record<string, string | undefined>): string[] {
   return buildAllTools(env)
@@ -20,7 +20,7 @@ describe('sandbox tool group', () => {
     expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sqlite' })).toEqual([]);
   });
 
-  it('registers its four tools when OMC_ENABLE_TOOLS names sandbox', () => {
+  it('registers its five tools when OMC_ENABLE_TOOLS names sandbox', () => {
     expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sandbox' })).toEqual(SANDBOX_TOOL_NAMES);
   });
 
@@ -50,7 +50,7 @@ describe('sandbox tool handlers', () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
-  it('snapshots, forks, lists and destroys through the tools, and names the code of a failure', async () => {
+  it('snapshots, forks, lists, destroys and releases through the tools, and names the code of a failure', async () => {
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
     const call = (name: string, args: unknown = {}) => {
       const tool = tools.find((candidate) => candidate.name === name);
@@ -71,6 +71,10 @@ describe('sandbox tool handlers', () => {
 
     const destroyed = await call('sandbox_destroy', { branch_id: branchId });
     expect(destroyed.isError).toBeUndefined();
+
+    const released = await call('sandbox_release', { snapshot_id: snapshotId });
+    expect(released.isError).toBeUndefined();
+    expect((await call('sandbox_list')).content[0].text).toBe('No sandbox snapshots or branches.');
 
     const failure = await call('sandbox_fork', { snapshot_id: 'ffffffffffff' });
     expect(failure.isError).toBe(true);

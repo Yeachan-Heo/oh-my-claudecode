@@ -5990,6 +5990,9 @@ describe('runtime v2 startup inbox dispatch', () => {
 
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
         expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        // The refusal happens before a pane is split: no split call and no split marker is left behind.
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(existsSync(absPath(cwd, `.omc/state/team/${fixture.teamName}/recovery/pane-splits`))).toBe(false);
         expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
           kind: 'final',
           outcome: 'failed',

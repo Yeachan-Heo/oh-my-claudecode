@@ -7,6 +7,7 @@ import {
   attestBinary,
   attestWorkerBinary,
   BinaryAttestationRefusedError,
+  isWritableAncestor,
   verifyAttestation,
   type WorkerBinaryAttestation,
 } from '../binary-attestation.js';
@@ -15,8 +16,6 @@ const roots: string[] = [];
 
 // The user's private group is the group whose gid is the user's uid (the layout `useradd -U` makes); root has none.
 const ownUid = process.getuid?.();
-const isRootOrUnknown = ownUid === undefined || ownUid === 0;
-const canChownToPrivateGroup = !isRootOrUnknown && (process.getgroups?.() ?? []).includes(ownUid);
 // A group the user belongs to that is not the user's private group, when there is one.
 const canChownToSharedGroup = (process.getgroups?.() ?? []).find((gid) => gid !== ownUid);
 
@@ -88,12 +87,6 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(binary))).toBe('ancestor_writable');
   });
 
-  it.skipIf(!canChownToPrivateGroup)('accepts a 0775 ancestor owned by the user whose group is the user private group', () => {
-    const { dir, binary } = fixture();
-    chownSync(dir, -1, ownUid as number);
-    chmodSync(dir, 0o775);
-    expect(refusalCode(() => attestBinary(binary))).toBeUndefined();
-  });
 
   it('refuses a world-writable ancestor whatever its group', () => {
     const { dir, binary } = fixture();
@@ -112,6 +105,35 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     const attestation = attestBinary(binary);
     rmSync(binary);
     expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+});
+
+// Pure predicate with fabricated stats: the outcome does not depend on the host's group memberships.
+describe('isWritableAncestor', () => {
+  const uid = 1000;
+  it('accepts a 0775 directory whose group is the user private group (gid == uid)', () => {
+    expect(isWritableAncestor({ mode: 0o40775n, gid: BigInt(uid) }, uid)).toBe(false);
+  });
+
+  it('refuses a 0775 directory whose group is another group', () => {
+    expect(isWritableAncestor({ mode: 0o40775n, gid: 50n }, uid)).toBe(true);
+  });
+
+  it('refuses a 0775 directory when the user id is unknown', () => {
+    expect(isWritableAncestor({ mode: 0o40775n, gid: BigInt(uid) }, undefined)).toBe(true);
+  });
+
+  it('refuses a 0775 directory when the user is root, which has no private group', () => {
+    expect(isWritableAncestor({ mode: 0o40775n, gid: 0n }, 0)).toBe(true);
+  });
+
+  it('refuses a world-writable directory whatever its group, and accepts it when sticky', () => {
+    expect(isWritableAncestor({ mode: 0o40777n, gid: BigInt(uid) }, uid)).toBe(true);
+    expect(isWritableAncestor({ mode: 0o41777n, gid: 50n }, uid)).toBe(false);
+  });
+
+  it('accepts a 0755 directory', () => {
+    expect(isWritableAncestor({ mode: 0o40755n, gid: 50n }, uid)).toBe(false);
   });
 });
 
