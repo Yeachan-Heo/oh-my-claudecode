@@ -32,6 +32,7 @@ import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
 import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
+import { dispatchNotificationInBackground } from '../background-notifications.js';
 
 // ============================================================================
 // Types
@@ -675,6 +676,14 @@ async function doProcessPreCompact(
       console.error("[PreCompact] Error saving wisdom:", error);
     }
   }
+
+  // Notify the start of the compaction (off by default; the background child keeps this hook's output empty).
+  dispatchNotificationInBackground("compact-start", {
+    sessionId: input.session_id,
+    projectPath: directory,
+    profileName: process.env.OMC_NOTIFY_PROFILE,
+    compactTrigger: input.trigger,
+  });
 
   // Format summary for context injection. The cleaning module is loaded only with OMC_CONTEXT_TEXT_SANITIZE on.
   const summary = formatCompactSummary(checkpoint, await loadContextText());
