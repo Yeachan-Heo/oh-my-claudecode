@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { NotificationPayload } from "../../types.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import { senderAllowed } from "../../platforms/inbound.js";
@@ -255,6 +255,14 @@ describe("whatsapp-cloud outbound (T1)", () => {
 });
 
 describe("whatsapp-cloud media and status (T5)", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CHANNEL_MEDIA;
+  });
+
   it("downloads an image by media id, renders it as an attachment, and marks the message read with a typing indicator", async () => {
     const fake = fakeFetch((url) => {
       if (url === `${GRAPH}/media-1`) return json({ url: "https://lookaside.example/media-1", mime_type: "image/jpeg", file_size: 4 });
