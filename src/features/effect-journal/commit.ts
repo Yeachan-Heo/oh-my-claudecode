@@ -97,7 +97,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  if (record.state === 'intent' && claimIntent(locator)) return dispatchAccept(locator);
+  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
 }
@@ -203,6 +203,11 @@ function inputProblem(input: EffectCommitInput): string | undefined {
 
 async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
   transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
+  return sendAccept(locator);
+}
+
+/** Send accept for a record this caller has already moved to dispatched. */
+async function sendAccept(locator: Locator): Promise<EffectCommitOutcome> {
   const call = await callProvider(
     locator.providerCommand,
     { op: 'accept', effect_id: locator.key, binding: locator.binding },
@@ -210,8 +215,7 @@ async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const decision = call.ok ? readProviderDecision(call.value) : undefined;
   if (decision) return settleWith(locator, decision, false);
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'outcome_unknown' });
-  return unknownOutcome(locator.key);
+  return unconfirmed(locator);
 }
 
 async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
@@ -222,14 +226,31 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const known = call.ok ? readProviderDecision(call.value) : undefined;
   if (known) return settleWith(locator, known, true);
-  const unknown = transitionEffect({
-    stateDir: locator.stateDir,
-    scope: locator.scope,
-    key: locator.key,
-    bindingSha256: locator.bindingSha256,
-    to: 'outcome_unknown',
-  });
-  if (isTerminalState(unknown.record.state)) return outcomeOf(unknown.record, true);
+  return unconfirmed(locator);
+}
+
+/**
+ * The provider did not confirm the effect: a dispatched record becomes outcome_unknown. A record that is already
+ * outcome_unknown keeps that state, and a record that the owner or a racing caller settled keeps its decision.
+ */
+function unconfirmed(locator: Locator): EffectCommitOutcome {
+  let record: EffectRecord;
+  try {
+    record = transitionEffect({
+      stateDir: locator.stateDir,
+      scope: locator.scope,
+      key: locator.key,
+      bindingSha256: locator.bindingSha256,
+      to: 'outcome_unknown',
+    }).record;
+  } catch (error) {
+    // The state graph refuses outcome_unknown -> outcome_unknown and intent -> outcome_unknown. Only the first is a state
+    // that is already right; anything else is a real error.
+    const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+    if (current?.state !== 'outcome_unknown') throw error;
+    record = current;
+  }
+  if (isTerminalState(record.state)) return outcomeOf(record, true);
   return unknownOutcome(locator.key);
 }
 
