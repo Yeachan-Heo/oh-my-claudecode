@@ -10,6 +10,8 @@
 //   adopts exactly one candidate; zero or several candidates hold the items. Nothing is resubmitted blindly.
 // - Results apply only to the attempt that owns the item. A duplicate or unknown result line is ignored.
 // - A target is written once. A target with other content is held, not overwritten. Symlinks are never followed.
+// - Nothing is billed for a target that cannot be written: the preview, the real run and retry refuse it first. A hold
+//   after the submission keeps the paid answer in the record, so retry delivers it without a second request.
 
 const { randomBytes } = require('node:crypto');
 const { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
@@ -26,6 +28,12 @@ const WAIT_MAX_MS = 60 * 1000;
 const HELD_AMBIGUOUS = 'submission-ambiguous';
 const HELD_SOURCE = 'source-changed';
 const HELD_CONFLICT = 'target-conflict';
+const HELD_UNSAFE = 'unsafe-target';
+const HELD_WRITE = 'write-failed';
+// Holds whose paid answer is kept in the record, so retry can deliver it once the target can be written.
+const STORED_HOLDS = Object.freeze([HELD_CONFLICT, HELD_UNSAFE, HELD_WRITE]);
+// Link errors of a filesystem without hard links: the answer is then written with an exclusive create instead.
+const NO_LINK_CODES = Object.freeze(['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV']);
 const DELIVERABLE_STOPS = Object.freeze(['end_turn', 'stop_sequence']);
 const TRUNCATING_STOPS = Object.freeze(['max_tokens', 'model_context_window_exceeded']);
 
@@ -89,7 +97,7 @@ function newTaskId(store) {
 }
 
 // Records an attempt as intent, sends its requests, and records the outcome. Throws BatchError on any failure.
-async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOutputTokens) {
+async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOutputTokens, worstUsd) {
   const requests = requestsFor(ctx, assembled, attemptNo, maxOutputTokens, task.system, task.model);
   const byId = new Map(assembled.map((item) => [item.id, item]));
   for (const item of task.items) {
@@ -97,7 +105,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
     if (!fresh) continue;
     Object.assign(item, { attempt: attemptNo, status: 'pending', reason: null, holdReason: null, sourceSha256: fresh.sourceSha256 });
   }
-  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, requestCount: requests.length, remoteId: null, error: null };
+  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, error: null };
   task.attempts.push(attempt);
   ledger.writeRecord(dir, task);
 
@@ -124,15 +132,32 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
   return [`task ${task.id}: submitted ${requests.length} requests as ${created.remoteId}`];
 }
 
-// Targets that already exist, in any form. Checked before the paid submission, so an existing answer is refused here
-// instead of being held after the batch was billed.
-function occupiedTargets(realRoot, assembled) {
-  return assembled.filter((item) => lstatOrNull(join(realRoot, item.target)) !== null).map((item) => item.target);
+// Why a target cannot be written, or null. A directory on the path that is a symlink or not a directory, or a target that
+// exists in any form, is refused. A missing directory is created at collect; nothing below it can exist yet.
+function blockOf(realRoot, rel) {
+  const parts = rel.split('/');
+  let dir = realRoot;
+  for (const part of parts.slice(0, -1)) {
+    dir = join(dir, part);
+    const stat = lstatOrNull(dir);
+    if (stat === null) return null;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return 'crosses a symlink or a non-directory';
+  }
+  return lstatOrNull(join(dir, parts[parts.length - 1])) === null ? null : 'already exists';
 }
 
-function refuseOccupied(occupied) {
-  if (occupied.length > 0) {
-    throw new BatchError(EXIT.CONFIG, `targets already exist and would not be written: ${occupied.join(', ')}; remove them or change the plan`);
+// Checked before the paid submission, so a target that cannot be written is refused at the preview and the real run,
+// not held after the batch was billed.
+function blockedTargets(realRoot, assembled) {
+  return assembled.flatMap((item) => {
+    const reason = blockOf(realRoot, item.target);
+    return reason === null ? [] : [`${item.target} (${reason})`];
+  });
+}
+
+function refuseBlocked(blocked) {
+  if (blocked.length > 0) {
+    throw new BatchError(EXIT.CONFIG, `targets would not be written: ${blocked.join(', ')}; remove them or change the plan`);
   }
 }
 
@@ -140,7 +165,7 @@ async function run(ctx, { planFile, expect, dryRun }) {
   const realRoot = realpathSync(ctx.root);
   const planDef = plan.validatePlan(readPlanFile(ctx.root, planFile));
   const assembled = plan.assemble(planDef, realRoot, 1);
-  refuseOccupied(occupiedTargets(realRoot, assembled));
+  refuseBlocked(blockedTargets(realRoot, assembled));
   const prices = plan.readPrices(ctx.env);
   const worst = plan.enforceCostGate(assembled, planDef, prices);
   requestsFor(ctx, assembled, 1, planDef.maxOutputTokens, planDef.system, planDef.model);
@@ -180,14 +205,15 @@ async function run(ctx, { planFile, expect, dryRun }) {
     items: assembled.map((item) => ({ id: item.id, source: item.source, target: item.target, sourceSha256: item.sourceSha256, attempt: 0, status: 'pending', reason: null, holdReason: null })),
     attempts: [],
   };
-  return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens);
+  return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst);
 }
 
 // Looks for the batch of an unknown submission among the provider's batches created in the window around the intent.
 // Adopts it only when exactly one candidate matches; otherwise holds the items. Returns true when adopted.
 async function reconcile(ctx, task, attempt, apiKey, lines) {
-  const listed = await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey });
   const at = Date.parse(attempt.intentAt);
+  // The list is read back to the start of the window only: newer batches come first and older ones are not needed.
+  const listed = await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey, notBefore: at - RECONCILE_BEFORE_MS });
   // The list carries no custom_ids, so a batch of the same size from another run or tool cannot be told apart by content.
   // Adopt only when the window holds exactly one batch at all; any other batch in the window holds the items.
   const inWindow = listed.filter((batch) => {
@@ -239,7 +265,19 @@ function writeTarget(realRoot, rel, text) {
   const tmp = join(dir, `.${parts[parts.length - 1]}.${randomBytes(6).toString('hex')}.tmp`);
   try {
     writeFileSync(tmp, text, { flag: 'wx', mode: 0o644 });
-    linkSync(tmp, file);
+    try {
+      linkSync(tmp, file);
+    } catch (error) {
+      if (!NO_LINK_CODES.includes(error.code)) throw error;
+      // No hard links here: an exclusive create keeps the no-overwrite rule. A write that fails midway removes its partial
+      // file, unless the file belongs to another writer (EEXIST).
+      try {
+        writeFileSync(file, text, { flag: 'wx', mode: 0o644 });
+      } catch (writeError) {
+        if (writeError.code !== 'EEXIST') rmSync(file, { force: true });
+        throw writeError;
+      }
+    }
   } catch (error) {
     if (error.code === 'EEXIST') return { holdReason: 'target-conflict', reason: 'target exists with other content' };
     throw error;
@@ -298,28 +336,33 @@ function applyResults(task, attempt, rows, lines) {
     try {
       outcome = writeTarget(realRoot, item.target, row.text);
     } catch (error) {
-      // An I/O error (ENOSPC, EACCES, a filesystem without hard links...) fails this item only; the rest of the batch is delivered.
-      Object.assign(item, { status: 'failed', reason: `write failed: ${error.code ?? error.message}` });
+      // An I/O error (ENOSPC, EACCES, ...) holds this item with its paid answer: retry delivers the stored answer and
+      // never bills the item again. The rest of the batch is delivered.
+      Object.assign(item, { status: 'held', holdReason: HELD_WRITE, reason: `write failed: ${error.code ?? error.message}; the answer is stored, retry delivers it`, heldText: row.text });
       continue;
     }
     if (outcome === null) {
       Object.assign(item, { status: 'delivered', reason: null });
-    } else if (outcome.holdReason === HELD_CONFLICT) {
-      // The paid answer is kept in the record, so retry can deliver it once the target is free.
-      Object.assign(item, { status: 'held', holdReason: HELD_CONFLICT, reason: `${outcome.reason}; the answer is stored, retry delivers it once the target is free`, heldText: row.text });
     } else {
-      Object.assign(item, { status: 'held', holdReason: outcome.holdReason, reason: outcome.reason });
+      // The paid answer is kept in the record, so retry can deliver it once the target can be written.
+      Object.assign(item, { status: 'held', holdReason: outcome.holdReason, reason: `${outcome.reason}; the answer is stored, retry delivers it once the target is free`, heldText: row.text });
     }
   }
   if (ignored > 0) lines.push(`task ${task.id}: ${ignored} result lines ignored (unknown or duplicated custom_id)`);
 }
 
-// Delivers stored answers (held as target-conflict) whose target is now free or already holds the same text.
-// Lines report each item; an item that is still blocked keeps its stored answer.
+// Delivers stored answers whose target is now free or already holds the same text. A stored answer is only delivered for
+// the source it was made from: a changed source drops it, and retry resubmits the item. Lines report each item; an item
+// that is still blocked keeps its stored answer.
 function reapplyHeld(task) {
   const lines = [];
   for (const item of task.items) {
-    if (item.status !== 'held' || item.holdReason !== HELD_CONFLICT || typeof item.heldText !== 'string') continue;
+    if (item.status !== 'held' || !STORED_HOLDS.includes(item.holdReason) || typeof item.heldText !== 'string') continue;
+    if (plan.currentSourceSha(task.root, item.source) !== item.sourceSha256) {
+      Object.assign(item, { holdReason: HELD_SOURCE, reason: 'source changed since submission; retry resubmits it against the new source', heldText: undefined });
+      lines.push(`task ${task.id}: ${item.id} source changed since submission; the stored answer is dropped`);
+      continue;
+    }
     let outcome;
     try {
       outcome = writeTarget(task.root, item.target, item.heldText);
@@ -425,9 +468,14 @@ async function retry(ctx, taskId, { maxOutputTokens }) {
     const limit = maxOutputTokens ?? last.maxOutputTokens;
     const realRoot = task.root;
     const assembled = plan.assemble({ items: eligible.map((item) => ({ id: item.id, source: item.source, target: item.target })) }, realRoot, last.n + 1);
-    refuseOccupied(occupiedTargets(realRoot, assembled));
-    plan.enforceCostGate(assembled, { system: task.system, maxOutputTokens: limit, maxCostUsd: task.maxCostUsd }, plan.readPrices(ctx.env));
-    return submitAttempt(ctx, task, dir, apiKey, assembled, last.n + 1, limit);
+    refuseBlocked(blockedTargets(realRoot, assembled));
+    // maxCostUsd bounds the whole task: every attempt that may have been billed counts with its worst case, not only this one.
+    const worst = plan.worstCaseUsd(assembled, { system: task.system, maxOutputTokens: limit }, plan.readPrices(ctx.env));
+    const spent = task.attempts.filter((a) => a.state !== 'rejected').reduce((sum, a) => sum + a.worstUsd, 0);
+    if (spent + worst > task.maxCostUsd) {
+      throw new BatchError(EXIT.CONFIG, `task ${task.id}: cumulative worst case $${(spent + worst).toFixed(4)} (earlier attempts $${spent.toFixed(4)}, attempt ${last.n + 1} $${worst.toFixed(4)}) exceeds plan.maxCostUsd ${task.maxCostUsd}`);
+    }
+    return submitAttempt(ctx, task, dir, apiKey, assembled, last.n + 1, limit, worst);
   });
 }
 

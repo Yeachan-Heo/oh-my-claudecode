@@ -5,7 +5,7 @@
 // another host is never taken over, because its holder cannot be checked from here.
 
 const { randomBytes } = require('node:crypto');
-const { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
+const { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { hostname } = require('node:os');
 const { join } = require('node:path');
 const { statePath } = require('./profile.cjs');
@@ -85,6 +85,7 @@ function lockState(file) {
 }
 
 // options.beforeTakeover: a test seam, called after an orphan lock is read and before it is moved aside.
+// Returns the lock content this command wrote, which release checks before it removes the lock.
 function takeLock(dir, options = {}) {
   const file = join(dir, LOCK);
   const busy = new BatchError(EXIT.FAILURE, `task is busy: another command holds its lock (${file})`);
@@ -94,7 +95,7 @@ function takeLock(dir, options = {}) {
       const fd = openSync(file, 'wx', 0o600);
       writeFileSync(fd, body);
       closeSync(fd);
-      return;
+      return body;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const state = lockState(file);
@@ -110,8 +111,15 @@ function takeLock(dir, options = {}) {
         throw renameError;
       }
       if (readFileSync(stale, 'utf8') !== state.raw) {
-        // The lock changed between the check and the rename: it was live, so nothing is taken over.
-        throw new BatchError(EXIT.FAILURE, `${busy.message}; the lock changed during takeover, remove ${stale} if no command runs`);
+        // The lock changed between the check and the rename, so the lock moved aside is a live holder's: put it back. If
+        // another command has already created a lock under the name, that lock stays.
+        try {
+          linkSync(stale, file);
+        } catch (linkError) {
+          if (linkError.code !== 'EEXIST') throw linkError;
+        }
+        rmSync(stale, { force: true });
+        throw new BatchError(EXIT.FAILURE, `${busy.message}; the lock changed during takeover`);
       }
       rmSync(stale, { force: true });
     }
@@ -119,14 +127,28 @@ function takeLock(dir, options = {}) {
   throw busy;
 }
 
-// Runs fn while holding the task lock. The lock is released on every path.
+// Removes the lock only while it still holds the content this command wrote: a lock that another command wrote meanwhile
+// is not ours to remove.
+function releaseLock(dir, body) {
+  const file = join(dir, LOCK);
+  let raw;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (raw === body) rmSync(file, { force: true });
+}
+
+// Runs fn while holding the task lock. The lock is released on every path. options.beforeTakeover is a test seam.
 async function withLock(dir, fn, options = {}) {
   if (!existsSync(join(dir, RECORD))) readRecord(dir);
-  takeLock(dir, options);
+  const body = takeLock(dir, options);
   try {
     return await fn();
   } finally {
-    rmSync(join(dir, LOCK), { force: true });
+    releaseLock(dir, body);
   }
 }
 

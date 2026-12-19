@@ -5,9 +5,12 @@
 // Message Batches reference. The list endpoint's paging fields are not checked against a live account.
 //
 // Client seam (the engine calls only these): name, defaultBaseUrl, defaultKeyEnv, customIdMax, customIdOf(engineId),
-// submit, status, results, list, probe, cancel. Every call throws WireError; `definite` is true only when the provider
-// refused the request (a 4xx answer), so nothing was created and a resubmission is safe.
+// submit, status, results, list, probe, cancel. Every call throws WireError. `definite` is true when nothing was created:
+// a 4xx answer, or a connection that failed before the request was processed (name resolution, a refused connection, a
+// TLS certificate error, a redirect answer). A resubmission is then safe. Reads (status, list, probe, results) retry
+// transient failures (429, 5xx, a dropped connection) inside the wire; creates and cancels are never retried here.
 
+const { setTimeout: sleep } = require('node:timers/promises');
 const { mask } = require('./redact.cjs');
 
 const NAME = 'anthropic-batches';
@@ -17,16 +20,48 @@ const API_VERSION = '2023-06-01';
 const CUSTOM_ID_MAX = 64;
 const TIMEOUT_MS = 60000;
 const RESULTS_IDLE_MS = 60000;
-const PAGE_LIMIT = 100;
+const PAGE_LIMIT = 1000;
 const MAX_PAGES = 20;
+const RETRY_LIMIT = 3;
+const RETRY_BASE_MS = 1000;
+const RETRY_MAX_MS = 60000;
 const BATCHES = '/v1/messages/batches';
 const OUTCOMES = Object.freeze(['errored', 'canceled', 'expired']);
+// Connection failures that happen before the request is processed: name resolution, refused connections, TLS certificates.
+const REFUSED_CODE_RE = /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_|UNABLE_TO_|ERR_TLS_|ERR_SSL_)/;
 
 class WireError extends Error {
-  constructor(message, definite) {
+  constructor(message, definite, { transient = false, retryAfterMs = null } = {}) {
     super(message);
     this.name = 'WireError';
     this.definite = definite;
+    this.transient = transient;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+// A failed fetch that the network layer refused before the request was processed. A redirect is refused by `redirect: 'error'`.
+function refusedBeforeProcessing(error) {
+  if (REFUSED_CODE_RE.test(String(error.cause?.code ?? ''))) return true;
+  return /redirect/i.test(String(error.cause?.message ?? ''));
+}
+
+// Retry-After in milliseconds, capped; null when the header is absent or is not a number of seconds.
+function retryAfterOf(response) {
+  const raw = response.headers.get('retry-after');
+  const seconds = raw === null ? NaN : Number(raw);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, RETRY_MAX_MS) : null;
+}
+
+// Repeats a read that failed on a transient answer, waiting Retry-After or an exponential delay between the tries.
+async function retrying(attempt) {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof WireError) || !error.transient || tries >= RETRY_LIMIT) throw error;
+      await sleep(error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS));
+    }
   }
 }
 
@@ -57,7 +92,10 @@ async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, cont
       signal: controller.signal,
     });
   } catch (error) {
-    throw new WireError(`network error (${error.cause?.code ?? error.name}); the request may or may not have been accepted`, false);
+    const refused = refusedBeforeProcessing(error);
+    const code = error.cause?.code ?? error.name;
+    const message = refused ? `request refused before it was processed (${code})` : `network error (${code}); the request may or may not have been accepted`;
+    throw new WireError(message, refused, { transient: !refused });
   } finally {
     clearTimeout(timer);
   }
@@ -70,8 +108,9 @@ async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, cont
       detail = '';
     }
     const text = `HTTP ${response.status}${detail ? `: ${String(detail).slice(0, 200)}` : ''}`;
-    // A 4xx answer is a refusal; a 5xx answer or a dropped connection leaves the outcome unknown.
-    throw new WireError(mask(text), response.status >= 400 && response.status < 500);
+    // A 4xx answer is a refusal; a 5xx answer leaves the outcome unknown. 429 and 5xx are transient for the reads.
+    const transient = response.status === 429 || response.status >= 500;
+    throw new WireError(mask(text), response.status >= 400 && response.status < 500, { transient, retryAfterMs: retryAfterOf(response) });
   }
   return response;
 }
@@ -141,7 +180,7 @@ async function submit({ baseUrl, apiKey, requests }) {
 }
 
 async function status({ baseUrl, apiKey, remoteId }) {
-  const batch = await json(await request('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey));
+  const batch = await json(await retrying(() => request('GET', `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}`, apiKey)));
   return {
     processingStatus: batch.processing_status ?? null,
     requestCounts: batch.request_counts ?? {},
@@ -154,8 +193,12 @@ async function status({ baseUrl, apiKey, remoteId }) {
 // while a stalled connection is. Any failure while reading the body is a WireError, like the other wire failures.
 async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }) {
   if (!sameOrigin(baseUrl, resultsUrl)) throw new WireError('results_url is not on the endpoint origin', false);
-  const controller = new AbortController();
-  const response = await request('GET', resultsUrl, apiKey, undefined, { controller });
+  // Each try has its own controller; the idle timer aborts the controller of the try that is streaming the body.
+  let controller = null;
+  const response = await retrying(() => {
+    controller = new AbortController();
+    return request('GET', resultsUrl, apiKey, undefined, { controller });
+  });
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
@@ -168,6 +211,7 @@ async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }
     if (response.body) {
       arm();
       for await (const chunk of response.body) {
+        arm();
         pending += decoder.decode(chunk, { stream: true });
         let at = pending.indexOf('\n');
         while (at >= 0) {
@@ -189,27 +233,31 @@ async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }
   return out;
 }
 
-// Lists batches, newest first, up to MAX_PAGES pages. Throws when the list is incomplete: a partial list cannot prove a match.
-async function list({ baseUrl, apiKey }) {
+// Lists batches, newest first, one page of PAGE_LIMIT at a time. Paging stops at the first page that reaches a batch created
+// before notBefore, since every later page is older. Throws when MAX_PAGES do not reach that point: a partial list cannot
+// prove a match.
+async function list({ baseUrl, apiKey, notBefore }) {
   const out = [];
   let afterId = null;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
     if (afterId !== null) query.set('after_id', afterId);
-    const body = await json(await request('GET', `${baseUrl}${BATCHES}?${query}`, apiKey));
+    const body = await json(await retrying(() => request('GET', `${baseUrl}${BATCHES}?${query}`, apiKey)));
     if (!Array.isArray(body?.data)) throw new WireError('the list answer has no data array', false);
     for (const batch of body.data) {
       out.push({ remoteId: batch.id, createdAt: batch.created_at, requestCounts: batch.request_counts ?? {} });
     }
-    if (body.has_more !== true || body.data.length === 0) return out;
-    afterId = body.data[body.data.length - 1].id;
+    const oldest = body.data.at(-1);
+    if (body.has_more !== true || oldest === undefined) return out;
+    if (Date.parse(oldest.created_at) < notBefore) return out;
+    afterId = oldest.id;
   }
-  throw new WireError(`the list has more than ${MAX_PAGES} pages; nothing can be matched`, false);
+  throw new WireError(`the list has more than ${MAX_PAGES} pages inside the window; nothing can be matched`, false);
 }
 
 // One list call, no billing: verifies the key and the endpoint for `check`.
 async function probe({ baseUrl, apiKey }) {
-  await json(await request('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey));
+  await json(await retrying(() => request('GET', `${baseUrl}${BATCHES}?limit=1`, apiKey)));
 }
 
 async function cancel({ baseUrl, apiKey, remoteId }) {
