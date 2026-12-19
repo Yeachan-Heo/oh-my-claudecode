@@ -1,0 +1,225 @@
+/* global process */
+
+// Unchanged-file read placeholder (OMC_READ_DEDUP=1, off by default).
+//
+// The Read tool keeps every result in the conversation, so reading a file again while its content is still in the
+// history only adds tokens. PostToolUse records what an agent read: one record per file (keyed by realpath, with the
+// mtime, size and inode it had then), in one state file per session and agent, since a subagent starts with a fresh
+// context and does not hold what its parent read. PreToolUse refuses a Read that would return content the agent still
+// holds. The refusal names the way out: the identical call repeated right after the refusal goes through and drops the
+// record, so a model that really lost the content gets it back. A write or an edit forgets its file. The host can drop
+// old tool results without a hook event, so the SessionStart sources compact, clear, resume and fork forget every file
+// of the session.
+//
+// The idea follows qwen-code's read-dedup design (docs/design/read-dedup-convergence.md, Apache-2.0); the code is OMC's own.
+//
+// `context.readDedup.allowPaths` takes read-budget glob patterns that are never refused. Automatic memory files, PDFs,
+// notebooks, images and empty files are never refused either. Every function fails open: an I/O error or a malformed
+// state file lets the read through.
+
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { dirname, extname, isAbsolute, join, resolve } from 'path';
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, countLines, isAllowlisted } from './read-budget-preflight.mjs';
+
+const STATE_SUBDIR = 'read-dedup';
+const MAIN_AGENT = 'main';
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
+const NEVER_REFUSED_EXTENSIONS = new Set(['.pdf', '.ipynb', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
+// Automatic memory lives under ~/.claude/projects/<project>/memory/.
+const AUTO_MEMORY = /[\\/]\.claude[\\/]projects[\\/][^\\/]+[\\/]memory[\\/]/;
+
+export function readDedupEnabled(env = process.env) {
+  return String(env.OMC_READ_DEDUP ?? '').trim() === '1';
+}
+
+// Session and agent ids become part of a file name: any character outside [A-Za-z0-9_.-] is replaced.
+function namePart(value) {
+  return String(value).replace(/[^A-Za-z0-9_.-]/g, '_');
+}
+
+function stateFile(stateDir, sessionId, agentId) {
+  return join(stateDir, STATE_SUBDIR, `${namePart(sessionId)}--${namePart(agentId || MAIN_AGENT)}.json`);
+}
+
+function loadRecords(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRecords(file, records) {
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(records));
+  renameSync(temp, file);
+}
+
+function regularFile(filePath) {
+  try {
+    const real = realpathSync(filePath);
+    const stats = statSync(real);
+    return stats.isFile() ? { real, stats } : null;
+  } catch {
+    return null;
+  }
+}
+
+function recordKey(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
+}
+
+// The file is the one the record was made for when its mtime, size and inode still match.
+function sameFile(record, stats) {
+  return Boolean(record) && record.mtimeMs === stats.mtimeMs && record.size === stats.size && record.ino === stats.ino;
+}
+
+// Only offset and limit make a targeted read; without them the Read tool returns the whole file.
+function rangeKey(input) {
+  const offset = input.offset ?? null;
+  const limit = input.limit ?? null;
+  if (offset === null && limit === null) return null;
+  return `${offset}:${limit}`;
+}
+
+// A call without a range returns the whole file when the file fits the Read budget, or when the call sets allow_large.
+function readsWholeFile(input, real, stats) {
+  if (rangeKey(input) !== null) return false;
+  if (input.allow_large === true) return true;
+  return stats.size <= DEFAULT_MAX_BYTES && countLines(real, stats.size) <= DEFAULT_MAX_LINES;
+}
+
+/**
+ * PostToolUse: remember a Read of this agent, or forget a file that was written or edited.
+ *
+ * @param {object} args
+ * @param {string} args.stateDir - The OMC state directory (`<omc root>/state`).
+ * @param {string} args.sessionId - Session id; nothing is recorded without one.
+ * @param {string} [args.agentId] - Subagent id; empty for the main agent.
+ * @param {string} args.toolName - Claude Code tool name.
+ * @param {object} [args.toolInput] - Tool input payload.
+ * @param {string} args.filePath - The file the tool acted on, absolute.
+ * @param {object} [args.env=process.env]
+ */
+export function recordReadDedup({ stateDir, sessionId, agentId = '', toolName, toolInput, filePath, env = process.env }) {
+  if (!readDedupEnabled(env) || !stateDir || !sessionId || typeof filePath !== 'string') return;
+  try {
+    const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+    const file = stateFile(stateDir, sessionId, agentId);
+    if (WRITE_TOOLS.has(toolName)) {
+      const records = loadRecords(file);
+      const key = recordKey(filePath);
+      if (Object.hasOwn(records, key)) {
+        delete records[key];
+        saveRecords(file, records);
+      }
+      return;
+    }
+    if (toolName !== 'Read') return;
+    const found = regularFile(filePath);
+    if (!found) return;
+    const { real, stats } = found;
+    const records = loadRecords(file);
+    const previous = sameFile(records[real], stats) ? records[real] : null;
+    const range = rangeKey(input);
+    records[real] = {
+      mtimeMs: stats.mtimeMs,
+      size: stats.size,
+      ino: stats.ino,
+      residentFull: readsWholeFile(input, real, stats) || (range !== null && previous?.residentFull === true),
+      residentRange: range,
+      deniedKey: null,
+    };
+    saveRecords(file, records);
+  } catch {
+    // Fail open: a record that could not be written means the next repeat is read again.
+  }
+}
+
+function denyReason(displayPath) {
+  return (
+    `[READ DEDUP] ${displayPath} is unchanged since your last Read in this conversation, so its content is still in the context. ` +
+    'Use the earlier result. If you no longer have it, repeat the identical call right away and it will be returned, ' +
+    'or read with a different offset and limit. Off switch: unset OMC_READ_DEDUP.'
+  );
+}
+
+/**
+ * PreToolUse: decide whether a Read repeats content the agent still holds.
+ *
+ * @param {object} args
+ * @param {string} args.stateDir - The OMC state directory (`<omc root>/state`).
+ * @param {string} args.sessionId - Session id; nothing is refused without one.
+ * @param {string} [args.agentId] - Subagent id; empty for the main agent.
+ * @param {object} [args.toolInput] - Tool input payload of the Read.
+ * @param {string} args.cwd - Directory used to resolve a relative path.
+ * @param {Function} [args.loadConfig] - Resolved OMC config loader (`context.readDedup.allowPaths`).
+ * @param {object} [args.env=process.env]
+ * @returns {string | null} The refusal reason, or null when the Read goes through.
+ */
+export function readDedupDenial({ stateDir, sessionId, agentId = '', toolInput, cwd, loadConfig, env = process.env }) {
+  if (!readDedupEnabled(env) || !stateDir || !sessionId) return null;
+  try {
+    const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+    const rawPath = typeof input.file_path === 'string' ? input.file_path.trim() : '';
+    if (!rawPath) return null;
+    const found = regularFile(isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath));
+    if (!found) return null;
+    const { real, stats } = found;
+    if (stats.size === 0 || NEVER_REFUSED_EXTENSIONS.has(extname(real).toLowerCase()) || AUTO_MEMORY.test(real)) return null;
+    const config = typeof loadConfig === 'function' ? loadConfig()?.context?.readDedup ?? null : null;
+    if (isAllowlisted(config, real, cwd)) return null;
+
+    const file = stateFile(stateDir, sessionId, agentId);
+    const records = loadRecords(file);
+    const record = sameFile(records[real], stats) ? records[real] : null;
+    if (!record) return null;
+
+    const range = rangeKey(input);
+    const requestKey = range ?? 'full';
+    const held = record.residentFull === true || (range !== null && record.residentRange === range);
+    if (!held) {
+      if (record.deniedKey) {
+        records[real] = { ...record, deniedKey: null };
+        saveRecords(file, records);
+      }
+      return null;
+    }
+    if (record.deniedKey === requestKey) {
+      // The identical call right after a refusal: the model asked again, so it no longer holds the content.
+      records[real] = { ...record, residentFull: false, residentRange: null, deniedKey: null };
+      saveRecords(file, records);
+      return null;
+    }
+    records[real] = { ...record, deniedKey: requestKey };
+    saveRecords(file, records);
+    return denyReason(rawPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * SessionStart (compact, clear, resume, fork): forget every file of the session, whatever agent read it.
+ *
+ * @param {string} stateDir - The OMC state directory (`<omc root>/state`).
+ * @param {string} sessionId
+ */
+export function clearReadDedupSession(stateDir, sessionId) {
+  if (!stateDir || !sessionId) return;
+  const dir = join(stateDir, STATE_SUBDIR);
+  const prefix = `${namePart(sessionId)}--`;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(prefix)) rmSync(join(dir, name), { force: true });
+    }
+  } catch {
+    // Fail open: records that could not be removed are refused once, and the identical repeat goes through.
+  }
+}

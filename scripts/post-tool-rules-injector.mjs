@@ -27,6 +27,8 @@ import { readStdin } from './lib/stdin.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
 import { formatterContextFor } from './post-tool-formatter.mjs';
+import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -139,6 +141,22 @@ async function main() {
     // Resolve relative paths against the shell CWD
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
+
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
+    if (readDedupEnabled()) {
+      try {
+        recordReadDedup({
+          stateDir: join(await resolveOmcStateRoot(cwd), 'state'),
+          sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+          agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+          toolName,
+          toolInput,
+          filePath,
+        });
+      } catch {
+        // Fail open: the record is best effort.
+      }
+    }
 
     // Each part fails on its own: an error in one leaves the other part in place. The formatter note comes first and
     // takes its room from the budget; rules come next, and the directory context gets what the other two left.

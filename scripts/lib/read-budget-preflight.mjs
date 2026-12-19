@@ -52,12 +52,12 @@ import { extname, isAbsolute, join, relative, resolve } from 'path';
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
-const DEFAULT_MAX_LINES = 1500;
+export const DEFAULT_MAX_LINES = 1500;
 // Truncating reads observed in practice run ~2.4-2.8 bytes per token, putting
 // the 25,000-token cap around 60-70 KB. 45 KB sits deliberately below that: a
 // false positive costs one bounded re-read, a false negative is a silent
 // partial view that reads like a complete answer.
-const DEFAULT_MAX_BYTES = 45000;
+export const DEFAULT_MAX_BYTES = 45000;
 const DEFAULT_MODE = 'warn-then-deny';
 // Above this size we stop decoding the file to count lines and report bytes.
 const HUGE_FILE_BYTES = 5 * 1024 * 1024;
@@ -140,7 +140,7 @@ function globToRegExp(pattern) {
   return new RegExp(`^${out}$`);
 }
 
-function isAllowlisted(cfg, absolutePath, cwd) {
+export function isAllowlisted(cfg, absolutePath, cwd) {
   const patterns = Array.isArray(cfg?.allowPaths) ? cfg.allowPaths : [];
   if (patterns.length === 0) return false;
   const rel = relative(cwd, absolutePath).split('\\').join('/');
@@ -220,7 +220,7 @@ function looksBinary(absolutePath) {
   }
 }
 
-function countLines(absolutePath, byteSize) {
+export function countLines(absolutePath, byteSize) {
   if (byteSize > HUGE_FILE_BYTES) return Number.POSITIVE_INFINITY;
   const content = readFileSync(absolutePath, 'utf-8');
   if (content === '') return 0;
