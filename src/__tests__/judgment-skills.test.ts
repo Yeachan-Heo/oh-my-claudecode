@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -69,5 +69,44 @@ describe('eval-integrity skill', () => {
     expect(start).toBeGreaterThanOrEqual(0);
     const section = evalIntegrity.slice(start + heading.length).split(/^## /m)[0];
     expect(section.match(/^- \*\*/gm)).toHaveLength(8);
+  });
+});
+
+describe('moonshot skill', () => {
+  const skillDir = join(PROJECT_ROOT, 'skills', 'moonshot');
+  const modeFiles = [
+    'mode-1-speed.md',
+    'mode-2-reduction.md',
+    'mode-3-properties.md',
+    'mode-4-invariants.md',
+  ];
+
+  it('is listed in the shared manual skill contract', () => {
+    expect(manualSkillContract).toMatch(/\{ name: 'moonshot', maxBytes: \d+ \}/);
+  });
+
+  it('ships one reference file per mode and SKILL.md links each of them', () => {
+    const skill = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+    for (const file of modeFiles) {
+      expect(existsSync(join(skillDir, 'references', file)), file).toBe(true);
+      expect(skill, file).toContain(`references/${file}`);
+    }
+  });
+
+  it('states the proof vocabulary and the measurement skills it relies on', () => {
+    const skill = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+    for (const term of ['Proved', 'Falsified', 'Unverified', 'benchmark-checklist', 'perf-diagnosis']) {
+      expect(skill, term).toContain(term);
+    }
+  });
+
+  it('uses fast-check for property tests in mode 3', () => {
+    expect(readFileSync(join(skillDir, 'references', 'mode-3-properties.md'), 'utf-8')).toContain('fast-check');
+  });
+
+  it('names the source of the speed lens in mode 1', () => {
+    expect(readFileSync(join(skillDir, 'references', 'mode-1-speed.md'), 'utf-8')).toContain(
+      'Source: loopx/skills/loopx-performance-diagnosis/SKILL.md',
+    );
   });
 });
