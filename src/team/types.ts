@@ -7,6 +7,7 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
 import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
@@ -321,6 +322,8 @@ export interface WorkerLaunchDescriptor {
   model: string | null;
   binary: string;
   args: string[];
+  /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
+  binary_attestation?: WorkerBinaryAttestation;
 }
 
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
