@@ -52,6 +52,24 @@ childProcess.spawnSync = function (command, args, options) {
 };
 `;
 
+// A preload that makes git print a --git-path directory relative to the top of the work tree, whatever the directory git runs in.
+// The finding behind the subdirectory tests says git before 2.31 prints it that way; git 2.47 here prints it relative to the directory,
+// so the preload stands in for the older git. It appends nothing: an absolute directory is printed as it is.
+const GIT_TOP_RELATIVE_PRELOAD = `const childProcess = require('child_process');
+const path = require('path');
+const spawnSync = childProcess.spawnSync;
+childProcess.spawnSync = function (command, args, options) {
+  const result = spawnSync.call(this, command, args, options);
+  if (command !== 'git' || args[0] !== '-C' || !args.includes('--git-path') || result.status !== 0) return result;
+  const prefix = spawnSync('git', ['-C', args[1], 'rev-parse', '--show-prefix'], { encoding: 'utf8' }).stdout.trim();
+  const lines = result.stdout.split('\n');
+  const at = args.includes('--show-toplevel') ? 1 : 0;
+  if (!path.isAbsolute(lines[at])) lines[at] = path.posix.normalize(path.posix.join(prefix, lines[at]));
+  result.stdout = lines.join('\n');
+  return result;
+};
+`;
+
 let sandbox;
 let savedEnv;
 
@@ -66,6 +84,7 @@ beforeAll(() => {
   process.env.GIT_CONFIG_GLOBAL = join(sandbox, 'empty.gitconfig');
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   process.env.GIT_CEILING_DIRECTORIES = sandbox;
+  writeFileSync(join(sandbox, 'git-top-relative.cjs'), GIT_TOP_RELATIVE_PRELOAD);
 });
 
 afterAll(() => {
@@ -100,6 +119,12 @@ function runHint(dir, env = {}) {
   const childEnv = { ...process.env, ...env };
   if (!('OMC_SECRET_HINT' in env)) delete childEnv.OMC_SECRET_HINT;
   return spawnSync(process.execPath, [DOCTOR, 'secret-scan-hint', dir], { encoding: 'utf8', env: childEnv });
+}
+
+// Runs the hint with git that prints --git-path relative to the top of the work tree (see GIT_TOP_RELATIVE_PRELOAD).
+function runHintTopRelativeGit(dir) {
+  const preload = join(sandbox, 'git-top-relative.cjs');
+  return spawnSync(process.execPath, ['--require', preload, DOCTOR, 'secret-scan-hint', dir], { encoding: 'utf8', env: { ...process.env, ...ON } });
 }
 
 describe('secret-scan-hint command', () => {
@@ -218,6 +243,36 @@ describe('secret-scan-hint command', () => {
     write(dir, '.pre-commit-config.yaml', 'repo: https://github.com/gitleaks/gitleaks\n');
     write(dir, 'packages/app/.keep', '');
     const run = runHint(join(dir, 'packages', 'app'), ON);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('from a subdirectory, a relative core.hooksPath is resolved from the top: a scanner in that hooks directory is a trace', () => {
+    const dir = gitRepo();
+    spawnSync('git', ['-C', dir, 'config', 'core.hooksPath', '.githooks'], { encoding: 'utf8' });
+    write(dir, '.githooks/pre-commit', 'gitleaks protect --staged\n');
+    write(dir, 'packages/app/.keep', '');
+    const run = runHintTopRelativeGit(join(dir, 'packages', 'app'));
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('from a subdirectory, the default hooks directory is resolved from the top: a scanner in .git/hooks/pre-commit is a trace', () => {
+    const dir = gitRepo();
+    write(dir, '.git/hooks/pre-commit', 'gitleaks protect --staged\n');
+    write(dir, 'packages/app/.keep', '');
+    const run = runHintTopRelativeGit(join(dir, 'packages', 'app'));
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('from a subdirectory, an absolute core.hooksPath is used as it is: a scanner in it is a trace', () => {
+    const dir = gitRepo();
+    const hooks = join(dir, 'abs-hooks');
+    spawnSync('git', ['-C', dir, 'config', 'core.hooksPath', hooks], { encoding: 'utf8' });
+    write(dir, 'abs-hooks/pre-commit', 'gitleaks protect --staged\n');
+    write(dir, 'packages/app/.keep', '');
+    const run = runHintTopRelativeGit(join(dir, 'packages', 'app'));
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
   });
