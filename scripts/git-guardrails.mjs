@@ -9,7 +9,9 @@
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
  * OMC_GIT_GUARDRAILS=0 always wins over both. Without either, the hook
- * exits silently.
+ * exits silently. A team worker under OMC_TEAM_PR_FLOW=1 is held to the PR
+ * flow whatever OMC_GIT_GUARDRAILS says: it pushes only its own branch and
+ * never merges (scripts/lib/pr-flow-guard.mjs).
  *
  * Blocked operations (exit code 2, stderr shown to the model):
  *   git push                      - publishing history is not an agent decision
@@ -38,6 +40,10 @@ import {
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import { prFlowContext, prFlowMessage, prFlowViolation, pushAllowed } from './lib/pr-flow-guard.mjs';
+
+// The PR flow context of this call (scripts/lib/pr-flow-guard.mjs), set by main when a team worker runs under OMC_TEAM_PR_FLOW=1.
+let activePrFlow = null;
 
 const LABELS = {
   push: 'git push',
@@ -638,7 +644,8 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+  // plain: no global option (-C, -c, --git-dir, ...) and no xargs input: the words after the subcommand are all of its arguments.
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain: index === command.index + 1 && !command.xargs };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -937,17 +944,21 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-function destructiveLabel(tokens) {
+// topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
+// can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
+function destructiveLabel(tokens, topLevel = false) {
   const invocation = gitInvocation(tokens);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
 
-  const { subcommand, args, xargs } = invocation;
+  const { subcommand, args, xargs, plain } = invocation;
   // Under xargs a word of the input completes these subcommands into the destructive form, so the form is refused whatever the static words are.
   if (xargs && XARGS_LABELS.has(subcommand)) return XARGS_LABELS.get(subcommand);
   if (DESTRUCTIVE_SUBCOMMANDS.has(subcommand) && args.some((arg) => arg.includes(UNDECODED))) return UNDECODED_LABEL;
 
   if (subcommand === 'push') {
+    // Under the team PR flow the worker's own branch is pushed by design; main has already refused every other push.
+    if (activePrFlow && topLevel && plain && pushAllowed(args, activePrFlow)) return null;
     const options = optionsBeforeSeparator(args, [
       '--repo',
       '--push-option',
@@ -1041,7 +1052,7 @@ function destructiveCommandLabel(command, cwd) {
     const tokens = commands[index];
     const nestedCommand = shellCommand(tokens);
     if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
-    const label = destructiveLabel(tokens);
+    const label = destructiveLabel(tokens, index < topLevel);
     if (label) {
       return index < topLevel
         ? destructiveTarget(label, tokens, location)
@@ -1049,7 +1060,7 @@ function destructiveCommandLabel(command, cwd) {
     }
     if (index < topLevel) location = moveLocation(location, tokens, grouped);
   }
-  const label = parsedDestructiveLabel(command);
+  const label = parsedDestructiveLabel(command, new Set(), true);
   return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
 }
 
@@ -1206,7 +1217,8 @@ function hasUnterminatedHeredoc(tokens, heredocs) {
   return found;
 }
 
-function parsedDestructiveLabel(command, seen = new Set()) {
+// topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
+function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
   if (seen.has(command)) return null;
   seen.add(command);
   const parsed = tokenizeBash(command);
@@ -1215,7 +1227,7 @@ function parsedDestructiveLabel(command, seen = new Set()) {
   if (ambiguous) return ambiguous.what === '<<' ? DELIMITER_LABEL : AMBIGUOUS_LABEL;
   if (hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return UNTERMINATED_LABEL;
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
-    const label = destructiveLabel(words);
+    const label = destructiveLabel(words, topLevel);
     if (label) return label;
     const nestedCommand = shellCommand(words);
     if (nestedCommand !== null) {
@@ -1249,7 +1261,8 @@ function snapshotTarget(target, directory, cleanLabel) {
 async function main() {
   const guard = process.env.OMC_GIT_GUARDRAILS;
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
-  if (guard === '0' && preserve === 'off') process.exit(0);
+  const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
+  if (guard === '0' && preserve === 'off' && !prFlowRequested) process.exit(0);
 
   const raw = await readStdin(3000);
   let payload = null;
@@ -1266,6 +1279,18 @@ async function main() {
   if (!command) process.exit(0);
   const data = payload && typeof payload === 'object' ? payload : {};
   const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+
+  // The team PR flow is enforced for workers whatever OMC_GIT_GUARDRAILS says.
+  const prFlow = prFlowContext(process.env, directory);
+  if (prFlow) {
+    const reason = prFlowViolation(command, prFlow);
+    if (reason) {
+      process.stderr.write(`${prFlowMessage(reason)}\n`);
+      process.exit(2);
+    }
+    activePrFlow = prFlow;
+  }
+
   const target = destructiveCommandLabel(command, directory);
   if (!target) process.exit(0);
   const { label } = target;

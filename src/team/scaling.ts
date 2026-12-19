@@ -18,6 +18,7 @@ import {
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
+  withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   resolveValidatedBinaryPath,
@@ -1400,7 +1401,7 @@ export async function scaleUpOwned(
               sanitized,
               workerName,
               workerAgentType,
-              env,
+              withPrFlowEnv(env, config.pr_flow_base_branch),
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
@@ -1426,6 +1427,9 @@ export async function scaleUpOwned(
                 })),
                 cwd: leaderCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
+                ...(config.pr_flow_base_branch !== undefined
+                  ? { prFlowBaseBranch: config.pr_flow_base_branch }
+                  : {}),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);
               const overlayContent = await readFile(overlayPath, "utf-8");

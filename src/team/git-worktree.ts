@@ -47,6 +47,11 @@ export interface EnsureWorkerWorktreeOptions {
   mode?: TeamWorktreeMode;
   baseRef?: string;
   requireCleanLeader?: boolean;
+  /**
+   * Named mode only: the branch the worker worktree checks out. An existing branch is checked out as it is;
+   * a missing one is created from baseRef. Replaces the worker branch omc-team/<team>/<worker>.
+   */
+  resumeBranch?: string;
 }
 
 export interface EnsureWorkerWorktreeResult extends WorktreeInfo {
@@ -96,6 +101,23 @@ export function getWorktreePath(repoRoot: string, teamName: string, workerName: 
   return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
 }
 
+/**
+ * Resolve the current branch of the repo at cwd (`git branch --show-current`).
+ * Throws when cwd is not a git repo or HEAD is detached.
+ */
+export function resolveLeaderBranch(cwd: string): string {
+  const out = execFileSync('git', ['branch', '--show-current'], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  }).trim();
+  if (!out) {
+    throw new Error('a non-detached leader branch is required (git branch --show-current returned empty)');
+  }
+  return out;
+}
+
 /** Get branch name for a worker. */
 export function getBranchName(teamName: string, workerName: string): string {
   return `omc-team/${sanitizeName(teamName)}/${sanitizeName(workerName)}`;
@@ -103,6 +125,24 @@ export function getBranchName(teamName: string, workerName: string): string {
 
 function git(repoRoot: string, args: string[], cwd = repoRoot): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
+}
+
+function localBranchExists(repoRoot: string, branch: string): boolean {
+  try {
+    git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function originBranchExists(repoRoot: string, branch: string): boolean {
+  try {
+    git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isInsideGitRepo(repoRoot: string): boolean {
@@ -491,6 +531,9 @@ export function ensureWorkerWorktree(
 ): EnsureWorkerWorktreeResult | null {
   const mode = options.mode ?? 'disabled';
   if (mode === 'disabled') return null;
+  if (options.resumeBranch !== undefined && mode !== 'named') {
+    throw new Error('resume_branch_requires_named_mode');
+  }
 
   if (!isInsideGitRepo(repoRoot)) {
     throw new Error(`not_a_git_repository: ${repoRoot}`);
@@ -500,7 +543,9 @@ export function ensureWorkerWorktree(
   }
 
   const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-  const branch = mode === 'named' ? getBranchName(teamName, workerName) : 'HEAD';
+  const branch = mode === 'named'
+    ? (options.resumeBranch ?? getBranchName(teamName, workerName))
+    : 'HEAD';
   validateResolvedPath(wtPath, join(getOmcRoot(repoRoot), 'team'));
 
   try {
@@ -529,8 +574,13 @@ export function ensureWorkerWorktree(
   const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
   ensureDirWithMode(wtDir);
 
+  // A resumed branch that exists only on origin starts from its remote commit: the work the user named, not the leader's HEAD.
   const args = mode === 'named'
-    ? ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD']
+    ? (options.resumeBranch !== undefined && localBranchExists(repoRoot, branch)
+      ? ['worktree', 'add', wtPath, branch]
+      : options.resumeBranch !== undefined && originBranchExists(repoRoot, branch)
+        ? ['worktree', 'add', '-b', branch, wtPath, `origin/${branch}`]
+        : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
     : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
 
