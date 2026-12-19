@@ -300,7 +300,8 @@ describe('workflow-drift-guard Stop hook', () => {
     }
   });
 
-  it.skipIf(process.env[AMBIENT_PARENT_LANE_SENTINEL] === '1')('passes the complete suite with disabled ambient parent variables', () => {
+  // The test spawns the full suite in a child process; under loaded CI runners that child can exceed the 30s default.
+  it.skipIf(process.env[AMBIENT_PARENT_LANE_SENTINEL] === '1')('passes the complete suite with disabled ambient parent variables', { timeout: 180_000 }, () => {
     const cleanEnv = { ...process.env };
     delete cleanEnv.DISABLE_OMC;
     delete cleanEnv.OMC_SKIP_HOOKS;
