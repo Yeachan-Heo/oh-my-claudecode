@@ -19,6 +19,14 @@ describe('startSemanticIndexBuild', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('starts no process while OMC_DISABLE_TOOLS names the semantic group', () => {
+    const { calls, spawn } = fakeSpawn();
+    const env = { OMC_SEMANTIC_INDEX: '1', OMC_DISABLE_TOOLS: 'semantic' };
+
+    expect(startSemanticIndexBuild('/work/project', { env, script: '/plugin/scripts/session-start.mjs', spawn })).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
   it('starts no process inside a background child, so the build does not start another one', () => {
     const { calls, spawn } = fakeSpawn();
     const env = { OMC_SEMANTIC_INDEX: '1', OMC_HOOK_BACKGROUND_CHILD: '1' };

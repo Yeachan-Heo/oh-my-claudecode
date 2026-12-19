@@ -9,6 +9,11 @@ describe('semanticIndexEnabled', () => {
     expect(semanticIndexEnabled({ OMC_SEMANTIC_INDEX: '0' })).toBe(false);
     expect(semanticIndexEnabled({ OMC_SEMANTIC_INDEX: '1' })).toBe(true);
   });
+
+  it('is off while OMC_DISABLE_TOOLS names the semantic group, so no build starts for it', () => {
+    expect(semanticIndexEnabled({ OMC_SEMANTIC_INDEX: '1', OMC_DISABLE_TOOLS: 'lsp, semantic' })).toBe(false);
+    expect(semanticIndexEnabled({ OMC_SEMANTIC_INDEX: '1', OMC_DISABLE_TOOLS: 'lsp' })).toBe(true);
+  });
 });
 
 describe('readSemanticConfig', () => {

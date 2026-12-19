@@ -3,7 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runIndexBuild, runIndexClear, runIndexStatus } from '../semantic-index.js';
-import { semanticIndexDbPath } from '../../features/semantic-index/store.js';
+import { semanticIndexDbPath, writeAutoBuildError } from '../../features/semantic-index/store.js';
 import { startFakeEmbeddingServer, type FakeEmbeddingServer } from '../../features/semantic-index/__tests__/fake-embedding-server.js';
 
 let root = '';
@@ -62,6 +62,14 @@ describe('omc index status', () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout.join('\n')).toContain('indexed: no');
+  });
+
+  it('shows why the last automatic build failed', () => {
+    writeAutoBuildError(semanticIndexDbPath(root), new Error('provider down'));
+    const result = runIndexStatus(root, false);
+
+    expect(result.stdout.join('\n')).toContain('last automatic build failed');
+    expect(result.stdout.join('\n')).toContain('provider down');
   });
 
   it('prints the status as JSON on request', async () => {

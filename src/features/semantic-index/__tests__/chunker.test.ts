@@ -65,11 +65,35 @@ describe('chunkSource', () => {
     expect(chunks.length).toBeGreaterThan(1);
     expect(chunks[0].startLine).toBe(1);
     for (let i = 1; i < chunks.length; i++) {
-      expect(chunks[i].startLine).toBeLessThanOrEqual(chunks[i - 1].endLine + 1);
-      expect(chunks[i].startLine).toBeGreaterThanOrEqual(chunks[i - 1].startLine);
+      // Each window starts on the line after the previous one ends: no line is cut and none is repeated.
+      expect(chunks[i].startLine).toBe(chunks[i - 1].endLine + 1);
+      expect(chunks[i].text.startsWith(`Line ${chunks[i].startLine} `)).toBe(true);
     }
     expect(chunks[chunks.length - 1].endLine).toBe(60);
     expect(chunks.map((chunk) => chunk.text).join('')).toBe(content);
+  });
+
+  it('starts the next chunk at a line that does not fit the rest of the current one', async () => {
+    const content = `${'a'.repeat(600)}\n${'b'.repeat(600)}\n`;
+    const chunks = await chunkSource('notes.txt', content);
+
+    expect(chunks).toEqual([
+      { startLine: 1, endLine: 1, text: `${'a'.repeat(600)}\n` },
+      { startLine: 2, endLine: 2, text: `${'b'.repeat(600)}\n` },
+    ]);
+  });
+
+  it('ends a chunk exactly at CHUNK_MAX_CHARS and starts the next line in a new chunk', async () => {
+    const first = `${'a'.repeat(500)}\n`;
+    const second = `${'b'.repeat(CHUNK_MAX_CHARS - first.length - 1)}\n`;
+    const third = `${'c'.repeat(10)}\n`;
+    const chunks = await chunkSource('notes.txt', first + second + third);
+
+    expect(chunks).toEqual([
+      { startLine: 1, endLine: 2, text: first + second },
+      { startLine: 3, endLine: 3, text: third },
+    ]);
+    expect(chunks[0].text.length).toBe(CHUNK_MAX_CHARS);
   });
 
   it('returns no chunks for an empty file', async () => {

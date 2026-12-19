@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'url';
+import * as esbuild from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { embedTexts, EMBED_BATCH_SIZE } from '../embedder.js';
 import type { SemanticConfig } from '../config.js';
@@ -84,6 +86,25 @@ describe('embedTexts', () => {
     );
   });
 
+  it('does not follow a redirect, so the chunks are not sent to the redirect target', async () => {
+    const other = await startFakeEmbeddingServer(DIM);
+    try {
+      server.redirectTo = `${other.url}/api/embed`;
+
+      await expect(embedTexts(config(), ['private code'], FAST)).rejects.toThrow('embedding provider returned HTTP 307');
+      expect(other.requests).toHaveLength(0);
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('gives up at once when the caller sets retries to 0', async () => {
+    server.failWith = [503, 503];
+
+    await expect(embedTexts(config(), ['one shot'], { retryBaseMs: 1, retries: 0 })).rejects.toThrow('HTTP 503');
+    expect(server.requests).toHaveLength(1);
+  });
+
   it('treats a request over the time limit as unreachable', async () => {
     server.delayMs = 300;
 
@@ -120,4 +141,36 @@ describe('embedTexts', () => {
     expect(server.requests[0].headers.authorization).toBe('Bearer key-1');
     expect(server.requests[1].headers.authorization).toBeUndefined();
   });
+});
+
+describe('semantic index in the bundles', () => {
+  // The bundles of scripts/build-mcp-server.mjs and scripts/build-cli.mjs run from bridge/, not from src/. A module
+  // that is loaded at run time from a path relative to itself does not exist there, so the redaction module must be
+  // bundled: esbuild then carries it in the output with no file beside it.
+  it.each([
+    ['the MCP server', 'src/mcp/standalone-server.ts'],
+    ['the omc index command', 'src/cli/semantic-index.ts'],
+  ])('bundles scripts/provider/lib/redact.cjs into %s', async (_name, entry) => {
+    const root = fileURLToPath(new URL('../../../../', import.meta.url));
+    const result = await esbuild.build({
+      entryPoints: [`${root}${entry}`],
+      bundle: true,
+      platform: 'node',
+      target: 'node18',
+      format: 'cjs',
+      write: false,
+      logLevel: 'silent',
+      metafile: true,
+      define: { 'import.meta.url': 'importMetaUrl' },
+      mainFields: ['module', 'main'],
+      external: [
+        'fs', 'path', 'os', 'util', 'stream', 'events', 'buffer', 'crypto', 'http', 'https', 'url',
+        'child_process', 'assert', 'module', 'net', 'tls', 'dns', 'readline', 'tty', 'worker_threads',
+        '@ast-grep/napi', 'better-sqlite3', 'node:sqlite',
+      ],
+    });
+    const inputs = Object.keys(result.metafile.inputs);
+
+    expect(inputs.some((path) => path.endsWith('scripts/provider/lib/redact.cjs'))).toBe(true);
+  }, 60_000);
 });

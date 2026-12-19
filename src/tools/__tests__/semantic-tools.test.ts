@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import { semanticSearchTool } from '../semantic-tools.js';
 import { buildIndex } from '../../features/semantic-index/indexer.js';
-import { semanticIndexDbPath } from '../../features/semantic-index/store.js';
+import { semanticIndexDbPath, writeAutoBuildError } from '../../features/semantic-index/store.js';
 import { startFakeEmbeddingServer, type FakeEmbeddingServer } from '../../features/semantic-index/__tests__/fake-embedding-server.js';
 
 let projectRoot = '';
@@ -103,12 +103,22 @@ describe('semantic_search answer', () => {
   });
 
   it('caps each snippet at 800 characters', async () => {
-    writeFileSync(join(projectRoot, 'src', 'auth.ts'), `${AUTH}${'user token '.repeat(300)}\n`);
+    // One line of 991 characters is one chunk of 991 characters: the snippet must stop at 72 full repeats (792) plus 8.
+    writeFileSync(join(projectRoot, 'src', 'auth.ts'), `${'user token '.repeat(90)}\n`);
     await buildProjectIndex();
     const result = await run({ query: 'user token' });
 
-    expect(result.content[0].text.length).toBeLessThan(24 * 1024);
-    expect(result.content[0].text).not.toContain('user token '.repeat(100));
+    expect(result.content[0].text).toContain('user token '.repeat(72));
+    expect(result.content[0].text).not.toContain('user token '.repeat(73));
+  });
+
+  it('says why the last automatic build failed when the index is empty', async () => {
+    writeAutoBuildError(semanticIndexDbPath(projectRoot), new Error('OMC_SEMANTIC_MODEL is required'));
+    const result = await run({ query: 'user login token' });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('omc index build');
+    expect(result.content[0].text).toContain('OMC_SEMANTIC_MODEL is required');
   });
 
   it('says so when nothing is indexed, and is not an error', async () => {
@@ -130,6 +140,16 @@ describe('semantic_search answer', () => {
     expect(result.content[0].text).toContain(`embedding provider unreachable: ${url}`);
     server = await startFakeEmbeddingServer(64);
   });
+
+  it('answers isError within the query budget when the provider accepts the request and never answers', async () => {
+    await buildProjectIndex();
+    server.delayMs = 15_000;
+    const started = Date.now();
+    const result = await run({ query: 'user login token' });
+
+    expect(result.isError).toBe(true);
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 30_000);
 
   it('rejects an empty query and an out-of-range limit before it searches', async () => {
     expect((await run({ query: '' })).isError).toBe(true);

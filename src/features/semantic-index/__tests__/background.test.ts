@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runBackgroundBuild } from '../background.js';
-import { semanticIndexDbPath } from '../store.js';
+import { readAutoBuildError, semanticIndexDbPath } from '../store.js';
 import { startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
 
 let projectRoot = '';
@@ -54,4 +54,61 @@ describe('runBackgroundBuild', () => {
     expect(result).toMatchObject({ files: 1, removed: 0 });
     expect(existsSync(semanticIndexDbPath(projectRoot))).toBe(true);
   });
+
+  it('does nothing while OMC_DISABLE_TOOLS names the semantic group', async () => {
+    const result = await runBackgroundBuild(projectRoot, { ...enabled(), OMC_DISABLE_TOOLS: 'semantic' });
+
+    expect(result).toBeNull();
+    expect(existsSync(semanticIndexDbPath(projectRoot))).toBe(false);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('lets one build run at a time: a build that finds the lock held returns null', async () => {
+    server.delayMs = 50;
+    const [first, second] = await Promise.all([
+      runBackgroundBuild(projectRoot, enabled()),
+      runBackgroundBuild(projectRoot, enabled()),
+    ]);
+
+    expect(second).toBeNull();
+    expect(first).toMatchObject({ files: 1 });
+    expect(existsSync(lockPath())).toBe(false);
+  });
+
+  it('leaves a lock alone while the process that holds it is running', async () => {
+    mkdirSync(dirname(lockPath()), { recursive: true });
+    writeFileSync(lockPath(), String(process.pid));
+
+    expect(await runBackgroundBuild(projectRoot, enabled())).toBeNull();
+    expect(existsSync(lockPath())).toBe(true);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('takes over a lock left by a process that is no longer running', async () => {
+    mkdirSync(dirname(lockPath()), { recursive: true });
+    writeFileSync(lockPath(), '2147483646');
+
+    expect(await runBackgroundBuild(projectRoot, enabled())).toMatchObject({ files: 1 });
+    expect(existsSync(lockPath())).toBe(false);
+  });
+
+  it('records why an automatic build failed, and clears the record after a good build', async () => {
+    await expect(
+      runBackgroundBuild(projectRoot, { OMC_SEMANTIC_INDEX: '1', OMC_SEMANTIC_BASE_URL: server.url }),
+    ).rejects.toThrow('OMC_SEMANTIC_MODEL');
+    expect(readAutoBuildError(semanticIndexDbPath(projectRoot))).toMatchObject({
+      message: expect.stringContaining('OMC_SEMANTIC_MODEL'),
+    });
+
+    await runBackgroundBuild(projectRoot, enabled());
+    expect(readAutoBuildError(semanticIndexDbPath(projectRoot))).toBeNull();
+  });
 });
+
+function enabled(): Record<string, string> {
+  return { OMC_SEMANTIC_INDEX: '1', OMC_SEMANTIC_MODEL: 'fake-embed', OMC_SEMANTIC_BASE_URL: server.url };
+}
+
+function lockPath(): string {
+  return join(dirname(semanticIndexDbPath(projectRoot)), 'build.lock');
+}

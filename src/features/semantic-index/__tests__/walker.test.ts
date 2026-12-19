@@ -73,6 +73,29 @@ describe('listIndexableFiles', () => {
     expect(listed()).toEqual(['.omcignore', 'src/auth.ts']);
   });
 
+  it('applies the bracket classes of gitignore patterns', () => {
+    write('.gitignore', '*.py[cod]\nconfig-[a-z].json\n');
+    write('lib/mod.py');
+    write('lib/mod.pyc');
+    write('config-a.json');
+    write('config-1.json');
+
+    expect(listed()).toEqual(['.gitignore', 'config-1.json', 'lib/mod.py']);
+  });
+
+  it('skips credential files whose contents have no token shape', () => {
+    for (const rel of [
+      '.npmrc', '.netrc', '.pgpass', '.git-credentials', '.htpasswd', '.pypirc',
+      'deploy/app.keystore', 'deploy/app.jks', 'infra/terraform.tfstate', 'config/credentials.json',
+      'config/secrets.yaml',
+    ]) {
+      write(rel, 'password=hunter2\n');
+    }
+    write('src/auth.ts');
+
+    expect(listed()).toEqual(['src/auth.ts']);
+  });
+
   it('does not follow symbolic links', () => {
     write('src/auth.ts');
     symlinkSync(join(root, 'src', 'auth.ts'), join(root, 'alias.ts'));
@@ -105,6 +128,10 @@ describe('readIndexableText', () => {
     write('bin/data.dat', Buffer.from([0x50, 0x4b, 0x00, 0x03]));
 
     expect(readIndexableText(join(root, 'bin', 'data.dat'))).toBeNull();
+  });
+
+  it('returns null for a file that is gone since it was listed', () => {
+    expect(readIndexableText(join(root, 'src', 'vanished.ts'))).toBeNull();
   });
 
   it('returns null for a file over 1 MB', () => {

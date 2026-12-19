@@ -84,12 +84,12 @@ describe('buildIndex', () => {
 
   it('stores the chunks the chunker produces, with their line ranges', async () => {
     await build();
-    const expected = await chunkSource('src/auth.ts', AUTH);
+    const expected = (await chunkSource('src/auth.ts', AUTH)).map(({ startLine, endLine, text }) => ({ startLine, endLine, text }));
     const stored = readIndexedChunks(dbPath)
       .filter((chunk) => chunk.path === 'src/auth.ts')
       .map(({ startLine, endLine, text }) => ({ startLine, endLine, text }));
 
-    expect(stored.map((chunk) => chunk.text).join('')).toBe(expected.map((chunk) => chunk.text).join(''));
+    expect(stored).toEqual(expected);
     expect(stored[0].startLine).toBe(1);
   });
 

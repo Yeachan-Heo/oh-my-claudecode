@@ -24,6 +24,8 @@ export interface FakeEmbeddingServer {
   reverseOpenAiRows: boolean;
   /** When set, answer with this body instead of vectors. */
   rawBody: string | null;
+  /** When set, answer 307 with this Location and no vectors. */
+  redirectTo: string | null;
   close(): Promise<void>;
 }
 
@@ -49,6 +51,7 @@ export async function startFakeEmbeddingServer(dim = 64): Promise<FakeEmbeddingS
     delayMs: 0,
     reverseOpenAiRows: false,
     rawBody: null,
+    redirectTo: null,
     close: () => Promise.resolve(),
   };
   const server: Server = createServer((req, res) => {
@@ -62,6 +65,11 @@ export async function startFakeEmbeddingServer(dim = 64): Promise<FakeEmbeddingS
         if (status !== undefined) {
           res.writeHead(status, { 'content-type': 'text/plain' });
           res.end('provider failure');
+          return;
+        }
+        if (state.redirectTo !== null) {
+          res.writeHead(307, { location: state.redirectTo, 'content-type': 'text/plain' });
+          res.end('redirected');
           return;
         }
         if (state.rawBody !== null) {
