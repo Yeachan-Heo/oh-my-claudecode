@@ -699,7 +699,11 @@ function assignedValues(commands, inherited = new Map()) {
     for (const word of words) {
       if (!isAssignment(word)) continue;
       const eq = word.indexOf('=');
-      assigned.set(word.slice(0, eq), [...(assigned.get(word.slice(0, eq)) ?? []), word.slice(eq + 1)]);
+      const name = word.slice(0, eq);
+      const value = word.slice(eq + 1);
+      // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
+      const values = assigned.get(name) ?? [];
+      if (!values.includes(value)) assigned.set(name, [...values, value]);
     }
   }
   return assigned;
