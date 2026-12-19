@@ -11,7 +11,7 @@
 import { readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
-import { findProjectRoot, findRuleFiles } from './finder.js';
+import { findGitRoot, findProjectRoot, findRuleFiles } from './finder.js';
 import {
   createContentHash,
   isDuplicateByContentHash,
@@ -268,15 +268,18 @@ export function createRulesInjectorHook(workingDirectory: string) {
 }
 
 /**
- * Rule files that may carry a content condition: the working directory up to the project root, and the user rule
- * directories ([$CLAUDE_CONFIG_DIR|~/.claude]/rules and ~/.omc/rules). Single-file rules are not content rules. The
- * search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
+ * Rule files that may carry a content condition: the working directory up to the git root (or, outside git, the nearest
+ * project marker), and the user rule directories ([$CLAUDE_CONFIG_DIR|~/.claude]/rules and ~/.omc/rules). Content rules are
+ * session policy, so the search does not stop at a sub-package's own package.json. The project root of each rule, which its
+ * globs are relative to, stays the nearest project marker as for path rules. Single-file rules are not content rules.
+ * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
  */
 export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
   const projectRoot = findProjectRoot(cwd);
+  const searchRoot = findGitRoot(cwd) ?? projectRoot;
   const hostRuleDir = join(getClaudeConfigDir(), 'rules');
-  const displayBase = projectRoot ?? cwd;
-  return findRuleFiles(projectRoot, join(cwd, 'content-rule-search'), {
+  const displayBase = searchRoot ?? cwd;
+  return findRuleFiles(searchRoot, join(cwd, 'content-rule-search'), {
     subdirs: CONTENT_RULE_PROJECT_SUBDIRS,
     userDirs: [hostRuleDir, join(homedir(), '.omc', 'rules')],
     singleFiles: false,

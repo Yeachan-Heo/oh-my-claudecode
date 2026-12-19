@@ -41,19 +41,22 @@ function isValidRuleFile(fileName: string, dir: string): boolean {
   return RULE_EXTENSIONS.some((ext) => fileName.endsWith(ext));
 }
 
+/** The directory a walk up from startPath begins in: startPath itself when it is a directory, otherwise its parent. */
+function walkStart(startPath: string): string {
+  try {
+    const stat = statSync(startPath);
+    return stat.isDirectory() ? startPath : dirname(startPath);
+  } catch {
+    return dirname(startPath);
+  }
+}
+
 /**
  * Find project root by walking up from startPath.
  * Checks for PROJECT_MARKERS (.git, package.json, etc.)
  */
 export function findProjectRoot(startPath: string): string | null {
-  let current: string;
-
-  try {
-    const stat = statSync(startPath);
-    current = stat.isDirectory() ? startPath : dirname(startPath);
-  } catch {
-    current = dirname(startPath);
-  }
+  let current = walkStart(startPath);
 
   while (true) {
     for (const marker of PROJECT_MARKERS) {
@@ -67,6 +70,21 @@ export function findProjectRoot(startPath: string): string | null {
     if (parent === current) {
       return null;
     }
+    current = parent;
+  }
+}
+
+/**
+ * Find the git root by walking up from startPath: the nearest directory with a `.git` entry (a directory, or a file in a
+ * worktree or submodule). Unlike findProjectRoot it ignores package markers, so a walk does not end in a sub-package.
+ */
+export function findGitRoot(startPath: string): string | null {
+  let current = walkStart(startPath);
+
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
     current = parent;
   }
 }
