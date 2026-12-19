@@ -550,16 +550,27 @@ function coerceYamlValue(value: string, current: unknown): unknown {
   return value;
 }
 
+/**
+ * A value that parses as JSON is written as JSON. JSON.parse rounds a number it cannot hold exactly, so a number that is not
+ * finite, or is an integer beyond 2^53, is refused at any depth of the value.
+ */
 function parseYamlInput(value: string): unknown {
   const parsed = tryParseJson(value);
   if (parsed === undefined) {
     return value;
   }
-  if (
-    typeof parsed === "number" &&
-    (!Number.isFinite(parsed) || (/^-?\d+$/.test(value.trim()) && !Number.isSafeInteger(parsed)))
-  ) {
-    throw new OcPathEditError("parse-error", `${value.trim()} is not a number YAML can hold exactly`);
+  const pending: unknown[] = [parsed];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (typeof node === "number") {
+      if (!Number.isFinite(node) || (Number.isInteger(node) && !Number.isSafeInteger(node))) {
+        throw new OcPathEditError("parse-error", `${value.trim()} holds a number YAML cannot hold exactly`);
+      }
+    } else if (Array.isArray(node)) {
+      for (const item of node) pending.push(item);
+    } else if (node !== null && typeof node === "object") {
+      for (const item of Object.values(node)) pending.push(item);
+    }
   }
   return parsed;
 }

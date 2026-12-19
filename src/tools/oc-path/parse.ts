@@ -20,15 +20,17 @@ const BOM = "﻿";
 
 const md = new MarkdownIt({ html: true });
 
+/**
+ * The key is the text before the first colon, which must come on the same line and after at least one character.
+ * A linear scan: a regular expression with a lazy key and a run of spaces backtracks quadratically on long items.
+ */
 export function parseMdItemKeyValue(text: string): AstItem["kv"] {
-  const match = /^([^:\r\n]+?)[ \t]*:\s*(.+)$/s.exec(text);
-  const value = match === null ? "" : expectDefined(match[2], "item value capture").trim();
-  return match === null || value === ""
-    ? undefined
-    : {
-        key: expectDefined(match[1], "item key capture").trim(),
-        value,
-      };
+  const colon = text.indexOf(":");
+  if (colon < 1 || /[\r\n]/.test(text.slice(0, colon))) {
+    return undefined;
+  }
+  const value = text.slice(colon + 1).trim();
+  return value === "" ? undefined : { key: text.slice(0, colon).trim(), value };
 }
 
 export function parseMd(raw: string): MdAst {

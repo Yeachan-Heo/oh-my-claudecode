@@ -397,8 +397,8 @@ function assertWhenSwitchForNewInput(descriptor: GraphDescriptor): void {
 
 /**
  * Structural checks of `when` fields: the expression parses and names known
- * strict ancestors (reached by forward edges, never the node itself), the
- * terminal node has none, and a node with conditional edges names a declared
+ * strict ancestors (reached by forward edges, never the node itself, and never
+ * a join node, which has no product), the terminal node has none, and a node with conditional edges names a declared
  * route as its skip_route. A referenced ancestor always settles before the node
  * is activated; a sibling or downstream node may not have a product yet.
  */
@@ -433,6 +433,11 @@ function validateWhenConditions(
       if (!nodes.has(referenced)) {
         issues.push(
           `node ${node.id} when references unknown node ${referenced}`,
+        );
+      } else if (nodes.get(referenced)?.kind === "join") {
+        // A join resolves without evidence, summary or route, so its product is 0 on every fact.
+        issues.push(
+          `node ${node.id} when references join node ${referenced}, which has no product`,
         );
       } else if (
         referenced === node.id ||

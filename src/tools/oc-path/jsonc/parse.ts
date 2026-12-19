@@ -45,26 +45,27 @@ export function parseJsonc(raw: string): JsoncAst & { oversizedInputBytes?: numb
 
   const parseSource = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   const errors: ParseError[] = [];
-  const tree = parseTree(parseSource, errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-    allowEmptyContent: true,
-  });
-  const lineForOffset = createLineForOffset(parseSource);
-  const treeEnd = tree ? tree.offset + tree.length : 0;
   let root: JsoncValue | null = null;
-  if (
-    tree &&
-    errors.every((error) => {
-      const code = printParseErrorCode(error.error);
-      return code === "EndOfFileExpected" || (code === "InvalidSymbol" && error.offset >= treeEnd);
-    })
-  ) {
-    try {
-      root = nodeToJsoncValue(tree, lineForOffset, 0);
-    } catch {
-      // A structure deeper than MAX_PARSE_DEPTH leaves root null: the file is then reported as not parseable.
+  try {
+    // jsonc-parser recurses once per nesting level, so a structure nested deep enough overflows the stack inside parseTree.
+    const tree = parseTree(parseSource, errors, {
+      allowTrailingComma: true,
+      disallowComments: false,
+      allowEmptyContent: true,
+    });
+    const treeEnd = tree ? tree.offset + tree.length : 0;
+    if (
+      tree &&
+      errors.every((error) => {
+        const code = printParseErrorCode(error.error);
+        return code === "EndOfFileExpected" || (code === "InvalidSymbol" && error.offset >= treeEnd);
+      })
+    ) {
+      root = nodeToJsoncValue(tree, createLineForOffset(parseSource), 0);
     }
+  } catch {
+    // A structure nested beyond the parser stack or MAX_PARSE_DEPTH leaves root null: the file is reported as not parseable.
+    root = null;
   }
 
   if (root === null) {
