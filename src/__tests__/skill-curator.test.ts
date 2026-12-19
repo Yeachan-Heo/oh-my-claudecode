@@ -33,7 +33,8 @@ import {
   type CuratorSkill,
   type SkillUsageMap,
 } from '../hooks/learner/curator.js';
-import { scanCuratorSkills } from '../hooks/learner/curator-scan.js';
+import { runSkillCuratorAtSessionStart, scanCuratorSkills } from '../hooks/learner/curator-scan.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../lib/file-lock.js';
 import { writeSkill } from '../hooks/learner/writer.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -471,5 +472,56 @@ describe('run schedule helpers (review fix)', () => {
     markCurationRun(NOW);
 
     expect(readSchedule()).toEqual({ lastRunAt: NOW, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+  });
+});
+
+describe('session start pass (moved here with its hook, sub-step e)', () => {
+  it('records the tracking start once, at the first session start with the switch on', () => {
+    runSkillCuratorAtSessionStart(NOW);
+    runSkillCuratorAtSessionStart(NOW + 3 * DAY);
+
+    expect(readSchedule().trackingStartedAt).toBe(NOW);
+  });
+
+  it('does not archive a skill that was already old when the switch was turned on', () => {
+    const old = writeUserSkill('old', 'extracted', NOW - 60 * DAY);
+    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
+    // A last run 8 days ago makes a pass due, so only the gap rule can stop it.
+    writeSchedule({ ...readSchedule(), lastRunAt: NOW - 8 * DAY });
+
+    // The session start 8 days later follows a gap of 8 days: it starts a new observation run and no pass runs.
+    expect(runSkillCuratorAtSessionStart(NOW + 8 * DAY)).toBeNull();
+    expect(readSchedule().trackingStartedAt).toBe(NOW + 8 * DAY);
+    expect(existsSync(old)).toBe(true);
+  });
+
+  it('does not archive a skill used during a gap in observation when the switch comes back on', () => {
+    const old = writeUserSkill('gap', 'extracted', NOW - 400 * DAY);
+    const { stateFile, usageFile } = skillCuratorPaths();
+    mkdirSync(join(stateFile, '..'), { recursive: true });
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ lastRunAt: NOW - 200 * DAY, sessionStartAt: NOW - 200 * DAY, trackingStartedAt: NOW - 400 * DAY }),
+    );
+    writeFileSync(usageFile, JSON.stringify({ [old]: usageRecord({ lastInjected: NOW - 200 * DAY }) }));
+
+    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
+
+    expect(existsSync(old)).toBe(true);
+    expect(readSchedule().trackingStartedAt).toBe(NOW);
+  });
+
+  it('a pass does nothing while another pass holds the run lock', () => {
+    const path = writeUserSkill('held', 'extracted', NOW - 400 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 60 * DAY }) });
+    writeSchedule({ lastRunAt: NOW - 8 * DAY, sessionStartAt: NOW - 3 * HOUR, trackingStartedAt: NOW - 400 * DAY });
+    const handle = acquireFileLockSync(lockPathFor(skillCuratorPaths().stateFile));
+    if (!handle) throw new Error('the test could not take the run lock');
+    try {
+      expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
+      expect(existsSync(path)).toBe(true);
+    } finally {
+      releaseFileLockSync(handle);
+    }
   });
 });
