@@ -426,6 +426,8 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^hud-call-counts\.json$/,
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
+        // Pending subagent questions (scripts/lib/subagent-need.mjs): a directory of one file per agent.
+        /^subagent-need$/,
       ];
       const isEndingSession = (sid: string): boolean =>
         typeof endingSessionId === 'string'
@@ -447,7 +449,7 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
             for (const file of sessionFiles) {
               if (activePatterns.some(p => p.test(file))) {
                 try {
-                  fs.unlinkSync(path.join(sessionDir, file));
+                  fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true });
                   filesRemoved++;
                 } catch (_error) { /* ignore */ }
               }

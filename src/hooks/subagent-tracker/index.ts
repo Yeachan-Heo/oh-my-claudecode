@@ -41,6 +41,7 @@ import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
+import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
 
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
 // and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
@@ -815,11 +816,14 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
         } catch { /* advisory: the start context stays as it is */ }
       }
 
+      // With OMC_SUBAGENT_QUESTIONS=1 the agent learns that it cannot ask the user and how to send a question to the parent.
+      const questionHint = process.env.OMC_SUBAGENT_QUESTIONS === "1" ? `\n\n${NEED_START_HINT}` : "";
+
       return {
         continue: true,
         hookSpecificOutput: {
           hookEventName: "SubagentStart",
-          additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}`,
+          additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}${questionHint}`,
           agent_count: state.agents.filter((a) => a.status === "running").length,
           stale_agents: staleAgents.map((a) => a.agent_id),
         },
@@ -1110,6 +1114,13 @@ export function processSubagentStop(
           writeTrackingStateLocked(input.cwd, state, sessionId);
           return { continue: true, decision: "block", reason: verdict.reason };
         }
+      }
+
+      // Question of the agent (OMC_SUBAGENT_QUESTIONS=1): the next PostToolUse of the main conversation hands it over.
+      if (sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1") {
+        const omcRoot = getOmcRoot(input.cwd);
+        const need = parseNeed(resolveSubagentReport(omcRoot, sessionId, input.agent_id, input).text);
+        if (need) recordSubagentNeed(omcRoot, sessionId, input.agent_id, need);
       }
 
       if (agentIndex !== -1) {
