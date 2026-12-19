@@ -6110,6 +6110,18 @@ describe('runtime v2 startup inbox dispatch', () => {
       const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
       const committed = config.workers[0];
       expect(committed).toMatchObject({ pane_id: '%2', recovery_id: fixture.recoveryId });
+      // The first run started the provider of the committed pane in a recovery launch that is still current.
+      launchMocks.loadCurrentWorkerLaunchAttempt.mockResolvedValue({
+        attempt_id: 'committed-launch-attempt',
+        nonce: 'committed-launch-nonce',
+        pane_id: '%2',
+        context: {
+          kind: 'recovery',
+          recovery_id: fixture.recoveryId,
+          replacement_generation: 1,
+          pane_attempt_id: committed.pane_attempt_id,
+        },
+      } as never);
       const splitPath = absPath(
         cwd,
         TeamPaths.recoveryPaneSplit(fixture.teamName, fixture.recoveryId, committed.pane_attempt_id),
@@ -6149,6 +6161,78 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
         expect(existsSync(splitPath)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('ends a recovery whose binary was replaced while it holds an in-progress task, without reserving the task', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('owned-task-replaced');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task.recovery_reservation).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps the split marker of an adopted pane whose provider the launch fence does not prove stopped, even when the pane is dead', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-fence-unproven');
+        await replaceCodexBinary(binaryPath);
+        // The pane is killed, but the launch cleanup cannot prove the provider process tree stopped.
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          await cleanup();
+          return false;
+        });
+        const result = await executeRecovery(fixture);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(existsSync(splitPath)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps a leftover pane of a refused split recorded on the retry and reports the same transient failure', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('post-split-unproven');
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          // The binary passes the pre-split check, then changes while the pane is split.
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        // The tmux server identity is transiently unknown, so the stop of the split pane throws and the pane stays alive.
+        mocks.killOwnedWorkerPane.mockRejectedValue(new Error('owned_pane_tmux_server_identity_unknown'));
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toHaveLength(1);
+
+        // The retry refuses the same binary before it splits anything. The leftover pane is still recorded, so the
+        // refusal must not be reported as terminal.
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toHaveLength(1);
       } finally {
         vi.unstubAllEnvs();
       }
