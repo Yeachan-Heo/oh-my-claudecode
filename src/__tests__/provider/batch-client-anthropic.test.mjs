@@ -198,4 +198,27 @@ describe('anthropic wire: definite refusals, retry limits and the list page cap'
     expect(outcome.message).toContain('more than 20 pages');
     expect(hits).toHaveLength(20);
   });
+
+  it('a list answer that says more batches follow but carries an empty page throws: an empty page cannot end a list', async () => {
+    const T = Date.parse('2026-12-19T10:00:00Z');
+    const { origin } = await serveQueue([{ status: 200, body: { data: [], has_more: true } }]);
+    const outcome = await client.list({ baseUrl: origin, apiKey: 'k', notBefore: T }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.message).toContain('empty page');
+  });
+
+  it('a 5xx answer to create names its HTTP status; a connection refused before the request has none', async () => {
+    const { origin } = await serveQueue([{ status: 502, body: { type: 'error', error: { type: 'api_error', message: 'bad gateway' } } }]);
+    const answered = await client.submit({ baseUrl: origin, apiKey: 'k', requests: [] }).then(() => null, (error) => error);
+    expect(answered.status).toBe(502);
+    expect(answered.definite).toBe(false);
+    const refused = await client.submit({ baseUrl: await refusedOrigin(), apiKey: 'k', requests: [] }).then(() => null, (error) => error);
+    expect(refused.status).toBeNull();
+  });
+
+  it('status names the creation time of the batch, which collect --batch checks against the window', async () => {
+    const { origin } = await serveQueue([{ status: 200, body: { id: 'msgbatch_3', processing_status: 'in_progress', created_at: '2026-12-19T10:00:00Z', request_counts: {}, results_url: null } }]);
+    const got = await client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_3' });
+    expect(got.createdAt).toBe('2026-12-19T10:00:00Z');
+  });
 });
