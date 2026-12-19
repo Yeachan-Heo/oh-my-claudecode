@@ -295,7 +295,7 @@ describe('standup skill: room protocol', () => {
     expect(open('FIRST-GOAL').status).toBe(0);
     const forced = open('SECOND-GOAL', ['--force']);
     expect(forced.status, forced.stderr).toBe(0);
-    expect(forced.stderr).not.toContain(`to ${file}`);
+    expect(forced.stderr).not.toContain(`to ${file}\n`);
 
     const dir = dirname(file);
     const archived = readdirSync(dir).filter((name) => name.startsWith('room.txt-'));

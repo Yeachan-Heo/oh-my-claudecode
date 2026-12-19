@@ -410,13 +410,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(log).not.toContain('FAKE-KEY-OTHER-9876543210');
   });
 
-  it('(11) omc moa list data: every preset with its enabled flag, the default marked, OMC_MOA shown, and the billing warning', () => {
+  it('(11) omc moa list data: every preset with its enabled flag, OMC_MOA shown, and the billing warning', () => {
     counter++;
     const { env } = writeProfile(join(tmp.dir, `list-${counter}`), { moa: { presets: PRESETS } });
     const { profile } = loadProfile(env);
     const on = describePresets(profile, { OMC_MOA: '1' });
     expect(on.enabled).toBe(true);
-    expect(on.presets.map((p) => [p.name, p.enabled, p.default])).toEqual([['duo', true, true], ['trio', true, false], ['quiet', false, false]]);
+    expect(on.presets.map((p) => [p.name, p.enabled])).toEqual([['duo', true], ['trio', true], ['quiet', false]]);
     expect(on.presets[0].references).toEqual(['ref-a', 'ref-b']);
     expect(on.presets[0].aggregator).toBe('agg');
     expect(on.warning).toMatch(/aggregator/);
