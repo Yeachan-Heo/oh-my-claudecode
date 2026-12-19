@@ -1,7 +1,8 @@
 /**
  * Council command: a multi-model round over provider CLIs (codex, gemini, claude), off unless OMC_COUNCIL=1.
  *
- *   omc council run "<task>" [--context-file <path>]...   start a round in the background, print its run directory
+ *   omc council run "<task>" [--context-file <path>]... [--mode debate --rounds N ...]
+ *                                                          start a round in the background, print its run directory
  *   omc council wait --run-dir <dir> [--timeout <sec>]     block until summary.json exists (exit 2 on timeout)
  *   omc council status --run-dir <dir>                     print running|done and the round status
  *
@@ -21,12 +22,21 @@ const COUNCIL_PROVIDERS = ['codex', 'gemini', 'claude'];
 const SUMMARY_FILE = 'summary.json';
 const ARTIFACT_PATH_PATTERN = /(^|\s)(~\/|\.{1,2}\/|\/)\S+/;
 
+export interface CouncilFlags {
+  mode?: string;
+  rounds?: number;
+  style?: string;
+  critique?: string;
+  words?: number;
+}
+
 export interface CouncilStartOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   task: string;
   contextFiles: string[];
   argv: string[];
+  flags?: CouncilFlags;
 }
 
 export interface CouncilStartResult {
@@ -87,6 +97,32 @@ function readCouncilSettings(env: NodeJS.ProcessEnv): CouncilSettings {
   };
 }
 
+const DEBATE_STYLES = ['quick', 'thorough', 'adversarial', 'collaborative'];
+const DEBATE_CRITIQUES = ['cross', 'blinded'];
+
+export interface DebateSettings {
+  rounds: number;
+  style: string;
+  critique: string;
+  words: number;
+}
+
+// Council runs by default. Debate values are checked only in debate mode; council mode ignores them.
+function resolveMode(flags: CouncilFlags, rosterSize: number): { mode: 'council' | 'debate'; debate: DebateSettings | null } | string {
+  if (flags.mode === undefined || flags.mode === 'council') return { mode: 'council', debate: null };
+  if (flags.mode !== 'debate') return `unknown council mode: ${flags.mode}. Expected: council, debate.`;
+  const rounds = flags.rounds ?? 2;
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) return '--rounds must be an integer from 1 to 10.';
+  const style = flags.style ?? 'quick';
+  if (!DEBATE_STYLES.includes(style)) return `--style must be one of ${DEBATE_STYLES.join(', ')}.`;
+  const critique = flags.critique ?? 'cross';
+  if (!DEBATE_CRITIQUES.includes(critique)) return '--critique must be cross or blinded.';
+  const words = flags.words ?? 200;
+  if (!Number.isInteger(words) || words < 1) return '--words must be a positive integer.';
+  if (rosterSize < 2) return 'debate needs at least two seats. Set OMC_COUNCIL_ROSTER or install a second provider.';
+  return { mode: 'debate', debate: { rounds, style, critique, words } };
+}
+
 // Roster from the configured spec, or the providers whose CLI answers --version when it is unset.
 function resolveRoster(spec: string | undefined, env: NodeJS.ProcessEnv): string[] | string {
   const names = spec === undefined || spec.trim() === ''
@@ -108,6 +144,8 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
 
   const roster = resolveRoster(settings.rosterSpec, env);
   if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
+  const resolved = resolveMode(options.flags ?? {}, roster.length);
+  if (typeof resolved === 'string') return fail(2, `[council] ${resolved}`);
   if (roster.some((provider) => provider !== 'claude') && isExternalLLMDisabled()) {
     return fail(
       1,
@@ -141,6 +179,8 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     limits: settings.limits,
     chairFallbackMax: settings.chairFallbackMax,
     grounding: settings.grounding,
+    mode: resolved.mode,
+    debate: resolved.debate,
   };
   writeFileSync(join(runDir, 'request.json'), `${JSON.stringify(request, null, 2)}\n`);
 
@@ -187,6 +227,12 @@ export function councilRunStatus(runDir: string): CouncilRunState {
   return { state: 'done', status: summary.status ?? 'unknown' };
 }
 
+// Non-numeric input becomes NaN so that the validation in resolveMode reports it.
+function parseIntegerOption(value: string): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? parsed : Number.NaN;
+}
+
 function printResult(result: CouncilStartResult | CouncilWaitResult): void {
   if (result.exitCode === 0) console.log(result.message);
   else console.error(result.message);
@@ -201,13 +247,25 @@ export function councilCommand(): Command {
     .command('run <task>')
     .description('Start a council round in the background and print its run directory')
     .option('--context-file <path>', 'file every seat receives as untrusted data (repeatable)', (value: string, previous: string[]) => [...previous, value], [] as string[])
-    .action((task: string, options: { contextFile: string[] }) => {
+    .option('--mode <mode>', 'council (default) or debate: seats answer each other over several rounds')
+    .option('--rounds <n>', 'debate rounds, 1 to 10', parseIntegerOption)
+    .option('--style <style>', 'debate style: quick, thorough, adversarial or collaborative')
+    .option('--critique <mode>', 'debate round 2 view: cross (provider names shown) or blinded')
+    .option('--words <n>', 'target length of each debate answer in words', parseIntegerOption)
+    .action((task: string, options: { contextFile: string[]; mode?: string; rounds?: number; style?: string; critique?: string; words?: number }) => {
       const result = startCouncilRun({
         cwd: process.cwd(),
         env: process.env,
         task,
         contextFiles: options.contextFile,
         argv: ['council', 'run'],
+        flags: {
+          mode: options.mode,
+          rounds: options.rounds,
+          style: options.style,
+          critique: options.critique,
+          words: options.words,
+        },
       });
       if (result.runDir) console.log(result.runDir);
       printResult(result);

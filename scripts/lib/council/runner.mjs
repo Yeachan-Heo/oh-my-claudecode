@@ -1,4 +1,5 @@
 // Council runner. One round runs four phases over a roster of provider CLIs: advice, critique, revision and chair.
+// A debate run (mode debate) runs rounds in which every seat answers the others; see debate.mjs.
 // Seats are read-only provider processes. The run directory keeps summary.json, usage.jsonl and stderr/<seat>.log.
 // The phase layout and the limits follow claude-octopus docs/COUNCIL.md (MIT); the code is written for this repository.
 import { spawn, spawnSync } from 'child_process';
@@ -6,6 +7,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { join } from 'path';
 import { untrustedEnvelope } from '../context-text-sanitize.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
+import { debatePrompt, roundTag, seatLabel } from './debate.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -114,6 +116,57 @@ function answerOf(result) {
   return result.ok && text ? text : null;
 }
 
+function poolOf(limits) {
+  return {
+    max: limits.max,
+    providerMax: (provider) => limits.providerMax[provider] ?? limits.providerDefault,
+  };
+}
+
+// Context files as untrusted evidence for every seat.
+function evidenceOf(contextFiles) {
+  const files = contextFiles.map((path) => ({ name: path, text: readFileSync(path, 'utf8') }));
+  const evidence = files.length
+    ? untrustedEnvelope(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content')
+    : '';
+  return { files, evidence };
+}
+
+// One provider call that appends a usage line and, on failure, its stderr. Resolves with the outcome.
+function recordingDispatch(runDir, usage, cwd, env) {
+  return async (phase, seat, prompt) => {
+    const result = await dispatch({ provider: seat.provider, prompt, cwd, env });
+    const entry = {
+      phase,
+      seat: seat.seat,
+      provider: seat.provider,
+      bytes_in: Buffer.byteLength(prompt),
+      bytes_out: Buffer.byteLength(result.stdout),
+      ms: result.ms,
+      ok: result.ok,
+    };
+    usage.push(entry);
+    appendFileSync(join(runDir, 'usage.jsonl'), `${JSON.stringify(entry)}\n`);
+    if (!result.ok) {
+      mkdirSync(join(runDir, 'stderr'), { recursive: true });
+      appendFileSync(join(runDir, 'stderr', `${seat.seat}.log`), `[${phase}] ${result.stderr}\n`);
+    }
+    return result;
+  };
+}
+
+function usageOf(usage) {
+  return usage.reduce(
+    (sum, entry) => ({
+      dispatches: sum.dispatches + 1,
+      bytes_in: sum.bytes_in + entry.bytes_in,
+      bytes_out: sum.bytes_out + entry.bytes_out,
+      ms: sum.ms + entry.ms,
+    }),
+    { dispatches: 0, bytes_in: 0, bytes_out: 0, ms: 0 },
+  );
+}
+
 function seatPrompt(seat, task, evidence, body) {
   return [
     `You are seat ${seat} on an advisory council. Work read-only and do not modify files.`,
@@ -136,16 +189,11 @@ const REJECTED = new Set(['invalid-ungrounded', 'blind']);
 
 // Runs one round and writes summary.json into request.runDir.
 export async function runCouncil(request) {
+  if (request.mode === 'debate') return runDebate(request);
   const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, chairFallbackMax, grounding } = request;
-  const pool = {
-    max: limits.max,
-    providerMax: (provider) => limits.providerMax[provider] ?? limits.providerDefault,
-  };
+  const pool = poolOf(limits);
   const seats = roster.map((provider, index) => ({ seat: SEAT_LETTERS[index], provider }));
-  const files = contextFiles.map((path) => ({ name: path, text: readFileSync(path, 'utf8') }));
-  const evidence = files.length
-    ? untrustedEnvelope(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content')
-    : '';
+  const { files, evidence } = evidenceOf(contextFiles);
   const diff = readDiff(cwd, grounding.diffBase);
   const sources = [
     ...files.map((file) => sourceFromFile(file.name, file.text)),
@@ -154,25 +202,7 @@ export async function runCouncil(request) {
   const check = (text) => verifyGrounding(text, { sources }, grounding);
 
   const usage = [];
-  const dispatchSeat = async (phase, seat, prompt) => {
-    const result = await dispatch({ provider: seat.provider, prompt, cwd, env });
-    const entry = {
-      phase,
-      seat: seat.seat,
-      provider: seat.provider,
-      bytes_in: Buffer.byteLength(prompt),
-      bytes_out: Buffer.byteLength(result.stdout),
-      ms: result.ms,
-      ok: result.ok,
-    };
-    usage.push(entry);
-    appendFileSync(join(runDir, 'usage.jsonl'), `${JSON.stringify(entry)}\n`);
-    if (!result.ok) {
-      mkdirSync(join(runDir, 'stderr'), { recursive: true });
-      appendFileSync(join(runDir, 'stderr', `${seat.seat}.log`), `[${phase}] ${result.stderr}\n`);
-    }
-    return result;
-  };
+  const dispatchSeat = recordingDispatch(runDir, usage, cwd, env);
   const phase = (name, items, buildPrompt) => runLimited(
     items.map((seat) => ({ provider: seat.provider, run: () => dispatchSeat(name, seat, buildPrompt(seat)) })),
     pool,
@@ -260,15 +290,100 @@ export async function runCouncil(request) {
       status: chair.grounding ? chair.grounding.status : 'failed',
       attempts: chair.attempts,
     },
-    usage: usage.reduce(
-      (sum, entry) => ({
-        dispatches: sum.dispatches + 1,
-        bytes_in: sum.bytes_in + entry.bytes_in,
-        bytes_out: sum.bytes_out + entry.bytes_out,
-        ms: sum.ms + entry.ms,
-      }),
-      { dispatches: 0, bytes_in: 0, bytes_out: 0, ms: 0 },
-    ),
+    usage: usageOf(usage),
+  };
+  writeJson(join(runDir, 'summary.json'), summary);
+  return summary;
+}
+
+// The other seats' answers from the previous round, labelled for this run's critique mode.
+function debateOthers(self, seats, previous, critique) {
+  const text = seats
+    .filter((seat) => seat.seat !== self.seat && previous.has(seat.seat))
+    .map((seat) => `${seatLabel(seat.index, seat.provider, critique)}:\n${previous.get(seat.seat)}`)
+    .join('\n\n');
+  return text || '(none)';
+}
+
+// Debate: every seat answers in every round; round 2 onward sees the previous round's answers. A round with fewer
+// than QUORUM_MIN answers is incomplete and ends the debate. Writes state.json after each round.
+export async function runDebate(request) {
+  const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, debate } = request;
+  const pool = poolOf(limits);
+  const seats = roster.map((provider, index) => ({ seat: SEAT_LETTERS[index], provider, index }));
+  const { evidence } = evidenceOf(contextFiles);
+
+  const usage = [];
+  const dispatchSeat = recordingDispatch(runDir, usage, cwd, env);
+  const phase = (name, items, buildPrompt) => runLimited(
+    items.map((seat) => ({ provider: seat.provider, run: () => dispatchSeat(name, seat, buildPrompt(seat)) })),
+    pool,
+  );
+
+  const state = {
+    mode: 'debate',
+    rounds_total: debate.rounds,
+    rounds_completed: 0,
+    style: debate.style,
+    critique: debate.critique,
+    words: debate.words,
+    seats: seats.map(({ seat, provider }) => ({ seat, provider })),
+    rounds: [],
+  };
+  mkdirSync(join(runDir, 'rounds'), { recursive: true });
+  writeJson(join(runDir, 'state.json'), state);
+
+  let previous = new Map();
+  let lastAccepted = new Map();
+  let lastAnswers = new Map();
+  let partial = false;
+  for (let round = 1; round <= debate.rounds; round += 1) {
+    const tag = roundTag(round);
+    const results = await phase(`round-${round}`, seats, (seat) => debatePrompt({
+      label: seatLabel(seat.index, seat.provider, debate.critique),
+      round,
+      rounds: debate.rounds,
+      task,
+      evidence,
+      style: debate.style,
+      words: debate.words,
+      others: debateOthers(seat, seats, previous, debate.critique),
+      ownEarlier: previous.get(seat.seat),
+    }));
+    const texts = new Map(seats.map((seat, i) => [seat.seat, answerOf(results[i])]));
+    for (const [letter, text] of texts) {
+      if (text !== null) writeFileSync(join(runDir, 'rounds', `${tag}_${letter}.md`), `${text}\n`);
+    }
+    const accepted = new Map([...texts].filter(([, text]) => text !== null));
+    const complete = accepted.size >= QUORUM_MIN;
+    if (accepted.size < seats.length) partial = true;
+    state.rounds.push({ round, status: complete ? 'complete' : 'incomplete', accepted: [...accepted.keys()] });
+    if (complete) state.rounds_completed = round;
+    writeJson(join(runDir, 'state.json'), state);
+    lastAccepted = accepted;
+    lastAnswers = texts;
+    if (!complete) break;
+    previous = accepted;
+  }
+
+  const met = state.rounds_completed === debate.rounds;
+  const lastTag = roundTag(state.rounds.length);
+  const seatRecords = seats.map((seat) => {
+    if (lastAccepted.has(seat.seat)) {
+      return { seat: seat.seat, provider: seat.provider, status: 'valid', answer: `rounds/${lastTag}_${seat.seat}.md` };
+    }
+    return { seat: seat.seat, provider: seat.provider, status: lastAnswers.get(seat.seat) ? 'excluded' : 'failed', answer: null };
+  });
+  const summary = {
+    command,
+    run_id: runId,
+    mode: 'debate',
+    status: !met ? 'failed' : partial ? 'partial' : 'complete',
+    quorum: { met, valid: lastAccepted.size, blind_seats: [] },
+    failed: seatRecords.filter((seat) => seat.status === 'failed').map((seat) => seat.seat),
+    seats: seatRecords,
+    rounds_completed: state.rounds_completed,
+    usage: usageOf(usage),
   };
   writeJson(join(runDir, 'summary.json'), summary);
   return summary;
