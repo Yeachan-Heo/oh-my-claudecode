@@ -43,8 +43,9 @@ describe('retired-name stub skills (5.0.0)', () => {
     expect(readStub(name).body).toContain(replacement as string);
   });
 
-  it('createBuiltinSkills() includes every stub', () => {
+  it('createBuiltinSkills() loads 100 canonical skills and 2 aliases, including every stub', () => {
     const names = createBuiltinSkills().map((skill) => skill.name);
+    expect(names).toHaveLength(102);
     for (const name of RETIRED_STUBS) {
       expect(names, name).toContain(name);
     }

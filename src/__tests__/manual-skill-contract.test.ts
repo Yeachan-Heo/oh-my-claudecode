@@ -9,6 +9,7 @@ const SKILLS_DIR = join(REPO_ROOT, 'skills');
 
 /** Manual-only skills (`disable-model-invocation: true`), one per line, sorted by name. */
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'adversarial-qa', maxBytes: 6500 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'deep-dive', maxBytes: 700 },
   { name: 'learner', maxBytes: 700 },
