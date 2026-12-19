@@ -1,7 +1,7 @@
 ---
 name: accounts
 description: Provider account pool
-argument-hint: "[list | status | pin <id> | auto | reset <id> | next]"
+argument-hint: "[list | status | pin <id> [--strict] | auto | reset <id> | next]"
 level: 2
 ---
 
@@ -24,6 +24,7 @@ If `CLAUDE_PLUGIN_ROOT` is not set, locate `scripts/provider/provider-accounts.c
 | no argument, `list`, `status` | `list` or `status` | runs |
 | `status --json` | `status --json` | runs |
 | `pin <id>` | `pin <id>` | runs; pins this session |
+| `pin <id> --strict` | `pin <id> --strict` | runs; pins this session without rotation: while the account is benched the session gets the local answer |
 | `auto` | `auto` | runs; removes this session's pin |
 | `reset <id>` | `reset <id>` | runs; clears the benches of the account |
 | `next` | `next` | runs; prints the account this session would get, changes nothing |
