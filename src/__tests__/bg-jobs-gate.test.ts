@@ -1,6 +1,7 @@
 // Background-job gate (OMC_BG_JOBS_GATE=1): the SubagentStop criterion for jobs the agent owns, the main Stop that
 // trusts the host's background_tasks and session_crons, and the stalled-waiter list in the team loop.
 // Stop scenarios run scripts/persistent-mode.mjs as a child process, as Claude Code does.
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +31,9 @@ let previousBgGate: string | undefined;
 let ownedTasks: OwnedTask[] = [];
 
 function ownNpmTest(): void {
-  ownedTasks = [{ id: "t1", type: "shell", description: "npm test" }];
+  // As the PreToolUse hook records a shell job: the masked description and the SHA-256 of the whole command.
+  const command_sha256 = createHash("sha256").update("npm test").digest("hex");
+  ownedTasks = [{ id: "t1", type: "shell", description: "npm test", command_sha256 }];
 }
 
 function startAgent(agentId: string): void {
