@@ -1,23 +1,23 @@
 /**
- * `omc tasks` - the task lists of the agents of a session, as the hooks saved them (opt-in: OMC_TASK_LIST=1).
- * The list directory comes from taskListEnv, so a value set only in the env block of settings.json is found too.
+ * `omc tasks` - the task lists of the agents of a session, as the hooks saved them (opt-in: OMC_TASK_LIST=1), and the edits of the user on
+ * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md. The session is --session, else the
+ * CLAUDE_CODE_SESSION_ID that the host sets in Bash. The list directory comes from taskListEnv, so a value set only in the env block of
+ * settings.json is found too.
  */
-import { MAIN, listPath } from '../../../scripts/lib/jev-task-list.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import type { TaskListItem, TaskListRecord } from '../../../scripts/lib/jev-task-list.mjs';
 import {
   listSessionKeys,
-  newestListSession,
   readAgentList,
   taskListEnv,
 } from '../../lib/task-list-read.js';
 
-export interface TasksArgs {
+export interface TasksOptions {
   session?: string;
   agent?: string;
   json?: boolean;
-}
-
-export interface TasksOptions {
   cwd?: string;
   processEnv?: NodeJS.ProcessEnv;
   settings?: unknown;
@@ -28,13 +28,27 @@ export interface TasksResult {
   stdout: string;
 }
 
+const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+/** The longest text of a task the storage takes (the list tool refuses a longer one). */
+const TEXT_MAX = 2000;
+/** The file of the main list when a command names none, in the project directory. */
+const TODO_FILE = 'TODO.md';
+const SESSION_ENV = 'CLAUDE_CODE_SESSION_ID';
+const NO_SESSION = 'No session: pass --session <id>, or run the command where CLAUDE_CODE_SESSION_ID is set.';
+const USAGE = 'Usage: omc tasks [done|drop|start|rm <n|text> | append <text> | export [file] | import [file]]';
+const EDITS = ['done', 'drop', 'start', 'rm', 'append'];
+
 const STATUS_MARKS: Record<string, string> = {
   completed: '[x]',
   in_progress: '[>]',
   pending: '[ ]',
+  abandoned: '[-]',
 };
-/** Any status the list does not name; the reader stores three, so this mark is a guard, not a state. */
-const UNKNOWN_MARK = '[-]';
+/** Any status the list does not name; the storage keeps four, so this mark is a guard, not a state. */
+const UNKNOWN_MARK = '[?]';
+/** The mark of a task in TODO.md, and the status a mark imports as. */
+const FILE_MARKS: Record<string, string> = { pending: ' ', completed: 'x', in_progress: '~', abandoned: '-' };
+const FILE_STATUS: Record<string, string> = { ' ': 'pending', x: 'completed', '~': 'in_progress', '-': 'abandoned' };
 
 /** Main thread first, then the agents by key. */
 function compareKeys(a: string, b: string): number {
@@ -65,33 +79,180 @@ function jsonList(record: TaskListRecord) {
   };
 }
 
-/** Prints the task lists of one session (--session, or the newest session with a list) as text or JSON. */
-export async function tasksCommand(args: TasksArgs, options: TasksOptions = {}): Promise<TasksResult> {
+/** The session a command works on: --session, else CLAUDE_CODE_SESSION_ID. A refusal is the result of the command. */
+function sessionOf(options: TasksOptions, env: NodeJS.ProcessEnv): string | TasksResult {
+  const id = options.session ?? env[SESSION_ENV]?.trim();
+  if (!id) return { code: 1, stdout: NO_SESSION };
+  if (listPath(id, MAIN, env) === null) return { code: 1, stdout: `Invalid session id: ${id}` };
+  return id;
+}
+
+/** The task a number or a text names: a number is read as a number; a text names the one task whose content equals it. */
+function taskNumber(value: string, items: TaskListItem[]): { n: number } | { refused: string } {
+  if (/^\d+$/.test(value)) {
+    const n = Number(value);
+    return n >= 1 && n <= items.length ? { n } : { refused: `no task ${value} (list has ${items.length})` };
+  }
+  const found = items.flatMap((item, index) => (item.content === value ? [index + 1] : []));
+  if (found.length === 0) return { refused: `no task "${value}"` };
+  if (found.length > 1) return { refused: `"${value}" matches ${found.length} tasks, use its number` };
+  return { n: found[0] };
+}
+
+/**
+ * The input of a user edit as the list tool would take it. done, drop and start name a task by its number or text; rm replaces the
+ * list without that task; append adds a new text. Refused, with the reason, when the edit names no task or cannot be made.
+ */
+function editInput(action: string, value: string, items: TaskListItem[]): { input: Record<string, unknown> } | { refused: string } {
+  if (action === 'append') {
+    return value.length > TEXT_MAX ? { refused: `the text is longer than ${TEXT_MAX} characters` } : { input: { append: [value] } };
+  }
+  const found = taskNumber(value, items);
+  if ('refused' in found) return found;
+  if (action === 'start') return { input: { start: found.n } };
+  if (action === 'rm') {
+    if (items.length === 1) return { refused: 'a list keeps at least one task' };
+    return { input: { items: items.filter((_, index) => index !== found.n - 1) } };
+  }
+  return { input: { [action]: [found.n] } };
+}
+
+/** The lines of TODO.md of a list: a `## phase` heading before each run of tasks of one phase, a bare `##` before tasks without one. */
+function todoText(items: TaskListItem[]): { text: string } | { refused: string } {
+  const lines: string[] = [];
+  let current: string | undefined;
+  for (const [index, item] of items.entries()) {
+    if (/[\r\n]/.test(item.content) || /[\r\n]/.test(item.phase ?? '')) {
+      return { refused: `task ${index + 1} has a line break, and TODO.md keeps one line per task` };
+    }
+    if (item.phase !== current) {
+      current = item.phase;
+      lines.push(current === undefined ? '##' : `## ${current}`);
+    }
+    lines.push(`- [${FILE_MARKS[item.status]}] ${item.content}`);
+  }
+  return { text: `${lines.join('\n')}\n` };
+}
+
+/** The tasks of a TODO.md file as the list stores them, or the reason the file is refused (its line number when a line is at fault). */
+function parseTodo(text: string): { items: Array<{ content: string; status: string; phase?: string }> } | { refused: string } {
+  const items: Array<{ content: string; status: string; phase?: string }> = [];
+  let phase: string | undefined;
+  for (const [index, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (line === '') continue;
+    const at = `line ${index + 1}`;
+    const heading = /^##(?:\s+(.*))?$/.exec(line);
+    if (heading) {
+      phase = (heading[1] ?? '').trim() || undefined;
+      if (phase !== undefined && phase.length > PHASE_MAX) return { refused: `${at}: a phase of more than ${PHASE_MAX} characters` };
+      continue;
+    }
+    const task = /^- \[([ x~-])\] (.*)$/.exec(line);
+    if (!task) return { refused: `${at} is neither a task (- [ ] text) nor a heading (## phase)` };
+    const content = task[2].trim();
+    if (content === '') return { refused: `${at} has no text` };
+    if (content.length > TEXT_MAX) return { refused: `${at} is longer than ${TEXT_MAX} characters` };
+    items.push({ content, status: FILE_STATUS[task[1]], ...(phase !== undefined ? { phase } : {}) });
+  }
+  if (items.length === 0) return { refused: 'the file has no task' };
+  if (items.length > ITEMS_MAX) return { refused: `the file has ${items.length} tasks, at most ${ITEMS_MAX}` };
+  return { items };
+}
+
+/** Saves one edit of the user as the list tool's call of the main thread (the agent is told of it once), and prints the list. */
+function saveEdit(sessionId: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, options: TasksOptions): TasksResult {
+  const saved = recordListCall({ session_id: sessionId, tool_name: LIST_TOOL, tool_input: input, edited_by: 'user' }, env);
+  if (!saved) return { code: 1, stdout: 'Not applied: the list could not be saved' };
+  if (options.json) return { code: 0, stdout: JSON.stringify([jsonList(saved)], null, 2) };
+  return { code: 0, stdout: renderList(saved) };
+}
+
+/**
+ * `omc tasks done|drop|start|rm <n|text>` and `omc tasks append <text>`: an edit of the user on the main list of a session. The edit is
+ * refused before it is saved when the list takes it no way; the saved list is printed as the reads print it.
+ */
+async function editMainList(action: string, value: string, cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
+  // an agent would not be told about an edit of its list, so only the main list is edited
+  if (options.agent !== undefined) return { code: 1, stdout: 'Only the main list can be edited' };
+  if (env.OMC_TASK_LIST !== '1') return { code: 1, stdout: 'Not applied: OMC_TASK_LIST is not 1' };
+  const sessionId = sessionOf(options, env);
+  if (typeof sessionId !== 'string') return sessionId;
+  const record = await readAgentList(cwd, sessionId, MAIN, env);
+  if (!record) return { code: 1, stdout: `Not applied: no task list in session ${sessionId}` };
+
+  const edit = editInput(action, value, record.items);
+  if ('refused' in edit) return { code: 1, stdout: `Not applied: ${edit.refused}` };
+  const reason = updateRejection(record.items, edit.input);
+  if (reason !== null) return { code: 1, stdout: `Not applied: ${reason}` };
+  return saveEdit(sessionId, edit.input, env, options);
+}
+
+/** `omc tasks import [file]`: the main list becomes the tasks of TODO.md (default: TODO.md in the project directory). */
+async function importMainList(value: string, cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
+  if (options.agent !== undefined) return { code: 1, stdout: 'Only the main list can be edited' };
+  if (env.OMC_TASK_LIST !== '1') return { code: 1, stdout: 'Not applied: OMC_TASK_LIST is not 1' };
+  const sessionId = sessionOf(options, env);
+  if (typeof sessionId !== 'string') return sessionId;
+  const path = resolve(cwd, value || TODO_FILE);
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return { code: 1, stdout: `Not applied: cannot read ${path}` };
+  }
+  const parsed = parseTodo(text);
+  if ('refused' in parsed) return { code: 1, stdout: `Not applied: ${parsed.refused}` };
+  return saveEdit(sessionId, { items: parsed.items }, env, options);
+}
+
+/** `omc tasks export [file]`: the main list written to TODO.md (default: TODO.md in the project directory). */
+async function exportMainList(value: string, cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
+  if (options.agent !== undefined) return { code: 1, stdout: 'Only the main list can be exported' };
+  if (env.OMC_TASK_LIST !== '1') return { code: 1, stdout: 'Not exported: OMC_TASK_LIST is not 1' };
+  const sessionId = sessionOf(options, env);
+  if (typeof sessionId !== 'string') return sessionId;
+  const record = await readAgentList(cwd, sessionId, MAIN, env);
+  if (!record) return { code: 1, stdout: `Not exported: no task list in session ${sessionId}` };
+  const todo = todoText(record.items);
+  if ('refused' in todo) return { code: 1, stdout: `Not exported: ${todo.refused}` };
+  const path = resolve(cwd, value || TODO_FILE);
+  try {
+    writeFileSync(path, todo.text);
+  } catch {
+    return { code: 1, stdout: `Not exported: cannot write ${path}` };
+  }
+  return { code: 0, stdout: `Exported ${record.items.length} tasks to ${path}` };
+}
+
+/** With no words, prints the task lists of one session as text or JSON. With a word, runs the edit, import or export it names. */
+export async function tasksCommand(argv: string[], options: TasksOptions = {}): Promise<TasksResult> {
   const cwd = options.cwd ?? process.cwd();
   const env = taskListEnv(cwd, options.processEnv ?? process.env, options.settings);
+  if (argv.length === 0) return listLists(options, cwd, env);
 
-  let sessionId: string | null;
-  if (args.session !== undefined) {
-    if (listPath(args.session, MAIN, env) === null) {
-      return { code: 1, stdout: `Invalid session id: ${args.session}` };
-    }
-    sessionId = args.session;
-  } else {
-    sessionId = await newestListSession(env);
-  }
+  const [action, ...words] = argv;
+  const value = words.join(' ').trim();
+  if (action === 'export') return exportMainList(value, cwd, env, options);
+  if (action === 'import') return importMainList(value, cwd, env, options);
+  if (EDITS.includes(action) && value !== '') return editMainList(action, value, cwd, env, options);
+  return { code: 1, stdout: USAGE };
+}
+
+async function listLists(options: TasksOptions, cwd: string, env: NodeJS.ProcessEnv): Promise<TasksResult> {
+  const sessionId = sessionOf(options, env);
+  if (typeof sessionId !== 'string') return sessionId;
 
   const records: TaskListRecord[] = [];
-  if (sessionId !== null) {
-    const keys = (await listSessionKeys(sessionId, env))
-      .filter((key) => args.agent === undefined || key === args.agent)
-      .sort(compareKeys);
-    for (const key of keys) {
-      const record = await readAgentList(cwd, sessionId, key, env);
-      if (record) records.push(record);
-    }
+  const keys = (await listSessionKeys(sessionId, env))
+    .filter((key) => options.agent === undefined || key === options.agent)
+    .sort(compareKeys);
+  for (const key of keys) {
+    const record = await readAgentList(cwd, sessionId, key, env);
+    if (record) records.push(record);
   }
 
-  if (args.json) return { code: 0, stdout: JSON.stringify(records.map(jsonList), null, 2) };
+  if (options.json) return { code: 0, stdout: JSON.stringify(records.map(jsonList), null, 2) };
   if (records.length === 0) {
     const off = env.OMC_TASK_LIST === '1' ? '' : ' (OMC_TASK_LIST is not 1, so no list is read)';
     return { code: 0, stdout: `(no task lists)${off}` };
