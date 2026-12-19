@@ -22,18 +22,10 @@ const accounts = require('./lib/accounts.cjs');
 const { AccountsError, withAccountsLock } = accounts;
 const edit = require('./lib/accounts-edit.cjs');
 const settingsLib = require('./lib/settings.cjs');
-const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
 
-// The result of the live probe of a running session that is started with a settings file and is given the file again. The
-// closing result is in effect: enable writes nothing and prints the command that resumes the session through the launcher.
-// Set this to true only when a live session shows that a rewritten settings file is applied again; then enable writes the
-// account keys and disable removes them. Either way disable changes the copy only, so a session that runs keeps its settings.
-const ENABLE_IN_RUNNING_SESSION = false;
-// The guard hook that the launcher writes into a session settings copy is the one of this package.
-const GUARD_PATH = join(__dirname, 'provider-bash-guard.cjs');
 
 const NAME = 'provider-accounts';
 const USAGE = [
@@ -198,19 +190,6 @@ function writeCopy(file, data) {
   }
 }
 
-// Adds the account keys to the env block of the copy, under the accounts state lock. The gateway must be running: its address,
-// port and client token come from its state directory. The token is written to the copy and never printed.
-function addAccountKeys(profile, env, file) {
-  const client = readClient(proxyDir(profile, env));
-  if (!client) throw new Error('the account gateway is not running; start it first');
-  const accountsDir = statePath(profile, env, 'accounts');
-  return withAccountsLock(accountsDir, () => {
-    const full = settingsLib.addAccountsSession(readCopy(file), { profile, baseUrl: client.baseUrl, port: client.port, token: client.token, accountsDir, guardPath: GUARD_PATH });
-    writeCopy(file, full);
-    return true;
-  });
-}
-
 // Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
 function removeAccountKeys(profile, env, file) {
   return withAccountsLock(statePath(profile, env, 'accounts'), () => {
@@ -219,7 +198,7 @@ function removeAccountKeys(profile, env, file) {
   });
 }
 
-function run(argv, env, options) {
+function run(argv, env) {
   let parsed;
   try {
     parsed = parseArgs({
@@ -327,27 +306,18 @@ function run(argv, env, options) {
       const file = settingsCopyOf(profile, env, flags.settings);
       if (command === 'disable') {
         removeAccountKeys(profile, env, file);
-        if (!(options.enableInRunningSession ?? ENABLE_IN_RUNNING_SESSION)) {
-          out('the settings copy no longer routes through the gateway; the running session keeps the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
-          return EXIT.OK;
-        }
-        out('disabled\n');
+        out('the settings copy no longer routes through the gateway; the running session keeps the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
         return EXIT.OK;
       }
-      if (!(options.enableInRunningSession ?? ENABLE_IN_RUNNING_SESSION)) {
-        const session = selector();
-        if (session === null) throw new UsageError('enable needs --session <id> in a terminal');
-        readCopy(file); // a missing copy is a usage error here, not a resume command that fails after the session ends
-        const launcher = join(__dirname, 'provider-accounts-launch.cjs');
-        // A named copy is given to the resume, so the resumed session keeps the user's settings. A session copy (session-<pid>.json) belongs to the start that wrote it
-        // and is removed when that start ends: the resumed session gets its own copy, so the command names none.
-        const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session)];
-        if (!settingsLib.SESSION_COPY_NAME.test(basename(file))) resume.push('--settings', quote(file));
-        out(`the running session keeps its settings; resume it through the launcher:\n${resume.join(' ')}\n`);
-        return EXIT.OK;
-      }
-      addAccountKeys(profile, env, file);
-      out('enabled\n');
+      const session = selector();
+      if (session === null) throw new UsageError('enable needs --session <id> in a terminal');
+      readCopy(file); // a missing copy is a usage error here, not a resume command that fails after the session ends
+      const launcher = join(__dirname, 'provider-accounts-launch.cjs');
+      // A named copy is given to the resume, so the resumed session keeps the user's settings. A session copy (session-<pid>.json) belongs to the start that wrote it
+      // and is removed when that start ends: the resumed session gets its own copy, so the command names none.
+      const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session)];
+      if (!settingsLib.SESSION_COPY_NAME.test(basename(file))) resume.push('--settings', quote(file));
+      out(`the running session keeps its settings; resume it through the launcher:\n${resume.join(' ')}\n`);
       return EXIT.OK;
     }
     default:
@@ -355,9 +325,9 @@ function run(argv, env, options) {
   }
 }
 
-function main(argv, env, options = {}) {
+function main(argv, env) {
   try {
-    return run(argv, env, options);
+    return run(argv, env);
   } catch (error) {
     const usage = error instanceof UsageError || error instanceof ProfileError || (error instanceof AccountsError && error.code === 'bad_argument');
     process.stderr.write(`${NAME}: ${mask(String(error && error.message ? error.message : error))}\n`);

@@ -293,7 +293,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     const settingsOf = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
     // Runs the command in this process with the given variant option; returns the status and what was printed.
-    function inProcess(argv, env, options) {
+    function inProcess(argv, env) {
       const printed = [];
       const capture = (chunk) => {
         printed.push(String(chunk));
@@ -301,7 +301,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       };
       const spies = [vi.spyOn(process.stdout, 'write').mockImplementation(capture), vi.spyOn(process.stderr, 'write').mockImplementation(capture)];
       try {
-        return { status: cliMain(argv, env, options), text: printed.join('') };
+        return { status: cliMain(argv, env), text: printed.join('') };
       } finally {
         for (const spy of spies) spy.mockRestore();
       }
@@ -383,74 +383,6 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       expect(inProcess(['enable'], c.session('sess-7')).status).toBe(2);
       expect(inProcess(['disable'], c.session('sess-7')).status).toBe(2);
       expect(readFileSync(file, 'utf8')).toBe(before);
-    });
-
-    it('opening result: enable adds the seven account keys to the copy under the accounts lock, keeps the user keys and never prints the token', async () => {
-      const c = setup();
-      const file = settingsCopy(c);
-      const gw = await gateway(c);
-      try {
-        const run = inProcess(['enable', '--settings', file], c.session('sess-7'), { enableInRunningSession: true });
-        expect(run.status).toBe(0);
-        expect(run.text).not.toContain(TOKEN);
-        expect(settingsOf(file)).toEqual({
-          model: 'sonnet',
-          env: {
-            KEEP: '1',
-            ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
-            ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${TOKEN}`,
-            OMC_ACCOUNT_POOL: 'anthropic',
-            OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
-            OMC_ACCOUNTS_STATE_DIR: join(c.dir, 'state', 'accounts'),
-            OMC_ACCOUNTS_PROFILE: 'acme',
-            OMC_ACCOUNTS_GUARD: expect.any(String),
-          },
-          hooks: { PreToolUse: [expect.objectContaining({ hooks: [expect.objectContaining({ type: 'command' })] })] },
-        });
-        expect(statSync(file).mode & 0o777).toBe(0o600);
-      } finally {
-        await gw.stop();
-      }
-    });
-
-    it('opening result: disable removes exactly the seven keys; a second disable changes nothing', async () => {
-      const c = setup();
-      const file = settingsCopy(c);
-      const gw = await gateway(c);
-      try {
-        expect(inProcess(['enable', '--settings', file], c.env, { enableInRunningSession: true }).status).toBe(0);
-        expect(inProcess(['disable', '--settings', file], c.env, { enableInRunningSession: true }).status).toBe(0);
-        expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' } });
-        const after = readFileSync(file, 'utf8');
-        expect(inProcess(['disable', '--settings', file], c.env, { enableInRunningSession: true }).status).toBe(0);
-        expect(readFileSync(file, 'utf8')).toBe(after);
-      } finally {
-        await gw.stop();
-      }
-    });
-
-    it('opening result: enable needs a live gateway and leaves the copy as it was', () => {
-      const c = setup();
-      const file = settingsCopy(c);
-      const before = readFileSync(file, 'utf8');
-      const run = inProcess(['enable', '--settings', file], c.env, { enableInRunningSession: true });
-      expect(run.status).toBe(1);
-      expect(readFileSync(file, 'utf8')).toBe(before);
-    });
-
-    it('opening result: enable and disable write only into a copy under the accounts settings directory', async () => {
-      const c = setup();
-      const outside = join(c.dir, 'user-settings.json');
-      writeFileSync(outside, `${JSON.stringify({ model: 'sonnet' })}\n`, { mode: 0o600 });
-      const before = readFileSync(outside, 'utf8');
-      const gw = await gateway(c);
-      try {
-        expect(inProcess(['enable', '--settings', outside], c.env, { enableInRunningSession: true }).status).toBe(2);
-        expect(inProcess(['disable', '--settings', outside], c.env, { enableInRunningSession: true }).status).toBe(2);
-        expect(readFileSync(outside, 'utf8')).toBe(before);
-      } finally {
-        await gw.stop();
-      }
     });
 
     it('the account keys are the seven keys the launcher writes into a session settings copy', () => {

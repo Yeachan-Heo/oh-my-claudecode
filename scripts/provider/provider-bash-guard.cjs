@@ -475,13 +475,26 @@ const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a pr
 // A token variable is refused by its reference ($ANTHROPIC_CUSTOM_HEADERS, ${ANTHROPIC_AUTH_TOKEN}, %ANTHROPIC_API_KEY%), and an indirect expansion ${!x} and a glob in /proc
 // by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
 // so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
-const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command, printenv, export or declare with -p or no name, set with no argument, Env:) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
+const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command, printenv, export or declare with -p or no name, set with no argument, Env:, ps with an environment option) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
 const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?<![\w./-])Env:/];
 const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
 // The printing forms: env prints when no command follows its options and assignments; export, declare and typeset print with -p or with no name; set prints with no argument.
+// env takes options that carry an argument (-u NAME, -C DIR, --unset NAME, --chdir DIR); -S carries a whole command line, so it is refused. The first other word is the
+// command that env runs and is judged the same way, so env -u HOME printenv and env FOO=1 printenv print the environment.
+const ENV_OPTIONS_WITH_ARGUMENT = new Set(['-u', '--unset', '-C', '--chdir']);
 const printsEnvironment = (name, args) => {
-  if (name === 'env') return args.every((w) => w.startsWith('-') || isAssignment(w));
+  if (name === 'env') {
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i];
+      if (w === '-S' || w === '--split-string') return true;
+      if (ENV_OPTIONS_WITH_ARGUMENT.has(w)) { i++; continue; }
+      if (w.startsWith('-') || isAssignment(w)) continue;
+      const command = base(w).toLowerCase();
+      return CREDENTIAL_ENV_PRINTERS.has(command) && printsEnvironment(command, args.slice(i + 1));
+    }
+    return true;
+  }
   if (name === 'export' || name === 'declare' || name === 'typeset') return args.every((w) => w.startsWith('-')) || args.includes('-p');
   if (name === 'set') return args.length === 0;
   return true;
@@ -503,7 +516,8 @@ function credentialReason(raw, config) {
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
-  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain);
+  if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
+  return builtWordDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain);
 }
 
 // Returns the reason of a denial (text) or null.
