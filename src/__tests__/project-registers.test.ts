@@ -208,6 +208,7 @@ describe('issue register (issues)', () => {
   });
 
   it('refuses to add when ISSUES.md cannot be read, and leaves the path as it is', () => {
+    initBranchRepo();
     // A directory where the file belongs: the read fails with EISDIR, which is not a missing file.
     mkdirSync(issuesFile(), { recursive: true });
     const result = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'New']);
@@ -218,6 +219,7 @@ describe('issue register (issues)', () => {
   });
 
   it('lists nothing from a register it cannot read, and reports the read error', () => {
+    initBranchRepo();
     mkdirSync(issuesFile(), { recursive: true });
     const result = runScript(ISSUES, ['list']);
 
