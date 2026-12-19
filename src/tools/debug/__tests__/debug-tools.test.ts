@@ -378,6 +378,13 @@ describe('debug tool breakpoint reports and the no-session message', () => {
     expect(text(set)).toContain('line 99: not verified (no code at line)');
   }, 30_000);
 
+  it('reports a function breakpoint the adapter did not verify, with its message', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', function: 'nosuchfn' });
+    expect(set.isError).toBeFalsy();
+    expect(text(set)).toContain('function nosuchfn: not verified (function not found)');
+  }, 30_000);
+
   it('refuses a breakpoint condition when the adapter does not support conditional breakpoints', async () => {
     await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3, condition: 'x > 1' });
