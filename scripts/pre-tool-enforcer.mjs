@@ -3580,6 +3580,7 @@ async function main() {
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
+        transcriptPath: typeof data.transcript_path === 'string' ? data.transcript_path : '',
       });
       if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
     } catch { /* the content rules are skipped for this call */ }
