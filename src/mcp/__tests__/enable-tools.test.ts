@@ -133,6 +133,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
       const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+      expect(tools.length, `group ${group} registers tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -203,3 +204,23 @@ function startStandaloneServer(env: Record<string, string>): Promise<string> {
     });
   });
 }
+
+describe('OMC_ENABLE_TOOLS edit group', () => {
+  const editNames = (env: Record<string, string>) =>
+    buildAllTools(env).filter((tool) => tool.category === 'edit').map((tool) => tool.name);
+
+  it('registers edit_file only when the edit group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('edit_file');
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit' })).toEqual(['edit_file']);
+  });
+
+  it('removes edit_file when the edit group is also named in OMC_DISABLE_TOOLS', () => {
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit', OMC_DISABLE_TOOLS: 'edit' })).toEqual([]);
+  });
+
+  it('gives the edit group one server instruction line', () => {
+    const lines = (optInInstructions({ OMC_ENABLE_TOOLS: 'edit' }) ?? '').split('\n');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^edit:/);
+  });
+});
