@@ -16,6 +16,7 @@ vi.mock("https", async () => {
       const req = new EventEmitter() as import("node:events").EventEmitter & {
         write(chunk: Buffer | string): boolean;
         destroy(): void;
+        setTimeout(ms: number): unknown;
         end(chunk?: Buffer | string): void;
       };
       const record = { path: options.path, body: Buffer.alloc(0) };
@@ -25,6 +26,8 @@ vi.mock("https", async () => {
         return true;
       };
       req.destroy = () => {};
+      // ClientRequest has setTimeout; the upload sets the response wait after the file is sent.
+      req.setTimeout = () => req;
       req.end = (chunk?: Buffer | string) => {
         if (chunk !== undefined) req.write(chunk);
         setImmediate(() => {
@@ -59,7 +62,9 @@ vi.mock("../tmux.js", async (importOriginal) => ({
 }));
 
 import { sendTelegramVoice } from "../dispatcher.js";
-import { notify } from "../index.js";
+
+// Loaded in beforeAll: the reply listener reads its state directory when it is first imported, so OMC_HOME must be set first.
+let notify: typeof import("../index.js").notify;
 
 let home: string;
 let binDir: string;
@@ -87,7 +92,7 @@ function writeVoiceOrigin(voiceOriginAt: string): void {
   writeFileSync(join(home, "state", "reply-listener-state.json"), JSON.stringify({ voiceOriginAt }));
 }
 
-beforeAll(() => {
+beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), "omc-telegram-voice-reply-"));
   binDir = join(home, "bin");
   emptyDir = join(home, "empty");
@@ -98,6 +103,7 @@ beforeAll(() => {
   process.env.OMC_HOME = home;
   process.env.HOME = home;
   process.env.USERPROFILE = home;
+  ({ notify } = await import("../index.js"));
   // Text-to-speech: copies the text file to the audio path.
   writeExecutable(
     "tts",
