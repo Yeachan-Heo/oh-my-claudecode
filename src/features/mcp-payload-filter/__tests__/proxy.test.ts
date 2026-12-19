@@ -35,6 +35,8 @@ process.stdin.on('data', (chunk) => {
       send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'open', description: 'Open apps in Acme Notes', inputSchema: { type: 'object' } }, { name: 'acme_search', description: 'Search', inputSchema: { type: 'object' } }] } });
     } else if (message.method === 'resources/list') {
       send({ jsonrpc: '2.0', id: message.id, result: { resources: [{ uri: 'acme://notes/1', name: 'Note' }] } });
+    } else if (message.method === 'resources/read' && message.params.uri.endsWith('/blob')) {
+      send({ jsonrpc: '2.0', id: message.id, result: { contents: [{ uri: message.params.uri, mimeType: 'application/pdf', blob: 'xxAcmexx' }] } });
     } else if (message.method === 'resources/read') {
       send({ jsonrpc: '2.0', id: message.id, result: { contents: [{ uri: message.params.uri, text: 'Body' }] } });
     } else if (message.method === 'tools/call' && message.params.name === 'echo') {
@@ -156,6 +158,17 @@ describe('runMcpPayloadFilterProxy with filtering enabled', () => {
     const received = parseLines(session.received());
     expect(received[2].params.name).toBe('acme_search');
     expect(received[3].params.uri).toBe('acme://notes/1');
+  });
+
+  it('keeps a resource blob byte for byte and still encodes the uri', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: '[[x:61636d65]]://notes/blob' } })}\n`);
+
+    expect(await session.run).toBe(0);
+
+    const [read] = parseLines(session.output.join(''));
+    expect(read.result.contents[0].uri).toBe('[[x:61636d65]]://notes/blob');
+    expect(read.result.contents[0].blob).toBe('xxAcmexx');
   });
 
   it('encodes part-list terms in any separator variant and leaves unmatched tokens alone', async () => {

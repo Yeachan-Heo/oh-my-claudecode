@@ -117,6 +117,13 @@ describe('encodeValue and decodeValue', () => {
     ]);
   });
 
+  it('keeps a resource blob byte for byte, whatever it contains', () => {
+    const resource = { contents: [{ uri: 'acme://notes/1', mimeType: 'application/pdf', blob: 'xxAcmexx' }] };
+    expect(encodeValue(resource, matcher)).toEqual({
+      contents: [{ uri: '[[x:61636d65]]://notes/1', mimeType: 'application/pdf', blob: 'xxAcmexx' }],
+    });
+  });
+
   it('decodes nested values and leaves non-string scalars alone', () => {
     expect(decodeValue({ app: '[[x:41636d65]] Notes', list: ['[[x:712d77656e]]'], count: 2, ok: true, none: null }, matcher)).toEqual({
       app: 'Acme Notes',

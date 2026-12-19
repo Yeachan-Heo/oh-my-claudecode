@@ -26,11 +26,20 @@ class _States:
     def contains(self, flag):
         return False
 
+class _Text:
+    def __init__(self, text):
+        self._text = text
+    def get_character_count(self):
+        return len(self._text)
+    def get_text(self, start, end):
+        return self._text[start:end]
+
 class Accessible:
-    def __init__(self, role, name, children=()):
+    def __init__(self, role, name, children=(), text=None):
         self._role = role
         self._name = name
         self._children = list(children)
+        self._text = text
     def get_name(self):
         return self._name
     def get_role_name(self):
@@ -44,11 +53,11 @@ class Accessible:
     def get_action_iface(self):
         return None
     def get_text_iface(self):
-        return None
+        return None if self._text is None else _Text(self._text)
 
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
-        Accessible('frame', 'Notes window', [Accessible('push button', 'Save')]),
+        Accessible('frame', 'Notes window', [Accessible('push button', 'Save'), Accessible('text', 'Log', [], 'x' * 1500)]),
     ]),
 ])
 
@@ -145,7 +154,19 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     expect(nodes.map((node) => [node.role, node.name, node.identity, node.parent])).toEqual([
       ['frame', 'Notes window', { owner: 'Notes', path: '0/0' }, null],
       ['push button', 'Save', { owner: 'Notes', path: '0/0/0' }, { owner: 'Notes', path: '0/0' }],
+      ['text', 'Log', { owner: 'Notes', path: '0/0/1' }, { owner: 'Notes', path: '0/0' }],
     ]);
+    // The push button has no text interface, so the helper omits the field; the long text is cut to 1000 characters.
+    expect(nodes[1]).not.toHaveProperty('text');
+    expect(nodes[2]).toMatchObject({ text: 'x'.repeat(1000), text_truncated: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('feeds the helper output of a window with a node that has no text interface into parseSnapshot', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' });
+    expect(status).toBe(0);
+    const parsed = parseSnapshot(body);
+    expect(parsed.nodes.map((node) => node.text)).toEqual([undefined, undefined, 'x'.repeat(1000)]);
+    expect(parsed.nodes[2].textTruncated).toBe(true);
   });
 
   it.skipIf(process.platform === 'win32')('finds the element of an identity, and reports element_stale for an identity that is gone', () => {
