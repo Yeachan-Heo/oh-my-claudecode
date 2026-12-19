@@ -12,6 +12,7 @@ import {
   closeLspDaemonConnection,
   ensureLspDaemonConnection,
   readLspDaemonStatus,
+  resolveDaemonEntry,
   resolveLspDaemonPaths,
   SharedLspDaemon,
   type LspDaemonPaths,
@@ -497,6 +498,46 @@ describe('LSP daemon ensure', () => {
     expect(() => assertSocketOwner(paths.socketPath, () => ({ uid: foreignUid }))).toThrow(/belongs to uid/);
   });
 
+  it.runIf(process.platform !== 'win32')('a socket owned by another uid is refused before any attach, and nothing is spawned', async () => {
+    const paths = pathsIn('foreign-socket');
+    // The file stands in for a socket that another user owns; the injected check reports that owner.
+    fs.writeFileSync(paths.socketPath, '');
+    const foreignUid = (process.getuid?.() ?? 0) + 1;
+    let spawns = 0;
+
+    await expect(
+      ensureLspDaemonConnection({
+        paths,
+        entryPath: fileURLToPath(import.meta.url),
+        checkSocketOwner: (socketPath) => assertSocketOwner(socketPath, () => ({ uid: foreignUid })),
+        spawnDaemon: () => {
+          spawns += 1;
+        },
+      }),
+    ).rejects.toThrow(/belongs to uid/);
+    expect(spawns).toBe(0);
+  });
+
+  it.runIf(process.platform !== 'win32')('a daemon directory that is a symlink is refused, and nothing is spawned', async () => {
+    const real = path.join(scratch, 'real-dir');
+    fs.mkdirSync(real, { mode: 0o700 });
+    const link = path.join(scratch, 'link-dir');
+    fs.symlinkSync(real, link, 'dir');
+    const linked = { dir: link, socketPath: path.join(link, 'd.sock'), pidPath: path.join(link, 'd.pid') };
+    let spawns = 0;
+
+    await expect(
+      ensureLspDaemonConnection({
+        paths: linked,
+        entryPath: fileURLToPath(import.meta.url),
+        spawnDaemon: () => {
+          spawns += 1;
+        },
+      }),
+    ).rejects.toThrow(/not a real directory owned by this user/);
+    expect(spawns).toBe(0);
+  });
+
   it('a missing daemon bundle is an unavailable error and starts nothing', async () => {
     const paths = pathsIn('no-bundle');
     let spawns = 0;
@@ -520,6 +561,67 @@ describe('LSP daemon ensure', () => {
 
     process.env.OMC_LSP_IDLE_TIMEOUT_MS = '2000';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
+  });
+});
+
+describe('LSP daemon shared connection', () => {
+  it('a call through the shared daemon returns the tool result', async () => {
+    const paths = pathsIn('shared-call');
+    const shared = new SharedLspDaemon(() => ({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      spawnDaemon: () => {
+        void serve(paths, [hoverTool()]);
+      },
+    }));
+
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+    await shared.close();
+  });
+
+  it('after the daemon stops, the next call starts it again and succeeds', async () => {
+    const paths = pathsIn('reconnect');
+    let spawns = 0;
+    const shared = new SharedLspDaemon(() => ({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      spawnDaemon: () => {
+        spawns += 1;
+        void serve(paths, [hoverTool()]);
+      },
+    }));
+    await shared.call('lsp_hover', { file: 'a.ts' }, '/work');
+    expect(spawns).toBe(1);
+
+    await servers[0].close();
+    // Wait until the client has seen the close, so the next call takes the reconnect path.
+    await until(() => (shared as unknown as { sharedConnection: { isClosed: boolean } | null }).sharedConnection?.isClosed === true);
+
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+    expect(spawns).toBe(2);
+    await shared.close();
+  }, 20_000);
+});
+
+describe('LSP daemon entry lookup', () => {
+  it('prefers the bundle next to the module, then the package bridge, and falls back to the bridge path', () => {
+    const moduleDir = path.join(scratch, 'pkg', 'src', 'tools', 'lsp', 'daemon');
+    const bridgeEntry = path.join(scratch, 'pkg', 'bridge', 'lsp-daemon.cjs');
+    fs.mkdirSync(moduleDir, { recursive: true });
+    fs.mkdirSync(path.dirname(bridgeEntry), { recursive: true });
+    const nextToModule = path.join(moduleDir, 'lsp-daemon.cjs');
+
+    expect(resolveDaemonEntry(moduleDir)).toBe(bridgeEntry);
+
+    fs.writeFileSync(bridgeEntry, '');
+    expect(resolveDaemonEntry(moduleDir)).toBe(bridgeEntry);
+
+    fs.writeFileSync(nextToModule, '');
+    expect(resolveDaemonEntry(moduleDir)).toBe(nextToModule);
   });
 });
 
@@ -563,6 +665,56 @@ describe('LSP daemon failure memo', () => {
     await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(spawns).toBe(2);
   }, 30_000);
+
+  it('a start that throws before connecting is retried once the memo window has passed', async () => {
+    const paths = pathsIn('throws-once');
+    const entryPath = fileURLToPath(import.meta.url);
+    let clock = 0;
+    let optionReads = 0;
+    let spawns = 0;
+    const shared = new SharedLspDaemon(
+      () => {
+        optionReads += 1;
+        if (optionReads === 1) throw new Error('options broke');
+        return {
+          paths,
+          entryPath,
+          spawnDaemon: () => {
+            spawns += 1;
+            void serve(paths, [hoverTool()]);
+          },
+        };
+      },
+      () => clock,
+    );
+
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    clock += 60_000;
+
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+    expect(spawns).toBe(1);
+    await shared.close();
+  }, 20_000);
+
+  it('close during a pending start closes the connection that the start then yields', async () => {
+    const paths = pathsIn('close-pending');
+    const shared = new SharedLspDaemon(() => ({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      spawnDaemon: () => {
+        void serve(paths, [hoverTool()]);
+      },
+    }));
+
+    const pending = shared.call('lsp_hover', { file: 'a.ts' }, '/work');
+    await shared.close();
+    await pending.catch(() => undefined);
+
+    expect(servers).toHaveLength(1);
+    await until(() => servers[0].leaseCount() === 0);
+  }, 20_000);
 
   it('a daemon whose pid is alive but whose socket does not answer fails at once on the next call, with no spawn', async () => {
     const paths = pathsIn('wedged');
