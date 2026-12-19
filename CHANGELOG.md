@@ -1,3 +1,23 @@
+# oh-my-claudecode v5.20.0: block a subagent's, refuse questions during
+
+## Release Notes
+
+Release with **2 new features** across **2 merged PRs**.
+
+### Highlights
+
+- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
+- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
+
+### New Features
+
+- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
+- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
+
+### Stats
+
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.19.0: bind reviewer verdicts, account command for, the task list
 
 ## Release Notes
