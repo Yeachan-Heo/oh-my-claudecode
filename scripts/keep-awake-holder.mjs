@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /* global process, setTimeout */
 // Holder of the keep-awake leases (scripts/lib/keep-awake.mjs): a detached process that runs one sleep inhibitor while any lease
-// is live. Once none is, it removes its record and ends, which ends the inhibitor too. It reads no session input.
+// is live. Once none is, it removes its record and ends, which ends the inhibitor too. An inhibitor that fails while a lease is live
+// ends the holder the same way, after it records the failure. It reads no session input.
 import { spawn } from 'child_process';
 import { rmSync } from 'fs';
-import { hasLiveLease, holderPath, inhibitorCommand, keepAwakeDir, keepAwakePollMs, readHolder } from './lib/keep-awake.mjs';
+import { beatHolder, hasLiveLease, holderPath, inhibitorCommand, keepAwakeDir, keepAwakePollMs, readHolder, recordInhibitorFailure } from './lib/keep-awake.mjs';
 import { withStateFileLockSync } from './lib/state-lock.mjs';
 
 function run() {
@@ -14,15 +15,25 @@ function run() {
   let inhibitor = null;
   let inhibitorStarted = false;
 
-  // Started once: an inhibitor that fails or ends early is not retried, the next touch starts a new holder.
+  // Started once. An inhibitor that fails or ends while a lease is live cannot keep the computer awake: the holder records the
+  // failure (the next touch reports it and waits before it starts a holder again) and ends like a signalled holder.
   const startInhibitor = () => {
     if (inhibitorStarted) return;
     inhibitorStarted = true;
     const [command, ...args] = inhibitorCommand(process.platform, process.pid) ?? [];
     if (!command) return;
     inhibitor = spawn(command, args, { stdio: 'ignore', windowsHide: true });
-    inhibitor.on('error', () => { inhibitor = null; });
-    inhibitor.on('exit', () => { inhibitor = null; });
+    const failed = () => {
+      inhibitor = null;
+      try {
+        recordInhibitorFailure(command);
+      } catch {
+        // The failure is still acted on: the holder ends either way.
+      }
+      stop();
+    };
+    inhibitor.on('error', failed);
+    inhibitor.on('exit', failed);
   };
 
   const finish = () => {
@@ -49,6 +60,7 @@ function run() {
 
   const check = () => {
     try {
+      beatHolder(record);
       if (hasLiveLease(dir, Date.now())) {
         startInhibitor();
       } else {

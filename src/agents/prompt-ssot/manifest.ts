@@ -11,15 +11,14 @@ import type { PromptSsotManifest } from './types.js';
 
 export const PROMPT_SSOT_MANIFEST: PromptSsotManifest = {
   schemaVersion: 1,
-  sourceRevision: '2026-12-19.1',
-  requiredSections: ['policy/operating-principles', 'safety/hard-boundaries', 'policy/autonomy'],
+  sourceRevision: '2026-08-13.1',
+  requiredSections: ['policy/operating-principles', 'safety/hard-boundaries'],
   projections: [
     {
       id: 'coordinator',
       description: 'Coordinator (CLAUDE.md-style) system prompt projection',
       sections: [
         'policy/operating-principles',
-        'policy/autonomy',
         'policy/delegation-rules',
         'policy/model-routing',
         'task-contract/verification',
@@ -39,7 +38,6 @@ export const PROMPT_SSOT_MANIFEST: PromptSsotManifest = {
       description: `Tier-0 role prompt projection: ${role}`,
       sections: [
         'policy/operating-principles',
-        'policy/autonomy',
         'task-contract/verification',
         'task-contract/execution-protocols',
         'safety/hard-boundaries',

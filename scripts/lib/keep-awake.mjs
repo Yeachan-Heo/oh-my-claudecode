@@ -6,7 +6,7 @@
 // kilocode docs (MIT, docs/settings/keep-awake.md); no code was copied.
 import { spawn } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from 'fs';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
@@ -16,9 +16,14 @@ import { processStartIdentity, withStateFileLockSync } from './state-lock.mjs';
 const DIR_NAME = 'keep-awake';
 const HOLDER_FILE = 'holder.json';
 const UNAVAILABLE_FILE = 'unavailable.json';
-const RESERVED_NAMES = new Set(['holder', 'unavailable']);
+const FAILED_FILE = 'failed.json';
+const RESERVED_NAMES = new Set(['holder', 'unavailable', 'failed']);
 const SAFETY_MARGIN_SEC = 60;
 const DEFAULT_POLL_MS = 5000;
+// A holder record refreshed within this many polls is alive without a probe (see holderFresh).
+const FRESH_POLLS = 3;
+// After an inhibitor fails while a lease is live, the next start is held back this long; see ensureHolder.
+const INHIBITOR_RETRY_MS = 10 * 60 * 1000;
 const HOLDER_SCRIPT = fileURLToPath(new URL('../keep-awake-holder.mjs', import.meta.url));
 
 export function keepAwakeDir() {
@@ -133,7 +138,7 @@ function leaseFiles(dir) {
     return [];
   }
   return names
-    .filter((name) => name.endsWith('.json') && name !== HOLDER_FILE && name !== UNAVAILABLE_FILE)
+    .filter((name) => name.endsWith('.json') && name !== HOLDER_FILE && name !== UNAVAILABLE_FILE && name !== FAILED_FILE)
     .map((name) => join(dir, name));
 }
 
@@ -153,6 +158,26 @@ export function readHolder(path = holderPath()) {
     return { pid: Number.isSafeInteger(pid) ? pid : 0, start: typeof record.start === 'string' ? record.start : null };
   } catch {
     return { pid: 0, start: null };
+  }
+}
+
+/** The holder refreshes the mtime of its record on every poll (beatHolder); a record refreshed recently is trusted without a probe. */
+function holderFresh(record, pollMs) {
+  try {
+    return statSync(record).mtimeMs > Date.now() - FRESH_POLLS * pollMs;
+  } catch {
+    return false;
+  }
+}
+
+/** Called by the holder on every poll: refreshes its own record, and only its own (a record of another holder is left alone). */
+export function beatHolder(path = holderPath()) {
+  if (readHolder(path).pid !== process.pid) return;
+  const now = new Date();
+  try {
+    utimesSync(path, now, now);
+  } catch {
+    // The record was removed; the holder ends on its next lease check.
   }
 }
 
@@ -181,7 +206,8 @@ function commandOnPath(program, env) {
 
 /**
  * True when the recorded holder is alive and is still the process that was recorded. A pid alone is not enough: after a reboot or a
- * SIGKILL the pid can belong to an unrelated process. An unknown identity (the probe failed) counts as the recorded process.
+ * SIGKILL the pid can belong to an unrelated process. An unknown identity (the probe failed) counts as the recorded process. The
+ * probe runs a process on macOS and Windows, so ensureHolder calls this only when the record is not fresh.
  */
 function holderAlive(record) {
   const { pid, start } = readHolder(record);
@@ -192,8 +218,29 @@ function holderAlive(record) {
 }
 
 /**
- * Starts the detached holder unless a live one exists. The lock covers only the check of the holder file and the start, not the
- * holder's life. Returns the notice (once, while the inhibitor stays unavailable) when no inhibitor can run here.
+ * The record of an inhibitor that failed or ended while a lease was live: its program, the failure time and whether the notice was
+ * given. A missing or unreadable record reads as no failure.
+ */
+function readFailure(dir) {
+  try {
+    const failure = JSON.parse(readFileSync(join(dir, FAILED_FILE), 'utf8'));
+    return Number.isFinite(failure.at) ? failure : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Records that the inhibitor `command` failed now; called by the holder, which then ends. */
+export function recordInhibitorFailure(command) {
+  ensureDirSync(keepAwakeDir());
+  atomicWriteFileSync(join(keepAwakeDir(), FAILED_FILE), JSON.stringify({ command, at: Date.now(), notified: false }));
+}
+
+/**
+ * Starts the detached holder unless a live one exists. A record that the holder refreshed within FRESH_POLLS polls, with a live pid, is
+ * trusted without a probe; otherwise the recorded holder is probed. The lock covers only the check of the holder file and the start,
+ * not the holder's life. Returns the notice when no inhibitor can run here (once) or when one failed while a lease was live (once
+ * per retry interval). Before the retry the inhibitor is not started again.
  */
 export function ensureHolder(env = process.env) {
   const dir = keepAwakeDir();
@@ -209,7 +256,18 @@ export function ensureHolder(env = process.env) {
   rmSync(marker, { force: true });
   ensureDirSync(dir);
   const record = holderPath();
+  if (holderFresh(record, keepAwakePollMs(env)) && pidAlive(readHolder(record).pid)) return null;
   if (holderAlive(record)) return null;
+  const failedPath = join(dir, FAILED_FILE);
+  const failure = readFailure(dir);
+  if (failure) {
+    if (Date.now() - failure.at < INHIBITOR_RETRY_MS) {
+      if (failure.notified) return null;
+      atomicWriteFileSync(failedPath, JSON.stringify({ ...failure, notified: true }));
+      return `[OMC KEEP AWAKE] the sleep inhibitor "${failure.command}" stopped while a session was busy, so the computer may sleep while it works. OMC tries again in about ${INHIBITOR_RETRY_MS / 60_000} minutes. Unset OMC_KEEP_AWAKE to stop this.`;
+    }
+    rmSync(failedPath, { force: true });
+  }
   withStateFileLockSync(record, () => {
     if (holderAlive(record)) return;
     const child = spawn(process.execPath, [HOLDER_SCRIPT], { detached: true, stdio: 'ignore', windowsHide: true, env });

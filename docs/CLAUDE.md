@@ -1,5 +1,5 @@
 <!-- OMC:START -->
-<!-- OMC:VERSION:5.19.0 -->
+<!-- OMC:VERSION:5.20.0 -->
 
 # oh-my-claudecode - Intelligent Multi-Agent Orchestration
 
@@ -37,12 +37,7 @@ Detailed agent catalog, tools, team pipeline, commit protocol, and full skill re
 <verification>
 Verify before claiming completion. Size appropriately: small→haiku, standard→sonnet, large/security→opus.
 If verification fails, keep iterating.
-Loop: claim and criteria, smallest validation that proves it, read the output, report with evidence; run dependent tasks in order.
 </verification>
-
-<autonomy>
-Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion; clarification and preference questions follow the User input guard. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth. Skills that define their own approval gates take precedence over this block.
-</autonomy>
 
 <failure_mode_guards>
 User input: when clarification, preference, or approval is required and AskUserQuestion is available, use AskUserQuestion instead of ending with a prose question; ask one focused question with 2-4 options. Use prose only when AskUserQuestion is unavailable or a free-form value is required.
