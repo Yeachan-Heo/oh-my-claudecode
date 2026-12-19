@@ -234,6 +234,7 @@ describe("off-record egress: the compaction module", () => {
   function hostOf(env: Record<string, string>) {
     const fetches: string[] = [];
     const compacts: string[] = [];
+    const usageReads: string[] = [];
     // Twelve tool calls, each with a long result: the results are the candidates of the compaction.
     const rows = Array.from({ length: 12 }, (_, i) => [
       { role: "assistant", text: `reading file ${i}`, toolUses: [{ tool_use_id: `t${i}`, tool: "Bash", input: { command: `cat file${i}.txt` } }], toolResults: [] },
@@ -270,22 +271,24 @@ describe("off-record egress: the compaction module", () => {
       clock: { after: (ms: number, fn: () => void) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }, sleep: async () => { throw new Error("sleep"); } },
       session: {
         id: async () => SESSION,
-        usage: async () => ({ context: { tokens: 190000, window: 200000 } }),
+        usage: async () => { usageReads.push("usage"); return { context: { tokens: 190000, window: 200000 } }; },
         messages: async (options?: { as?: string }) => (options?.as === "api" ? api : rows),
         compact: async () => { compacts.push("compact"); return {}; },
       },
       ui: { log: () => {}, toast: () => {} },
     };
-    return { $, fetches, compacts, rows };
+    return { $, fetches, compacts, usageReads, rows };
   }
 
-  // The threshold handler of the main loop, on one turn that is over the threshold.
+  // The threshold handler of the main loop, on one turn that is over the threshold. The harness rows carry no text
+  // blocks, so the threshold work that reaches Jev is not visible here; its first host read (usage) is, and an
+  // off-record session must make none.
   async function thresholdOf(env: Record<string, string>) {
     const host = hostOf(env);
     const handlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
     register((event: string, hook: (...args: unknown[]) => Promise<unknown>) => { handlers[event] = hook; });
     await handlers["turn.complete"](host.$, Object.freeze({}), async () => ({}));
-    return { fetches: host.fetches, compacts: host.compacts };
+    return { fetches: host.fetches, compacts: host.compacts, usageReads: host.usageReads };
   }
 
   async function compactWith(env: Record<string, string>) {
@@ -312,7 +315,8 @@ describe("off-record egress: the compaction module", () => {
     mkdirSync(join(jevLogs, "off-record"), { recursive: true });
     writeFileSync(join(jevLogs, "off-record", SESSION), "");
     const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { fetches, compacts } = await thresholdOf(env);
+    const { fetches, compacts, usageReads } = await thresholdOf(env);
+    expect(usageReads).toHaveLength(0);
     expect(fetches).toHaveLength(0);
     expect(compacts).toHaveLength(0);
   });
@@ -320,8 +324,8 @@ describe("off-record egress: the compaction module", () => {
   it("control: the same threshold without the marker sends its requests", async () => {
     const jevLogs = join(dir, "jev-logs");
     const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { fetches } = await thresholdOf(env);
-    expect(fetches.length).toBeGreaterThan(0);
+    const { usageReads } = await thresholdOf(env);
+    expect(usageReads.length).toBeGreaterThan(0);
   });
 
   it("control: the same session without the marker is compacted through Jev", async () => {
