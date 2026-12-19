@@ -104,6 +104,8 @@ async function post(config: HindsightConfig, suffix: string, body: unknown): Pro
       },
       body: JSON.stringify(body),
       signal: controller.signal,
+      // A redirect would repeat the POST, with its body, to a host that validateServiceUrl never checked.
+      redirect: 'error',
     });
     const text = await readBounded(response);
     if (!response.ok) {
