@@ -562,31 +562,36 @@ function canonicalPath(path) {
   }
   return current;
 }
+// The two forms of a path that the rules compare: the lexical one (~ and $HOME expanded, `..` collapsed as written) and the real one (links followed).
+// A protected file or directory that is itself a link (a dotfiles layout) is matched by its own name in the lexical form and by its target in the real form.
+const formsOf = (path) => [resolve(path), canonicalPath(path)];
+const pathForms = (path, home) => formsOf(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home));
 function writesSupervision(path, home = homedir()) {
-  let p;
-  try { p = canonicalPath(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  const configDirs = [join(home, '.claude')];
-  if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
-  const realConfigDirs = configDirs.map(canonicalPath);
-  const name = basename(p);
-  if (realConfigDirs.some((dir) => dirname(p) === dir) && name.startsWith('settings') && name.endsWith('.json')) return true;
-  const protectedDirs = [...realConfigDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), canonicalPath(join(homedir(), '.omc', 'state', 'jev'))];
-  return protectedDirs.some((dir) => p === dir || p.startsWith(`${dir}/`));
+  try {
+    const forms = pathForms(path, home);
+    const configDirs = [join(home, '.claude')];
+    if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
+    const dirs = configDirs.flatMap(formsOf);
+    const isSettings = (p) => { const name = basename(p); return name.startsWith('settings') && name.endsWith('.json'); };
+    if (forms.some((p) => isSettings(p) && dirs.includes(dirname(p)))) return true;
+    const protectedDirs = [...configDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), join(homedir(), '.omc', 'state', 'jev')].flatMap(formsOf);
+    return forms.some((p) => protectedDirs.some((dir) => p === dir || p.startsWith(`${dir}/`)));
+  } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
 // A write to a .git component through Bash (echo >> .git/hooks/pre-commit, cp into .git/config, echo > .git/info/exclude): the blocks of .git/.claude/.omc
 // in the file-tool rule cover only file tools, and a hook written by the worker would run at the lead's next commit. A `.git` component in the path (after
 // expanding ~ and $HOME) is a denial; the file names .gitignore and .gitattributes (allowed in work) pass.
 function writesGit(path, home = homedir()) {
-  let p;
-  try { p = canonicalPath(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  return p.split('/').includes('.git');
+  try { return pathForms(path, home).some((p) => p.split('/').includes('.git')); } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
 // Directories added by the guard configuration (extraProtectedPaths) are protected like the supervision configuration.
 function inExtraPaths(path, config, home = homedir()) {
   if (!config.extraPaths.length) return false;
-  let p;
-  try { p = canonicalPath(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  return config.extraPaths.some((dir) => { const d = canonicalPath(String(dir).replace(/^~(?=\/|$)/, home)); return p === d || p.startsWith(`${d}/`); });
+  try {
+    const forms = pathForms(path, home);
+    const dirs = config.extraPaths.flatMap((dir) => formsOf(String(dir).replace(/^~(?=\/|$)/, home)));
+    return forms.some((p) => dirs.some((d) => p === d || p.startsWith(`${d}/`)));
+  } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
