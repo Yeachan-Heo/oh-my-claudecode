@@ -96,6 +96,7 @@
     "./skills/skillify/",
     "./skills/stacked-delivery/",
     "./skills/statechart/",
+    "./skills/stuck/",
     "./skills/task-list/",
     "./skills/tdd/",
     "./skills/teach/",
