@@ -59,6 +59,7 @@ if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.mo
 }
 // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start.
 startCatalogRefresh(process.env, stateDirOf(profile, process.env));
+
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);

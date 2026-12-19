@@ -33,6 +33,8 @@
 //   --response-header-timeout-ms N, --stop-grace-ms N, --log-max-bytes N
 //   --client-token auto|none|TOKEN   see "Client token" below (default auto)
 //   --non-retryable-pattern REGEX    repeatable; a 429/5xx body that matches is not retried
+//   --record-headers-file PATH       one JSON row per provider answer to POST /v1/messages, with the
+//                                    retry and rate-limit headers only (off by default)
 //   --no-host-check           accept any Host header
 //
 // Client token: with "auto" the control command creates <state dir>/client-token (mode 0600)
@@ -63,11 +65,12 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const wire = require('./lib/wire.cjs');
+const kiroWire = require('./lib/kiro-wire.cjs');
 const accountsLib = require('./lib/accounts.cjs');
-const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
+const { obtainKey, keySourcesOf, readAccountKeys } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
-const wire = require('./lib/wire.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -123,6 +126,7 @@ const STRING_FLAGS = {
   '--client-token': 'clientToken',
   '--client-token-file': 'clientTokenFile',
   '--profiles-file': 'profilesFile',
+  '--record-headers-file': 'recordHeadersFile',
 };
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
 const ENV_PREFIX = 'OMC_PROVIDER_PROXY_';
@@ -189,7 +193,6 @@ function keptHeaders(rawHeaders) {
   }
   return out;
 }
-
 // Value of the session affinity header: the first 16 hex characters of sha256 of the Claude Code session id, so the provider's router
 // keeps one session on one backend without seeing the id. The idea comes from crush (BSL); this code is our own.
 function sessionAffinityValue(sessionId) {
@@ -207,6 +210,7 @@ function withExtraBody(method, pathOnly, payload, extra) {
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return payload;
   return Buffer.from(JSON.stringify({ ...parsed, ...extra }));
+
 }
 
 // Flat [name, value, ...] list of provider response headers without hop-by-hop headers.
@@ -458,20 +462,11 @@ function resolveOptions(parsed, env) {
     throw new OptionError('the client token must be auto, none or at least 8 characters of A-Z a-z 0-9 . _ ~ + / = -');
   }
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
+  const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
+  opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   return opts;
 }
 
-// Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
-function readAccountKeys(accounts, env) {
-  const keys = new Map();
-  const failed = [];
-  for (const account of accounts) {
-    const result = obtainKey(keySourcesOf(account.key), env);
-    if (result.key) keys.set(account.id, result.key);
-    else failed.push({ id: account.id });
-  }
-  return { keys, failed };
-}
 
 function fileStamp(file) {
   try {
@@ -581,6 +576,33 @@ function removeStateFiles(dir) {
     try {
       unlinkSync(join(dir, name));
     } catch { /* already gone */ }
+  }
+}
+
+// Response headers that describe retries and rate limits; no other response header is recorded.
+const RECORDED_ANSWER_HEADER = /^(?:retry-after|x-should-retry)$|^anthropic-ratelimit-/;
+
+// One JSON row per provider answer to POST /v1/messages (--record-headers-file): the agent id of
+// the request, whether it carried a session id, the status and the recorded answer headers. Every
+// value goes through redactText, so a known secret never reaches the file, even when the provider
+// echoes it. A write failure is logged and never changes the answer to the client.
+function recordAnswer(file, secrets, logger, requestHeaders, status, answerHeaders) {
+  const headers = {};
+  for (const [name, value] of Object.entries(answerHeaders)) {
+    if (RECORDED_ANSWER_HEADER.test(name)) headers[name] = redactText(String(value), secrets);
+  }
+  const agentId = requestHeaders['x-claude-code-agent-id'];
+  const row = {
+    ts: new Date().toISOString(),
+    status,
+    agentId: typeof agentId === 'string' ? redactText(agentId, secrets) : null,
+    sessionIdPresent: requestHeaders['x-claude-code-session-id'] !== undefined,
+    responseHeaders: headers,
+  };
+  try {
+    appendFileSync(file, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+  } catch (error) {
+    logger.line(`answer record write failed: ${error.code ?? 'error'}`);
   }
 }
 
@@ -698,9 +720,9 @@ function wireRoute(models, method, pathOnly, body, ids) {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const wireApi = wire.wireApiFor(models, parsed.model);
   if (wireApi === 'anthropic') return null;
-  const prepared = wire.prepareRequest(wireApi, parsed, ids);
+  const prepared = wireApi === 'kiro' ? kiroWire.prepareRuntimeRequest(parsed, ids) : wire.prepareRequest(wireApi, parsed, ids);
   return {
-    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: parsed.stream === true, ids,
   };
 }
 
@@ -762,9 +784,10 @@ function streamTranslated(res, upstreamRes, translator) {
     };
     const decoder = new StringDecoder('utf8');
     write(translator.start());
-    upstreamRes.on('data', (chunk) => write(translator.push(decoder.write(chunk))));
+    // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
+    upstreamRes.on('data', (chunk) => write(translator.push(translator.binary ? chunk : decoder.write(chunk))));
     upstreamRes.once('end', () => {
-      write(translator.end(decoder.end()));
+      write(translator.end(translator.binary ? '' : decoder.end()));
       close();
     });
     upstreamRes.once('error', () => {
@@ -784,6 +807,39 @@ function streamTranslated(res, upstreamRes, translator) {
   });
 }
 
+// The stream translator of a translated route.
+function translatorFor(route) {
+  if (route.wireApi === 'kiro') return new kiroWire.KiroStream(route.model, route.ids);
+  return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids });
+}
+
+// A Kiro 200 answer read to its first frame: its failure (null when the answer is fine) and the response to answer with.
+async function kiroAnswer(real) {
+  const peeked = await kiroWire.peekException(real);
+  if (peeked.error) return { failure: peeked.error, upstreamRes: kiroFailureResponse(real, peeked.error) };
+  return { failure: null, upstreamRes: peeked.relay };
+}
+
+// Stands in for a Kiro answer that failed inside its 200 stream: the failure's status, no headers, and the real response's destroy.
+function kiroFailureResponse(real, failure) {
+  return { statusCode: failure.status, headers: {}, rawHeaders: [], destroy: () => real.destroy() };
+}
+
+// Statuses the proxy retries: throttling and server errors.
+const retryableStatus = (code) => code === 429 || (code >= 500 && code <= 599);
+
+// The first use of a Kiro model prints one notice: its requests carry the Kiro CLI identity. The marker keeps it to one time.
+function noteKiroFirstUse(stateDir) {
+  const marker = join(stateDir, 'kiro-notice');
+  if (existsSync(marker)) return;
+  process.stderr.write('provider-proxy: Kiro requests carry the Kiro CLI identity (origin KIRO_CLI and the Kiro CLI client headers); the switch is OMC_KIRO=1\n');
+  try {
+    writeAtomic(marker, '\n');
+  } catch {
+    // The notice is repeated next time when the state directory cannot be written.
+  }
+}
+
 // Answers a provider response to a translated request that is not retried.
 async function answerTranslated(res, upstreamRes, route, opts, secrets) {
   const code = upstreamRes.statusCode;
@@ -792,13 +848,16 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     return;
   }
   if (route.stream) {
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    await streamTranslated(res, upstreamRes, translatorFor(route));
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
   try {
     if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
-    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(buffer.toString('utf8')), route.model, route.ids));
+    const message = route.wireApi === 'kiro'
+      ? kiroWire.aggregate(buffer, route.model, route.ids)
+      : wire.toAnthropicResponse(route.wireApi, JSON.parse(buffer.toString('utf8')), route.model, route.ids);
+    sendJson(res, 200, message);
   } catch (error) {
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
     sendJson(res, 502, wireErrorBody(502, message));
@@ -947,6 +1006,7 @@ function forward(res, upstreamRes, heldChunks, complete) {
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
   const { key = null, pool = null, env = {} } = auth;
+  if (opts.profile && Object.values(opts.profile.models).some((entry) => entry && entry.wireApi === 'kiro')) noteKiroFirstUse(stateDir);
   const perAccount = pool ? opts.profile.accountPool.maxConcurrencyPerAccount : null;
   const limit = perAccount ?? opts.maxConcurrency;
   const secrets = pool ? pool.secrets : [key, clientToken];
@@ -1133,15 +1193,31 @@ function startServer(opts, auth, clientToken, onReady) {
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, payload, abort.signal);
+        // A Kiro attempt carries its own service headers, numbered like the Kiro CLI numbers its retries.
+        const attemptHeaders = route && route.wireApi === 'kiro'
+          ? { ...headers, ...kiroWire.serviceHeaders('GenerateAssistantResponse', key, { attempt: attempts, maxAttempts: Math.max(attempts, opts.retryMaxAttempts + 1) }) }
+          : headers;
+        const result = await attemptOnce(ctx, attemptHeaders, payload, abort.signal);
         if (result.aborted) return;
 
         let held = null;
         let heldStatus = 0;
         let timedOut = false;
         if (result.res) {
-          const upstreamRes = result.res;
+          const real = result.res;
+          // A Kiro answer can carry its failure in its first frame, behind a 200: that failure is answered with its own status.
+          const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
+          const failure = kiroCheck ? kiroCheck.failure : null;
+          if (failure && !retryableStatus(failure.status)) {
+            status = failure.status;
+            sendTranslatedError(res, kiroFailureResponse(real, failure), kiroWire.exceptionBody(failure), secrets);
+            return;
+          }
+          const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
           const code = upstreamRes.statusCode;
+          if (opts.recordHeadersFile && req.method === 'POST' && requestPath === '/v1/messages') {
+            recordAnswer(opts.recordHeadersFile, secrets, logger, req.headers, code, upstreamRes.headers);
+          }
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
@@ -1150,7 +1226,9 @@ function startServer(opts, auth, clientToken, onReady) {
             return;
           }
           heldStatus = code;
-          const read = await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
+          const read = failure
+            ? { chunks: [kiroWire.exceptionBody(failure)], complete: true }
+            : await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
           if (abort.signal.aborted) {
             upstreamRes.destroy();
             return;
@@ -1224,7 +1302,8 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, ctx, abort, key, account, session }) {
     const { opts: options, route } = ctx;
-    const headers = { ...buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method), ...extraHeaders };
+    const kiroHeaders = route && route.wireApi === 'kiro' ? kiroWire.serviceHeaders('GenerateAssistantResponse', key, { attempt: 1, maxAttempts: 1 }) : {};
+    const headers = { ...buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method), ...extraHeaders, ...kiroHeaders };
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1232,16 +1311,22 @@ function startServer(opts, auth, clientToken, onReady) {
       logger.line(`held status=${timedOut ? 504 : 502} account=${account} transport failure`);
       return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut };
     }
-    const upstreamRes = result.res;
+    const real = result.res;
+    const kiroCheck = ctx.route && ctx.route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
+    const failure = kiroCheck ? kiroCheck.failure : null;
+    const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
     const code = upstreamRes.statusCode;
     if (code >= 200 && code < 400) {
-      accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
+      const usage = accountsLib.usageFromHeaders(upstreamRes.headers);
+      accountsLib.markSuccess(pool.view(), env, { session, account, usedPercent: usage.usedPercent, resetAt: usage.resetAt, now: Date.now() });
       if (route) await answerTranslated(res, upstreamRes, route, options, secrets);
       else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
     if (code === 429) counters.rate_limit_429 += 1;
-    const read = await readHeld(upstreamRes, route ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    const read = failure
+      ? { chunks: [kiroWire.exceptionBody(failure)], complete: true }
+      : await readHeld(upstreamRes, route ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
     if (abort.signal.aborted) {
       upstreamRes.destroy();
       return { kind: 'aborted' };
@@ -1276,10 +1361,9 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // Sends a held answer (or the proxy's own error when the provider gave none) to the client.
   async function forwardAnswer(res, answer, route) {
-    if (answer.held && route) {
-      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secrets);
-    } else if (answer.held) {
-      await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
+    if (answer.held) {
+      if (route) sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secrets);
+      else await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
     } else {
       sendJson(res, answer.status, errorBody(answer.timedOut ? 'upstream timed out' : 'upstream unavailable'));
     }
@@ -1287,7 +1371,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // No free account: the last quota answer of the account whose bench ends first, with retry-after counted from now. Without
   // a kept answer a plain rate_limit_error. No provider request is made. Returns the status sent.
-  function answerExhausted(res, pick) {
+  function answerExhausted(res, pick, route) {
     const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
     const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
     if (!record) {
@@ -1295,6 +1379,10 @@ function startServer(opts, auth, clientToken, onReady) {
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(seconds), 'content-length': Buffer.byteLength(text) });
       res.end(text);
       return 429;
+    }
+    if (route) {
+      sendTranslatedError(res, { statusCode: record.status, headers: { 'retry-after': String(seconds) } }, Buffer.from(record.body), secrets);
+      return record.status;
     }
     const headers = [];
     for (let i = 0; i < record.headers.length; i += 2) {
@@ -1331,7 +1419,7 @@ function startServer(opts, auth, clientToken, onReady) {
           await forwardAnswer(res, final, ctx.route);
           return { status: final.status, attempts };
         }
-        return { status: answerExhausted(res, pick), attempts };
+        return { status: answerExhausted(res, pick, ctx.route), attempts };
       }
       const account = pick.account;
       if (previous !== null && previous !== account) counters.rotations += 1;
@@ -1653,6 +1741,7 @@ function serverArguments(opts, tokenFile) {
   for (const pattern of opts.patternSources) args.push('--non-retryable-pattern', pattern);
   if (!opts.hostCheck) args.push('--no-host-check');
   if (tokenFile) args.push('--client-token-file', tokenFile);
+  if (opts.recordHeadersFile) args.push('--record-headers-file', opts.recordHeadersFile);
   return args;
 }
 

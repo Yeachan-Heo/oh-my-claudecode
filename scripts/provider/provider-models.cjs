@@ -2,16 +2,24 @@
 'use strict';
 // Model discovery for OpenAI-compatible endpoints. `discover` lists the model ids that a profile's base URL serves
 // (GET {baseUrl}/models); `detect` looks for a local engine on its default address. A keyless profile (apiKey none) sends
-// no credential. Each address gets 3 seconds. Errors go to stderr and never contain the key.
+// no credential. Each address gets 3 seconds. Errors go to stderr and never contain the key. A profile with a kiro model
+// lists the Kiro roster (ListAvailableModels, paged by nextToken) and caches it per key and region in the state directory;
+// the cache file is named by a hash of the key and region, and the key is never written.
 // Exit codes: 0 done, 1 no usable answer, 2 bad configuration or arguments.
 //
 //   provider-models.cjs discover --profile <name> [--file <profiles file>] [--json]
 //   provider-models.cjs detect [--json]
 
-const { isKeyless, loadProfile, ProfileError } = require('./lib/profile.cjs');
+const { createHash } = require('node:crypto');
+const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { isKeyless, loadProfile, ProfileError, stateDirOf } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
+const kiro = require('./lib/kiro-wire.cjs');
 
 const PROBE_TIMEOUT_MS = 3000;
+const KIRO_TIMEOUT_MS = 10000;
+const KIRO_RUNTIME = /^https:\/\/runtime\.([a-z]{2}(?:-[a-z0-9]+)+-\d+)\.kiro\.dev\/?$/;
 
 // Engines on their default addresses. Ollama takes its address from OLLAMA_HOST, as Ollama itself does.
 function defaultEngines(env = process.env) {
@@ -50,9 +58,64 @@ async function listModels(baseUrl, headers) {
   return body.data.map((entry) => entry && entry.id).filter((id) => typeof id === 'string' && id !== '');
 }
 
+const usesKiro = (profile) => Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro');
+
+// One ListAvailableModels page. The management host of the region answers; the key goes only in the Authorization header.
+async function kiroListPage(region, key, body) {
+  const url = `https://management.${region}.kiro.dev/`;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: kiro.serviceHeaders('ListAvailableModels', key),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(KIRO_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`cannot reach ${url}: ${error?.cause?.code ?? error?.name ?? 'error'}`);
+  }
+  if (!response.ok) throw new Error(`Kiro ListAvailableModels answered ${response.status}`);
+  try {
+    return await response.json();
+  } catch {
+    throw new Error('Kiro ListAvailableModels answered something other than JSON');
+  }
+}
+
+// The Kiro roster of a key in the profile's region: model ids from every page, cached per key and region.
+async function discoverKiro(profile, env, key) {
+  const match = KIRO_RUNTIME.exec(profile.baseUrl);
+  if (!match) throw new ProfileError('config', 'a kiro profile needs a baseUrl of the form https://runtime.<region>.kiro.dev/');
+  const region = match[1];
+  const scope = createHash('sha256').update(`${key}\u0000${region}`).digest('hex').slice(0, 32);
+  const dir = join(stateDirOf(profile, env), 'kiro-models');
+  const file = join(dir, `${scope}.json`);
+  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8')).models;
+  const ids = [];
+  const seen = new Set();
+  let nextToken;
+  do {
+    const page = await kiroListPage(region, key, { origin: kiro.KIRO_ORIGIN, ...(nextToken ? { nextToken } : {}) });
+    for (const raw of Array.isArray(page.models) ? page.models : []) {
+      if (raw && typeof raw.modelId === 'string' && raw.modelId !== '' && !ids.includes(raw.modelId)) ids.push(raw.modelId);
+    }
+    nextToken = typeof page.nextToken === 'string' && page.nextToken !== '' && !seen.has(page.nextToken) ? page.nextToken : undefined;
+    if (nextToken) seen.add(nextToken);
+  } while (nextToken);
+  if (ids.length === 0) throw new Error('Kiro ListAvailableModels answered no models');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${JSON.stringify({ models: ids })}\n`, { mode: 0o600 });
+  return ids;
+}
+
 // Model ids of a profile. A keyed profile sends its key through the key helper; a keyless one sends nothing.
 async function discover(env, { name, file }) {
   const profile = loadProfile(env, { name, file }).profile;
+  if (usesKiro(profile)) {
+    const read = readKey(profile, env);
+    if (read.error) throw new Error(read.error);
+    return discoverKiro(profile, env, read.key);
+  }
   const headers = {};
   if (!isKeyless(profile)) {
     const read = readKey(profile, env);

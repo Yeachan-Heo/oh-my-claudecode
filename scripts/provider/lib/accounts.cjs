@@ -1,8 +1,9 @@
 'use strict';
 // Account pool core: the state of the provider accounts of a profile and the rules that pick an account for a session.
 // The state lives in <stateDir>/accounts/ (directory mode 0700):
-//   state.json        session -> account and soft pin, benches per account and per model, last usage, throttle and 403
-//                     counters, worker leases
+//   state.json        session -> account and soft pin, benches per account and per model, benchedUntil per account (the
+//                     end of its last account bench), usage per account (percent and reset, from the answer headers), throttle
+//                     and 403 counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
 //   agents/<session>/ per-agent files of a session, removed with the session
 //   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
@@ -33,6 +34,12 @@ const COUNTER_FIELDS = ['throttle', 'forbidden', 'bodyPattern', 'throttleBenches
 const SESSION_TOUCH_MS = DAY_MS;
 // A state file written this recently is reread on every call: two writes of one size inside one clock tick can share a key.
 const RECENT_WRITE_MS = 2000;
+// Usage of an account that the answers do not tell: ranked as this, never as full.
+const UNKNOWN_USED_PERCENT = 50;
+// The answer headers that carry the usage of an account: the used percent and the reset (epoch seconds). A name stays null
+// until a recording of real answers from the owner's probe (scripts/provider/probe-foreign-token.sh) shows that the answers
+// carry it; a null name gives no usage.
+const USAGE_HEADERS = Object.freeze({ percent: null, resetAt: null });
 const SESSION_RE = /^(?!\.{1,2}$)(?!__proto__$)[A-Za-z0-9_.-]{1,128}$/;
 const REASON_RE = /^[a-z_]{1,32}$/;
 
@@ -49,7 +56,7 @@ const plainOr = (v) => (isPlain(v) ? v : {});
 const own = (object, key) => (object && Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined);
 
 function emptyState() {
-  return { version: 1, sessions: {}, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
+  return { version: 1, sessions: {}, bench: { accounts: {}, models: {} }, benchedUntil: {}, usage: {}, counters: {}, leases: {} };
 }
 
 function normalize(raw) {
@@ -59,6 +66,7 @@ function normalize(raw) {
     version: 1,
     sessions: plainOr(s.sessions),
     bench: { accounts: plainOr(bench.accounts), models: plainOr(bench.models) },
+    benchedUntil: plainOr(s.benchedUntil),
     usage: plainOr(s.usage),
     counters: plainOr(s.counters),
     leases: plainOr(s.leases),
@@ -172,6 +180,12 @@ function checkNow(now) {
   return now;
 }
 
+// The usage source of a choice: null, or a function of an account id that returns the rank of the account (lower goes first).
+function checkUsageSource(usageSource) {
+  if (usageSource !== null && typeof usageSource !== 'function') throw new AccountsError('bad_argument', 'usageSource must be a function or null');
+  return usageSource;
+}
+
 const journalRow = (at, fields) => ({
   t: new Date(at).toISOString(),
   session: null,
@@ -209,18 +223,52 @@ function nearestReset(profile, state, model, now) {
   return nearest;
 }
 
+const compare = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
+
+// The free accounts in the order a new choice takes them, without `skip`. The preference list comes first: priority, and an
+// account over its own maxUsedPercent goes behind the others. Then the usage source (usageSource(id), a number where lower
+// goes first; none means every account is 0). Then the ranking mode: balanced takes the lowest usage,
+// earliest-reset takes the earliest reset and then the lowest usage. Then the account whose last bench ended first, then
+// the list order. Accounts that never had a bench come after the ones that did.
+function rankFree(profile, state, { model, now, skip, avoid, usageSource }) {
+  const entries = new Map(accountsOf(profile).map((entry) => [entry.id, entry]));
+  const byReset = profile.accountPool.ranking === 'earliest-reset';
+  const rows = accountOrder(profile)
+    .filter((id) => id !== skip && !avoid.includes(id) && blockOf(state, id, model, now) === null)
+    .map((id, index) => {
+      const entry = entries.get(id);
+      const usage = own(state.usage, id);
+      const percent = usage && usage.percent !== null ? usage.percent : null;
+      const over = percent !== null && entry.maxUsedPercent !== undefined && percent >= entry.maxUsedPercent;
+      return {
+        id,
+        index,
+        over: over ? 1 : 0,
+        priority: entry.priority ?? Infinity,
+        tier: usageSource ? usageSource(id) : 0,
+        resetAt: usage && usage.resetAt !== null && usage.resetAt !== undefined ? usage.resetAt : Infinity,
+        percent: percent ?? UNKNOWN_USED_PERCENT,
+        benched: own(state.benchedUntil, id) ?? Infinity,
+      };
+    });
+  rows.sort((x, y) =>
+    compare(x.over, y.over) || compare(x.priority, y.priority) || compare(x.tier, y.tier) || (byReset ? compare(x.resetAt, y.resetAt) : 0)
+    || compare(x.percent, y.percent) || compare(x.benched, y.benched) || compare(x.index, y.index));
+  return rows.map((row) => row.id);
+}
+
 // The account a session should use now. A soft pin keeps the pinned account while it is free; when it is benched the
 // session moves on (reason pinned_benched) and returns to the pin after the reset. Without a pin the session keeps its
-// account while it is free (sticky); a session with no account, or with a benched one, takes the first free account.
+// account while it is free (sticky); a session with no account, or with a benched one, takes the best ranked free account.
 // Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
-function choose(profile, state, { session, model, now, avoid = [] }) {
+function choose(profile, state, { session, model, now, avoid = [], usageSource = null }) {
   const order = accountOrder(profile);
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
   const pinned = entry?.pin?.account ?? null;
   // An account that left the profile is never chosen, even when the session still points at it.
   const free = (id) => order.includes(id) && !avoid.includes(id) && blockOf(state, id, model, now) === null;
-  const firstFree = (skip) => order.find((id) => id !== skip && free(id)) ?? null;
+  const firstFree = (skip) => rankFree(profile, state, { model, now, skip, avoid, usageSource })[0] ?? null;
   let account;
   let reason;
   if (pinned !== null) {
@@ -318,17 +366,18 @@ const exhaustedOf = (pick) => ({ ok: false, reason: 'exhausted', resetAt: pick.r
 // The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
 // account is the one whose bench ends first. A null session asks for the first free account and writes nothing. `avoid`
 // lists accounts that the caller has just seen fail without a bench; they are skipped for this choice only.
-function select(profile, env, { session, model = null, avoid = [], now = Date.now() } = {}) {
+function select(profile, env, { session, model = null, avoid = [], now = Date.now(), usageSource = null } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
+  checkUsageSource(usageSource);
   const skip = avoid.map((id) => checkAccount(profile, id));
   if (name === null) {
-    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip });
+    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip, usageSource });
     return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
   }
   return transact(profile, env, now, (state, at) => {
-    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
+    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip, usageSource });
     if (pick.account === null) return { result: exhaustedOf(pick), rows: [] };
     const entry = ensureSession(state, name, at);
     const rows = [];
@@ -341,6 +390,17 @@ function select(profile, env, { session, model = null, avoid = [], now = Date.no
   });
 }
 
+// The account a selection would give now, as select does, but nothing is written (a session keeps its account only when
+// select writes it). Same result shape as select.
+function next(profile, env, { session = null, model = null, now = Date.now(), usageSource = null } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkModel(model);
+  checkNow(now);
+  checkUsageSource(usageSource);
+  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: [], usageSource });
+  return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
+}
+
 // Writes one bench of an account (or of one of its models) and returns its journal rows. While a bench with the same
 // reason still stands, nothing is written: the first reset holds until it ends.
 function benchAccount(state, at, { session, account, model, reason, until, source }) {
@@ -349,6 +409,7 @@ function benchAccount(state, at, { session, account, model, reason, until, sourc
   const bench = { until, reason, reset: until };
   if (model === null) {
     state.bench.accounts[account] = bench;
+    state.benchedUntil[account] = until;
   } else {
     if (!own(state.bench.models, account)) state.bench.models[account] = {};
     state.bench.models[account][model] = bench;
@@ -425,15 +486,32 @@ function lastQuota(profile, env, account) {
   }
 }
 
-// A request of a session succeeded. The session gets its first account, the counters are cleared, and usage is kept
-// when it moved by at least one point.
-function markSuccess(profile, env, { session = null, account, usedPercent, now = Date.now() } = {}) {
+// The usage of an account read from the headers of one of its answers: { usedPercent, resetAt } (resetAt in milliseconds).
+// A value that the table does not name, that the answer lacks or that is out of range is undefined.
+function usageFromHeaders(headers, table = USAGE_HEADERS) {
+  const number = (name) => {
+    const raw = name && headers ? headers[name] : undefined;
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    return /^\d+(\.\d+)?$/.test(text) ? Number(text) : undefined;
+  };
+  const percent = number(table.percent);
+  const reset = number(table.resetAt);
+  return {
+    usedPercent: percent !== undefined && percent <= 100 ? percent : undefined,
+    resetAt: reset === undefined ? undefined : reset * 1000,
+  };
+}
+
+// A request of a session succeeded. The session gets its first account, the counters are cleared, and the usage of the
+// account is kept when it moved by at least one point or its reset changed.
+function markSuccess(profile, env, { session = null, account, usedPercent, resetAt, now = Date.now() } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkAccount(profile, account);
   checkNow(now);
   if (usedPercent !== undefined && !(Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100)) {
     throw new AccountsError('bad_argument', 'usedPercent must be a number from 0 to 100');
   }
+  if (resetAt !== undefined && !Number.isFinite(resetAt)) throw new AccountsError('bad_argument', 'resetAt must be a time in milliseconds');
   transact(profile, env, now, (state, at) => {
     const rows = [];
     if (name !== null) {
@@ -446,12 +524,54 @@ function markSuccess(profile, env, { session = null, account, usedPercent, now =
     }
     const counter = own(state.counters, account);
     if (counter) for (const field of COUNTER_FIELDS) counter[field] = 0;
-    if (usedPercent !== undefined) {
+    if (usedPercent !== undefined || resetAt !== undefined) {
       const previous = own(state.usage, account);
-      if (!previous || Math.abs(previous.percent - usedPercent) >= 1) state.usage[account] = { percent: usedPercent, at };
+      const next = {
+        percent: usedPercent ?? (previous ? previous.percent ?? null : null),
+        resetAt: resetAt ?? (previous ? previous.resetAt ?? null : null),
+        at,
+      };
+      const prevPercent = previous ? previous.percent ?? null : null;
+      const prevReset = previous ? previous.resetAt ?? null : null;
+      const moved = next.percent === null || prevPercent === null
+        ? next.percent !== prevPercent
+        : Math.abs(prevPercent - next.percent) >= 1;
+      if (!previous || moved || prevReset !== next.resetAt) state.usage[account] = next;
     }
     return { result: null, rows };
   });
+}
+
+// Reasons that name no account: pins and leases are session and worker bookkeeping, a release is not an account's reason.
+const NOT_ACCOUNT_REASONS = new Set(['pin', 'unpin', 'lease', 'release']);
+
+// The last reason of each account, read from the journal, newest row first (the rotated file is the older one). A row names
+// its account in `to`, and a bench row, which has no `to`, names it in `from`.
+function lastReasons(dir) {
+  const found = new Map();
+  for (const name of [JOURNAL_FILE, `${JOURNAL_FILE}.1`]) {
+    let text;
+    try {
+      text = readFileSync(join(dir, name), 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') continue;
+      throw error;
+    }
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (!lines[i]) continue;
+      let row;
+      try {
+        row = JSON.parse(lines[i]);
+      } catch {
+        continue; // a partly written last line
+      }
+      if (!row || NOT_ACCOUNT_REASONS.has(row.reason)) continue;
+      const id = row.to ?? row.from;
+      if (typeof id === 'string' && !found.has(id)) found.set(id, row.reason);
+    }
+  }
+  return found;
 }
 
 // The state of the pool for the status command: benches still in force, usage, counters, leases per account, and the pins.
@@ -459,6 +579,7 @@ function markSuccess(profile, env, { session = null, account, usedPercent, now =
 function status(profile, env, { now = Date.now() } = {}) {
   checkNow(now);
   const state = readState(accountsDir(profile, env));
+  const last = lastReasons(accountsDir(profile, env));
   const accounts = accountOrder(profile).map((id) => {
     const benched = [];
     const accountBench = own(state.bench.accounts, id);
@@ -470,6 +591,7 @@ function status(profile, env, { now = Date.now() } = {}) {
     const counter = own(state.counters, id);
     return {
       id,
+      last: last.get(id) ?? null,
       benched,
       usedPercent: usage ? usage.percent : null,
       usedAt: usage ? usage.at : null,
@@ -484,10 +606,18 @@ function status(profile, env, { now = Date.now() } = {}) {
   return { accounts, pins, sessions: Object.keys(state.sessions).length };
 }
 
+// Journal source of a change: the operation's name (markFailure, clearBench, ...), or 'session' when a session runs it.
+const SOURCE_RE = /^[A-Za-z_]{1,32}$/;
+function checkSource(source) {
+  if (typeof source !== 'string' || !SOURCE_RE.test(source)) throw new AccountsError('bad_argument', 'source must be a word of letters and _');
+  return source;
+}
+
 // Pins a session to an account. Only the soft pin exists here: strict pinning comes later and is refused.
-function pin(profile, env, { session, account, strict = false, now = Date.now() } = {}) {
+function pin(profile, env, { session, account, strict = false, source = 'pin', now = Date.now() } = {}) {
   checkName(session, 'session');
   checkAccount(profile, account);
+  checkSource(source);
   checkNow(now);
   if (strict === true) throw new AccountsError('bad_argument', 'strict pinning is not available yet; pin with strict false');
   if (strict !== false) throw new AccountsError('bad_argument', 'strict must be false');
@@ -496,32 +626,34 @@ function pin(profile, env, { session, account, strict = false, now = Date.now() 
     const previous = entry.pin ? entry.pin.account : null;
     if (previous === account) return { result: null, rows: [] };
     entry.pin = { account, strict: false };
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: account, reason: 'pin', source: 'pin' })] };
+    return { result: null, rows: [journalRow(at, { session, from: previous, to: account, reason: 'pin', source })] };
   });
 }
 
 // Removes the pin of a session. The journal row's from and to are the pinned account before and after (null after).
-function unpin(profile, env, { session, now = Date.now() } = {}) {
+function unpin(profile, env, { session, source = 'unpin', now = Date.now() } = {}) {
   checkName(session, 'session');
+  checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
     const entry = own(state.sessions, session);
     if (!entry || !entry.pin) return { result: null, rows: [] };
     const previous = entry.pin.account;
     delete entry.pin;
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source: 'unpin' })] };
+    return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source })] };
   });
 }
 
 // Clears benches: of one account (its account bench and every model bench), of one model of one account, or of all
 // accounts when no account is given. Each cleared bench is a journal row with the account in `to`.
-function clearBench(profile, env, { account = null, model = null, now = Date.now() } = {}) {
+function clearBench(profile, env, { account = null, model = null, source = 'clearBench', now = Date.now() } = {}) {
   if (account !== null) checkAccount(profile, account);
   checkModel(model);
+  checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
     const rows = [];
-    const cleared = (id, name, entry) => journalRow(at, { to: id, model: name, reason: 'bench_cleared', reset: entry.reset, source: 'clearBench' });
+    const cleared = (id, name, entry) => journalRow(at, { to: id, model: name, reason: 'bench_cleared', reset: entry.reset, source });
     const ids = account !== null
       ? [account]
       : [...new Set([...Object.keys(state.bench.accounts), ...Object.keys(state.bench.models)])];
@@ -590,12 +722,15 @@ module.exports = {
   AccountsError,
   sessionName,
   select,
+  next,
   markFailure,
   refuse,
   bodyPatternHits,
   saveLastQuota,
   lastQuota,
   markSuccess,
+  usageFromHeaders,
+  USAGE_HEADERS,
   status,
   pin,
   unpin,
