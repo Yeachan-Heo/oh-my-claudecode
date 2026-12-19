@@ -4,12 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  EMPTY_COST_FORECAST_STATE,
   advanceCostForecastState,
   projectCostCents,
   resolveCostForecastSettings,
   updateCostForecast,
   type CostForecastSettings,
+  type CostForecastState,
+  type CostMark,
 } from '../cost-forecast.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import type { TodoItem } from '../types.js';
@@ -20,57 +21,86 @@ const todos = (completed: number, total = 5): TodoItem[] =>
     status: i < completed ? 'completed' : 'pending',
   }));
 
+const stateWith = (baseUsd: number, marks: CostMark[]): CostForecastState => ({
+  lastDone: marks.length,
+  lastUsd: baseUsd,
+  baseUsd,
+  marks,
+});
+
 describe('advanceCostForecastState', () => {
-  const step = (state: typeof EMPTY_COST_FORECAST_STATE, done: number, usd: number, total = 5) =>
+  const step = (state: CostForecastState | null, done: number, usd: number, total = 5) =>
     advanceCostForecastState(state, { done, total, usd });
 
-  it('records a mark with the cost at the moment the completed count grows', () => {
-    expect(step(EMPTY_COST_FORECAST_STATE, 1, 0.4).marks).toEqual([{ done: 1, usd: 0.4 }]);
+  it('sets the base to the cost at the first read when there is no earlier state', () => {
+    expect(step(null, 0, 3.0)).toEqual({ lastDone: 0, lastUsd: 3.0, baseUsd: 3.0, marks: [] });
   });
 
-  it('keeps the marks while the count stays and tracks the latest cost', () => {
-    const second = step(step(EMPTY_COST_FORECAST_STATE, 1, 0.4), 2, 0.9);
-    const later = step(second, 2, 1.0);
+  it('records a mark with the cost at the moment the completed count grows, from the same base', () => {
+    const state = step(step(null, 0, 3.0), 1, 3.4);
+    expect(state.marks).toEqual([{ done: 1, usd: 3.4 }]);
+    expect(state.baseUsd).toBe(3.0);
+  });
+
+  it('keeps the marks and the base while the count stays and tracks the latest cost', () => {
+    const second = step(step(step(null, 0, 3.0), 1, 3.4), 2, 3.9);
+    const later = step(second, 2, 4.0);
     expect(later.marks).toEqual([
-      { done: 1, usd: 0.4 },
-      { done: 2, usd: 0.9 },
+      { done: 1, usd: 3.4 },
+      { done: 2, usd: 3.9 },
     ]);
-    expect(later.lastUsd).toBe(1.0);
+    expect(later.lastUsd).toBe(4.0);
+    expect(later.baseUsd).toBe(3.0);
   });
 
-  it('clears the marks when the cost falls (new session after /clear) and adds none', () => {
-    const state = step(step(step(EMPTY_COST_FORECAST_STATE, 1, 0.4), 2, 0.9), 2, 0.05);
-    expect(state.marks).toEqual([]);
+  it('follows the cost while the list is empty, so the base is the cost before the list appears', () => {
+    const state = step(step(null, 0, 2.0, 0), 0, 3.0, 0);
+    expect(step(state, 0, 3.0).baseUsd).toBe(3.0);
   });
 
-  it('clears the marks when the completed count falls (new list) and adds none', () => {
-    const state = step(step(EMPTY_COST_FORECAST_STATE, 2, 0.9), 1, 0.95);
-    expect(state.marks).toEqual([]);
+  it('clears the marks and sets a new base when the cost falls (new session after /clear)', () => {
+    const state = step(step(step(null, 0, 3.0), 2, 3.9), 2, 0.05);
+    expect(state).toEqual({ lastDone: 2, lastUsd: 0.05, baseUsd: 0.05, marks: [] });
   });
 
-  it('clears the marks for an empty list', () => {
-    const state = step(step(EMPTY_COST_FORECAST_STATE, 2, 0.9), 0, 0.95, 0);
-    expect(state).toEqual({ lastDone: 0, lastUsd: 0.95, marks: [] });
+  it('clears the marks and sets a new base when the completed count falls (new list)', () => {
+    const state = step(step(step(null, 0, 3.0), 2, 3.9), 1, 3.95);
+    expect(state).toEqual({ lastDone: 1, lastUsd: 3.95, baseUsd: 3.95, marks: [] });
+  });
+
+  it('clears the marks and sets a new base for an empty list', () => {
+    const state = step(step(step(null, 0, 3.0), 2, 3.9), 0, 3.95, 0);
+    expect(state).toEqual({ lastDone: 0, lastUsd: 3.95, baseUsd: 3.95, marks: [] });
   });
 });
 
 describe('projectCostCents', () => {
   it('needs at least two completed steps', () => {
-    expect(projectCostCents(40, 1, 5, [{ done: 1, usd: 0.4 }])).toBeNull();
+    expect(projectCostCents(340, 1, 5, stateWith(3.0, [{ done: 1, usd: 3.4 }]))).toBeNull();
   });
 
-  it('adds the average step cost times the steps left to the spent cost', () => {
+  it('adds the average spend per step on the list times the steps left to the spent cost', () => {
     expect(
-      projectCostCents(100, 2, 5, [
-        { done: 1, usd: 0.4 },
-        { done: 2, usd: 0.9 },
-      ]),
-    ).toBe(235);
+      projectCostCents(
+        390,
+        2,
+        5,
+        stateWith(3.0, [
+          { done: 1, usd: 3.4 },
+          { done: 2, usd: 3.9 },
+        ]),
+      ),
+    ).toBe(525);
+  });
+
+  it('counts the spend before the list out of the step average', () => {
+    // 3.00 spent before the list, then 2 steps for 1.00: 0.50 per step, so 1.50 for 3 steps left.
+    expect(projectCostCents(400, 2, 5, stateWith(3.0, [{ done: 2, usd: 4.0 }]))).toBe(550);
   });
 
   it('gives no forecast without a mark or with no step left', () => {
-    expect(projectCostCents(100, 2, 5, [])).toBeNull();
-    expect(projectCostCents(480, 5, 5, [{ done: 5, usd: 4.8 }])).toBeNull();
+    expect(projectCostCents(100, 2, 5, stateWith(0.4, []))).toBeNull();
+    expect(projectCostCents(480, 5, 5, stateWith(0.4, [{ done: 5, usd: 4.8 }]))).toBeNull();
   });
 });
 
@@ -128,10 +158,30 @@ describe('updateCostForecast across HUD reads', () => {
     rmSync(dirname(statePath()), { recursive: true, force: true });
   });
 
-  it('forecasts the rest of the run from the cost at the last completed step', () => {
-    expect(read(0.4, 1)).toMatchObject({ spentCents: 40, done: 1, total: 5, forecastCents: null });
-    read(0.9, 2);
-    expect(read(1.0, 2)).toMatchObject({ spentCents: 100, done: 2, total: 5, forecastCents: 235 });
+  it('forecasts from the spend on the list, not from the session cost before it', () => {
+    // 3.00 is spent before the list (exploration) and the list is empty at that read.
+    read(3.0, 0, settings(), 0);
+    expect(read(3.0, 0)).toMatchObject({ spentCents: 300, done: 0, total: 5, forecastCents: null });
+    expect(read(3.5, 1)).toMatchObject({ spentCents: 350, done: 1, total: 5, forecastCents: null });
+    expect(read(4.0, 2)).toMatchObject({ spentCents: 400, done: 2, total: 5, forecastCents: 550 });
+  });
+
+  it('does not flag a forecast under the ceiling once the pre-list spend is excluded', () => {
+    read(3.0, 0, settings(), 0);
+    read(3.5, 1);
+    expect(read(4.0, 2, settings({ ceilingCents: 800 }))).toMatchObject({ forecastCents: 550, overCeiling: false });
+  });
+
+  it('starts a new base for a second list in the same session', () => {
+    read(3.0, 0, settings(), 0);
+    read(3.0, 0);
+    read(3.5, 1);
+    read(4.0, 2);
+    read(5.0, 5);
+    expect(read(5.0, 0)).toMatchObject({ done: 0, forecastCents: null });
+    read(5.5, 1);
+    // Second list: base 5.00, 1.00 spent for 2 steps, so 0.50 per step, 1.50 for 3 steps left.
+    expect(read(6.0, 2)).toMatchObject({ spentCents: 600, done: 2, total: 5, forecastCents: 750 });
   });
 
   it('flags a forecast over the ceiling and not one under it', () => {
@@ -152,7 +202,7 @@ describe('updateCostForecast across HUD reads', () => {
     read(0.4, 1);
     read(0.9, 2);
     expect(read(0.05, 2)).toMatchObject({ spentCents: 5, forecastCents: null });
-    expect(JSON.parse(readFileSync(statePath(), 'utf8')).marks).toEqual([]);
+    expect(JSON.parse(readFileSync(statePath(), 'utf8'))).toMatchObject({ baseUsd: 0.05, marks: [] });
   });
 
   it('shows only the final cost once all steps are done', () => {
