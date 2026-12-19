@@ -285,7 +285,7 @@ export function preToolContentDecision(session, { toolName, toolInput }) {
   const undecided = skipped.find((rule) => rule.metadata.action === 'deny');
   if (undecided) {
     return {
-      deny: `${ruleText(undecided)}\n\nThe call is refused because this rule could not check it: the input is over 65536 characters or the rules ran out of their time budget.`,
+      deny: `${ruleText(undecided)}\n\nThe call is refused because this rule could not be checked: the input is over 65536 characters or the rules ran out of their time budget.`,
       remind: null,
     };
   }
