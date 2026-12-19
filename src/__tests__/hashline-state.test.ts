@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { snapshotTag } from '../../scripts/lib/edit-apply.mjs';
@@ -10,6 +10,7 @@ import { hashlineForRead, hashlineTagLine } from '../../scripts/lib/hashline-sta
 const INJECTOR = fileURLToPath(new URL('../../scripts/post-tool-rules-injector.mjs', import.meta.url));
 const DIST_DIRECTORY_HOOK = fileURLToPath(new URL('../../dist/hooks/directory-readme-injector/index.js', import.meta.url));
 const DIST_RULES_HOOK = fileURLToPath(new URL('../../dist/hooks/rules-injector/index.js', import.meta.url));
+const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const CONTEXT_LIMIT_CHARS = 9000;
 const NOT_INJECTED = /not injected to fit the context limit/i;
 
@@ -54,7 +55,8 @@ describe('hashlineForRead', () => {
 });
 
 describe('post-tool-rules-injector with OMC_HASHLINE', () => {
-  // Each run gets its own HOME and OMC state root, so no injected-path cache and no user rule leaks in between runs.
+  // Each run gets its own HOME, OMC state root and Claude config dir, so no injected-path cache and no user rule leaks in
+  // between runs or from the environment of the test run. The plugin root is this checkout, so the injector loads this dist.
   const run = (env: Record<string, string | undefined>, tool = 'Read', file = 'a.txt', session = 's2') => {
     if (!existsSync(join(root, 'a.txt'))) writeFileSync(join(root, 'a.txt'), '1\n2\n3\n');
     const input = JSON.stringify({
@@ -65,7 +67,16 @@ describe('post-tool-rules-injector with OMC_HASHLINE', () => {
     });
     const result = spawnSync(process.execPath, [INJECTOR], {
       input,
-      env: { ...process.env, DISABLE_OMC: '', HOME: root, OMC_HOME: join(root, 'omc'), ...env },
+      env: {
+        ...process.env,
+        DISABLE_OMC: '',
+        HOME: root,
+        OMC_HOME: join(root, 'omc'),
+        CLAUDE_CONFIG_DIR: join(root, '.claude-config'),
+        CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+        OMC_CONTEXT_TEXT_SANITIZE: undefined,
+        ...env,
+      },
       encoding: 'utf8',
     });
     return JSON.parse(result.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
@@ -101,21 +112,30 @@ describe('post-tool-rules-injector with OMC_HASHLINE', () => {
     },
   );
 
-  it.skipIf(!existsSync(DIST_RULES_HOOK) || !existsSync(DIST_DIRECTORY_HOOK))(
-    'keeps a tag line and a rule near the limit within 9000 characters, and names the README it leaves out',
+  it.skipIf(!existsSync(DIST_RULES_HOOK))(
+    'keeps the whole context within the 9000-character limit around the size where the rule stops fitting beside the tag line',
     () => {
       mkdirSync(join(root, '.git'));
       mkdirSync(join(root, '.claude', 'rules'), { recursive: true });
-      writeFileSync(join(root, '.claude', 'rules', 'style.md'), `---\nalwaysApply: true\n---\n${'R'.repeat(4000)}`);
       mkdirSync(join(root, 'sub'));
       writeFileSync(join(root, 'sub', 'a.txt'), '1\n2\n3\n');
-      writeFileSync(join(root, 'sub', 'README.md'), `${'D'.repeat(8000)}\n`);
-      const text = context(run({ OMC_HASHLINE: '1' }, 'Read', 'sub/a.txt'));
-      expect(text.length, 'the whole context').toBeLessThanOrEqual(CONTEXT_LIMIT_CHARS);
-      expect(text.startsWith(`[sub/a.txt#${snapshotTag('1\n2\n3\n')}]`), text.slice(0, 80)).toBe(true);
-      expect(text, 'the rule is injected whole').toContain('R'.repeat(4000));
-      expect(text.includes('D'.repeat(8000)) || NOT_INJECTED.test(text), 'the note is injected or named as left out').toBe(true);
+      const tag = `[sub/a.txt#${snapshotTag('1\n2\n3\n')}]`;
+      // The rule block is its header and its body; it is packed into the budget that the tag line leaves (9000 - tag - 2).
+      const ruleHeader = '\n\n[Rule: .claude/rules/style.md]\n[Match: alwaysApply]\n';
+      const edge = CONTEXT_LIMIT_CHARS - tag.length - 2 - ruleHeader.length;
+      const outcomes = new Set<string>();
+      for (let size = edge - 8; size <= edge + 8; size += 1) {
+        writeFileSync(join(root, '.claude', 'rules', 'style.md'), `---\nalwaysApply: true\n---\n${'R'.repeat(size)}`);
+        const text = context(run({ OMC_HASHLINE: '1' }, 'Read', 'sub/a.txt', `r-${size}`));
+        expect(text.length, `rule of ${size} characters`).toBeLessThanOrEqual(CONTEXT_LIMIT_CHARS);
+        expect(text.startsWith(tag), `rule of ${size} characters`).toBe(true);
+        const injected = text.includes('R'.repeat(size));
+        expect(injected || NOT_INJECTED.test(text), `rule of ${size} characters is injected whole or named as left out`).toBe(true);
+        outcomes.add(injected ? 'injected' : 'left out');
+      }
+      expect(outcomes, 'the sizes cross the edge').toEqual(new Set(['injected', 'left out']));
     },
+    120000,
   );
 
   it.skipIf(!existsSync(DIST_DIRECTORY_HOOK))(
@@ -124,10 +144,15 @@ describe('post-tool-rules-injector with OMC_HASHLINE', () => {
       mkdirSync(join(root, 'sub'));
       writeFileSync(join(root, 'sub', 'a.txt'), '1\n2\n3\n');
       const tag = `[sub/a.txt#${snapshotTag('1\n2\n3\n')}]`;
+      // The note is injected whole while its block fits beside the tag line. Its block is '\n\n[Project README: <path>]\n'
+      // and the file text, which is the size and one more character for the newline the file ends with. The edge is derived
+      // from the path of this test's temp root, so the sizes straddle it on any machine. Each size has its own session, so an
+      // injected note is not deduplicated away in a later step.
+      const notePath = join(root, 'sub', 'README.md');
+      const noteOverhead = '\n\n[Project README: ]\n'.length + 1;
+      const edge = CONTEXT_LIMIT_CHARS - tag.length - 2 - noteOverhead - notePath.length;
       const outcomes = new Set<string>();
-      // The note is injected whole while its block fits beside the tag line. The sizes straddle that edge for the temp
-      // paths of this test. Each size has its own session, so an injected note is not deduplicated away in a later step.
-      for (let size = 8900; size <= 8960; size += 2) {
+      for (let size = edge - 8; size <= edge + 8; size += 1) {
         writeFileSync(join(root, 'sub', 'README.md'), `${'n'.repeat(size)}\n`);
         const text = context(run({ OMC_HASHLINE: '1' }, 'Read', 'sub/a.txt', `s-${size}`));
         expect(text.length, `note of ${size} characters`).toBeLessThanOrEqual(CONTEXT_LIMIT_CHARS);
