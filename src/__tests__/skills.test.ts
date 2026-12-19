@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (96 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (97 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 98 entries: 96 canonical skills (88 + co-change + blue-green-deploy + pr-program + km + doc-delivery + whats-new + computer-use + agent-quality) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(98);
+      // 99 entries: 97 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + km + doc-delivery + whats-new + computer-use + agent-quality) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(99);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -160,6 +160,7 @@ describe('Builtin Skills', () => {
         'fix-ci',
         'fix-merge-conflicts',
         'get-pr-comments',
+        'goal-draft',
         'graph',
         'handoff',
         'harbor',
@@ -967,7 +968,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(96); // 88 + co-change + blue-green-deploy + pr-program + km + doc-delivery + whats-new + computer-use + agent-quality (manual skill, disable-model-invocation)
+      // 97 canonical skills: 88 + goal-draft + co-change + blue-green-deploy + pr-program + km + doc-delivery + whats-new + computer-use + agent-quality (manual skill, disable-model-invocation)
+      expect(names).toHaveLength(97);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1008,8 +1010,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; computer-use added with the qwen-cua-driver layer; agent-quality added with the agent-quality manual skill
-      expect(names).toHaveLength(98); // 96 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft added with the explicit goal drafting skill; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; computer-use added with the qwen-cua-driver layer; agent-quality added with the agent-quality manual skill
+      expect(names).toHaveLength(99); // 97 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
