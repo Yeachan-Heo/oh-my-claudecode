@@ -127,6 +127,22 @@ function git(repoRoot: string, args: string[], cwd = repoRoot): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
 }
 
+/** OMC_TEAM_STACK_BASE=1 enables base-ref validation and stacked task bases. Default off. */
+export function isStackBaseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_TEAM_STACK_BASE === '1';
+}
+
+/** Resolve a base ref to a full commit id, or throw stack_base_unresolved. Never falls back to HEAD. */
+function resolveStackBaseCommit(repoRoot: string, ref: string): string {
+  try {
+    return git(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
+  } catch {
+    const error = new Error(`stack_base_unresolved: cannot resolve base ref ${ref}`);
+    (error as Error & { code?: string }).code = 'stack_base_unresolved';
+    throw error;
+  }
+}
+
 function localBranchExists(repoRoot: string, branch: string): boolean {
   try {
     git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
@@ -571,6 +587,10 @@ export function ensureWorkerWorktree(
     return info;
   }
 
+  const baseRef = options.baseRef !== undefined && isStackBaseEnabled()
+    ? resolveStackBaseCommit(repoRoot, options.baseRef)
+    : options.baseRef;
+
   const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
   ensureDirWithMode(wtDir);
 
@@ -580,8 +600,8 @@ export function ensureWorkerWorktree(
       ? ['worktree', 'add', wtPath, branch]
       : options.resumeBranch !== undefined && originBranchExists(repoRoot, branch)
         ? ['worktree', 'add', '-b', branch, wtPath, `origin/${branch}`]
-        : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
-    : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
+        : ['worktree', 'add', '-b', branch, wtPath, baseRef ?? 'HEAD'])
+    : ['worktree', 'add', '--detach', wtPath, baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
 
   const info: EnsureWorkerWorktreeResult = {
@@ -620,6 +640,40 @@ export function createWorkerWorktree(
 interface WorkerRemovalOptions {
   /** The changes of a dirty worktree are preserved by a snapshot before removal (OMC_PRESERVE_DIRTY). */
   dirtyPreserved?: boolean;
+}
+
+function isAncestorCommit(cwd: string, ancestor: string, descendant: string): boolean {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd, stdio: 'pipe', windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast-forward a clean worker worktree onto the branch of the worker that owns its base task, so a stacked
+ * task starts from that worker's commits. Throws stack_base_unavailable when the worktree is missing or dirty,
+ * the base branch does not exist, or HEAD is not an ancestor of the base branch. Never rebases or merges.
+ */
+export function advanceWorkerWorktreeToBase(
+  teamName: string,
+  workerName: string,
+  repoRoot: string,
+  baseWorkerName: string,
+): void {
+  const fail = (reason: string): never => {
+    const error = new Error(`stack_base_unavailable: ${reason}`);
+    (error as Error & { code?: string }).code = 'stack_base_unavailable';
+    throw error;
+  };
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  if (!existsSync(wtPath)) fail(`no worktree for ${workerName}`);
+  if (isWorktreeDirty(wtPath)) fail(`worktree of ${workerName} has uncommitted changes`);
+  const baseBranch = getBranchName(teamName, baseWorkerName);
+  if (!localBranchExists(repoRoot, baseBranch)) fail(`base branch ${baseBranch} does not exist`);
+  if (!isAncestorCommit(wtPath, 'HEAD', baseBranch)) fail(`HEAD of ${workerName} is not an ancestor of ${baseBranch}`);
+  git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
 }
 
 /**

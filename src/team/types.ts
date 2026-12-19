@@ -127,6 +127,8 @@ export interface TeamTask {
   metadata?: Record<string, unknown>;
   blocked_by?: string[];
   depends_on?: string[];
+  /** Named worktree mode only: a task in depends_on whose worker commit this task's worktree starts from. */
+  base_task_id?: string;
   version?: number;
   claim?: TeamTaskClaim;
   created_at: string;
@@ -737,7 +739,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found'; dependencies?: string[] };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[] };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =

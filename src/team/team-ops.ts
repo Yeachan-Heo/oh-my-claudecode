@@ -15,6 +15,7 @@ import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promi
 import { dirname, join } from 'node:path';
 
 import { TeamPaths, absPath } from './state-paths.js';
+import { advanceWorkerWorktreeToBase, isStackBaseEnabled } from './git-worktree.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
@@ -497,6 +498,17 @@ export async function teamWriteWorkerInbox(
 // Task operations
 // ---------------------------------------------------------------------------
 
+/** base_task_id is a named-mode, switch-gated, depends_on-only field: reject any other shape at creation. */
+function assertStackBaseTask(
+  task: { depends_on?: string[]; base_task_id?: string },
+  worktreeMode: TeamConfig['worktree_mode'],
+): void {
+  if (task.base_task_id === undefined) return;
+  if (!isStackBaseEnabled()) throw new Error('stack_base_disabled');
+  if (worktreeMode !== 'named') throw new Error('stack_base_requires_named_mode');
+  if (!task.depends_on?.includes(task.base_task_id)) throw new Error('stack_base_not_dependency');
+}
+
 export async function teamCreateTask(
   teamName: string,
   task: Omit<TeamTask, 'id' | 'created_at'>,
@@ -549,6 +561,7 @@ export async function teamCreateTask(
         id: nextId,
         ...requestedDependencies,
       }, 'invalid_task_dependencies');
+      assertStackBaseTask(task, revisioned.config.worktree_mode);
       const created = createTaskRecord(nextId, task);
       const normalized = normalizeTaskRecord(created);
       const serializedTask = JSON.stringify(normalized, null, 2);
@@ -670,6 +683,16 @@ export async function teamUpdateTask(
   throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
 
+/**
+ * Owner of the base task of a stacked task: undefined when the task has no base, null when the base has no owner yet.
+ */
+async function readStackBaseOwner(teamName: string, taskId: string, cwd: string): Promise<string | null | undefined> {
+  const task = await teamReadTask(teamName, taskId, cwd);
+  if (!task?.base_task_id) return undefined;
+  const base = await teamReadTask(teamName, task.base_task_id, cwd);
+  return base?.owner ?? null;
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -677,6 +700,7 @@ export async function teamClaimTask(
   expectedVersion: number | null,
   cwd: string,
 ): Promise<ClaimTaskResult> {
+  const baseOwner = await readStackBaseOwner(teamName, taskId, cwd);
   const config = await teamReadConfig(teamName, cwd);
   const governance = normalizeTeamGovernance(config?.governance, config?.policy);
   if (governance.plan_approval_required) {
@@ -716,6 +740,16 @@ export async function teamClaimTask(
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
     launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+    prepareWorktree: () => {
+      if (baseOwner === undefined) return true;
+      if (baseOwner === null || !isStackBaseEnabled()) return false;
+      try {
+        advanceWorkerWorktreeToBase(teamName, workerName, cwd, baseOwner);
+        return true;
+      } catch {
+        return false;
+      }
+    },
   });
 }
 
