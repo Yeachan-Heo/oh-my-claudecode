@@ -223,12 +223,26 @@ describe('pr evidence upload', () => {
     expect(result.stderr).not.toContain(COOKIE);
   });
 
+  it('probe without the switch exits 2 before any request', async () => {
+    const err: string[] = [];
+    const code = await probePrEvidence({
+      prUrl: `${base}/o/r/pull/1`,
+      env: { OMC_GH_WEB_COOKIE_FILE: cookiePath },
+      baseUrl: base,
+      stdout: { write: () => true },
+      stderr: { write: (chunk: string) => err.push(chunk) },
+    });
+    expect(code).toBe(2);
+    expect(err.join('')).toContain('OMC_PR_EVIDENCE_UPLOAD=1');
+    expect(seen).toHaveLength(0);
+  });
+
   it('probe prints key names of the upload policy and no values, and uploads nothing', async () => {
     const out: string[] = [];
     const err: string[] = [];
     const code = await probePrEvidence({
       prUrl: `${base}/o/r/pull/1`,
-      env: { OMC_GH_WEB_COOKIE_FILE: cookiePath },
+      env: { OMC_PR_EVIDENCE_UPLOAD: '1', OMC_GH_WEB_COOKIE_FILE: cookiePath },
       baseUrl: base,
       stdout: { write: (chunk: string) => out.push(chunk) },
       stderr: { write: (chunk: string) => err.push(chunk) },

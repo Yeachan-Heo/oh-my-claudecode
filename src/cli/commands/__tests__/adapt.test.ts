@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,7 +6,7 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { adaptCommand } from '../adapt.js';
 
 const OWNERS = ['omc-owned', 'shared-contract', 'target-observed'];
-const ENV_KEYS = ['OMC_STATE_DIR', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'HERMES_HOME'];
+const ENV_KEYS = ['OMC_STATE_DIR', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG'];
 
 let tmp: string;
 let cwd: string;
@@ -44,6 +44,7 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation((message?: unknown) => {
     logged.push(String(message));
   });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
 afterEach(() => {
@@ -70,20 +71,9 @@ describe('omc adapt herdr', () => {
     expect(report.env.paneId).toBe('w1:p1');
   });
 
-  it('init --write changes only the adapters/herdr tree', async () => {
+  it('has no init op: exits 2 and writes nothing under the state root', async () => {
     const before = contents(stateRoot);
-    const code = await adaptCommand('herdr', 'init', { write: true, cwd });
-    expect(code).toBe(0);
-    const after = contents(stateRoot);
-    const added = Object.keys(after).filter((file) => !(file in before));
-    expect(added.length).toBeGreaterThan(0);
-    for (const file of added) expect(file.startsWith(join('adapters', 'herdr') + '/')).toBe(true);
-    for (const file of Object.keys(before)) expect(after[file]).toBe(before[file]);
-  });
-
-  it('init without --write writes nothing', async () => {
-    const before = contents(stateRoot);
-    expect(await adaptCommand('herdr', 'init', { cwd })).toBe(0);
+    expect(await adaptCommand('herdr', 'init', { cwd })).toBe(2);
     expect(contents(stateRoot)).toEqual(before);
     expect(existsSync(join(stateRoot, 'adapters'))).toBe(false);
   });
@@ -118,24 +108,14 @@ describe('omc adapt openclaw', () => {
   });
 });
 
-describe('omc adapt hermes', () => {
-  it('probe lists the files under HERMES_HOME and changes nothing there', async () => {
-    const home = join(tmp, 'hermes');
-    mkdirSync(join(home, 'sessions'), { recursive: true });
-    writeFileSync(join(home, 'config.yaml'), 'model: x\n');
-    process.env.HERMES_HOME = home;
-    const before = readFileSync(join(home, 'config.yaml'), 'utf8');
-    expect(await adaptCommand('hermes', 'probe', { json: true, cwd })).toBe(0);
-    const report = JSON.parse(output());
-    expect(report.present).toBe(true);
-    expect(report.entries).toEqual(expect.arrayContaining(['config.yaml', 'sessions']));
-    expect(readFileSync(join(home, 'config.yaml'), 'utf8')).toBe(before);
-    expect(statSync(home).isDirectory()).toBe(true);
-  });
-});
-
 describe('omc adapt argument handling', () => {
   it('exits 2 for an unknown target', async () => {
     expect(await adaptCommand('nope', 'status', { json: true, cwd })).toBe(2);
+  });
+
+  it('exits 2 for the removed hermes target and writes nothing', async () => {
+    const before = contents(stateRoot);
+    expect(await adaptCommand('hermes', 'probe', { json: true, cwd })).toBe(2);
+    expect(contents(stateRoot)).toEqual(before);
   });
 });

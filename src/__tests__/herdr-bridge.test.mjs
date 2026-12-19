@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -239,7 +239,19 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
 
 // Runs one real hook script with the bridge switched on. The payload is the stdin; the state root is under the test directory.
 function runHookScript(script, payload) {
-  const env = { ...process.env, ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: join(dir, 'omc-state') };
+  const home = join(dir, 'home');
+  mkdirSync(home, { recursive: true });
+  const env = {
+    ...process.env,
+    ...PANE_ENV,
+    HERDR_BIN_PATH: bin,
+    OMC_STATE_DIR: join(dir, 'omc-state'),
+    HOME: home,
+    USERPROFILE: home,
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+    XDG_CONFIG_HOME: join(home, '.config'),
+    OMC_HOOK_BACKGROUND_CHILD: '1',
+  };
   for (const key of ['CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS', 'HERDR_SOCKET_PATH']) delete env[key];
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(SCRIPTS_DIR, script)], { cwd: dir, env });
@@ -277,11 +289,32 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
-  it('session-start reports working on SessionStart', async () => {
+  it('session-start reports idle on a startup, which waits for the first prompt', async () => {
     await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq 1',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('session-start reports working on a compaction, which runs mid-turn', async () => {
+    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'compact' });
     expect(readArgv()).toEqual([
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq 1',
     ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('hook side effects stay in the sandbox home, not the developer home', async () => {
+    const realStats = join(homedir(), '.claude', '.session-stats.json');
+    const realHistory = join(homedir(), '.bash_history');
+    const snapshot = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null);
+    const before = [snapshot(realStats), snapshot(realHistory)];
+    await runHookScript('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'echo sandbox-probe' },
+      tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false },
+    });
+    expect([snapshot(realStats), snapshot(realHistory)]).toEqual(before);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('session-end releases the pane on SessionEnd when no workflow is active', async () => {
