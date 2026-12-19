@@ -289,39 +289,63 @@ describe('cache occupancy registry', () => {
     });
 
   // A foreign record (another place, no place, or a machine whose id nothing names) is never judged by a probe. It is removed 30 days past its
-  // updatedAt, so a record that nothing can judge does not keep its plugin root, or the registry as unavailable, for ever.
+  // updatedAt, so a record that nothing can judge does not keep its plugin root, or the registry as unavailable, for ever. A record this process
+  // publishes names its place as the publisher wrote it: on a machine that names nothing that place is foreign too, and on a named machine it is local.
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
   ])('removes a foreign record 30 days past its updatedAt and keeps a younger one, for %s', async (_name, path) => {
-    const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
+    const mod = path ? await import(path) : { publishCacheOccupancy, readOccupiedPluginRoots };
     const registry = join(dir, '.omc', 'cache-occupancy');
+    const checkout = join(dir, 'checkout');
     mkdirSync(registry, { recursive: true });
+    mkdirSync(checkout, { recursive: true });
     const exited = spawnSync(process.execPath, ['-e', '']).pid;
     const day = 24 * 60 * 60 * 1000;
+    const clearRegistry = () => { for (const name of readdirSync(registry)) rmSync(join(registry, name)); };
     // The root lies outside the cache, so a record that is kept also makes the registry unavailable.
-    const outcome = (ageDays: number, fields: Record<string, unknown>, unknownMachine = false) => {
-      for (const name of readdirSync(registry)) rmSync(join(registry, name));
+    const outcome = (ageDays: number, fields: Record<string, unknown>) => {
+      clearRegistry();
       const file = join(registry, `${'a'.repeat(64)}.json`);
-      writeFileSync(file, JSON.stringify({ version: 1, pid: exited, processStartIdentity: 'start', pluginRoot: join(dir, 'checkout'), updatedAt: new Date(Date.now() - ageDays * day).toISOString(), ...fields }));
-      if (unknownMachine) { readFailures.set('/etc/machine-id', 'ENOENT'); readFailures.set('/var/lib/dbus/machine-id', 'ENOENT'); }
+      writeFileSync(file, JSON.stringify({ version: 1, pid: exited, processStartIdentity: 'start', pluginRoot: checkout, updatedAt: new Date(Date.now() - ageDays * day).toISOString(), ...fields }));
+      const { unavailable } = mod.readOccupiedPluginRoots(dir);
+      return { kept: existsSync(file), unavailable };
+    };
+    // A record this process publishes, aged. Unnamed: no machine id file is readable, so the record is foreign to this machine. Named: the record is local.
+    const own = async (ageDays: number, unnamed: boolean, pid?: number) => {
+      clearRegistry();
+      machineId.value = unnamed ? '' : 'id-of-this-machine';
+      if (unnamed) { readFailures.set('/etc/machine-id', 'ENOENT'); readFailures.set('/var/lib/dbus/machine-id', 'ENOENT'); }
       try {
-        const { unavailable } = read(dir);
+        expect(await mod.publishCacheOccupancy(checkout, dir)).toBe(true);
+        const file = join(registry, readdirSync(registry)[0]);
+        const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        writeFileSync(file, JSON.stringify({ ...record, pid: pid ?? record.pid, updatedAt: new Date(Date.now() - ageDays * day).toISOString() }));
+        const { unavailable } = mod.readOccupiedPluginRoots(dir);
         return { kept: existsSync(file), unavailable };
-      } finally { readFailures.clear(); }
+      } finally {
+        readFailures.clear();
+        machineId.value = '';
+      }
     };
     expect({
       anotherHost40Days: outcome(40, { host: 'another-machine|pid:[4026539999]' }),
       noHost40Days: outcome(40, {}),
-      unknownMachine40Days: outcome(40, { host: 'another-machine|pid:[4026539999]' }, true),
+      ownUnnamed40Days: await own(40, true),
+      ownUnnamed29Days: await own(29, true),
       anotherHost29Days: outcome(29, { host: 'another-machine|pid:[4026539999]' }),
       noHost1Day: outcome(1, {}),
+      ownNamed40Days: await own(40, false),
+      ownNamedDead40Days: await own(40, false, exited),
     }).toEqual({
       anotherHost40Days: { kept: false, unavailable: false },
       noHost40Days: { kept: false, unavailable: false },
-      unknownMachine40Days: { kept: false, unavailable: false },
+      ownUnnamed40Days: { kept: false, unavailable: false },
+      ownUnnamed29Days: { kept: true, unavailable: true },
       anotherHost29Days: { kept: true, unavailable: true },
       noHost1Day: { kept: true, unavailable: true },
+      ownNamed40Days: { kept: true, unavailable: false },
+      ownNamedDead40Days: { kept: false, unavailable: false },
     });
   });
 
