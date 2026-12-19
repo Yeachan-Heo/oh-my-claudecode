@@ -52,6 +52,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { deliveryCheckCommand } from './commands/delivery.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1403,6 +1404,25 @@ planCmd
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
+  });
+
+// Delivery check: runs OMC_DELIVERY_CHECK_COMMAND for a review, merge or push stage (reads the repository only).
+const deliveryCmd = program
+  .command('delivery')
+  .description('Delivery checks run before review, merge or push');
+
+deliveryCmd
+  .command('check')
+  .description('Run the configured delivery check for a stage (exit 0 only when accepted)')
+  .requiredOption('--stage <stage>', 'Stage to check: review, merge or push')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc delivery check --stage review           Check the review stage
+  $ omc delivery check --stage push --json      Output the verdict as JSON`)
+  .action((options, command) => {
+    const exitCode = deliveryCheckCommand({ stage: options.stage, json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).

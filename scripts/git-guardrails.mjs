@@ -26,8 +26,9 @@
  */
 
 import process from 'node:process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { resolve } from 'path';
+import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import {
@@ -39,7 +40,7 @@ import {
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
-const LABELS = {
+export const LABELS = {
   push: 'git push',
   hardReset: 'git reset --hard',
   clean: 'git clean -f',
@@ -1088,6 +1089,34 @@ function moveLocation(location, tokens, grouped) {
   return location;
 }
 
+// Every label the command carries, not only the first one. The delivery check (scripts/delivery-check-hook.mjs) uses it to find a push
+// or a merge in a chain such as `npm test && git push`. It never blocks anything: the guard above keeps its own verdict.
+export const MERGE_LABEL = 'gh pr merge';
+
+function isGhPrMerge(tokens) {
+  let index = 0;
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) index += 1;
+  const executable = tokens[index]?.split(/[\\/]/).pop().toLowerCase();
+  return (executable === 'gh' || executable === 'gh.exe') && tokens[index + 1] === 'pr' && tokens[index + 2] === 'merge';
+}
+
+export function commandLabels(command) {
+  const labels = [];
+  const add = (label) => {
+    if (label && !labels.includes(label)) labels.push(label);
+  };
+  const commands = shellCommands(command);
+  for (let index = 0; index < commands.length; index += 1) {
+    const tokens = commands[index];
+    const nestedCommand = shellCommand(tokens);
+    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
+    add(destructiveLabel(tokens));
+    if (isGhPrMerge(tokens)) add(MERGE_LABEL);
+  }
+  add(parsedDestructiveLabel(command));
+  return labels;
+}
+
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
 function isDescriptorName(token) {
   return (
@@ -1303,4 +1332,13 @@ function preservedNote(snapshot) {
   return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
-await main();
+// Entry-point check: importing this module (the delivery check reads commandLabels) must not run the guard or read stdin.
+function isEntryPoint() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) await main();
