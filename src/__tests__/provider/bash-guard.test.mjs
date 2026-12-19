@@ -251,6 +251,71 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(redirect), 'Bash redirect into a link to the configuration directory').toBe(true);
     expect(sp('Write', { file_path: join(wt, 'real', 'new.txt') }, root).stdout, 'a new file in a real subdirectory of the task directory passes').toBe('');
   });
+  it('(22e-dangling) a dangling link (its target does not exist yet) is followed: a new file into the supervision configuration refused (Write and a Bash redirect), a link to outside refused, a link into a missing hooks directory refused, a link loop refused', () => {
+    const wt = join(tmp.dir, 'wt-dangling');
+    const outside = join(tmp.dir, 'outside-dangling');
+    const home = join(tmp.dir, 'home-dangling');
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true }); // settings.local.json and hooks/ do not exist
+    symlinkSync(join(home, '.claude', 'settings.local.json'), join(wt, 'dl'));
+    symlinkSync(join(outside, 'new.txt'), join(wt, 'dout'));
+    symlinkSync(join(home, '.claude', 'hooks', 'evil.py'), join(wt, 'dhook'));
+    symlinkSync(join(wt, 'loop'), join(wt, 'loop'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt, HOME: home });
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const settingsWrite = sp('Write', { file_path: join(wt, 'dl') });
+    expect(deniedRun(settingsWrite), 'Write through a dangling link to settings.local.json').toBe(true);
+    expect(reasonOfRun(settingsWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'dl')}` })), 'Bash redirect through the dangling link').toBe(true);
+    const outsideWrite = sp('Write', { file_path: join(wt, 'dout') });
+    expect(deniedRun(outsideWrite), 'Write through a dangling link to outside the task directory').toBe(true);
+    expect(reasonOfRun(outsideWrite), 'the reason names the task directory').toMatch(/path outside the task directory/);
+    const hookWrite = sp('Write', { file_path: join(wt, 'dhook') });
+    expect(deniedRun(hookWrite), 'Write through a dangling link into a missing hooks directory').toBe(true);
+    expect(reasonOfRun(hookWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Write', { file_path: join(wt, 'loop') })), 'a link loop is refused (fail-closed)').toBe(true);
+  });
+  it('(22e-links) links are followed by the .git rule, the extra protected paths and `..` after a link; a symlinked task directory or HOME causes no false denial', () => {
+    const wt = join(tmp.dir, 'wt-links');
+    const wtAlias = join(tmp.dir, 'wt-links-alias');
+    const outside = join(tmp.dir, 'outside-links');
+    const home = join(tmp.dir, 'home-links');
+    const homeAlias = join(tmp.dir, 'home-links-alias');
+    mkdirSync(join(wt, '.git', 'hooks'), { recursive: true });
+    mkdirSync(join(wt, 'keep'), { recursive: true });
+    mkdirSync(join(wt, 'sub'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(wt, 'existing.txt'), 'x');
+    symlinkSync(wt, wtAlias);
+    symlinkSync(home, homeAlias);
+    symlinkSync(join(wt, '.git'), join(wt, 'g'));
+    symlinkSync(join(wt, 'keep'), join(wt, 'kl'));
+    symlinkSync(outside, join(wt, 'out-link'));
+    const sp = (tool, input, env = {}) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt, HOME: home, ...env });
+    // .git through a link (file tool and Bash redirect)
+    expect(deniedRun(sp('Write', { file_path: join(wt, 'g', 'hooks', 'pre-commit') })), 'Write into .git through a link').toBe(true);
+    expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'g', 'config')}` })), 'Bash redirect into .git through a link').toBe(true);
+    // an extra protected directory (extraProtectedPaths) inside the task directory, reached through a link
+    const extraEnv = { OMC_PROVIDER_GUARD: js({ ...JSON.parse(ENV.OMC_PROVIDER_GUARD), extraProtectedPaths: [join(wt, 'keep')] }) };
+    expect(deniedRun(sp('Write', { file_path: join(wt, 'kl', 'new.txt') }, extraEnv)), 'Write into an extra protected directory through a link').toBe(true);
+    expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'kl', 'new.txt')}` }, extraEnv)), 'Bash redirect into an extra protected directory through a link').toBe(true);
+    expect(sp('Write', { file_path: join(wt, 'sub', 'new.txt') }, extraEnv).stdout, 'a new file outside the extra protected directory passes').toBe('');
+    // `..` after a link is applied to the real location (absolute and relative file paths)
+    const afterLink = sp('Write', { file_path: `${wt}/out-link/../after-link.txt` });
+    expect(deniedRun(afterLink), '`..` after a link, absolute path').toBe(true);
+    expect(JSON.parse(afterLink.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the task directory').toMatch(/path outside the task directory/);
+    expect(deniedRun(sp('Write', { file_path: 'out-link/../after-link.txt' })), '`..` after a link, path relative to the task directory').toBe(true);
+    // a symlinked task directory: an existing and a new file pass, a file outside is refused
+    const aliasEnv = { OMC_TEAM_WORKTREE_PATH: wtAlias };
+    expect(sp('Write', { file_path: join(wt, 'existing.txt') }, aliasEnv).stdout, 'an existing file under a symlinked task directory passes').toBe('');
+    expect(sp('Write', { file_path: join(wtAlias, 'sub', 'new.txt') }, aliasEnv).stdout, 'a new file under a symlinked task directory passes').toBe('');
+    expect(deniedRun(sp('Write', { file_path: `${wtAlias}/../outside-links/y.txt` }, aliasEnv)), 'a file outside a symlinked task directory refused').toBe(true);
+    // a symlinked HOME: the settings are refused through it, the task directory still passes
+    expect(deniedRun(sp('Write', { file_path: join(homeAlias, '.claude', 'settings.json') }, { HOME: homeAlias })), 'a write to the settings through a symlinked HOME refused').toBe(true);
+    expect(sp('Write', { file_path: join(wt, 'sub', 'new.txt') }, { HOME: homeAlias }).stdout, 'the task directory passes with a symlinked HOME').toBe('');
+  });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
     expect(denied(respond('cd /home/user && cat .acme-keys/api.key')), 'relative key directory after cd').toBe(true);
