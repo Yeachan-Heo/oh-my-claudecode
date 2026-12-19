@@ -9,6 +9,7 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
+import { binaryTools } from './binary/tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -30,6 +31,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits several files in one call; apply_patch_undo reverts it.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read and text_edit handle files in any text encoding.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; other binary tools use it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 
@@ -47,6 +49,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ENCODING, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(encodingTools as unknown as ToolDef[], TOOL_CATEGORIES.ENCODING)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),

@@ -412,6 +412,20 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in tool error class (OMC_TOOL_ERROR_TRACE=1): one tool_error event in the session trace for each failed call,
+    // interrupts included. The classifier and the flow tracer load only with the variable set. Never affects the hook.
+    if (process.env.OMC_TOOL_ERROR_TRACE === '1' && data?.tool_name && typeof data?.error === 'string' && data.error) {
+      try {
+        const sessionId = resolveHookSessionId(data);
+        if (sessionId) {
+          const { classifyToolError, toolErrorExcerpt } = await import('./lib/tool-error-class.mjs');
+          const { recordToolError } = await import('../dist/hooks/subagent-tracker/flow-tracer.js');
+          const { error_class, shell_class } = classifyToolError(data.tool_name, data.error, { isInterrupt: data.is_interrupt === true });
+          recordToolError(data.cwd || data.directory || process.cwd(), sessionId, data.tool_name, error_class, toolErrorExcerpt(data.error), shell_class);
+        }
+      } catch { /* best-effort */ }
+    }
+
     // Official SDK fields (snake_case)
     const toolName = data.tool_name || '';
     const toolInput = data.tool_input;

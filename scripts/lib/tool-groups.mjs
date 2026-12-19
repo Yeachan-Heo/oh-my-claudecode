@@ -35,6 +35,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'patch': 'patch',
   'encoding': 'encoding',
+  'binary': 'binary',
   'artifact': 'artifact',
 };
 
@@ -53,6 +54,7 @@ const OPT_IN_GROUPS = [
   'image',
   'patch',
   'encoding',
+  'binary',
   'artifact',
 ];
 
