@@ -46,6 +46,11 @@ const { COMMAND_NAMES } = require('./lib/settings.cjs');
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const GENERAL_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s;|&]*\\/environ|\\.claude\\.json';
 const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*\\/environ|\\.claude\\.json';
+// The path as a file tool resolves it: the real path of an existing file, else the normalised path.
+const realOf = (p) => { try { return realpathSync(p); } catch { return normalize(p); } };
+// A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
+const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
+const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
 const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
 // Scope: a provider session (OMC_PROVIDER) applies every rule of the executor; an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER) reads
 // OMC_ACCOUNTS_GUARD and applies only the credential rules (credentialReason, fileReason). The account session is started by the user or the lead.
@@ -72,6 +77,16 @@ function guardConfig(env = process.env) {
   }
   const extra = [...derived.map(compilePattern), ...list(raw.extraProtectedPatterns, []).map(compilePattern)];
   const extraPaths = list(raw.extraProtectedPaths, []);
+  // An account session: the paths a file tool must not reach through a parent directory (a search or a listing of the parent returns the files in it). The
+  // key and profile files and the host config directory with its login file are reached by their parents; the accounts directory and the gateway proxy
+  // directory are reached by their parents and by everything under them. The paths are resolved as the file tools resolve them.
+  const protectedPaths = scope === 'credentials' ? [
+    ...list(raw.protectedFiles, []).map((path) => ({ path: realOf(path), inside: false })),
+    ...list(raw.protectedDirs, []).map((path) => ({ path: realOf(path), inside: true })),
+    ...(env.OMC_ACCOUNTS_STATE_DIR ? [{ path: realOf(env.OMC_ACCOUNTS_STATE_DIR), inside: true }] : []),
+    { path: realOf(env.CLAUDE_CONFIG_DIR?.trim() || join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude')), inside: false },
+    { path: realOf(join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude.json')), inside: false },
+  ] : [];
   const names = [...blocked].map(ESCAPE_RE).join('|');
   const launchers = [...blocked].filter((n) => COMMAND_NAMES.includes(n)).map(ESCAPE_RE).join('|'); // only the launcher files this package ships have a .cjs form
   return {
@@ -81,6 +96,7 @@ function guardConfig(env = process.env) {
     credentials: [new RegExp(GENERAL_CREDENTIAL_PATTERN), ...extra],
     fileCredentials: [new RegExp(GENERAL_FILE_CREDENTIAL_PATTERN), ...extra],
     extraPaths,
+    protectedPaths,
     ownPane: /\S/.test(env.TMUX ?? '') && /\S/.test(env.TMUX_PANE ?? ''), // TMUX_PANE names the pane of the worker and TMUX the server that holds it; a capture without a target needs both (the pairing is the guard's reading of tmux, not checked against its source)
     binary: names ? new RegExp(`(^|\\/)(${names})$` + (launchers ? `|(^|\\/)(${launchers})\\.cjs$` : '')) : /(?!)/,
   };
@@ -479,9 +495,19 @@ const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the sessio
 const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?<![\w./-])Env:/];
 const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
-// The printing forms: env prints when no command follows its options and assignments; export, declare and typeset print with -p or with no name; set prints with no argument.
+// The printing forms: env prints when no command follows its options and assignments (-u, -C and --unset, --chdir take an argument, which is no command; -S takes
+// the command line itself); export, declare and typeset print with -p or with no name; set prints with no argument.
+const ENV_OPTIONS_WITH_ARGUMENT = new Set(['-u', '--unset', '-C', '--chdir']);
 const printsEnvironment = (name, args) => {
-  if (name === 'env') return args.every((w) => w.startsWith('-') || isAssignment(w));
+  if (name === 'env') {
+    for (let k = 0; k < args.length; k++) {
+      const w = args[k];
+      if (w === '-S' || w === '--split-string') return args[k + 1] !== undefined && credentialEnvHit(args[k + 1]) !== null;
+      if (ENV_OPTIONS_WITH_ARGUMENT.has(w)) { k++; continue; }
+      if (!(w.startsWith('-') || isAssignment(w))) return false;
+    }
+    return true;
+  }
   if (name === 'export' || name === 'declare' || name === 'typeset') return args.every((w) => w.startsWith('-')) || args.includes('-p');
   if (name === 'set') return args.length === 0;
   return true;
@@ -681,11 +707,15 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const raw = typeof t.file_path === 'string' && t.file_path ? t.file_path : typeof t.notebook_path === 'string' && t.notebook_path ? t.notebook_path : typeof t.path === 'string' && t.path ? t.path : '';
   if (!raw) return null;
   const root = taskDirectory(env);
-  const absolute = isAbsolute(raw) ? raw : root ? join(root, raw) : null;
+  const base = root || (config.scope === 'credentials' ? process.cwd() : null); // an account session resolves a relative path against the directory of the hook
+  const absolute = isAbsolute(raw) ? raw : base ? join(base, raw) : null;
   if (!absolute) return null;
   let path; try { path = realpathSync(absolute); } catch { path = normalize(absolute); }
   if (config.fileCredentials.some((re) => re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
-  if (config.scope === 'credentials') return null; // an account session: the path rules are the executor's
+  if (config.scope === 'credentials') { // an account session: the path rules are the executor's, but a parent of a credential file is refused
+    if (config.protectedPaths.some((entry) => reaches(path, entry))) return 'a directory that holds credential files (the login of the host, the provider key and profile files, the gateway token, the accounts directory); read the file by its own name';
+    return null;
+  }
   if (!root) return null; // a session without executor variables: no path restriction (credentials checked above); writes to the supervision and .git are blocked by the write rule in guardResponse
   if (!underDirectory(path, root)) return `path outside the task directory (${root})`;
   const relative = path.slice(String(root).replace(/\/+$/, '').length).replace(/^\/+/, '');
