@@ -8,9 +8,9 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -25,7 +25,9 @@ import {
   PLAYWRIGHT_MCP_VERSION,
   redactUrl,
   resolveExecutable,
+  resolveNpx,
 } from '../../scripts/lib/browser-profiles.mjs';
+import { resolveAttachEndpoint, startTimeOf } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -88,11 +90,30 @@ if (!release) process.exit(0);
 const timer = setInterval(() => { if (fs.existsSync(release)) process.exit(0); }, 50);
 `);
 
-  // Fake claude: records every call.
+  // Fake claude: records every call and keeps the registry of MCP names. Like the real CLI, `mcp add` refuses a name
+  // that is already registered, and `mcp remove` refuses a name that is not.
   writeExecutable(join(bin, 'claude'), `
 const fs = require('fs');
 const path = require('path');
-fs.appendFileSync(path.join(process.env.FAKE_ROOT, 'claude-calls.log'), JSON.stringify(process.argv.slice(2)) + '\\n');
+const args = process.argv.slice(2);
+const root = process.env.FAKE_ROOT;
+fs.appendFileSync(path.join(root, 'claude-calls.log'), JSON.stringify(args) + '\n');
+const registry = path.join(root, 'claude-registry.json');
+const names = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')) : [];
+if (args[0] === 'mcp' && args[1] === 'add') {
+  if (names.includes('omc-browser')) {
+    console.error('MCP server omc-browser already exists in user config');
+    process.exit(1);
+  }
+  names.push('omc-browser');
+} else if (args[0] === 'mcp' && args[1] === 'remove') {
+  if (!names.includes('omc-browser')) {
+    console.error('No MCP server found with name: omc-browser');
+    process.exit(1);
+  }
+  names.splice(names.indexOf('omc-browser'), 1);
+}
+fs.writeFileSync(registry, JSON.stringify(names));
 `);
 
   return { root, home, bin, state };
@@ -119,6 +140,37 @@ function launcher(sb: Sandbox, args: string[], extra: Record<string, string> = {
     env: sandboxEnv(sb, extra),
     encoding: 'utf8',
     timeout: 60_000,
+  });
+}
+
+// A `run` session that the test awaits, with its output. Used where the test process must keep serving HTTP meanwhile.
+function runLauncher(sb: Sandbox, args: string[], extra: Record<string, string> = {}): Promise<{ status: number | null; output: string }> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: sb.root, env: sandboxEnv(sb, extra), stdio: 'pipe' });
+    let output = '';
+    child.stdout.on('data', (chunk) => (output += chunk));
+    child.stderr.on('data', (chunk) => (output += chunk));
+    child.on('exit', (status) => resolveRun({ status, output }));
+  });
+}
+
+/** A DevTools /json/version endpoint on a free loopback port, as a browser started with its own debugging port serves it. */
+function serveVersion(): Promise<{ server: Server; port: number }> {
+  let port = 0;
+  const server = createHttpServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/attach` }));
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+  return new Promise((resolveServe) => {
+    server.listen(0, '127.0.0.1', () => {
+      port = (server.address() as AddressInfo).port;
+      resolveServe({ server, port });
+    });
   });
 }
 
@@ -296,9 +348,20 @@ describe('launcher run, enable, disable, doctor', () => {
     expect(launcher(sb, ['disable']).status).toBe(0);
     const calls = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     expect(calls).toEqual([
+      // enable first drops any entry an earlier enable left; here there is none, so the removal finds nothing.
+      ['mcp', 'remove', 'omc-browser'],
       ['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', SCRIPT, 'run'],
       ['mcp', 'remove', 'omc-browser'],
     ]);
+  });
+
+  it('enable again replaces the entry of an earlier enable, so a plugin update that moved the script path takes effect', () => {
+    const sb = makeSandbox({ chrome: true });
+    expect(launcher(sb, ['enable']).status).toBe(0);
+    const again = launcher(sb, ['enable']);
+    expect(again.status, `${again.stdout}${again.stderr}`).toBe(0);
+    const adds = readLines(join(sb.root, 'claude-calls.log')).filter((line) => JSON.parse(line)[1] === 'add');
+    expect(adds).toHaveLength(2);
   });
 
   it('two run sessions on one profile start one Chrome; it stops with the last lease', async () => {
@@ -442,6 +505,116 @@ describe('launcher run, enable, disable, doctor', () => {
       bystander.kill();
     }
   }, 60_000);
+});
+
+describe('npx invocation', () => {
+  it('starts npx-cli.js under the node that runs the launcher on Windows, so no shell is needed', () => {
+    const execPath = join('nodejs', 'node.exe');
+    const cli = join('nodejs', 'node_modules', 'npm', 'bin', 'npx-cli.js');
+    expect(resolveNpx({ platform: 'win32', execPath, exists: (path) => path === cli })).toEqual({ command: execPath, prefix: [cli] });
+  });
+
+  it('refuses on Windows when npm is not installed next to the node binary', () => {
+    expect(resolveNpx({ platform: 'win32', execPath: join('nodejs', 'node.exe'), exists: () => false })).toBeNull();
+  });
+
+  it('finds npx on PATH elsewhere and reports none when PATH has no npx', () => {
+    const sb = makeSandbox({ chrome: false });
+    expect(resolveNpx({ env: { PATH: sb.bin }, platform: 'linux' })).toEqual({ command: join(sb.bin, 'npx'), prefix: [] });
+    expect(resolveNpx({ env: { PATH: '' }, platform: 'linux' })).toBeNull();
+  });
+});
+
+describe('attach endpoints', () => {
+  it('resolves a bare ws root through /json/version on the same host, and keeps the root when nothing answers', async () => {
+    const { server, port } = await serveVersion();
+    try {
+      expect(await resolveAttachEndpoint(`ws://127.0.0.1:${port}`)).toBe(`ws://127.0.0.1:${port}/devtools/browser/attach`);
+    } finally {
+      await closeServer(server);
+    }
+    const free = await findFreePort({ start: 19600, count: 100 });
+    expect(await resolveAttachEndpoint(`ws://127.0.0.1:${free}`)).toBe(`ws://127.0.0.1:${free}/`);
+  });
+
+  it('an attach session connects to its cdpUrl and leaves a browser recorded under its profile name running', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const { server, port } = await serveVersion();
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    try {
+      writeUserConfig(sb, { browser: { profiles: { remote: { mode: 'attach', cdpUrl: `http://127.0.0.1:${port}` } } } });
+      // A running browser recorded under the same profile name. An attach session must never signal it.
+      mkdirSync(browserStateDir(sb), { recursive: true });
+      writeFileSync(
+        join(browserStateDir(sb), 'remote.json'),
+        JSON.stringify({
+          chromePid: bystander.pid,
+          chromeStart: startTimeOf(bystander.pid as number),
+          port: 18899,
+          webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+          startedAt: new Date().toISOString(),
+        }),
+      );
+
+      const result = await runLauncher(sb, ['run', '--profile', 'remote'], { FAKE_NPX_ID: 'attach' });
+      expect(result.status, result.output).toBe(0);
+      const npxArgv: string[] = JSON.parse(readFileSync(join(sb.root, 'npx-attach.json'), 'utf8'));
+      expect(npxArgv).toContain(`ws://127.0.0.1:${port}/devtools/browser/attach`);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(0);
+      expect(isAlive(bystander.pid as number)).toBe(true);
+    } finally {
+      bystander.kill();
+      await closeServer(server);
+    }
+  }, 60_000);
+});
+
+describe('launcher recovery from stale state', () => {
+  it('starts Chrome again when the recorded Chrome pid is gone', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await new Promise((resolveExit) => gone.on('exit', resolveExit));
+    mkdirSync(browserStateDir(sb), { recursive: true });
+    writeFileSync(
+      join(browserStateDir(sb), 'omc.json'),
+      JSON.stringify({
+        chromePid: gone.pid,
+        chromeStart: '1',
+        port: 18899,
+        webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+        startedAt: new Date().toISOString(),
+      }),
+    );
+
+    const result = await runLauncher(sb, ['run'], { FAKE_NPX_ID: 'gone' });
+    expect(result.status, result.output).toBe(0);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+  }, 60_000);
+
+  it('drops the lease of a launcher that is gone and keeps the Chrome of a live session', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const live = startSession(sb, { FAKE_NPX_ID: 'live', FAKE_NPX_RELEASE: join(sb.root, 'release-live') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-live.json')));
+    const chromePid = stateFile(sb).chromePid;
+
+    const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await new Promise((resolveExit) => gone.on('exit', resolveExit));
+    const leases = join(browserStateDir(sb), 'omc', 'leases');
+    mkdirSync(leases, { recursive: true });
+    writeFileSync(
+      join(leases, `${gone.pid}-${gone.pid}.json`),
+      JSON.stringify({ ownerPid: gone.pid, runPid: gone.pid, createdAt: new Date().toISOString() }),
+    );
+
+    const result = await runLauncher(sb, ['run'], { FAKE_NPX_ID: 'quick' });
+    expect(result.status, result.output).toBe(0);
+    expect(readdirSync(leases).some((name) => name.startsWith(`${gone.pid}-`))).toBe(false);
+    expect(isAlive(chromePid)).toBe(true);
+
+    writeFileSync(join(sb.root, 'release-live'), '');
+    expect(await live.done).toBe(0);
+    await waitFor(() => !isAlive(chromePid));
+  }, 90_000);
 });
 
 describe('dialog guard', () => {
@@ -588,10 +761,10 @@ describe('browser launcher repo and install rules', () => {
       timeout: 60_000,
     });
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    const calls = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
-    expect(calls).toHaveLength(1);
-    expect(calls[0].slice(0, 7)).toEqual(['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node']);
-    expect(calls[0][8]).toBe('run');
+    const calls: string[][] = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
+    const add = calls.find((call) => call[1] === 'add');
+    expect(add?.slice(0, 7)).toEqual(['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node']);
+    expect(add?.[8]).toBe('run');
   }, 60_000);
 
   it('the dialog guard imports without packages and names the missing ws package when it starts', () => {

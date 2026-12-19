@@ -121,6 +121,18 @@ describe('planPatch', () => {
     expect(change.after).toBe('a\r\nB');
   });
 
+  it('leaves no carriage return when a hunk removes the last line of a CRLF file without a final newline', () => {
+    writeFileSync(join(dir, 'win.txt'), 'a\r\nb');
+    const [change] = plan(['*** Update File: win.txt', '@@', ' a', '-b']);
+    expect(change.after).toBe('a');
+  });
+
+  it('leaves no carriage return when a hunk removes the last two lines of a CRLF file without a final newline', () => {
+    writeFileSync(join(dir, 'win.txt'), 'a\r\nb\r\nc');
+    const [change] = plan(['*** Update File: win.txt', '@@', ' a', '-b', '-c']);
+    expect(change.after).toBe('a');
+  });
+
   it('gives the old last line of a CRLF file without a final newline its line ending when a line is appended', () => {
     writeFileSync(join(dir, 'win.txt'), 'a\r\nb');
     const [change] = plan(['*** Update File: win.txt', '@@', ' b', '+c']);

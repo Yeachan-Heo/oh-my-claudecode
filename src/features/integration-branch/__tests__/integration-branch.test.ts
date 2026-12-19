@@ -368,3 +368,56 @@ describe('boundaries of --execute', () => {
     expect(git(repo, 'status', '--porcelain')).toBe('');
   });
 });
+
+describe('integration head that a candidate would drop', () => {
+  it('reports and refuses a rebuild that would drop a commit made on the integration branch', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'main');
+
+    const preview = syncIntegrationBranch({ repoPath: repo });
+    expect(preview.status).toBe('preview_ready');
+    expect(preview.dropped_integration_sha).toBe(localHead);
+
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(localHead);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(localHead);
+  });
+
+  it('accepts a supplied candidate that merges the integration head with the sources', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', '-b', 'manual', localHead);
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'a');
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'b');
+    git(repo, 'checkout', '-q', 'main');
+
+    const preview = syncIntegrationBranch({ repoPath: repo, candidateRef: 'manual' });
+    expect(preview.dropped_integration_sha).toBeNull();
+
+    const synced = syncIntegrationBranch({ repoPath: repo, candidateRef: 'manual', execute: true });
+    expect(synced.status).toBe('synced');
+    expect(isAncestor(repo, localHead, 'refs/heads/integration')).toBe(true);
+  });
+
+  it('refuses the first sync over a branch that already holds commits of its own', () => {
+    const repo = scenarioRepo();
+    git(repo, 'checkout', '-q', '-b', 'integration', 'main');
+    const ownHead = commitFile(repo, 'mine.txt', 'mine\n', 'work on integration');
+    git(repo, 'checkout', '-q', 'main');
+    configure(repo);
+
+    expect(syncIntegrationBranch({ repoPath: repo }).dropped_integration_sha).toBe(ownHead);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(ownHead);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(ownHead);
+  });
+});

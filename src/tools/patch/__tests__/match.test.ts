@@ -134,15 +134,29 @@ describe('applyHunks', () => {
   });
 
   it('applies hunks in order, each searched after the place where the previous one ended', () => {
-    const lines = ['a', 'b', 'c', 'b'];
+    // Without a header, the second hunk's context 'b' occurs at index 1 and 3. Only the cursor after hunk 1 leaves index 3.
+    const lines = ['x', 'b', 'y', 'b'];
     const out = applyHunks(
       lines,
       [
-        hunk({ lines: [removed('a'), added('1')] }),
-        hunk({ header: 'c', lines: [removed('b'), added('2')] }),
+        hunk({ lines: [removed('y'), added('Y')] }),
+        hunk({ lines: [removed('b'), added('B')] }),
       ],
       'f.txt',
     );
-    expect(out).toEqual(['1', 'b', 'c', '2']);
+    expect(out).toEqual(['x', 'b', 'Y', 'B']);
+  });
+
+  it('refuses a hunk whose context lies before the place where the previous hunk ended', () => {
+    expect(() =>
+      applyHunks(
+        ['x', 'b', 'y'],
+        [
+          hunk({ lines: [removed('y'), added('Y')] }),
+          hunk({ lines: [removed('b'), added('B')] }),
+        ],
+        'f.txt',
+      ),
+    ).toThrow('Failed to find context for hunk 2 in f.txt');
   });
 });

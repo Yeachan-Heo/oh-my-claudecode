@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { copyHookLibDir } from './helpers/hook-lib.js';
@@ -694,6 +694,11 @@ fi
       const context = result.hookSpecificOutput?.additionalContext ?? '';
       expect(context).toContain('blocked-page-recovery/SKILL.md');
       expect(context).toContain('example.com');
+      expect(context).not.toContain('${CLAUDE_PLUGIN_ROOT}');
+      const skill = /Read (\S+SKILL\.md)/.exec(context)?.[1];
+      const recover = /node "([^"]+recover-page\.mjs)"/.exec(context)?.[1];
+      expect(skill && isAbsolute(skill) && existsSync(skill)).toBe(true);
+      expect(recover && isAbsolute(recover) && existsSync(recover)).toBe(true);
     });
 
     it('keeps only the generic guidance for a DNS failure', () => {

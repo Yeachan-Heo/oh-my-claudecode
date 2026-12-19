@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from 'fs';
 import { tmpdir } from 'os';
 import process from 'process';
@@ -1705,6 +1705,12 @@ describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
     const context = out.hookSpecificOutput?.additionalContext ?? '';
     expect(context).toContain('blocked-page-recovery/SKILL.md');
     expect(context).toContain('example.com');
+    // A hook's text is not expanded by Claude Code and the Bash shell has no CLAUDE_PLUGIN_ROOT, so both paths must be absolute.
+    expect(context).not.toContain('${CLAUDE_PLUGIN_ROOT}');
+    const skill = /Read (\S+SKILL\.md)/.exec(context)?.[1];
+    const recover = /node "([^"]+recover-page\.mjs)"/.exec(context)?.[1];
+    expect(skill && isAbsolute(skill) && existsSync(skill)).toBe(true);
+    expect(recover && isAbsolute(recover) && existsSync(recover)).toBe(true);
   });
 
   it('recognises a bot-wall title in an object response', () => {
