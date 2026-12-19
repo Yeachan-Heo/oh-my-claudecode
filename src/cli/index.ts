@@ -1371,6 +1371,8 @@ memoryDirectivesCmd
     const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
   });
+
+/**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
 const collectOption = (value: string, previous: string[]): string[] => [...previous, value];
