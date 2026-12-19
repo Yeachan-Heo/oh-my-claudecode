@@ -2983,7 +2983,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readText(audit), 'the program is intact').toBe(program);
   });
 
-  it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and an entry of the MSYS tree (/usr/bin) makes the PATH unknown: a file of the guard named by a bare word is refused where the directory of the drive holds it before the program, and not read past where the PATH is unknown', () => {
+  it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and a file of the guard named by a bare word is refused where the directory of the drive holds it before the program; a PATH with an entry of the MSYS tree (/usr/bin) refuses the command, which is not read past', () => {
     const f = fixture('win-msys-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     // the directory of the test in the form the shell writes it on Windows: /c/... (the drive letter is the one of the test directory)
     const drive = f.dir.replace(/\\/g, '/');
@@ -3014,8 +3014,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const r = start(`PATH=${msys}/shadow-bin:/usr/bin audit`, join(shadow, 'audit'));
     expect(r.status, `${msys}: ${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/comes before the program/);
-    // an entry of the MSYS tree that is no drive makes the PATH unknown: the command is not read to its end. The second directory holds the file of
-    // the guard as the program of another hook, so the search ends there and nothing is shadowed: only the unknown entry refuses the command
+    // an entry of the MSYS tree that is no drive: the command is refused, not read past. The second directory holds the file of the guard as the
+    // program of another hook, so the search ends there and nothing is shadowed. This checks the refusal only: the same-file message comes out with or
+    // without the unknown-entry rule (run 50530526798), so the C:bin test (win-settings-drive-entry) is the one that covers the rule
     const existing = join(f.dir, 'shadow-bin-2');
     mkdirSync(existing);
     writeFileSync(join(existing, 'audit'), '# a program of another hook\n', 'utf8');
