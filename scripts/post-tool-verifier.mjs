@@ -1348,6 +1348,19 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): record the test and temp files this call created. The module loads only when the switch is set.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId !== 'unknown') {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          const stateDir = join(await resolveOmcStateRoot(directory), 'state');
+          for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
+            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir });
+          }
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
 
