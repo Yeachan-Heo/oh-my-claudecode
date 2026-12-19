@@ -1,0 +1,57 @@
+export declare const TEMP_CLEANUP_ENV: 'OMC_TEMP_CLEANUP';
+export declare const TEMP_TRACKED_FILE: 'temp-tracked.json';
+export declare const TEMP_CLEANUP_LOG: 'temp-cleanup.log';
+export declare const TEMP_CLEANUP_MAX_PER_RUN: number;
+export declare const TEMP_MAX_AGE_DAYS: number;
+
+export type TempCategory = 'test' | 'temp';
+
+export interface TempEntry {
+  path: string;
+  inode: number;
+  size: number;
+  category: TempCategory;
+  trackedAt: string;
+  sessionId: string;
+}
+
+export interface TempTrackedFile {
+  sessionId: string;
+  endedAt: string | null;
+  entries: TempEntry[];
+}
+
+export declare function tempCleanupMode(env?: NodeJS.ProcessEnv): 'off' | 'track' | 'clean';
+
+export declare function classifyTempFile(
+  filePath: string,
+  options?: { tmpRoot?: string; scratchpadDir?: string; projectDir?: string },
+): { category: TempCategory; path: string; inode: number; size: number } | null;
+
+export declare function tempPathsOfToolCall(toolName: string, toolInput: unknown, toolResponse: unknown): string[];
+
+export declare function readTempTracked(file: string): TempTrackedFile;
+
+export declare function writeTempTracked(file: string, data: { endedAt?: string | null; entries: TempEntry[] }): void;
+
+export declare function trackTempFile(options: {
+  stateDir: string;
+  sessionId: string;
+  filePath: string;
+  tmpRoot?: string;
+  scratchpadDir?: string;
+  projectDir?: string;
+  now?: Date;
+}): boolean;
+
+export declare function listTempTracked(stateDir: string): Array<TempEntry>;
+
+export declare function sweepTempCleanup(options: {
+  stateDir: string;
+  endingSessionId?: string;
+  now?: Date;
+  dryRun?: boolean;
+  max?: number;
+}): { deleted: string[]; candidates: string[] };
+
+export declare function forgetTempPath(options: { stateDir: string; filePath: string }): number;

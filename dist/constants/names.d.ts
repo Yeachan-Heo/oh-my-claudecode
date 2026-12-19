@@ -30,6 +30,7 @@ export declare const TOOL_CATEGORIES: {
     readonly RESEARCH: "research";
     readonly SSH: "ssh";
     readonly IMAGE: "image";
+    readonly BINARY: "binary";
     readonly ARTIFACT: "artifact";
 };
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
