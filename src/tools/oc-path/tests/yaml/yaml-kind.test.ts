@@ -88,7 +88,7 @@ describe("YAML", () => {
     ["key:\nname: keep\n", "key", "value", { key: "value", name: "keep" }],
     ["%YAML 1.1\n---\nflag: no\nname: keep\n", "flag", "yes", { flag: "yes", name: "keep" }],
   ])("sets %s at %s to a value the in-place text would not keep", (raw, address, value, expected) => {
-    const result = setOcPath(parseYaml(raw), path(address), value);
+    const result = setYamlOcPath(parseYaml(raw), path(address), value);
     expect(parseYaml(result.raw).doc.toJS()).toEqual(expected);
     expect(result.raw).toContain("name: keep");
   });

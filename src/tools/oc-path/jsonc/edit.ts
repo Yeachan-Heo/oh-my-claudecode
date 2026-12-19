@@ -40,10 +40,7 @@ export function setJsoncOcPath(ast: JsoncAst, path: OcPath, newValue: JsoncValue
     jsoncValueToJson(newValue, `oc://${path.file}/${target.path.join("/")}`),
   );
   const replaced = applyEdits(ast.raw, [{ offset: node.offset, length: node.length, content }]);
-  const range = { offset: node.offset, length: content.length };
-  return reparse(
-    applyEdits(replaced, format(replaced, range, { ...FORMATTING, keepLines: false })),
-  );
+  return reparse(formatEditedRange(replaced, node.offset, content.length));
 }
 
 export function insertJsoncOcPath(
@@ -87,6 +84,10 @@ export function insertJsoncOcPath(
   return applyJsoncEdit(ast, editPath, newValue, typeof segment === "number", parentPath.file);
 }
 
+/**
+ * Inserts the value as one unformatted edit, then formats only the inserted text:
+ * the bytes around it (comments, indentation, trailing commas, line endings) stay.
+ */
 function applyJsoncEdit(
   ast: JsoncAst,
   path: JsoncEditPath,
@@ -98,12 +99,22 @@ function applyJsoncEdit(
     ast.raw,
     path,
     jsoncValueToJson(newValue, `oc://${file}/${path.join("/")}`),
-    { formattingOptions: FORMATTING, isArrayInsertion },
+    { isArrayInsertion },
   );
-  if (edits.length === 0) {
+  if (edits.length !== 1) {
     throw new OcPathEditError("unresolved");
   }
-  return reparse(applyEdits(ast.raw, edits));
+  const [edit] = edits;
+  const inserted = applyEdits(ast.raw, edits);
+  return reparse(formatEditedRange(inserted, edit.offset, edit.content.length));
+}
+
+/** Formats only the `length` characters at `offset`; edits never reach outside that range. */
+function formatEditedRange(text: string, offset: number, length: number): string {
+  return applyEdits(
+    text,
+    format(text, { offset, length }, { ...FORMATTING, keepLines: false }),
+  );
 }
 
 function reparse(nextRaw: string): JsoncAst {

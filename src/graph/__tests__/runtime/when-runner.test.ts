@@ -436,37 +436,41 @@ describe("when conditions on a node with conditional edges", () => {
 });
 
 /**
- * a -> b -> term, with an independent entry c -> term, run with two slots so
- * that c starts before a commits. b reads only its ancestor a.
+ * start fans out to two branches, a and b, that run in parallel and join before
+ * term. Branch a reads its ancestor `start`; branch b is its parallel sibling.
+ * Run with two slots so that a and b are both in flight.
  */
-function parallelWhenChain(b: BFields): GraphDescriptorInput {
+function forkWhenChain(a: BFields): GraphDescriptorInput {
   return {
     descriptor_version: 1,
-    run_id: "run-when-parallel-runner",
-    revision_id: "rev-when-parallel-runner",
-    goal: "when runner parallel entries",
+    run_id: "run-when-fork-runner",
+    revision_id: "rev-when-fork-runner",
+    goal: "when runner fork branches",
     nodes: [
-      executableNode("a", "command"),
-      { ...executableNode("b", "command"), ...b },
-      executableNode("c", "command"),
+      executableNode("start", "command"),
+      { ...executableNode("a", "command"), ...a },
+      executableNode("b", "command"),
+      { id: "join", title: "join", kind: "join", fan_out_node_id: "start", input_branch_ids: ["branch-a", "branch-b"] },
       executableNode("term", "command"),
     ],
     edges: [
-      { id: "e-a-b", kind: "fixed", from: "a", to: "b" },
-      { id: "e-b-term", kind: "fixed", from: "b", to: "term" },
-      { id: "e-c-term", kind: "fixed", from: "c", to: "term" },
+      { id: "fan-a", kind: "fan_out", from: "start", to: "a", branch_id: "branch-a", owner_join_id: "join" },
+      { id: "fan-b", kind: "fan_out", from: "start", to: "b", branch_id: "branch-b", owner_join_id: "join" },
+      { id: "a-to-join", kind: "fixed", from: "a", to: "join" },
+      { id: "b-to-join", kind: "fixed", from: "b", to: "join" },
+      { id: "join-to-term", kind: "fixed", from: "join", to: "term" },
     ],
-    entry_node_ids: ["a", "c"],
+    entry_node_ids: ["start"],
     concurrency_limit: 2,
     terminal_verification_node_id: "term",
   };
 }
 
-describe("when conditions with parallel entries", () => {
-  it("skips b on a's real result when a has evidence, with two slots", async () => {
+describe("when conditions with parallel branches", () => {
+  it("skips a on its ancestor's real result when start has evidence, with two slots", async () => {
     const runsRoot = makeRunsRoot();
     const sealed = sealGraphDescriptor(
-      parallelWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE }),
+      forkWhenChain({ when: "products.start.hasEvidence == 0" }),
     );
     const executor = new ScriptedExecutor(okOutput);
 
@@ -477,9 +481,9 @@ describe("when conditions with parallel entries", () => {
     });
 
     expect(result.terminal).toBe("succeeded");
-    expect([...executor.calls].sort()).toEqual(["a", "c", "term"]);
+    expect([...executor.calls].sort()).toEqual(["b", "start", "term"]);
     const records = await new FileJournal(runsRoot, sealed.run_id).readAll();
-    const skipped = records.find((record) => record.transition.node_id === "b");
+    const skipped = records.find((record) => record.transition.node_id === "a");
     expect(skipped?.transition).toMatchObject({
       outcome: "succeeded",
       output_summary: "skipped: when=0",
@@ -487,13 +491,13 @@ describe("when conditions with parallel entries", () => {
     });
   });
 
-  it("runs b on a's real result when a has no evidence, with two slots", async () => {
+  it("runs a on its ancestor's real result when start has no evidence, with two slots", async () => {
     const runsRoot = makeRunsRoot();
     const sealed = sealGraphDescriptor(
-      parallelWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE }),
+      forkWhenChain({ when: "products.start.hasEvidence == 0" }),
     );
     const executor = new ScriptedExecutor((nodeId) =>
-      nodeId === "a" ? noEvidenceOutput(nodeId) : okOutput(nodeId),
+      nodeId === "start" ? noEvidenceOutput(nodeId) : okOutput(nodeId),
     );
 
     const result = await runGraph(sealed, {
@@ -503,6 +507,6 @@ describe("when conditions with parallel entries", () => {
     });
 
     expect(result.terminal).toBe("succeeded");
-    expect([...executor.calls].sort()).toEqual(["a", "b", "c", "term"]);
+    expect([...executor.calls].sort()).toEqual(["a", "b", "start", "term"]);
   });
 });

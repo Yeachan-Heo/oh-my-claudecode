@@ -397,13 +397,16 @@ function assertWhenSwitchForNewInput(descriptor: GraphDescriptor): void {
 
 /**
  * Structural checks of `when` fields: the expression parses and names known
- * nodes, the terminal node has none, and a node with conditional edges names a
- * declared route as its skip_route.
+ * strict ancestors (reached by forward edges, never the node itself), the
+ * terminal node has none, and a node with conditional edges names a declared
+ * route as its skip_route. A referenced ancestor always settles before the node
+ * is activated; a sibling or downstream node may not have a product yet.
  */
 function validateWhenConditions(
   descriptor: GraphDescriptor,
   nodes: ReadonlyMap<string, GraphNode>,
   outgoing: ReadonlyMap<string, readonly GraphEdge[]>,
+  forwardAdjacency: ReadonlyMap<string, readonly string[]>,
   issues: string[],
 ): void {
   for (const node of descriptor.nodes.filter(isWhenExecutable)) {
@@ -430,6 +433,13 @@ function validateWhenConditions(
       if (!nodes.has(referenced)) {
         issues.push(
           `node ${node.id} when references unknown node ${referenced}`,
+        );
+      } else if (
+        referenced === node.id ||
+        !isReachable(referenced, node.id, forwardAdjacency)
+      ) {
+        issues.push(
+          `node ${node.id} when references node ${referenced}, which is not a strict ancestor of ${node.id}`,
         );
       }
     }
@@ -733,8 +743,9 @@ export function validateGraphDescriptor(
     descriptor.nodes.map((node) => [node.id, node] as const),
   );
   const outgoing = groupByFrom(descriptor.edges);
+  const forwardAdjacency = adjacencyFor(descriptor.edges, false);
   validateOutgoingContracts(descriptor, nodes, outgoing, issues);
-  validateWhenConditions(descriptor, nodes, outgoing, issues);
+  validateWhenConditions(descriptor, nodes, outgoing, forwardAdjacency, issues);
 
   for (const entry of descriptor.entry_node_ids) {
     if (!nodes.has(entry)) issues.push(`entry node ${entry} does not exist`);
@@ -751,7 +762,6 @@ export function validateGraphDescriptor(
   }
 
   const allAdjacency = adjacencyFor(descriptor.edges, true);
-  const forwardAdjacency = adjacencyFor(descriptor.edges, false);
   const reachable = reachableSet(descriptor.entry_node_ids, allAdjacency);
   const unreachable = descriptor.nodes
     .map((node) => node.id)

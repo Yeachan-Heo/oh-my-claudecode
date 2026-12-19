@@ -6,7 +6,8 @@
  * `&&`, `||`, `!`, parentheses, and the literals `0` and `1`. A node runs when its
  * condition is `1` and is skipped when it is `0`. A fact that cannot be read is
  * `unavailable`, which stays unknown through the operators unless a decided
- * operand settles the result (a `0` in `&&`, a `1` in `||`).
+ * operand settles the result (a `0` in `&&`, a `1` in `||`). The named node must be
+ * a strict ancestor of the node that carries the condition (descriptor validation).
  *
  * Grammar (lowest precedence first):
  *   or    := and ("||" and)*
