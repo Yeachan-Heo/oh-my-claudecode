@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { COPY_TOOLS, copyClipboardText, PASTE_TOOLS } from '../clipboard.js';
+import { COPY_TOOLS, copyClipboardText, PASTE_TOOLS, readClipboardText } from '../clipboard.js';
 
 describe('clipboard tools', () => {
   it('does not use clip.exe, which takes the text in the console code page and mangles non-ASCII text', () => {
@@ -16,6 +16,17 @@ describe('clipboard tools', () => {
     expect(copy?.args.join(' ')).toContain('[Console]::InputEncoding = [System.Text.Encoding]::UTF8');
     expect(paste?.args.join(' ')).toContain('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8');
   });
+});
+
+// Runs on the Windows runner only: the copy and the read go through PowerShell with UTF-8 console streams (clip.exe is not used), and the
+// text must come back with its non-ASCII letters unchanged.
+describe.skipIf(process.platform !== 'win32')('clipboard on Windows', () => {
+  it('copies non-ASCII text through PowerShell and reads it back unchanged', () => {
+    const text = 'zażółć gęślą jaźń ✓';
+
+    expect(copyClipboardText(text, process.cwd(), {})).toBe('powershell');
+    expect(readClipboardText(process.cwd(), {}).trimEnd()).toBe(text);
+  }, 60_000);
 });
 
 describe.skipIf(process.platform === 'win32')('copy with a clipboard tool that forks into the background', () => {
