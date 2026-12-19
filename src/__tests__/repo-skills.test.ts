@@ -44,6 +44,12 @@ describe('repo-health skill', () => {
   it('names the Apache-2.0 source file it ports', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
+
+  it('runs the collector through the host-substituted, quoted skill directory', () => {
+    const body = readSkill('repo-health');
+    expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
+    expect(body).not.toContain('{skill_dir}');
+  });
 });
 
 function rows(count: number, make: (number: number) => object): object[] {
@@ -194,6 +200,21 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/truncated at 1000/);
     expect(existsSync(out)).toBe(false);
+  });
+
+  it('writes the default output under the repo OMC state root when run from a subdirectory', () => {
+    const repo = join(root, 'nested-repo');
+    const sub = join(repo, 'pkg', 'deep');
+    mkdirSync(sub, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: sub,
+      encoding: 'utf8',
+      env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(join(repo, '.omc', 'repo-health', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {
