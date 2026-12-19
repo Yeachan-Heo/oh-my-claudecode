@@ -9,7 +9,7 @@ level: 2
 
 # Plan attest
 
-Run `omc plan attest $ARGUMENTS` and report its output as it is. Run no other command and do not edit the plan.
+Run `omc plan attest` with the arguments the user gave after `/plan-attest`, as given (they show as `ARGUMENTS:` when the skill loads); with none, run it bare. Report its output as it is. Run no other command and do not edit the plan.
 
 - No argument: attest the only PRD under `.omc/plans/`. With several PRDs the command exits 2 and lists them; ask the user which one to pass.
 - `--show`: print the attested hash and the status of the default plan, or of the `--target` plan: `none`, `match` or `changed`.

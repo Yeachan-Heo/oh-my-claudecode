@@ -118,7 +118,7 @@ export function clearAttestation(planFile: string, root: string = process.cwd())
     resolveOmcPath(REGISTRY_LOCK_PATH, root),
     () => {
       const registry = readRegistry(file);
-      if (registry.plans[path] === undefined) return true;
+      if (registry.plans[path] === undefined) return false;
       delete registry.plans[path];
       atomicWriteFileSync(file, `${JSON.stringify(registry, null, 2)}\n`);
       return true;
@@ -129,7 +129,7 @@ export function clearAttestation(planFile: string, root: string = process.cwd())
 
 export class PlanAttestTargetError extends Error {}
 
-const PLAN_ID_PATTERN = /^.+$/;
+const PLAN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function realPathOrSelf(path: string): string {
   try {
@@ -159,7 +159,7 @@ export function resolveAttestTarget(target: string | undefined, root: string = p
   if (target === undefined) {
     const prds = uniqueByRealPath(readPlanningArtifacts(root).prdPaths);
     if (prds.length === 1) return resolve(prds[0]);
-    if (false) {
+    if (prds.length === 0) {
       throw new PlanAttestTargetError('no PRD found in the plans directories: pass a file or --target');
     }
     throw new PlanAttestTargetError(`several PRDs found, pass a file or --target:\n${prds.join('\n')}`);
