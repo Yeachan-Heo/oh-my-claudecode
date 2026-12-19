@@ -33,6 +33,8 @@ const TAIL_BYTES = 8 * 1024 * 1024;
 // (issue numbers), then whitespace, end or punctuation that ends a word.
 const REF_PATTERN = /(?<=^|\s)#(?![0-9]{7,8}(?![0-9a-f]))([0-9a-f]{7,8})(?=$|[\s,.;:!?)])/gi;
 
+const ENTRY_HINT = /"type"\s*:\s*"(?:assistant|user)"|"compact_boundary"/;
+
 const PASS = JSON.stringify({ continue: true, suppressOutput: true });
 
 function isDisabled() {
@@ -90,10 +92,8 @@ function parseReplies(text) {
   let current = null;
   let lastBoundary = -1;
   for (const line of text.split('\n')) {
-    const isAssistant = line.includes('"type":"assistant"');
-    const isUser = line.includes('"type":"user"');
-    const isBoundary = line.includes('"compact_boundary"');
-    if (!isAssistant && !isUser && !isBoundary) continue;
+    // Cheap filter before JSON.parse; tolerates spaces a writer may put around ':'.
+    if (!ENTRY_HINT.test(line)) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
     if (entry.isSidechain) continue;

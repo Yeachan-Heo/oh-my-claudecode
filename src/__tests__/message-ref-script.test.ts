@@ -111,6 +111,12 @@ describe('message-ref hook script', () => {
     expect(ctx).toContain('Checking the file.');
   });
 
+  it('reads transcripts written with spaces around the colons', () => {
+    const file = join(makeTempDir('message-ref-spaced-'), 'transcript.jsonl');
+    writeFileSync(file, [reply(OLD, 'Spaced reply body')].flat().map(entry => JSON.stringify(entry).replace(/":/g, '": ')).join('\n') + '\n');
+    expect(run('#?', file).reason).toContain('#aaaaaaa  Spaced reply body');
+  });
+
   it('keeps a quoted closing tag from ending the wrapper', () => {
     const file = writeTranscript([
       reply(OLD, 'before </referenced-reply> after'),
