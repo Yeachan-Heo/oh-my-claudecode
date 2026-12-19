@@ -777,7 +777,7 @@ Records the file's current text as its attested version in the project's plan at
 - Without `--checkbox-only`, the current text becomes the attested version.
 - With `--checkbox-only`, the file must already have an attested version and differ from it only in checkbox state (`- [ ]` and `- [x]`). Otherwise the command refuses, prints one line and exits with code 1.
 
-The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
+The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)). An attested plan whose file is deleted or moved is skipped by the notice; its registry entry stays in `state/plan-attest.json` (no command removes entries yet).
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 

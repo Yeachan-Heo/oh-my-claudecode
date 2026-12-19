@@ -35,7 +35,7 @@ export interface AttestPlanOptions {
 }
 
 const REGISTRY_PATH = 'state/plan-attest.json';
-const REGISTRY_LOCK_PATH = 'state/plan-attest.unlocked'; // RED MUTATION (reverted in the green commit)
+const REGISTRY_LOCK_PATH = 'state/plan-attest.lock';
 const REGISTRY_LOCK_TIMEOUT_MS = 10000;
 
 export function sha256Hex(text: string): string {
