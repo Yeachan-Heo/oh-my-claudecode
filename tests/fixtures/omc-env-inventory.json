@@ -98,6 +98,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
     },
@@ -375,6 +379,10 @@
     },
     {
       "name": "OMC_LOCK_DEBUG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_APPLY",
       "class": "internal"
     },
     {
@@ -943,6 +951,10 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
