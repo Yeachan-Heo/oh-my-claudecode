@@ -1,7 +1,7 @@
 /**
  * Skill curator core for learned skills.
  *
- * Everything here is behind the switch OMC_SKILL_CURATOR=1 (default off), except the `omc skill-curator` command.
+ * Everything here is behind the switch OMC_SKILL_CURATOR=1 (default off). With the switch off, no usage is recorded.
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
@@ -10,11 +10,13 @@ import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import {
   ensureClaudeCodeUserSkillCompat,
-  isOmcLearnedUserSkillFile,
+  omcLearnedCompatName,
   removeClaudeCodeUserSkillCompat,
+  removeEmptyOmcLearnedSourceDir,
 } from '../../utils/user-skill-compat.js';
 
 export type SkillSource = 'extracted' | 'promoted' | 'manual';
@@ -62,19 +64,41 @@ export function skillCuratorPaths(): {
   };
 }
 
+/** The usage map. A missing file is an empty map; a file that exists but does not parse throws, so no write can erase it. */
 export function readSkillUsage(): SkillUsageMap {
+  let text: string;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(skillCuratorPaths().usageFile, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as SkillUsageMap) : {};
-  } catch {
-    return {};
+    text = readFileSync(skillCuratorPaths().usageFile, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
   }
+  const parsed: unknown = JSON.parse(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`skill curator usage file is not a JSON object: ${skillCuratorPaths().usageFile}`);
+  }
+  return parsed as SkillUsageMap;
 }
 
 function writeSkillUsage(usage: SkillUsageMap): void {
   const { usageFile } = skillCuratorPaths();
   mkdirSync(dirname(usageFile), { recursive: true });
   atomicWriteJsonSync(usageFile, usage);
+}
+
+/**
+ * One read-modify-write of usage.json under the file lock, so two hooks cannot drop each other's update.
+ * Throws when the lock is not acquired or the existing file does not parse; nothing is written in that case.
+ */
+function updateUsage<T>(change: (usage: SkillUsageMap) => T): T {
+  const { usageFile } = skillCuratorPaths();
+  mkdirSync(dirname(usageFile), { recursive: true });
+  return withFileLockSync(lockPathFor(usageFile), () => {
+    const usage = readSkillUsage();
+    const result = change(usage);
+    writeSkillUsage(usage);
+    return result;
+  }, { timeoutMs: 2000 });
 }
 
 function newUsageRecord(now: number): SkillUsageRecord {
@@ -92,15 +116,15 @@ function newUsageRecord(now: number): SkillUsageRecord {
 /** Counts one injection for each path. Called once per session and path by markSkillsInjected. */
 export function recordSkillUsage(paths: string[], now: number): void {
   if (paths.length === 0) return;
-  const usage = readSkillUsage();
-  for (const path of paths) {
-    const record = usage[path] ?? newUsageRecord(now);
-    record.injections += 1;
-    record.lastInjected = now;
-    record.state = 'active';
-    usage[path] = record;
-  }
-  writeSkillUsage(usage);
+  updateUsage((usage) => {
+    for (const path of paths) {
+      const record = usage[path] ?? newUsageRecord(now);
+      record.injections += 1;
+      record.lastInjected = now;
+      record.state = 'active';
+      usage[path] = record;
+    }
+  });
 }
 
 export interface CurationConfig {
@@ -134,6 +158,8 @@ export interface CurationEntry {
 export interface CurationResult {
   archived: string[];
   stale: string[];
+  /** Entries that could not be archived, with the reason. The rest of the pass still runs. */
+  failed: Array<{ path: string; reason: string }>;
 }
 
 /**
@@ -231,11 +257,6 @@ export function archiveStamp(now: number): string {
 /** Archive file name: `<stamp>_<skill file name>`, with `-<n>` before the underscore when the stamp repeats. */
 const ARCHIVE_NAME = /^\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-\d+)?_(.+\.md)$/;
 
-/** The skill file name (for example `alpha.md`) of an archive file, or null for a file the curator did not write. */
-export function archivedSkillFileName(archive: string): string | null {
-  return ARCHIVE_NAME.exec(basename(archive))?.[1] ?? null;
-}
-
 export function listArchived(): string[] {
   const { archiveDir } = skillCuratorPaths();
   try {
@@ -245,12 +266,15 @@ export function listArchived(): string[] {
   }
 }
 
-/** The latest ledger row that archived a skill file with this name (`alpha.md`), whether or not it was restored since. */
-export function latestArchiveOf(skillFileName: string): { path: string; archive: string } | null {
-  const rows = readLedger().filter((row) => row.action === 'archive' && row.archive !== undefined);
+/**
+ * The latest ledger row that archived the skill at this absolute path, whether or not it was restored since. Keyed by
+ * the path, not by the archive file name: nested skills (`<name>/SKILL.md`) all share the basename SKILL.md.
+ */
+export function latestArchiveOf(path: string): { path: string; archive: string } | null {
+  const rows = readLedger();
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index];
-    if (row.archive !== undefined && archivedSkillFileName(row.archive) === skillFileName) {
+    if (row.action === 'archive' && row.path === path && row.archive !== undefined) {
       return { path: row.path, archive: row.archive };
     }
   }
@@ -261,13 +285,14 @@ export function latestArchiveOf(skillFileName: string): { path: string; archive:
 export function restoreSkill(archive: string, path: string, now: number): void {
   if (existsSync(path)) throw new Error(`already exists: ${path}`);
   moveFile(archive, path);
-  const usage = readSkillUsage();
-  const record = usage[path] ?? newUsageRecord(now);
-  record.state = 'active';
-  record.restoredAt = now;
-  usage[path] = record;
-  writeSkillUsage(usage);
-  if (isOmcLearnedUserSkillFile(path)) ensureClaudeCodeUserSkillCompat(basename(path, '.md'), path);
+  updateUsage((usage) => {
+    const record = usage[path] ?? newUsageRecord(now);
+    record.state = 'active';
+    record.restoredAt = now;
+    usage[path] = record;
+  });
+  const compatName = omcLearnedCompatName(path);
+  if (compatName !== null) ensureClaudeCodeUserSkillCompat(compatName, path);
   appendLedger({ action: 'restore', path, archive, at: now });
 }
 
@@ -279,11 +304,10 @@ export function purgeArchived(archive: string, path: string, now: number): void 
 }
 
 export function setUsageState(path: string, state: SkillUsageRecord['state']): void {
-  const usage = readSkillUsage();
-  const record = usage[path];
-  if (!record) return;
-  record.state = state;
-  writeSkillUsage(usage);
+  updateUsage((usage) => {
+    const record = usage[path];
+    if (record) record.state = state;
+  });
 }
 
 /**
@@ -298,35 +322,47 @@ export function archiveSkill(path: string, now: number): string {
     target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
   }
   moveFile(path, target);
+  try {
+    appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
+  } catch (error) {
+    // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
+    moveFile(target, path);
+    throw error;
+  }
   // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-  if (isOmcLearnedUserSkillFile(path)) removeClaudeCodeUserSkillCompat(basename(path, '.md'), path, target);
-  appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
+  const compatName = omcLearnedCompatName(path);
+  if (compatName !== null) {
+    removeClaudeCodeUserSkillCompat(compatName, path, target);
+    removeEmptyOmcLearnedSourceDir(path);
+  }
   setUsageState(path, 'archived');
   return target;
 }
 
 /** Applies a plan: archives the `archive` entries and updates the stale state of the others. */
 export function applyCuration(entries: CurationEntry[], now: number): CurationResult {
-  const result: CurationResult = { archived: [], stale: [] };
-  const usage = readSkillUsage();
-  let changed = false;
+  const result: CurationResult = { archived: [], stale: [], failed: [] };
   for (const entry of entries) {
     if (entry.decision === 'stale') result.stale.push(entry.path);
-    const record = usage[entry.path];
-    if (!record) continue;
-    if (entry.decision === 'stale' && record.state !== 'stale') {
-      record.state = 'stale';
-      changed = true;
-    } else if (entry.decision === 'active' && record.state !== 'active') {
-      record.state = 'active';
-      changed = true;
-    }
   }
-  if (changed) writeSkillUsage(usage);
+  if (entries.some((entry) => entry.decision === 'stale' || entry.decision === 'active')) {
+    updateUsage((usage) => {
+      for (const entry of entries) {
+        const record = usage[entry.path];
+        if (!record) continue;
+        if (entry.decision === 'stale') record.state = 'stale';
+        else if (entry.decision === 'active') record.state = 'active';
+      }
+    });
+  }
   for (const entry of entries) {
     if (entry.decision !== 'archive') continue;
-    archiveSkill(entry.path, now);
-    result.archived.push(entry.path);
+    try {
+      archiveSkill(entry.path, now);
+      result.archived.push(entry.path);
+    } catch (error) {
+      result.failed.push({ path: entry.path, reason: error instanceof Error ? error.message : String(error) });
+    }
   }
   return result;
 }
@@ -338,11 +374,11 @@ export function setSkillFlag(
   value: boolean,
   now: number,
 ): void {
-  const usage = readSkillUsage();
-  const record = usage[path] ?? newUsageRecord(now);
-  record[flag] = value;
-  usage[path] = record;
-  writeSkillUsage(usage);
+  updateUsage((usage) => {
+    const record = usage[path] ?? newUsageRecord(now);
+    record[flag] = value;
+    usage[path] = record;
+  });
   appendLedger({ action: 'flag', path, at: now, flag, value });
 }
 
@@ -356,13 +392,13 @@ export function isSkillLocked(path: string): boolean {
 
 /** A curation pass runs at most once in this interval. */
 export const CURATION_INTERVAL_MS = 7 * DAY_MS;
-/** The previous session must have started at least this long before the run (idle proxy, see the session-start hook). */
+/** The previous session must have started at least this long before the run, so a pass never starts during an active session. */
 export const SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
 
 export interface CuratorSchedule {
   /** Epoch milliseconds of the last curation pass, or null before the first observation. */
   lastRunAt: number | null;
-  /** Epoch milliseconds of the most recent session start recorded by the session-start hook. */
+  /** Epoch milliseconds of the most recent session start. Only read in this PR; no code here writes it yet. */
   sessionStartAt: number | null;
   /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
@@ -396,7 +432,7 @@ export function isObservationGap(schedule: CuratorSchedule, now: number): boolea
 }
 
 /**
- * Start of the idle clock for a plan made outside the session-start pass (`omc skill-curator status` and `run`): the
+ * Start of the idle clock for a plan made outside a background pass: the
  * observation run start while the switch is on and no gap has been seen. With the switch off, or in a gap, now is
  * returned, so no skill counts as idle.
  */
@@ -430,7 +466,7 @@ export function shouldRun(
   return typeof previous === 'number' && now - previous >= SESSION_IDLE_MS;
 }
 
-/** Records that a curation pass ran now (background or `omc skill-curator run`). */
+/** Records that a curation pass ran now. */
 export function markCurationRun(now: number): void {
   writeSchedule({ ...readSchedule(), lastRunAt: now });
 }

@@ -6,55 +6,29 @@
 import { readFileSync, statSync } from 'fs';
 
 import { findSkillFiles, parseSkillFile } from './bridge.js';
-import {
-  applyCuration,
-  isObservationGap,
-  isSkillCuratorEnabled,
-  markCurationRun,
-  planCuration,
-  readSchedule,
-  readSkillUsage,
-  shouldRun,
-  writeSchedule,
-  type CuratorSkill,
-  type CurationResult,
-  type SkillSource,
-} from './curator.js';
+import type { CuratorSkill, SkillSource } from './curator.js';
 
 const SOURCES: ReadonlySet<string> = new Set<SkillSource>(['extracted', 'promoted', 'manual']);
 
 /**
- * Session-start entry of the background run (scripts/session-start.mjs starts it in a detached child).
- * Records this session start, then runs one pass over the user scope when the schedule allows it. Returns null when
- * the switch is off or no pass is due. A session start that follows a gap in observation (see isObservationGap) starts
- * a new observation run and runs no pass: the usage since the gap is unknown, so no skill is idle yet.
+ * Lists the learned skill files of a scope with their source and modification time. A file that cannot be read or
+ * stat'ed right now (permissions, or removed after it was listed) is skipped, so one bad file does not stop the scan.
  */
-export function runSkillCuratorAtSessionStart(now: number): CurationResult | null {
-  if (!isSkillCuratorEnabled()) return null;
-  const schedule = readSchedule();
-  const trackingStartedAt = schedule.trackingStartedAt;
-  if (trackingStartedAt === null || isObservationGap(schedule, now)) {
-    writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now });
-    return null;
-  }
-  writeSchedule({ ...schedule, sessionStartAt: now });
-  if (!shouldRun({ lastRunAt: schedule.lastRunAt, previousSessionStartAt: schedule.sessionStartAt }, now)) return null;
-  const plan = planCuration(now, scanCuratorSkills(process.cwd(), 'user'), readSkillUsage(), trackingStartedAt);
-  const result = applyCuration(plan, now);
-  markCurationRun(now);
-  return result;
-}
-
-/** Lists the learned skill files of a scope with their source and modification time. */
 export function scanCuratorSkills(projectRoot: string, scope: 'user' | 'project' | 'all' = 'all'): CuratorSkill[] {
-  return findSkillFiles(projectRoot, { scope }).map((candidate): CuratorSkill => {
-    const parsed = parseSkillFile(readFileSync(candidate.path, 'utf8'));
-    const source = (parsed?.metadata as { source?: unknown } | undefined)?.source;
-    return {
-      path: candidate.path,
-      scope: candidate.scope,
-      source: typeof source === 'string' && SOURCES.has(source) ? (source as SkillSource) : null,
-      mtimeMs: statSync(candidate.path).mtimeMs,
-    };
-  });
+  const skills: CuratorSkill[] = [];
+  for (const candidate of findSkillFiles(projectRoot, { scope })) {
+    try {
+      const parsed = parseSkillFile(readFileSync(candidate.path, 'utf8'));
+      const source = (parsed?.metadata as { source?: unknown } | undefined)?.source;
+      skills.push({
+        path: candidate.path,
+        scope: candidate.scope,
+        source: typeof source === 'string' && SOURCES.has(source) ? (source as SkillSource) : null,
+        mtimeMs: statSync(candidate.path).mtimeMs,
+      });
+    } catch {
+      // Skipped: this file cannot be read right now.
+    }
+  }
+  return skills;
 }

@@ -4,9 +4,9 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { markSkillsInjected } from '../hooks/learner/bridge.js';
@@ -14,8 +14,13 @@ import {
   DEFAULT_CURATION_CONFIG,
   applyCuration,
   archiveSkill,
+  idleClockStart,
   isSkillLocked,
+  latestArchiveOf,
+  listArchived,
+  markCurationRun,
   planCuration,
+  purgeArchived,
   readLedger,
   readSchedule,
   readSkillUsage,
@@ -24,10 +29,11 @@ import {
   setSkillFlag,
   shouldRun,
   skillCuratorPaths,
+  writeSchedule,
   type CuratorSkill,
   type SkillUsageMap,
 } from '../hooks/learner/curator.js';
-import { runSkillCuratorAtSessionStart, scanCuratorSkills } from '../hooks/learner/curator-scan.js';
+import { scanCuratorSkills } from '../hooks/learner/curator-scan.js';
 import { writeSkill } from '../hooks/learner/writer.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -113,6 +119,16 @@ describe('usage counter (sub-step a)', () => {
     expect(existsSync(skillCuratorPaths().usageFile)).toBe(false);
   });
 
+  it('refuses to write usage over a file that does not parse, and leaves it unchanged', () => {
+    const { usageFile } = skillCuratorPaths();
+    mkdirSync(dirname(usageFile), { recursive: true });
+    writeFileSync(usageFile, '{not json');
+    const path = writeUserSkill('corrupt', 'extracted', NOW);
+
+    expect(() => recordSkillUsage([path], NOW)).toThrow();
+    expect(readFileSync(usageFile, 'utf8')).toBe('{not json');
+  });
+
   it('a usage write failure does not break the injection hook', () => {
     // A regular file where the state directory must be makes the usage write fail.
     mkdirSync(omcHome, { recursive: true });
@@ -168,7 +184,7 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(decisions).toEqual({ '/p/.omc/skills/P.md': 'report', '/u/L.md': 'skipped' });
   });
 
-  it('archives a file outside the skill directories, records its sha256 in the ledger, and no longer lists it', () => {
+  it('archives the file, records its sha256 in the ledger, and marks it archived', () => {
     const archivedSource = writeUserSkill('A', 'extracted', NOW - 90 * DAY);
     const bytes = readFileSync(archivedSource);
     writeUsage({ [archivedSource]: usageRecord({ lastInjected: NOW - 31 * DAY }) });
@@ -187,9 +203,37 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(readSkillUsage()[archivedSource].state).toBe('archived');
     expect(readdirSync(skillCuratorPaths().archiveDir)).toHaveLength(1);
   });
+
+  it('keeps the rest of the pass when one planned archive fails, and reports it', () => {
+    const gone = writeUserSkill('gone', 'extracted', NOW - 90 * DAY);
+    const kept = writeUserSkill('kept', 'extracted', NOW - 90 * DAY);
+    writeUsage({
+      [gone]: usageRecord({ lastInjected: NOW - 31 * DAY }),
+      [kept]: usageRecord({ lastInjected: NOW - 31 * DAY }),
+    });
+    const skills: CuratorSkill[] = [gone, kept].map((path) => ({ path, scope: 'user', source: 'extracted', mtimeMs: NOW - 90 * DAY }));
+    const plan = planCuration(NOW, skills, readSkillUsage(), TRACKING_STARTED_AT);
+    rmSync(gone);
+
+    const result = applyCuration(plan, NOW);
+
+    expect(result.archived).toEqual([kept]);
+    expect(result.failed.map((failure) => failure.path)).toEqual([gone]);
+    expect(existsSync(kept)).toBe(false);
+  });
+
+  it('applies the stale state to the usage map', () => {
+    const path = writeUserSkill('stale', 'extracted', NOW - 90 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 15 * DAY }) });
+    const plan = planCuration(NOW, [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW - 90 * DAY }], readSkillUsage(), TRACKING_STARTED_AT);
+
+    applyCuration(plan, NOW);
+
+    expect(readSkillUsage()[path].state).toBe('stale');
+  });
 });
 
-describe('lock state and writer refusal (sub-step d)', () => {
+describe('lock state (sub-step d)', () => {
   it('setSkillFlag stores the flag and isSkillLocked reads it', () => {
     const path = writeUserSkill('locked', 'extracted', NOW);
 
@@ -200,7 +244,7 @@ describe('lock state and writer refusal (sub-step d)', () => {
     expect(isSkillLocked(path)).toBe(false);
   });
 
-  it('writeSkill refuses to overwrite a locked file with the word locked', () => {
+  it('writeSkill never overwrites an existing skill file, locked or not', () => {
     const request = {
       problem: 'Parser fails on empty input',
       solution: 'Guard the empty case',
@@ -212,28 +256,11 @@ describe('lock state and writer refusal (sub-step d)', () => {
     const path = first.path as string;
     setSkillFlag(path, 'locked', true, NOW);
 
-    const second = writeSkill(request, projectRoot, 'empty-parser');
+    const second = writeSkill({ ...request, solution: 'Overwrite attempt' }, projectRoot, 'empty-parser');
 
     expect(second.success).toBe(false);
-    expect(second.error).toMatch(/locked/);
-    expect(readFileSync(path, 'utf8')).toContain('Parser fails on empty input');
-  });
-
-  it('writeSkill ignores the lock without OMC_SKILL_CURATOR=1', () => {
-    const request = {
-      problem: 'Parser fails on empty input',
-      solution: 'Guard the empty case',
-      triggers: ['empty input'],
-      targetScope: 'project' as const,
-    };
-    const first = writeSkill(request, projectRoot, 'switch-off-skill');
-    const path = first.path as string;
-    setSkillFlag(path, 'locked', true, NOW);
-    delete process.env.OMC_SKILL_CURATOR;
-
-    const second = writeSkill(request, projectRoot, 'switch-off-skill');
-
-    expect(second.error).not.toMatch(/locked/);
+    expect(second.error).toBe('Skill file already exists: empty-parser.md');
+    expect(readFileSync(path, 'utf8')).toContain('Guard the empty case');
   });
 });
 
@@ -275,37 +302,6 @@ describe('idle clock (sub-step e)', () => {
     expect(entry.idleDays).toBeCloseTo(20, 5);
   });
 
-  it('records the tracking start once, at the first session start with the switch on', () => {
-    runSkillCuratorAtSessionStart(NOW);
-    runSkillCuratorAtSessionStart(NOW + 3 * DAY);
-
-    expect(readSchedule().trackingStartedAt).toBe(NOW);
-  });
-
-  it('does not archive a skill that was already old when the switch was turned on', () => {
-    const old = writeUserSkill('old', 'extracted', NOW - 60 * DAY);
-    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
-
-    // The first session start 8 days later follows a gap of 8 days: the gap starts a new observation run and no pass runs.
-    expect(runSkillCuratorAtSessionStart(NOW + 8 * DAY)).toBeNull();
-    expect(existsSync(old)).toBe(true);
-  });
-
-  it('does not archive a skill used during a gap in observation when the switch comes back on', () => {
-    const old = writeUserSkill('gap', 'extracted', NOW - 400 * DAY);
-    const { stateFile, usageFile } = skillCuratorPaths();
-    mkdirSync(join(stateFile, '..'), { recursive: true });
-    writeFileSync(
-      stateFile,
-      JSON.stringify({ lastRunAt: NOW - 200 * DAY, sessionStartAt: NOW - 200 * DAY, trackingStartedAt: NOW - 400 * DAY }),
-    );
-    writeFileSync(usageFile, JSON.stringify({ [old]: usageRecord({ lastInjected: NOW - 200 * DAY }) }));
-
-    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
-
-    expect(existsSync(old)).toBe(true);
-    expect(readSchedule().trackingStartedAt).toBe(NOW);
-  });
 
 });
 
@@ -356,5 +352,124 @@ describe('restore and archive (review fix)', () => {
       else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
       vi.resetModules();
     }
+  });
+
+  it('archive removes a symlink compat entry and keeps an edited entry it did not write', async () => {
+    const claudeDir = join(tmp, 'claude');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const learnedDir = join(claudeDir, 'skills', 'omc-learned');
+      const learned = join(learnedDir, 'linked.md');
+      mkdirSync(learnedDir, { recursive: true });
+      writeFileSync(learned, skillBody('linked', 'extracted'));
+      const compatModule = await import('../utils/user-skill-compat.js');
+      expect(compatModule.ensureClaudeCodeUserSkillCompat('linked', learned)).toBe(true);
+      const linked = join(claudeDir, 'skills', 'linked', 'SKILL.md');
+      expect(lstatSync(linked).isSymbolicLink()).toBe(true);
+      const curator = await import('../hooks/learner/curator.js');
+
+      curator.archiveSkill(learned, NOW);
+
+      expect(existsSync(linked)).toBe(false);
+
+      const learnedEdited = join(learnedDir, 'edited.md');
+      const edited = join(claudeDir, 'skills', 'edited', 'SKILL.md');
+      writeFileSync(learnedEdited, skillBody('edited', 'extracted'));
+      mkdirSync(join(edited, '..'), { recursive: true });
+      writeFileSync(edited, 'entry edited by the user');
+
+      curator.archiveSkill(learnedEdited, NOW);
+
+      expect(readFileSync(edited, 'utf8')).toBe('entry edited by the user');
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
+  it('archives a nested omc-learned skill, removes its compat entry and directory, and restore recreates them', async () => {
+    const claudeDir = join(tmp, 'claude');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const nestedDir = join(claudeDir, 'skills', 'omc-learned', 'nested');
+      const learned = join(nestedDir, 'SKILL.md');
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(learned, skillBody('nested', 'extracted'));
+      const compatModule = await import('../utils/user-skill-compat.js');
+      expect(compatModule.ensureClaudeCodeUserSkillCompat('nested', learned)).toBe(true);
+      const compat = join(claudeDir, 'skills', 'nested', 'SKILL.md');
+      const curator = await import('../hooks/learner/curator.js');
+
+      const archive = curator.archiveSkill(learned, NOW);
+
+      expect(existsSync(compat)).toBe(false);
+      expect(existsSync(nestedDir)).toBe(false);
+
+      curator.restoreSkill(archive, learned, NOW);
+
+      expect(existsSync(learned)).toBe(true);
+      expect(existsSync(compat)).toBe(true);
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
+  it('finds the latest archive of a skill by its path when another nested skill has the same file name', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillBody('a', 'extracted'));
+    writeFileSync(b, skillBody('b', 'extracted'));
+
+    const archiveA = archiveSkill(a, NOW);
+    const archiveB = archiveSkill(b, NOW);
+
+    expect(archiveA).not.toBe(archiveB);
+    expect(listArchived()).toHaveLength(2);
+    expect(latestArchiveOf(a)?.archive).toBe(archiveA);
+    expect(latestArchiveOf(b)?.archive).toBe(archiveB);
+  });
+
+  it('purges an archived file and records its sha256 in the ledger', () => {
+    const path = writeUserSkill('purge', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    expect(listArchived()).toEqual([basename(archive)]);
+
+    purgeArchived(archive, path, NOW);
+
+    expect(existsSync(archive)).toBe(false);
+    expect(listArchived()).toEqual([]);
+    expect(readLedger().find((row) => row.action === 'purge')?.sha256)
+      .toBe(createHash('sha256').update(skillBody('purge', 'extracted')).digest('hex'));
+  });
+});
+
+describe('run schedule helpers (review fix)', () => {
+  it('idle clock counts from the tracking start only while the switch is on and no gap was seen', () => {
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    expect(idleClockStart(NOW)).toBe(NOW - 5 * DAY);
+
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - 8 * DAY, trackingStartedAt: NOW - 5 * DAY });
+    expect(idleClockStart(NOW)).toBe(NOW);
+
+    delete process.env.OMC_SKILL_CURATOR;
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    expect(idleClockStart(NOW)).toBe(NOW);
+  });
+
+  it('markCurationRun stamps lastRunAt and keeps the other schedule fields', () => {
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+
+    markCurationRun(NOW);
+
+    expect(readSchedule()).toEqual({ lastRunAt: NOW, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
   });
 });

@@ -4,13 +4,13 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { skillCuratorCommand } from '../cli/commands/skill-curator.js';
-import { skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
+import { archiveSkill, skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
@@ -286,5 +286,58 @@ describe('omc skill-curator (sub-step c)', () => {
 
   it('an unknown subcommand exits with code 2', () => {
     expect(run(['bogus'])).toBe(2);
+  });
+
+  it('restore by path brings back the named nested skill, not another skill with the same file name', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillText('a', 'extracted'));
+    writeFileSync(b, skillText('b', 'extracted'));
+    archiveSkill(a, NOW);
+    archiveSkill(b, NOW);
+
+    expect(run(['restore', b])).toBe(0);
+
+    expect(existsSync(b)).toBe(true);
+    expect(existsSync(a)).toBe(false);
+  });
+
+  it('restore by file name refuses when two archived skills share it, and names both paths', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillText('a', 'extracted'));
+    writeFileSync(b, skillText('b', 'extracted'));
+    archiveSkill(a, NOW);
+    archiveSkill(b, NOW);
+
+    expect(run(['restore', 'SKILL'])).toBe(1);
+
+    expect(err.join('\n')).toContain(a);
+    expect(err.join('\n')).toContain(b);
+    expect(existsSync(a)).toBe(false);
+    expect(existsSync(b)).toBe(false);
+  });
+
+  it('describes lock as keeping a skill out of curation runs, not as blocking edits', () => {
+    run(['help']);
+    const lockLine = out.find((line) => line.includes('lock <name> | unlock <name>'));
+    expect(lockLine).toContain('keep a skill out of curation runs');
+    expect(lockLine).not.toContain('block edits');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('status still lists the other skills when one learned file cannot be read', () => {
+    writeSkill('readable', 'extracted', NOW - 3 * DAY);
+    const unreadable = writeSkill('unreadable', 'extracted', NOW - 3 * DAY);
+    chmodSync(unreadable, 0o000);
+    try {
+      expect(run(['status', '--json'])).toBe(0);
+      expect(out.join('\n')).toContain('readable');
+    } finally {
+      chmodSync(unreadable, 0o644);
+    }
   });
 });
