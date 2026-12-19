@@ -1,4 +1,4 @@
-/* global process, Buffer, setTimeout */
+/* global process, Buffer, setTimeout, clearTimeout */
 // Image turns in the gateway (router.visionModel or OMC_PROVIDER_VISION=1) and the vision timeout command. Each case starts a
 // real detached gateway. The upstream is one fake provider on 127.0.0.1 that answers for the main model and for the vision
 // model, and records every request. The vision model is named in extraModels.
