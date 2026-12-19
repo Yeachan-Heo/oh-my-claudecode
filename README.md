@@ -649,7 +649,7 @@ Top personal non-fork, non-archived repos from all-time OMC contributors (100+ G
 - [@shaun0927](https://github.com/shaun0927) — [openchrome](https://github.com/shaun0927/openchrome) (⭐ 238)
 - [@emgeee](https://github.com/emgeee) — [mean-tutorial](https://github.com/emgeee/mean-tutorial) (⭐ 198)
 - [@anduinnn](https://github.com/anduinnn) — [HiFiNi-Auto-CheckIn](https://github.com/anduinnn/HiFiNi-Auto-CheckIn) (⭐ 172)
-- [@Oscar-Williams](https://github.com/Oscar-Williams) — [dsh-deepcanary](https://github.com/Oscar-Williams/dsh-deepcanary) (⭐ 161)
+- [@Oscar-Williams](https://github.com/Oscar-Williams) — [dsh-deepcanary](https://github.com/Oscar-Williams/dsh-deepcanary) (⭐ 153)
 - [@Znuff](https://github.com/Znuff) — [consolas-powerline](https://github.com/Znuff/consolas-powerline) (⭐ 146)
 
 <!-- OMC:FEATURED-CONTRIBUTORS:END -->
