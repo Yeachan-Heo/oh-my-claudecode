@@ -38,7 +38,14 @@ export function runWikiMerge(root: string): string {
 function proposeMerges(root: string): WikiMergeProposal[] {
   const pages = readAllPages(root);
   const byFilename = new Map(pages.map(p => [p.filename, p]));
-  const neighbours = new Map(pages.map(p => [p.filename, neighbourSet(p, byFilename)]));
+  const neighbours = new Map(pages.map(p => [p.filename, new Set<string>()]));
+  for (const page of pages) {
+    for (const target of linkedFilenames(page, byFilename)) {
+      if (target === page.filename) continue;
+      neighbours.get(page.filename)!.add(target);
+      neighbours.get(target)?.add(page.filename);
+    }
+  }
   const proposals: WikiMergeProposal[] = [];
 
   for (let i = 0; i < pages.length; i++) {
@@ -110,8 +117,8 @@ function normalizeName(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-/** Filenames of pages linked from or linked by a page: [[links]] and typed relations, both directions. */
-function neighbourSet(page: WikiPage, byFilename: Map<string, WikiPage>): Set<string> {
+/** Filenames of the pages a page links to: [[links]] and typed relations. Inbound links are added by the caller. */
+function linkedFilenames(page: WikiPage, byFilename: Map<string, WikiPage>): Set<string> {
   const names = new Set<string>(resolveStoredLinks(page, filename => byFilename.get(filename)));
   for (const relation of page.frontmatter.relations ?? []) names.add(relation.to);
   return names;

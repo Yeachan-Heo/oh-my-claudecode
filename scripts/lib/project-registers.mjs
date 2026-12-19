@@ -84,7 +84,8 @@ export function designsRoot(omcRoot) {
 }
 
 // Design revisions oldest first: by `created`, then by the -N suffix that a same-second revision gets. A file in the
-// designs folder counts as a revision only when its frontmatter names a branch; other files there are not registers.
+// designs folder counts as a revision only when its name is a revision name and its frontmatter names a branch; other
+// files there are not registers.
 export function listDesignRevisions(omcRoot) {
   let names;
   try {
@@ -94,7 +95,7 @@ export function listDesignRevisions(omcRoot) {
   }
   const revisions = [];
   for (const name of names) {
-    if (!name.endsWith('.md')) continue;
+    if (!REVISION_NAME.test(name)) continue;
     let fields;
     try {
       fields = parseFrontmatter(readFileSync(join(designsRoot(omcRoot), name), 'utf8'));
@@ -236,11 +237,16 @@ export const START_LINES_BYTES = 440;
 
 // The SessionStart block for the registers: the design revisions of `branch` and the open-issue counts. The two lines
 // stay within START_LINES_BYTES; when they do not, the designs line is dropped and the counts remain. Null when there is
-// nothing to show. `short` keeps only the counts, for the budget's short form.
-export function projectRegistersStartBlock(omcRoot, branch) {
+// nothing to show. `short` keeps only the counts, for the budget's short form. `writers` (optional) is the text-cleaning
+// module: with it the branch is cleaned as host text and the file name is written as an identifier.
+export function projectRegistersStartBlock(omcRoot, branch, writers) {
   const revisions = listDesignRevisions(omcRoot).filter((revision) => revision.branch === branch);
+  // With the text cleaning on (`writers`), the branch is host text and the file name is an identifier the model may open.
+  const branchText = writers ? writers.cleanHostText(branch, 200) : branch;
+  const latestName = revisions.length > 0 ? revisions[revisions.length - 1].name : '';
+  const latest = writers ? writers.escapeIdentifier(latestName, 200) : latestName;
   const designsLine = revisions.length > 0
-    ? `Designs on branch ${branch}: ${revisions.length} revision${revisions.length === 1 ? '' : 's'}, latest ${revisions[revisions.length - 1].name}`
+    ? `Designs on branch ${branchText}: ${revisions.length} revision${revisions.length === 1 ? '' : 's'}, latest ${latest}`
     : null;
   // A register that cannot be read leaves its counts out of the start block; the issues command reports the error.
   let open = [];

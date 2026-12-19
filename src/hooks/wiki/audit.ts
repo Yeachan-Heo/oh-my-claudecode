@@ -69,17 +69,24 @@ export function runWikiRelationAudit(root: string, input: { verdicts?: WikiRelat
     : summary;
 }
 
-/** The sample: the relations with the smallest hashes, so the same wiki always yields the same sample. */
+/**
+ * The sample: the relations with the smallest hashes, so the same wiki always yields the same sample.
+ * Each id is listed once, so a verdict per printed line always matches one sampled relation.
+ */
 function drawSample(relations: GraphEdge[]): Array<{ id: string; edge: GraphEdge }> {
-  return relations
-    .map(edge => ({ id: relationId(edge), edge }))
+  const byId = new Map<string, { id: string; edge: GraphEdge }>();
+  for (const edge of relations) {
+    const id = relationId(edge);
+    if (!byId.has(id)) byId.set(id, { id, edge });
+  }
+  return [...byId.values()]
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .slice(0, SAMPLE_SIZE);
 }
 
 function relationId(edge: GraphEdge): string {
   return createHash('sha256')
-    .update(JSON.stringify([edge.from, edge.rel, edge.to, edge.evidence]))
+    .update(JSON.stringify([edge.from, edge.rel, edge.to, edge.evidence, edge.source, edge.since ?? null]))
     .digest('hex')
     .slice(0, 12);
 }
