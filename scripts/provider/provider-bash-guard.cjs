@@ -187,12 +187,19 @@ const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-
 // e "show the environment after command"), which holds the provider key. The option words are the words with a leading dash and the bare letter words; an
 // argument or a word of another statement is not read, so ps -o pid,comm passes; ps aux | grep node passes too (no pipe rule). The price is that a harmless option word holding e is refused too, so ps -ef is refused as well.
 const PS_WORD = /(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\s)-[A-Za-z]{1,8}))ps(?:\.exe)?(?![A-Za-z0-9_-])/i;
-const psEnvironmentHit = (text) => {
+// In the account scope (commandOnly) the ps word must be the command of its statement: the first word, or the word after a wrapper; `docker ps --filter x` names ps as an argument and is no process listing of this shell.
+const PS_WRAPPERS = new Set(['command', 'exec', 'sudo', 'nohup', 'time', 'nice', 'env']);
+const psEnvironmentHit = (text, commandOnly = false) => {
   for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
     const words = statement.trim().split(/\s+/).filter(Boolean);
     let psSeen = false;
-    for (const w of words) {
-      if (!psSeen) { if (PS_WORD.test(w)) psSeen = true; continue; }
+    for (const [index, w] of words.entries()) {
+      if (!psSeen) {
+        if (!PS_WORD.test(w)) continue;
+        if (commandOnly && !(index === 0 || PS_WRAPPERS.has(base(words[index - 1]).toLowerCase()))) continue;
+        psSeen = true;
+        continue;
+      }
       if ((w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w)) return true;
     }
   }
@@ -624,7 +631,7 @@ function credentialReason(raw, config) {
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
-  if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
+  if (psEnvironmentHit(plain, true)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
   return builtWordDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
 }
 

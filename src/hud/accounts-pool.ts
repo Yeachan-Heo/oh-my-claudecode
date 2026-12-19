@@ -3,7 +3,7 @@
  * change of account with its reset time. The state comes from OMC_ACCOUNTS_STATE_DIR (set by the account session launcher). The HUD reads
  * only the pool state and journal there: no usage API, no credential file, no rate limits from stdin. Ids and reasons only; no label.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import {
   causeWord,
@@ -34,7 +34,26 @@ export function accountsStateDir(env: NodeJS.ProcessEnv = process.env): string |
   return nonEmpty(env.OMC_ACCOUNTS_STATE_DIR);
 }
 
-// Gateway liveness from the pid file alone: a missing, invalid or dead pid is down. Same pid rule as the gateway client (proxy-state.cjs).
+// The command-line tokens of the gateway process (proxy-state.cjs PROXY_MARKER): a recycled pid that runs something else is not the gateway.
+const PROXY_MARKER = ['provider-proxy', '_serve'];
+// Liveness as the gateway client applies it (proxy-state.cjs isLive): a signal 0 to the pid (EPERM counts as alive) and, where /proc exists, a command line
+// that carries the marker tokens.
+function gatewayProcessLive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
+  }
+  if (!existsSync('/proc/self/cmdline')) return true;
+  try {
+    const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return PROXY_MARKER.every((token) => cmdline.includes(token));
+  } catch {
+    return false;
+  }
+}
+
+// Gateway liveness from the pid file and the process: a missing, invalid or dead pid, or one that is not the gateway, is down.
 function gatewayIsDown(gatewayDir: string): boolean {
   let text: string;
   try {
@@ -45,12 +64,7 @@ function gatewayIsDown(gatewayDir: string): boolean {
   if (!/^\d+$/.test(text)) return true;
   const pid = Number(text);
   if (pid < 2) return true;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'EPERM';
-  }
+  return !gatewayProcessLive(pid);
 }
 
 /** The account view of one session. `accountsDir` is OMC_ACCOUNTS_STATE_DIR; the gateway state directory sits next to it. */
