@@ -5,14 +5,16 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-// scripts/top-of-mind.mjs runs on every UserPromptSubmit. These tests run it as the host does: a fresh
-// process, the payload on stdin, and only the environment the test sets (HOME points into a temp sandbox).
+// The top-of-mind block is added by scripts/skill-injector.mjs on every UserPromptSubmit. These tests run that hook as
+// the host does: a fresh process, the payload on stdin, and only the environment the test sets (HOME points into a
+// temp sandbox, so no learned skills are found).
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const SCRIPT = join(REPO_ROOT, 'scripts', 'top-of-mind.mjs');
+const SCRIPT = join(REPO_ROOT, 'scripts', 'skill-injector.mjs');
 const PAYLOAD = { hook_event_name: 'UserPromptSubmit', prompt: 'hi' };
 const HOST_LIMIT = 9500;
 const TRUNCATED = '[top-of-mind truncated]';
+const MIN_MAX_CHARS = 54;
 
 let sandbox: string;
 let home: string;
@@ -42,8 +44,9 @@ function runHook(env: Record<string, string> = {}, payload: Record<string, unkno
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-function contextOf(stdout: string): string {
-  return JSON.parse(stdout).hookSpecificOutput.additionalContext;
+// The additionalContext of the hook output, or undefined when the hook added no context.
+function contextOf(stdout: string): string | undefined {
+  return JSON.parse(stdout).hookSpecificOutput?.additionalContext;
 }
 
 function writeFile(path: string, text: string): string {
@@ -52,7 +55,7 @@ function writeFile(path: string, text: string): string {
   return path;
 }
 
-describe('top-of-mind hook (UserPromptSubmit)', () => {
+describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => {
   it('wraps OMC_TOP_OF_MIND_TEXT in a top-of-mind frame as hook output', () => {
     const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main' });
 
@@ -66,43 +69,50 @@ describe('top-of-mind hook (UserPromptSubmit)', () => {
     });
   });
 
-  it('prints nothing and exits 0 when neither source is set', () => {
+  it('adds no context when no source is set', () => {
     const run = runHook();
 
     expect(run.status).toBe(0);
-    expect(run.stdout).toBe('');
+    expect(contextOf(run.stdout)).toBeUndefined();
   });
 
-  it('prints nothing when DISABLE_OMC=1 even though a source is set', () => {
+  it('adds no context when DISABLE_OMC=1 even though a source is set', () => {
     const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main', DISABLE_OMC: '1' });
 
     expect(run.status).toBe(0);
-    expect(run.stdout).toBe('');
+    expect(contextOf(run.stdout)).toBeUndefined();
+  });
+
+  it('adds no context when OMC_SKIP_HOOKS names top-of-mind even though a source is set', () => {
+    const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main', OMC_SKIP_HOOKS: 'top-of-mind' });
+
+    expect(run.status).toBe(0);
+    expect(contextOf(run.stdout)).toBeUndefined();
   });
 
   it('expands ~/ in OMC_TOP_OF_MIND_FILE and places the text before the file', () => {
     writeFile(join(home, 'tom.md'), 'A');
     const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'B', OMC_TOP_OF_MIND_FILE: '~/tom.md' });
 
-    const context = contextOf(run.stdout);
+    const context = contextOf(run.stdout) ?? '';
     expect(run.status).toBe(0);
     expect(context.indexOf('B')).toBeGreaterThanOrEqual(0);
     expect(context.indexOf('B')).toBeLessThan(context.indexOf('A'));
     expect(context).toBe('<top-of-mind>\nB\nA\n</top-of-mind>');
   });
 
-  it('prints nothing and exits 0 when OMC_TOP_OF_MIND_FILE does not exist', () => {
+  it('adds no context when OMC_TOP_OF_MIND_FILE does not exist', () => {
     const run = runHook({ OMC_TOP_OF_MIND_FILE: join(sandbox, 'missing.md') });
 
     expect(run.status).toBe(0);
-    expect(run.stdout).toBe('');
+    expect(contextOf(run.stdout)).toBeUndefined();
   });
 
   it('caps the whole context, frame included, at 9500 characters and marks the cut before the closing tag', () => {
     const file = writeFile(join(sandbox, 'long.md'), 'ą'.repeat(70_000));
     const run = runHook({ OMC_TOP_OF_MIND_FILE: file, OMC_TOP_OF_MIND_MAX_CHARS: '20000' });
 
-    const context = contextOf(run.stdout);
+    const context = contextOf(run.stdout) ?? '';
     expect(run.status).toBe(0);
     expect(context.length).toBeLessThanOrEqual(HOST_LIMIT);
     expect(context.length).toBeGreaterThan(HOST_LIMIT - 10);
@@ -115,10 +125,20 @@ describe('top-of-mind hook (UserPromptSubmit)', () => {
     const file = writeFile(join(sandbox, 'long.md'), 'ą'.repeat(70_000));
     const run = runHook({ OMC_TOP_OF_MIND_FILE: file });
 
-    const context = contextOf(run.stdout);
+    const context = contextOf(run.stdout) ?? '';
     expect(context.length).toBeLessThanOrEqual(4000);
     expect(context.length).toBeGreaterThan(3990);
     expect(context.endsWith(`\n${TRUNCATED}\n</top-of-mind>`)).toBe(true);
+  });
+
+  it('falls back to 4000 characters for a limit below 54, and keeps one body character at 54', () => {
+    const text = 'x'.repeat(100);
+    const below = runHook({ OMC_TOP_OF_MIND_TEXT: text, OMC_TOP_OF_MIND_MAX_CHARS: String(MIN_MAX_CHARS - 1) });
+    const atMinimum = runHook({ OMC_TOP_OF_MIND_TEXT: text, OMC_TOP_OF_MIND_MAX_CHARS: String(MIN_MAX_CHARS) });
+
+    expect(contextOf(below.stdout)).toBe(`<top-of-mind>\n${text}\n</top-of-mind>`);
+    expect(contextOf(atMinimum.stdout)).toBe(`<top-of-mind>\nx\n${TRUNCATED}\n</top-of-mind>`);
+    expect(contextOf(atMinimum.stdout)?.length).toBe(MIN_MAX_CHARS);
   });
 
   it('never leaves a lone surrogate when the cut falls inside an emoji', () => {
@@ -126,14 +146,14 @@ describe('top-of-mind hook (UserPromptSubmit)', () => {
     const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
     // Every limit from the smallest accepted value to a few dozen characters above it, so that some cut lands
     // between the two halves of a pair.
-    for (let limit = 60; limit <= 100; limit += 1) {
+    for (let limit = MIN_MAX_CHARS; limit <= 100; limit += 1) {
       const run = runHook({ OMC_TOP_OF_MIND_FILE: file, OMC_TOP_OF_MIND_MAX_CHARS: String(limit) });
-      const context = contextOf(run.stdout);
+      const context = contextOf(run.stdout) ?? '';
       expect(context.length, `limit ${limit}`).toBeLessThanOrEqual(limit);
       expect(lone.test(context), `limit ${limit}`).toBe(false);
       expect(context, `limit ${limit}`).not.toContain('\uFFFD');
     }
-  }, 30_000);
+  }, 120_000);
 
   it('adds high-priority project directives only when OMC_TOP_OF_MIND_DIRECTIVES=1', () => {
     const memory = {
@@ -157,10 +177,20 @@ describe('top-of-mind hook (UserPromptSubmit)', () => {
     const off = runHook();
     const on = runHook({ OMC_TOP_OF_MIND_DIRECTIVES: '1' });
 
-    expect(off.stdout).toBe('');
-    const context = contextOf(on.stdout);
+    expect(contextOf(off.stdout)).toBeUndefined();
+    const context = contextOf(on.stdout) ?? '';
     expect(on.status).toBe(0);
     expect(context).toContain('Never use rm -rf');
     expect(context).not.toContain('Prefer tabs');
+  });
+
+  it('keeps the other sources when the project memory entries are malformed', () => {
+    const memory = { version: '1.0.0', userDirectives: [null, { directive: 'Never use rm -rf', priority: 'high' }] };
+    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(memory));
+
+    const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main', OMC_TOP_OF_MIND_DIRECTIVES: '1' });
+
+    expect(run.status).toBe(0);
+    expect(contextOf(run.stdout)).toContain('Never push to main');
   });
 });

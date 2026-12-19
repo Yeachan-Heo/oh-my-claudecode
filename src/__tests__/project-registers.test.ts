@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { userInfo, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -205,6 +205,65 @@ describe('issue register (issues)', () => {
     expect(open).not.toContain(id);
     expect(resolved).toContain(id);
     expect(resolved).toContain('fixed');
+  });
+
+  it('refuses to add when ISSUES.md cannot be read, and leaves the path as it is', () => {
+    // A directory where the file belongs: the read fails with EISDIR, which is not a missing file.
+    mkdirSync(issuesFile(), { recursive: true });
+    const result = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'New']);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/EISDIR/);
+    expect(statSync(issuesFile()).isDirectory()).toBe(true);
+  });
+
+  it('lists nothing from a register it cannot read, and reports the read error', () => {
+    mkdirSync(issuesFile(), { recursive: true });
+    const result = runScript(ISSUES, ['list']);
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain('No open issues.');
+    expect(result.stderr).toMatch(/EISDIR/);
+  });
+
+  it('refuses to add when a row cannot be parsed, and keeps the file', () => {
+    initBranchRepo();
+    const malformed = [
+      '# Issues',
+      '',
+      '## Open',
+      '',
+      '| ID | Added | Severity | Category | Phase | Description |',
+      '| --- | --- | --- | --- | --- | --- |',
+      `| ISS-${today()}-001 | 2026-01-01 | high | integration | - | Auth | not working |`,
+      '',
+      '## Resolved',
+      '',
+      '| ID | Added | Resolved | Severity | Category | Phase | Description | Note |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      '',
+    ].join('\n');
+    mkdirSync(join(repo, '.omc'), { recursive: true });
+    writeFileSync(issuesFile(), malformed);
+
+    const result = runScript(ISSUES, ['add', '--severity', 'low', '--category', 'docs', '--desc', 'New']);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('line 7');
+    expect(readFileSync(issuesFile(), 'utf-8')).toBe(malformed);
+  });
+
+  it('refuses to resolve when ISSUES.md has text outside the layout, and keeps the text', () => {
+    initBranchRepo();
+    runScript(ISSUES, ['add', '--severity', 'high', '--category', 'integration', '--desc', 'Auth not working']);
+    const withNotes = `${readFileSync(issuesFile(), 'utf-8')}\n## Notes\n\nHand-written note that the writer does not keep.\n`;
+    writeFileSync(issuesFile(), withNotes);
+
+    const result = runScript(ISSUES, ['resolve', `ISS-${today()}-001`, '--note', 'fixed']);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('unknown section "Notes"');
+    expect(readFileSync(issuesFile(), 'utf-8')).toBe(withNotes);
   });
 
   it('leaves ISSUES.md unchanged when the id does not exist', () => {

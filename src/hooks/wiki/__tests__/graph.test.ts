@@ -4,6 +4,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fsp from 'fs/promises';
+import { readFileSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
@@ -17,6 +18,7 @@ import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
 import { getBuiltinSkill } from '../../../features/builtin-skills/skills.js';
+import { wikiMergeTool } from '../../../tools/wiki-graph-tools.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -650,13 +652,16 @@ describe('wiki_graph queries (sub-step e)', () => {
 
   it('exports GraphML with one node per page and one edge per relation', () => {
     const text = runWikiGraph(tempDir, { op: 'export', format: 'graphml' });
+    const file = path.join(tempDir, '.omc', 'wiki', 'graph.graphml');
+    const xml = readFileSync(file, 'utf-8');
 
-    expect(text.startsWith('<?xml')).toBe(true);
-    expect(text.match(/<node /g)).toHaveLength(5);
-    expect(text.match(/<edge /g)).toHaveLength(3);
+    expect(text).toBe(`exported ${Buffer.byteLength(xml, 'utf-8')} bytes to ${file}`);
+    expect(xml.startsWith('<?xml')).toBe(true);
+    expect(xml.match(/<node /g)).toHaveLength(5);
+    expect(xml.match(/<edge /g)).toHaveLength(3);
   });
 
-  it('cuts the result at 4 KB', () => {
+  it('writes a large export to a file whole, so it parses, and returns the path', () => {
     for (let i = 0; i < 40; i++) {
       ingestKnowledge(tempDir, {
         title: `Filler page ${i} ${'x'.repeat(120)}`,
@@ -667,10 +672,43 @@ describe('wiki_graph queries (sub-step e)', () => {
     }
 
     const text = runWikiGraph(tempDir, { op: 'export', format: 'json' });
+    const file = path.join(tempDir, '.omc', 'wiki', 'graph.json');
+    const document = JSON.parse(readFileSync(file, 'utf-8'));
 
-    expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + 64);
-    expect(text).toContain('truncated');
+    expect(text).toContain(file);
+    expect(document.nodes).toHaveLength(45);
+    expect(document.edges).toHaveLength(3);
   }, 120_000);
+
+  it('cuts a long text result at a line break and marks the cut', () => {
+    const sentences = Array.from({ length: 60 }, (_, i) => `Alice fact ${i} about billing`);
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Alice',
+        tags: ['person'],
+        relations: sentences.map(sentence => ({
+          rel: 'CONTRIBUTED_TO',
+          to: 'billing.md',
+          source: 'raw/facts.md',
+          evidence: sentence,
+        })),
+      },
+      content: `\n# Alice\n\n${sentences.map(s => `${s}.`).join('\n')}\n`,
+    });
+
+    const text = runWikiGraph(tempDir, { op: 'neighbors', node: 'alice' });
+    const marker = '\n[truncated at 4096 bytes]';
+
+    expect(text.endsWith(marker)).toBe(true);
+    expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + marker.length);
+    // Every kept line is a whole edge line: each one ends with its closing quote of the evidence.
+    const kept = text.slice(0, -marker.length).split('\n');
+    expect(kept.length).toBeGreaterThan(1);
+    expect(kept.every(line => line.endsWith('"'))).toBe(true);
+    expect(text).not.toContain('\uFFFD');
+  });
 });
 
 describe('wiki_graph tool registration', () => {
@@ -804,23 +842,20 @@ describe('wiki_relation_audit (sub-step f)', () => {
   });
 });
 
-describe('wiki_merge propose and approval gate (sub-step g)', () => {
+describe('wiki_merge propose (sub-step g)', () => {
   let tempDir: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousGraph: string | undefined;
-  let previousHistory: string | undefined;
 
   beforeEach(async () => {
     tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-merge-'));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousGraph = process.env.OMC_WIKI_GRAPH;
-    previousHistory = process.env.OMC_WIKI_HISTORY;
     process.env.HOME = tempDir;
     process.env.USERPROFILE = tempDir;
     process.env.OMC_WIKI_GRAPH = '1';
-    delete process.env.OMC_WIKI_HISTORY;
     await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
     await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), [
       '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| AFFILIATED_WITH | org | org | |', '',
@@ -853,12 +888,10 @@ describe('wiki_merge propose and approval gate (sub-step g)', () => {
     else process.env.USERPROFILE = previousUserProfile;
     if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
     else process.env.OMC_WIKI_GRAPH = previousGraph;
-    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
-    else process.env.OMC_WIKI_HISTORY = previousHistory;
   });
 
   it('proposes the SEU pair with its evidence and a confidence', () => {
-    const text = runWikiMerge(tempDir, { op: 'propose' });
+    const text = runWikiMerge(tempDir);
 
     expect(text).toContain('seu.md');
     expect(text).toContain('southeast-university.md');
@@ -868,29 +901,13 @@ describe('wiki_merge propose and approval gate (sub-step g)', () => {
   });
 
   it('drops a same-name pair whose neighbours are disjoint', () => {
-    const text = runWikiMerge(tempDir, { op: 'propose' });
+    const text = runWikiMerge(tempDir);
 
     expect(text).not.toContain('acme-a.md');
   });
 
-  it('refuses apply without an explicit approval', () => {
-    expect(() => runWikiMerge(tempDir, { op: 'apply', approved: [] })).toThrow(/not approved/);
-  });
-
-  it('refuses apply of an approved pair without OMC_WIKI_HISTORY', () => {
-    expect(() => runWikiMerge(tempDir, {
-      op: 'apply',
-      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
-    })).toThrow(/requires OMC_WIKI_HISTORY/);
-  });
-
-  it('reports that apply needs the wiki_lifecycle merge when OMC_WIKI_HISTORY is set', () => {
-    process.env.OMC_WIKI_HISTORY = '1';
-
-    expect(() => runWikiMerge(tempDir, {
-      op: 'apply',
-      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
-    })).toThrow(/wiki_lifecycle merge/);
+  it('exposes wiki_merge without an apply op or an approval argument', () => {
+    expect(Object.keys(wikiMergeTool.schema)).toEqual(['workingDirectory']);
   });
 });
 
