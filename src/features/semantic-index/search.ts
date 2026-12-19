@@ -1,0 +1,85 @@
+/**
+ * Semantic search over the index: embeds the query with the index's model and ranks the stored chunks by cosine
+ * similarity. Returns a state instead of throwing when the feature is off or the index is empty. A provider that cannot
+ * be reached is an error, so the caller can report it.
+ */
+
+import { semanticIndexEnabled, readSemanticConfig } from './config.js';
+import { embedTexts, type EmbedOptions } from './embedder.js';
+import { chunkText, loadVectorRows, normalizeVector, openExistingStore, readMeta, semanticIndexDbPath } from './store.js';
+
+export const SEARCH_SNIPPET_CHARS = 800;
+const DEFAULT_LIMIT = 10;
+
+export interface SemanticHit {
+  /** Posix path relative to the project root. */
+  path: string;
+  /** 1-based, inclusive. */
+  startLine: number;
+  endLine: number;
+  /** Cosine similarity, from -1 to 1. */
+  score: number;
+  snippet: string;
+}
+
+export type SemanticSearchResult =
+  | { state: 'disabled' }
+  | { state: 'empty' }
+  | { state: 'ok'; hits: SemanticHit[] };
+
+export interface SearchOptions {
+  /** The project root; the index is read from its OMC state directory unless dbPath is given. */
+  root: string;
+  dbPath?: string;
+  /** Maximum number of hits, 10 by default. */
+  limit?: number;
+  /** Only files whose path starts with this prefix. */
+  path?: string;
+  env?: NodeJS.ProcessEnv;
+  embed?: EmbedOptions;
+}
+
+export async function searchSemantic(query: string, options: SearchOptions): Promise<SemanticSearchResult> {
+  const env = options.env ?? process.env;
+  if (!semanticIndexEnabled(env)) return { state: 'disabled' };
+  const db = openExistingStore(options.dbPath ?? semanticIndexDbPath(options.root));
+  if (db === null) return { state: 'empty' };
+  try {
+    const rows = loadVectorRows(db);
+    if (rows.length === 0) return { state: 'empty' };
+    const meta = readMeta(db);
+    const config = readSemanticConfig(env);
+    if (meta !== null && meta.model !== config.model) {
+      throw new Error(`the index was built with model ${meta.model}, not ${config.model}: run omc index clear first`);
+    }
+    const [embedded] = await embedTexts(config, [query], options.embed);
+    if (meta !== null && meta.dim !== null && embedded.length !== meta.dim) {
+      throw new Error(`the index holds vectors of ${meta.dim} values, the model returned ${embedded.length}: run omc index clear first`);
+    }
+    const queryVector = normalizeVector(embedded);
+    const prefix = options.path?.replace(/^\.\//, '');
+    const scored = rows
+      .filter((row) => prefix === undefined || row.path.startsWith(prefix))
+      .map((row) => ({ row, score: dot(queryVector, row.vector) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, options.limit ?? DEFAULT_LIMIT);
+    return {
+      state: 'ok',
+      hits: scored.map(({ row, score }) => ({
+        path: row.path,
+        startLine: row.startLine,
+        endLine: row.endLine,
+        score,
+        snippet: chunkText(db, row.id).slice(0, SEARCH_SNIPPET_CHARS),
+      })),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+function dot(a: Float32Array, b: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum;
+}

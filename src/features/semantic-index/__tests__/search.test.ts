@@ -1,0 +1,136 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildIndex } from '../indexer.js';
+import { searchSemantic, SEARCH_SNIPPET_CHARS } from '../search.js';
+import { semanticIndexDbPath } from '../store.js';
+import { startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
+
+const DIM = 64;
+const ENABLED = { OMC_SEMANTIC_INDEX: '1', OMC_SEMANTIC_MODEL: 'fake-embed' };
+const AUTH = [
+  '// The user login checks a password and returns a token for the user session.',
+  'export function login(user: string, password: string): string {',
+  '  return check(user, password) ? `user token ${user}` : "";',
+  '}',
+  '',
+].join('\n');
+const DB = [
+  'export function connect(url: string): string {',
+  '  return `database pool opened for ${url}`;',
+  '}',
+  '',
+].join('\n');
+
+let root: string;
+let stateDir: string;
+let dbPath: string;
+let server: FakeEmbeddingServer;
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'omc-semantic-search-'));
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-semantic-search-state-'));
+  dbPath = join(stateDir, 'index.db');
+  mkdirSync(join(root, 'src'));
+  writeFileSync(join(root, 'src', 'auth.ts'), AUTH);
+  writeFileSync(join(root, 'src', 'db.ts'), DB);
+  server = await startFakeEmbeddingServer(DIM);
+  await buildIndex({
+    root,
+    dbPath,
+    config: { provider: 'ollama', baseUrl: server.url, model: 'fake-embed', apiKey: undefined },
+    embed: { retryBaseMs: 1 },
+  });
+});
+
+afterEach(async () => {
+  await server.close();
+  rmSync(root, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+function search(query: string, options: { limit?: number; path?: string; env?: NodeJS.ProcessEnv } = {}) {
+  return searchSemantic(query, {
+    root,
+    dbPath,
+    env: { ...ENABLED, OMC_SEMANTIC_BASE_URL: server.url, ...options.env },
+    limit: options.limit,
+    path: options.path,
+  });
+}
+
+describe('searchSemantic', () => {
+  it('reports disabled without OMC_SEMANTIC_INDEX=1 and does not call the provider', async () => {
+    const before = server.requests.length;
+    const result = await searchSemantic('user login token', { root, dbPath, env: { OMC_SEMANTIC_BASE_URL: server.url } });
+
+    expect(result).toEqual({ state: 'disabled' });
+    expect(server.requests.length).toBe(before);
+  });
+
+  it('reports empty when nothing has been indexed', async () => {
+    const result = await searchSemantic('user login token', {
+      root,
+      dbPath: join(stateDir, 'other.db'),
+      env: { ...ENABLED, OMC_SEMANTIC_BASE_URL: server.url },
+    });
+
+    expect(result).toEqual({ state: 'empty' });
+  });
+
+  it('ranks the chunk with the query words first, with its line range', async () => {
+    const result = await search('user login token');
+
+    expect(result.state).toBe('ok');
+    if (result.state !== 'ok') return;
+    expect(result.hits[0]).toMatchObject({ path: 'src/auth.ts', startLine: 1, endLine: 4 });
+    expect(result.hits[0].score).toBeGreaterThan(result.hits[1]?.score ?? -Infinity);
+  });
+
+  it('returns at most limit hits, 10 by default', async () => {
+    const result = await search('user login token', { limit: 1 });
+
+    expect(result.state === 'ok' && result.hits).toHaveLength(1);
+  });
+
+  it('keeps only the files under the path prefix', async () => {
+    const result = await search('database pool', { path: 'src/auth' });
+
+    expect(result.state === 'ok' && result.hits.length).toBe(1);
+    expect(result.state === 'ok' && result.hits[0].path).toBe('src/auth.ts');
+  });
+
+  it('cuts the snippet to 800 characters', async () => {
+    const long = `${AUTH}\n${'user token '.repeat(200)}\n`;
+    writeFileSync(join(root, 'src', 'auth.ts'), long);
+    await buildIndex({
+      root,
+      dbPath,
+      config: { provider: 'ollama', baseUrl: server.url, model: 'fake-embed', apiKey: undefined },
+      embed: { retryBaseMs: 1 },
+    });
+    const result = await search('user token');
+
+    expect(SEARCH_SNIPPET_CHARS).toBe(800);
+    expect(result.state === 'ok' && result.hits.every((hit) => hit.snippet.length <= SEARCH_SNIPPET_CHARS)).toBe(true);
+  });
+
+  it('throws, without a result, when the provider is unreachable', async () => {
+    const closed = await startFakeEmbeddingServer(DIM);
+    const url = closed.url;
+    await closed.close();
+
+    await expect(search('user login token', { env: { OMC_SEMANTIC_BASE_URL: url } })).rejects.toThrow(
+      `embedding provider unreachable: ${url}`,
+    );
+  });
+});
+
+describe('semanticIndexDbPath', () => {
+  it('puts the index under the OMC state directory of the project', () => {
+    const path = semanticIndexDbPath(root);
+
+    expect(path.endsWith(join('state', 'semantic-index', 'index.db'))).toBe(true);
+  });
+});
