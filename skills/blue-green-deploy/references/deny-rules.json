@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(./redeploy.sh:*)",
+      "Bash(docker stop:*)",
+      "Bash(docker compose:*)"
+    ]
+  }
+}
