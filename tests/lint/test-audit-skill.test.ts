@@ -32,6 +32,13 @@ describe('test-audit skill', () => {
     expect(skillMd).not.toMatch(/copy it to `\.omc\/test-audit\/mutation\/`\./);
   });
 
+  it('computes the backup digest before the mutation in progress line that names the backup', () => {
+    const digest = skillMd.indexOf('Compute the sha256 digest');
+    const marker = skillMd.indexOf('mutation in progress: <file> <backup>');
+    expect(digest, 'digest step').toBeGreaterThanOrEqual(0);
+    expect(marker, 'ledger marker').toBeGreaterThan(digest);
+  });
+
   it('keeps the campaign as eight numbered steps in order', () => {
     const steps = [...campaignMd.matchAll(/^## (\d+)\. /gm)].map((match) => Number(match[1]));
     expect(steps).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);

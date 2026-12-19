@@ -241,6 +241,55 @@ function responsesTrace(callId: string, output: string): string {
   });
 }
 
+describe("normalize_trace.py tool-call messages", () => {
+  function chatTrace(file: string, toolName: string, id: string): string {
+    const path = join(work, file);
+    const body = {
+      model: "m",
+      messages: [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id, type: "function", function: { name: toolName, arguments: '{"path":"a"}' } }],
+        },
+      ],
+    };
+    writeFileSync(path, JSON.stringify({ request: { method: "POST", url: "https://x/v1/chat/completions", headers: {}, body: { json: body } }, response: { status_code: 200 } }) + "\n", "utf-8");
+    return path;
+  }
+
+  function anthropicTrace(file: string, id: string): string {
+    const path = join(work, file);
+    const body = {
+      model: "m",
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id, name: "read_file", input: { path: "a" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
+      ],
+    };
+    writeFileSync(path, JSON.stringify({ request: { method: "POST", url: "https://x/v1/messages", headers: {}, body: { json: body } }, response: { status_code: 200 } }) + "\n", "utf-8");
+    return path;
+  }
+
+  function messageHashes(path: string): string[] {
+    const result = run("python3", [NORMALIZE, path]);
+    expect(result.status, result.stderr).toBe(0);
+    return JSON.parse(result.stdout).requests[0].messages.map((message: { content_hash: string }) => message.content_hash);
+  }
+
+  it("hashes the tool name of a Chat Completions tool call, so a different tool is a content_hash difference", () => {
+    const reads = messageHashes(chatTrace("chat-read.jsonl", "read_file", "call_1"));
+    const writes = messageHashes(chatTrace("chat-write.jsonl", "write_file", "call_1"));
+    expect(reads[0]).not.toEqual(writes[0]);
+  });
+
+  it("ignores the tool_use and tool_call ids inside content blocks, which change on every run", () => {
+    const first = messageHashes(anthropicTrace("anth-1.jsonl", "toolu_AAAA"));
+    const second = messageHashes(anthropicTrace("anth-2.jsonl", "toolu_BBBB"));
+    expect(second).toEqual(first);
+  });
+});
+
 describe("normalize_trace.py Responses API items", () => {
   it("hashes the tool result output, so a different result is a content_hash difference", () => {
     const refJsonl = join(work, "responses-ref.jsonl");
@@ -784,6 +833,20 @@ describe("compare_traces.py request pairing", () => {
     expect(result.stdout).not.toContain("tools_count");
     expect(result.stdout).not.toContain("message_roles");
   });
+
+  it("still compares the tool schema of a target request whose model and path differ from the reference", () => {
+    const ref = join(work, "pair-loose-ref.json");
+    const cand = join(work, "pair-loose-cand.json");
+    const target = { ...main, model: "qwen3-coder", url_path: "/v1/chat/completions", tools: [{ ...main.tools[0], required: [] }] };
+    writeFileSync(ref, JSON.stringify({ request_count: 1, requests: [main] }), "utf-8");
+    writeFileSync(cand, JSON.stringify({ request_count: 1, requests: [target] }), "utf-8");
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("tool[read_file].required");
+    expect(result.stdout).toContain("request[0].model");
+    expect(result.stdout).not.toContain("missing_in_right");
+    expect(result.stdout).not.toContain("extra_in_right");
+  });
 });
 
 describe("run_tmux_capture.sh pane environment and file modes", () => {
@@ -972,4 +1035,149 @@ describe("run_pair_capture.sh outcomes", () => {
     expect(existsSync(join(outDir, "reference", "state-after", "state-manifest.json"))).toBe(true);
     expect(existsSync(join(outDir, "reference", "state-diff", "state-diff.md"))).toBe(true);
   }, 120_000);
+
+  // The exit rule: a side whose command failed makes the run fail, even when the two traces agree.
+  it("exits 1 with reference_status=3 when the reference command failed after writing a trace identical to the target's", async () => {
+    const same = capture("pair-exit", baseBody);
+    const { result } = pairRun("pair-exit-ref", await freePort(), `${same}; exit 3`, same);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("reference_status=3");
+    expect(result.stdout).toContain("target_status=0");
+    expect(result.stdout).toContain("compare_status=0");
+  }, 120_000);
+
+  it("exits 1 with target_status=3 when the target command failed after writing a trace identical to the reference's", async () => {
+    const same = capture("pair-exit-t", baseBody);
+    const { result } = pairRun("pair-exit-target", await freePort(), same, `${same}; exit 3`);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("reference_status=0");
+    expect(result.stdout).toContain("target_status=3");
+    expect(result.stdout).toContain("compare_status=0");
+  }, 120_000);
+});
+
+// llm_dump redacts by key name. A JSON-Schema property named like a credential is a tool parameter, not a secret.
+const PROPERTY_PROBE = `import json
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+body = {"tools": [{"name": "login", "input_schema": {"type": "object", "properties": {
+    "token": {"type": "string", "minLength": 1},
+    "apiKey": {"type": "string", "description": "key name"},
+    "password": {"type": "string"},
+}}}]}
+decoded = llm_dump._decode(json.dumps(body).encode("utf-8"))["json"]
+print(json.dumps(decoded["tools"][0]["input_schema"]["properties"], sort_keys=True))
+`;
+
+describe("llm_dump.py schema property names", () => {
+  it("keeps the definition of a tool parameter named token, apiKey or password, so the schema diff can see it", () => {
+    const probe = join(work, "property-probe.py");
+    writeFileSync(probe, PROPERTY_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      apiKey: { type: "string", description: "key name" },
+      password: { type: "string" },
+      token: { type: "string", minLength: 1 },
+    });
+  });
+});
+
+describe("run_tmux_capture.sh umask and pane environment", () => {
+  // The tmux server inherits the umask of the process that starts it, so the script's owner-only umask must not reach it.
+  function tmuxUmaskRun(name: string, extraEnv: Record<string, string>) {
+    const binDir = join(work, `${name}-bin`);
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "tmux");
+    writeFileSync(fake, '#!/usr/bin/env bash\necho "$(umask) $*" >> "$TMUX_LOG"\nif [ "$1" = "capture-pane" ]; then echo pane; fi\n', "utf-8");
+    chmodSync(fake, 0o755);
+    const log = join(work, `${name}.log`);
+    const result = spawnSync("bash", ["-c", 'umask 022; exec bash "$0" "$@"', TMUX_CAPTURE, join(work, name), "echo", "hi"], {
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        TMUX_LOG: log,
+        REPRO_TMUX_SETTLE_SECONDS: "0",
+        REPRO_TMUX_KEEP_SESSION: "",
+        OMC_PROVIDER: "",
+        ...extraEnv,
+      },
+      timeout: 60_000,
+    });
+    return { result, calls: readFileSync(log, "utf-8") };
+  }
+
+  it("starts the tmux server under the caller's umask, not the owner-only one the script uses for its own files", () => {
+    const { result, calls } = tmuxUmaskRun("tmux-umask", {});
+    expect(result.status, result.stderr).toBe(0);
+    const newSession = calls.split("\n").find((line) => line.includes("new-session")) ?? "";
+    expect(newSession.split(" ")[0]).toBe("0022");
+  });
+
+  it("passes the Codex and Claude config roots and the provider credentials into the pane", () => {
+    const { result, calls } = tmuxUmaskRun("tmux-state", {
+      CODEX_HOME: "/work/codex-home",
+      CLAUDE_CONFIG_DIR: "/work/claude-config",
+      OPENAI_API_KEY: "sk-pane-test-key",
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const respawn = calls.split("\n").find((line) => line.includes("respawn-pane")) ?? "";
+    expect(respawn).toContain("CODEX_HOME=/work/codex-home");
+    expect(respawn).toContain("CLAUDE_CONFIG_DIR=/work/claude-config");
+    expect(respawn).toContain("OPENAI_API_KEY=sk-pane-test-key");
+    expect(respawn).toContain("PATH=");
+  });
+});
+
+describe("run_with_mitm.sh redaction of quoted header arguments", () => {
+  it("keeps an api-key header, a cookie and an auth-token header out of env.txt when they are quoted arguments", async () => {
+    const port = await freePort();
+    const binDir = join(work, "mitm-header-bin");
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "mitmdump");
+    writeFileSync(fake, FAKE_MITMDUMP, "utf-8");
+    chmodSync(fake, 0o755);
+    const home = join(work, "mitm-header-home");
+    mkdirSync(home, { recursive: true });
+    const outDir = join(work, "mitm-header-run");
+    const result = run(
+      "bash",
+      [
+        join(FEATURE_SCRIPTS, "run_with_mitm.sh"),
+        outDir,
+        "--",
+        "echo",
+        "x-api-key: opaque9c1d",
+        "Cookie: sid=opaque9c2e",
+        "X-Auth-Token: opaque9c3f",
+      ],
+      {
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          HOME: home,
+          REPRO_PROXY_PORT: String(port),
+          REPRO_MITM_DRAIN_SECONDS: "0",
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const envText = readFileSync(join(outDir, "env.txt"), "utf-8");
+    expect(envText).not.toContain("opaque9c1d");
+    expect(envText).not.toContain("opaque9c2e");
+    expect(envText).not.toContain("opaque9c3f");
+  }, 90_000);
+});
+
+describe("alignment-workflow.md pairing rule", () => {
+  it("documents how the paired runner pairs requests, and that a key mismatch is reported on the pair", () => {
+    const text = readFileSync(join(ALIGN_SKILL, "references", "alignment-workflow.md"), "utf-8");
+    expect(text).toMatch(/pair/i);
+    expect(text).toContain("tool names");
+    expect(text).toContain("reported on the pair");
+  });
 });

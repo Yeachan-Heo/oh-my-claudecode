@@ -83,8 +83,10 @@ describe('NOTICE-qwen-code.md coverage', () => {
     expect(NOTICE).toContain('LICENSES/Apache-2.0.txt');
   });
 
-  it('states the upstream copyright position and says which files were modified', () => {
-    expect(NOTICE).toMatch(/^Upstream copyright notices:/m);
+  it('names the two copyright holders in the upstream LICENSE appendix and drops the claim that none exists', () => {
+    expect(NOTICE).toContain('Copyright 2025 Google LLC');
+    expect(NOTICE).toContain('Copyright 2025 Qwen');
+    expect(NOTICE).not.toMatch(/none found|has no copyright line/);
     expect(NOTICE).toContain('## Modified files');
   });
 

@@ -33,6 +33,11 @@ describe('refactor skill contract', () => {
     }
   });
 
+  it('hands the Phase 4 stream table to the team task, and names the verifier as the team-verify stage', () => {
+    expect(TEAM_MODE).toContain('stream table');
+    expect(TEAM_MODE).toContain('team-verify');
+  });
+
   it('blocks refactoring of untested code', () => {
     expect(SKILL).toMatch(/No tests blocks the refactor/);
     expect(SKILL).toContain('/oh-my-claudecode:tdd');

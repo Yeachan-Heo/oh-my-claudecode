@@ -36,6 +36,27 @@ async function freshInstaller() {
   return await import('../index.js');
 }
 
+describe('copyPluginSyncPayload licence files', () => {
+  it('copies the qwen-code notice and the Apache-2.0 text, which the ported skill scripts must carry', async () => {
+    vi.resetModules();
+    const { copyPluginSyncPayload } = await import('../index.js');
+    const sourceRoot = mkdtempSync(join(tmpdir(), 'omc-sync-licence-src-'));
+    const targetRoot = mkdtempSync(join(tmpdir(), 'omc-sync-licence-dst-'));
+    try {
+      writeFile(join(sourceRoot, 'package.json'), '{"name":"x","version":"1.0.0"}\n');
+      writeFile(join(sourceRoot, 'NOTICE-qwen-code.md'), '# Notice\n');
+      writeFile(join(sourceRoot, 'LICENSES', 'Apache-2.0.txt'), 'Apache License\n');
+      const result = copyPluginSyncPayload(sourceRoot, [targetRoot]);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(join(targetRoot, 'NOTICE-qwen-code.md'))).toBe(true);
+      expect(existsSync(join(targetRoot, 'LICENSES', 'Apache-2.0.txt'))).toBe(true);
+    } finally {
+      rmSync(sourceRoot, { recursive: true, force: true });
+      rmSync(targetRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('syncInstalledPluginPayload', () => {
   let tempRoot: string;
 

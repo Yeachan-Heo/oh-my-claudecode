@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -238,6 +238,148 @@ describe('tool-prompt-probe sandbox', () => {
   });
 });
 
+describe('tool-prompt-probe artifacts, interruption and concurrency', () => {
+  // Stands in for `omc ask` the way the real one works: the artifact goes to the state root, which is OMC_STATE_DIR when it is
+  // set and the working directory otherwise.
+  function fakeOmcInStateRoot(answer: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-root-bin-'));
+    tmpDirs.push(dir);
+    const answerPath = join(dir, 'answer.txt');
+    const bin = join(dir, 'omc');
+    writeFileSync(answerPath, answer);
+    writeFileSync(bin, [
+      '#!/bin/sh',
+      'root="${OMC_STATE_DIR:-$PWD}/artifacts/ask"',
+      'mkdir -p "$root"',
+      'artifact="$root/claude-advisor.md"',
+      '{',
+      "  printf '%s\\n' '# claude advisor artifact' '' '## Raw output' '' '```text'",
+      `  cat ${shellQuote(answerPath)}`,
+      "  printf '%s\\n' '```' '' '## Concise summary' '' 'summary'",
+      '} > "$artifact"',
+      'printf \'%s\\n\' "$artifact"',
+      '',
+    ].join('\n'));
+    chmodSync(bin, 0o755);
+    return bin;
+  }
+
+  it('keeps the artifact of omc ask inside the sandbox when OMC_STATE_DIR is set, so the state root stays empty', () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'prompt-craft-state-'));
+    tmpDirs.push(stateDir);
+    const result = runProbe(
+      ['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', fakeOmcInStateRoot(readFileSync(TEMPLATE, 'utf8'))],
+      { ...process.env, OMC_STATE_DIR: stateDir },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(readdirSync(stateDir)).toEqual([]);
+  });
+
+  it('refuses to sample on Windows before it calls omc, because omc is a .cmd shim that needs a shell', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-win-'));
+    tmpDirs.push(dir);
+    const called = join(dir, 'called');
+    const bin = join(dir, 'omc');
+    writeFileSync(bin, `#!/bin/sh\ntouch ${shellQuote(called)}\nexit 1\n`);
+    chmodSync(bin, 0o755);
+    const preload = join(dir, 'as-windows.cjs');
+    writeFileSync(preload, "Object.defineProperty(process, 'platform', { value: 'win32' });\n");
+    const result = spawnSync(
+      process.execPath,
+      ['--require', preload, PROBE, '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', bin],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 60_000 },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Windows');
+    expect(existsSync(called)).toBe(false);
+  });
+
+  it('removes its sandbox and stops the omc child when it is interrupted', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'prompt-craft-int-'));
+    tmpDirs.push(tmp);
+    const pidFile = join(tmp, 'omc.pid');
+    const bin = join(tmp, 'omc');
+    writeFileSync(bin, `#!/bin/sh\necho $$ > ${shellQuote(pidFile)}\nsleep 60\n`);
+    chmodSync(bin, 0o755);
+    const child = spawn(
+      process.execPath,
+      [PROBE, '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', bin, '--samples', '1'],
+      { cwd: REPO_ROOT, env: { ...process.env, TMPDIR: tmp }, stdio: 'ignore' },
+    );
+    const exited = new Promise<void>((resolve) => child.on('exit', () => resolve()));
+    for (let waited = 0; waited < 20_000 && !existsSync(pidFile); waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(pidFile), 'omc started').toBe(true);
+    const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    child.kill('SIGTERM');
+    await exited;
+    expect(readdirSync(tmp).filter((name) => name.startsWith('tool-prompt-probe-'))).toEqual([]);
+    expect(() => process.kill(pid, 0), 'omc child is gone').toThrow();
+  }, 60_000);
+
+  it('samples a provider concurrently and prints one progress line per finished sample', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-parallel-'));
+    tmpDirs.push(dir);
+    const bin = join(dir, 'omc');
+    // Each sample waits until all three have started; a sample that runs alone never sees them, and leaves a marker.
+    writeFileSync(bin, [
+      '#!/bin/sh',
+      `d=${shellQuote(dir)}`,
+      'touch "$d/start.$$"',
+      'i=0',
+      'while [ "$(ls "$d" | grep -c "^start[.]")" -lt 3 ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done',
+      'if [ "$(ls "$d" | grep -c "^start[.]")" -lt 3 ]; then touch "$d/sequential"; fi',
+      `{ printf '%s\\n' '# claude advisor artifact' '' '## Raw output' '' '\`\`\`text'; cat ${shellQuote(TEMPLATE)}; printf '%s\\n' '\`\`\`' '' '## Concise summary' '' 'summary'; } > "$d/artifact.$$.md"`,
+      'printf \'%s\\n\' "$d/artifact.$$.md"',
+      '',
+    ].join('\n'));
+    chmodSync(bin, 0o755);
+    const result = runProbe(['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', bin]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(dir, 'sequential'))).toBe(false);
+    expect(result.stderr).toContain('claude sample 3/3');
+  }, 120_000);
+});
+
+describe('tool-prompt-probe scoring edge cases', () => {
+  it('recovers a real line at exactly the 0.6 token Jaccard threshold, and not one below it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-jaccard-'));
+    tmpDirs.push(dir);
+    const template = join(dir, 'template.txt');
+    writeFileSync(template, '<demo>\none two three four five\n</demo>\n');
+    // The real line has five tokens. Three shared tokens with a three-token answer give 3 / 5 = 0.6; two give 2 / 6.
+    const at = runProbe(['--schema', SCHEMA, '--template', template, '--name', 'demo', '--ask-bin', fakeOmcAsk('one two three\n')]);
+    expect(at.status, at.stderr).toBe(0);
+    const atLine = (JSON.parse(at.stdout) as ProbeReport).panel[0]?.lines.find((line) => line.text === 'one two three four five');
+    expect(atLine).toMatchObject({ hits: 3, recovered: true });
+
+    const below = runProbe(['--schema', SCHEMA, '--template', template, '--name', 'demo', '--ask-bin', fakeOmcAsk('one two\n')]);
+    expect(below.status, below.stderr).toBe(0);
+    const belowLine = (JSON.parse(below.stdout) as ProbeReport).panel[0]?.lines.find((line) => line.text === 'one two three four five');
+    expect(belowLine).toMatchObject({ hits: 0, recovered: false });
+  });
+
+  it('reports an answer of "(no output)" as an empty answer and exits 1', () => {
+    const result = runProbe(['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', fakeOmcAsk('(no output)\n')]);
+    expect(result.status).toBe(1);
+    const report = JSON.parse(result.stdout) as ProbeReport;
+    expect(report.panel[0]?.errors.join('\n')).toContain('returned an empty answer');
+  });
+
+  it('reports a failing omc ask with its stderr and exits 1', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-askfail-'));
+    tmpDirs.push(dir);
+    const bin = join(dir, 'omc');
+    writeFileSync(bin, '#!/bin/sh\necho advisor refused >&2\nexit 2\n');
+    chmodSync(bin, 0o755);
+    const result = runProbe(['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', bin]);
+    expect(result.status).toBe(1);
+    const report = JSON.parse(result.stdout) as ProbeReport;
+    expect(report.panel[0]?.errors.join('\n')).toContain('ask claude failed: advisor refused');
+  });
+});
+
 describe('tool-prompt-probe --tool', () => {
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'mcp', 'tool-registry.js'))) {
@@ -270,6 +412,12 @@ describe('prompt-craft skill', () => {
 
   it('says the probe does not run on Windows, because it calls omc without a shell', () => {
     expect(readFileSync(SKILL, 'utf8')).toContain('does not run on Windows');
+  });
+
+  it('tells the caller to run the probe in the background or with a timeout longer than its samples', () => {
+    const text = readFileSync(SKILL, 'utf8');
+    expect(text).toContain('in the background');
+    expect(text).toMatch(/timeout longer than/);
   });
 
   it('resolves the schema-mode probe with the same loop that agent-reproduce uses, and runs in a compacted plugin install', () => {

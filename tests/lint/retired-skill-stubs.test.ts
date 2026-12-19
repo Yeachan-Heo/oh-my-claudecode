@@ -69,6 +69,23 @@ describe('retired-name stub skills (5.0.0)', () => {
   });
 });
 
+describe('retired-name stubs point to a command that exists', () => {
+  it.each(RETIRED_STUBS)('%s stub description says it forwards the task to its successor', (name) => {
+    expect(readStub(name).metadata.description, name).toContain('forwards the task');
+  });
+
+  it('merge-readiness names the review skill as omc-review, the name it installs under', () => {
+    const { body } = readStub('merge-readiness');
+    expect(body).toContain('/oh-my-claudecode:omc-review');
+    expect(body).not.toMatch(/\/oh-my-claudecode:review\b/);
+  });
+
+  it('the migration table names no /oh-my-claudecode:review command', () => {
+    const migration = readFileSync(join(REPO_ROOT, 'docs', 'MIGRATION.md'), 'utf-8');
+    expect(migration).not.toMatch(/\/oh-my-claudecode:review\b/);
+  });
+});
+
 describe('docs/MIGRATION.md retired-name step', () => {
   it('separates the names with no stub, which are pruned, from the eleven stubs, which are installed', () => {
     const migration = readFileSync(join(REPO_ROOT, 'docs', 'MIGRATION.md'), 'utf-8');

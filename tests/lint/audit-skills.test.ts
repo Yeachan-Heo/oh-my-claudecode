@@ -6,10 +6,10 @@
 
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { allTools } from '../../src/mcp/tool-registry.js';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -206,6 +206,23 @@ describe('repo-hygiene example workflow', () => {
     }
   });
 
+  it('refuses, before git am, a patch whose header names a .github/ path, and passes a clean patch', () => {
+    const steps = hygieneWorkflow().jobs.publish.steps;
+    const refuse = steps.find((step) => step.name === 'Refuse patches that touch .github/')?.run ?? '';
+    const refuses = (patchText: string): number | null => {
+      const dir = mkdtempSync(join(tmpdir(), 'hygiene-refuse-'));
+      try {
+        mkdirSync(join(dir, 'patches'));
+        writeFileSync(join(dir, 'patches', '0001-x.patch'), patchText);
+        return spawnSync('bash', ['-c', refuse], { encoding: 'utf8', env: { ...process.env, WORKDIR: dir } }).status;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    expect(refuses('diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS\n')).not.toBe(0);
+    expect(refuses('diff --git a/src/a.ts b/src/a.ts\n')).toBe(0);
+  });
+
   it('checks the applied commits for .github/ after git am and before the push, and catches a quoted header', () => {
     const steps = hygieneWorkflow().jobs.publish.steps;
     const checkStep = steps.find((step) => step.name === 'Check the applied commits do not touch .github/');
@@ -215,15 +232,18 @@ describe('repo-hygiene example workflow', () => {
     expect(checkIndex).toBeLessThan(steps.findIndex((step) => step.run?.includes('git push')));
 
     // Applies one patch with git am in a fresh repository, then runs the workflow's check step there.
-    const applyAndCheck = (patch: string): number | null => {
+    const applyAndCheck = (patch: string, baseFiles: Record<string, string> = { 'README.md': 'base\n' }): number | null => {
       const repo = mkdtempSync(join(tmpdir(), 'hygiene-check-'));
       try {
         const git = (args: string[]) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
         for (const args of [['init', '-q'], ['config', 'user.name', 'test'], ['config', 'user.email', 'test@example.com']]) {
           expect(git(args).status).toBe(0);
         }
-        writeFileSync(join(repo, 'README.md'), 'base\n');
-        expect(git(['add', 'README.md']).status).toBe(0);
+        for (const [file, content] of Object.entries(baseFiles)) {
+          mkdirSync(dirname(join(repo, file)), { recursive: true });
+          writeFileSync(join(repo, file), content);
+          expect(git(['add', file]).status).toBe(0);
+        }
         expect(git(['commit', '-q', '-m', 'base']).status).toBe(0);
         const base = git(['rev-parse', 'HEAD']).stdout.trim();
         const patchPath = join(tmpdir(), `hygiene-check-${base}.patch`);
@@ -259,6 +279,20 @@ describe('repo-hygiene example workflow', () => {
     // git apply reads a C-style quoted name, so \056 is a dot: this patch writes .github/x.txt and has no literal '.github/' in its text.
     expect(applyAndCheck(patch('"a/\\056github/x.txt"', '"b/\\056github/x.txt"'))).not.toBe(0);
     expect(applyAndCheck(patch('a/src/x.txt', 'b/src/x.txt'))).toBe(0);
+    // A rename out of .github/: git diff --name-only lists only the destination unless renames are off, so the check must see both sides.
+    const renameOut = [
+      'From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001',
+      'From: Test <test@example.com>',
+      'Date: Mon, 1 Jan 2024 00:00:00 +0000',
+      'Subject: [PATCH] move a file out of .github',
+      '',
+      'diff --git a/.github/x.txt b/docs/x.txt',
+      'similarity index 100%',
+      'rename from .github/x.txt',
+      'rename to docs/x.txt',
+      '',
+    ].join('\n');
+    expect(applyAndCheck(renameOut, { '.github/x.txt': 'x\n' })).not.toBe(0);
   });
 
   it('stops the scan and fix jobs when the phase writes failure.md, and prints report-only.md', () => {
@@ -322,6 +356,13 @@ describe('repo-hygiene documents match the workflow', () => {
     expect(skill).toContain('a maintainer opens the pull request');
   });
 
+  it('says it runs only as the CI example, because its phases need the workflow work directory and branch', () => {
+    expect(read('skills/repo-hygiene/SKILL.md')).toContain('It runs only as the example workflow');
+    const map = read('skills/map/SKILL.md');
+    expect(map).not.toMatch(/`repo-hygiene scan` manually/);
+    expect(map).toMatch(/`repo-hygiene`[^\n]*CI example/);
+  });
+
   it('keeps the work directory outside the checkout in the docs too', () => {
     expect(read('skills/repo-hygiene/SKILL.md')).toContain('The work directory is outside the checkout');
     expect(read('skills/repo-hygiene/references/fix.md')).toContain('outside the checkout');
@@ -337,9 +378,23 @@ describe('repo-hygiene documents match the workflow', () => {
     expect(fix).not.toMatch(/delete files you created/);
   });
 
-  it('says in the header that the workflow does not install the plugin its prompts call', () => {
-    const header = read('skills/repo-hygiene/example-workflow.yml').split('\n').slice(0, 5).join('\n');
-    expect(header).toContain('the workflow does not install');
+  it('says in the header how the plugin is installed, and no longer that the workflow leaves it out', () => {
+    const header = read('skills/repo-hygiene/example-workflow.yml').split('\n').slice(0, 6).join('\n');
+    expect(header).toContain('claude plugin install');
+    expect(header).not.toContain('does not install');
+  });
+
+  it('installs the plugin in the scan and fix jobs before the model runs, at a pinned release tag', () => {
+    const { jobs } = hygieneWorkflow();
+    for (const name of ['scan', 'fix'] as const) {
+      const steps = jobs[name].steps;
+      const install = steps.findIndex((step) => step.run?.includes('claude plugin install oh-my-claudecode@oh-my-claudecode'));
+      const model = steps.findIndex((step) => step.run?.includes('claude -p'));
+      expect(install, `${name} installs the plugin`).toBeGreaterThanOrEqual(0);
+      expect(install, `${name} installs before the model`).toBeLessThan(model);
+      expect(steps[install].env?.OMC_RELEASE_TAG, `${name} tag`).toMatch(/^v\d+\.\d+\.\d+$/);
+      expect(steps[install].run).toContain('claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}');
+    }
   });
 });
 
@@ -373,6 +428,34 @@ describe('find-simplifications base branch', () => {
     for (const status of ['approved', 'dropped-recency', 'dropped-own-file', 'dropped-wiring', 'dropped-design-doc', 'dropped-hidden-consumers']) {
       expect(skill, status).toContain(`\`${status}\``);
     }
+  });
+
+  it('keeps one ledger, the local file, in every phase, and drops the tracking-issue variant', () => {
+    const skill = read('skills/find-simplifications/SKILL.md');
+    expect(skill).not.toContain('tracking issue');
+    expect(skill).toContain('$root/.omc/audit/ledger.md');
+    expect(read('skills/find-simplifications/references/land.md')).toContain('$root/.omc/audit/ledger.md');
+  });
+
+  it('creates a missing ledger as an empty one, and stops only when an existing ledger cannot be read', () => {
+    const survey = read('skills/find-simplifications/references/survey.md');
+    expect(survey).toContain('a missing file counts as an empty ledger');
+    expect(survey).not.toContain('If the ledger cannot be read, stop');
+  });
+
+  it('records an empty run as surveyed-clean, so the rotation rule can see the slice it searched', () => {
+    expect(read('skills/find-simplifications/SKILL.md')).toContain('`surveyed-clean`');
+    const survey = read('skills/find-simplifications/references/survey.md');
+    expect(survey).toContain('surveyed-clean');
+    expect(survey).not.toMatch(/Post nothing/);
+  });
+
+  it('writes ledger lines in the four-field form id, territory, status, date, in survey and land', () => {
+    for (const rel of ['references/survey.md', 'references/land.md']) {
+      expect(read(`skills/find-simplifications/${rel}`), rel).not.toMatch(/`<id> — (approved|landed|filed) — <date>`/);
+    }
+    expect(read('skills/find-simplifications/references/land.md')).toContain('`<id> — <territory> — approved — <date>`');
+    expect(read('skills/find-simplifications/references/land.md')).toContain('`<id> — <territory> — landed — <date>`');
   });
 
   it('records every recency drop, so no step drops silently', () => {

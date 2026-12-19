@@ -497,6 +497,12 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     }
   });
 
+  it("tells upgraders that the eleven retired names keep a manual stub, not that they are gone", () => {
+    const welcome = readPhase("04-welcome.md");
+    expect(welcome).toContain("keep a manual stub that points to the replacement");
+    expect(welcome).not.toContain("and are not aliased:");
+  });
+
   it("uses the installed plan and review skill names in the welcome text", () => {
     const welcome = readPhase("04-welcome.md");
     expect(welcome).toContain("/oh-my-claudecode:omc-plan");

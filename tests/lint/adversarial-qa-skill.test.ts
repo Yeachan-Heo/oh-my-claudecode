@@ -47,6 +47,10 @@ describe('adversarial-qa skill', () => {
     }
   });
 
+  it('states the exit-code rule as the verdict of a row whose exit code differs from Expected', () => {
+    expect(body).toContain('A row whose exit code differs from Expected is never PASS');
+  });
+
   it('caps the run at 5 cycles and never writes the ultraqa mode state', () => {
     expect(body).toContain('at most 5 cycles');
     expect(body).not.toContain('"mode":"ultraqa"');
@@ -70,6 +74,10 @@ describe('adversarial-qa scenario matrix', () => {
   it('has exactly eight class headings, H1 to H8', () => {
     const headings = [...matrix.matchAll(/^#{1,6} H([1-8])\b/gm)].map((match) => match[1]);
     expect(headings).toEqual(['1', '2', '3', '4', '5', '6', '7', '8']);
+  });
+
+  it('never states an Expected value as a verdict: Expected is the behaviour, the verdict is FAIL or PASS', () => {
+    expect(matrix).not.toMatch(/Expected: [^\n]*\bFAIL\b/);
   });
 
   it('uses the eight matrix columns', () => {
@@ -96,8 +104,19 @@ describe('adversarial-qa campaign reference', () => {
 
   it('routes lanes through team and each fix through review and pr', () => {
     expect(campaign).toContain('team');
-    expect(campaign).toContain('/oh-my-claudecode:review');
+    expect(campaign).toContain('/oh-my-claudecode:omc-review');
     expect(campaign).toContain('/oh-my-claudecode:pr');
+  });
+
+  it('names only commands that exist: the review skill is omc-review, and pr only drafts the body', () => {
+    expect(campaign).not.toMatch(/\/oh-my-claudecode:review\b/);
+    expect(campaign).toContain('gh pr create');
+  });
+
+  it('isolates each fix in its own worktree and stops with BLOCKED on a file that has uncommitted changes', () => {
+    expect(campaign).toContain('git worktree');
+    expect(campaign).toContain('BLOCKED');
+    expect(campaign).toMatch(/only the files named in the ledger row/);
   });
 });
 
