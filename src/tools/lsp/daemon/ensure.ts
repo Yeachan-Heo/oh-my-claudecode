@@ -209,43 +209,65 @@ export function resolveDaemonEntry(moduleDir: string = path.dirname(fileURLToPat
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[1];
 }
 
-let sharedConnection: LspDaemonConnection | null = null;
-let connecting: Promise<LspDaemonConnection> | null = null;
+/**
+ * The daemon connection of this process: one attached connection, re-established after the daemon closes it. `options` is read
+ * at each connect; `now` is the clock of the failure memo.
+ */
+export class SharedLspDaemon {
+  private sharedConnection: LspDaemonConnection | null = null;
+  private connecting: Promise<LspDaemonConnection> | null = null;
 
-/** One attached connection per process, re-established after the daemon closes it. */
-function connectShared(): Promise<LspDaemonConnection> {
-  if (sharedConnection && !sharedConnection.isClosed) return Promise.resolve(sharedConnection);
-  connecting ??= ensureLspDaemonConnection({ paths: resolveLspDaemonPaths(), entryPath: resolveDaemonEntry() }).then(
-    (connection) => {
-      sharedConnection = connection;
-      connecting = null;
-      return connection;
-    },
-    (error: unknown) => {
-      connecting = null;
-      throw error;
-    },
-  );
-  return connecting;
+  constructor(
+    private readonly options: () => EnsureOptions,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  private connect(): Promise<LspDaemonConnection> {
+    if (this.sharedConnection && !this.sharedConnection.isClosed) return Promise.resolve(this.sharedConnection);
+    this.connecting ??= ensureLspDaemonConnection(this.options()).then(
+      (connection) => {
+        this.sharedConnection = connection;
+        this.connecting = null;
+        return connection;
+      },
+      (error: unknown) => {
+        this.connecting = null;
+        throw error;
+      },
+    );
+    return this.connecting;
+  }
+
+  /** Runs one LSP tool on the daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
+  async call(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
+    const connection = await this.connect();
+    return connection.call(tool, args, { cwd });
+  }
+
+  /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
+  async close(): Promise<void> {
+    const pending = this.connecting;
+    this.connecting = null;
+    const connection = this.sharedConnection;
+    this.sharedConnection = null;
+    connection?.close();
+    if (pending) {
+      const late = await pending.catch(() => null);
+      late?.close();
+    }
+  }
 }
 
+const sharedDaemon = new SharedLspDaemon(() => ({ paths: resolveLspDaemonPaths(), entryPath: resolveDaemonEntry() }));
+
 /** Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-export async function callLspDaemon(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
-  const connection = await connectShared();
-  return connection.call(tool, args, { cwd });
+export function callLspDaemon(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
+  return sharedDaemon.call(tool, args, cwd);
 }
 
 /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
-export async function closeLspDaemonConnection(): Promise<void> {
-  const pending = connecting;
-  connecting = null;
-  const connection = sharedConnection;
-  sharedConnection = null;
-  connection?.close();
-  if (pending) {
-    const late = await pending.catch(() => null);
-    late?.close();
-  }
+export function closeLspDaemonConnection(): Promise<void> {
+  return sharedDaemon.close();
 }
 
 /** Reports whether the daemon at these paths answers, and which pid it runs as. Used by omc-doctor. */

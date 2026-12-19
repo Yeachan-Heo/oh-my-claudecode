@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { snapshotTag } from '../../scripts/lib/edit-apply.mjs';
-import { hashlineTagLine, unseenLines } from '../../scripts/lib/hashline-state.mjs';
+import { hashlineForRead, hashlineTagLine, unseenLines } from '../../scripts/lib/hashline-state.mjs';
 
 const INJECTOR = fileURLToPath(new URL('../../scripts/post-tool-rules-injector.mjs', import.meta.url));
 
@@ -28,6 +28,13 @@ describe('hashlineTagLine', () => {
     const line = hashlineTagLine(`${'d/'.repeat(100)}a.ts`, 'x\n');
     expect(line.length).toBeLessThanOrEqual(120);
     expect(line.endsWith(`#${snapshotTag('x\n')}]`)).toBe(true);
+  });
+});
+
+describe('hashlineForRead', () => {
+  it('tags a file with a UTF-8 BOM by the text edit_file checks, which has no BOM', () => {
+    writeFileSync(join(root, 'a.txt'), '\uFEFFx\n');
+    expect(hashlineForRead({ displayPath: 'a.txt', filePath: join(root, 'a.txt') })).toBe(`[a.txt#${snapshotTag('x\n')}]`);
   });
 });
 

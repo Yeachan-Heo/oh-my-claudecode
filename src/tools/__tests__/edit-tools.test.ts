@@ -1,10 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { snapshotTag } from '../../../scripts/lib/edit-apply.mjs';
+import { hashlineForRead } from '../../../scripts/lib/hashline-state.mjs';
 import { getSgModule } from '../ast-tools.js';
 import { editTools } from '../edit-tools.js';
 
@@ -286,4 +287,49 @@ describe('edit_file', () => {
     expect(readFileSync(file('a.txt'), 'utf8')).toBe('1\r\ndwa\r\n');
   });
 
+  it('takes the tag the Read hook shows for a file with a UTF-8 BOM, and writes the BOM back', async () => {
+    writeFileSync(file('a.txt'), '\uFEFF1\n2\n3\n');
+    const shown = hashlineForRead({ displayPath: 'a.txt', filePath: file('a.txt') });
+    const tag = shown.slice(shown.indexOf('#') + 1, -1);
+    const result = await edit(`[a.txt#${tag}]\nPUT 2.=2:\n+dwa`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('\uFEFF1\ndwa\n3\n');
+  });
+
+  it('keeps the UTF-8 BOM of a file through a find edit', async () => {
+    writeFileSync(file('a.txt'), '\uFEFF1\n2\n3\n');
+    const result = await edit('@@:open a.txt\n@@:find\n2\n@@:rep\ndwa');
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('\uFEFF1\ndwa\n3\n');
+  });
+
+  it.runIf(process.platform !== 'win32')('keeps the mode of an executable file it edits', async () => {
+    const text = '#!/bin/sh\necho 1\n';
+    writeFileSync(file('run.sh'), text);
+    chmodSync(file('run.sh'), 0o755);
+    const result = await edit(`[run.sh#${snapshotTag(text)}]\nPUT 2.=2:\n+echo 2`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('run.sh'), 'utf8')).toBe('#!/bin/sh\necho 2\n');
+    expect(statSync(file('run.sh')).mode & 0o777).toBe(0o755);
+  });
+
+  it.runIf(process.platform !== 'win32')('keeps the mode of an ordinary file it edits', async () => {
+    const text = 'a\nb\n';
+    writeFileSync(file('a.txt'), text);
+    chmodSync(file('a.txt'), 0o644);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 1.=1:\n+c`);
+    expect(result.isError).toBe(false);
+    expect(statSync(file('a.txt')).mode & 0o777).toBe(0o644);
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses a file with another hard link, and writes nothing so the link is not split', async () => {
+    const text = 'a\n';
+    writeFileSync(file('a.txt'), text);
+    linkSync(file('a.txt'), file('alias.txt'));
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 1.=1:\n+b`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('hard links');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe(text);
+    expect(readFileSync(file('alias.txt'), 'utf8')).toBe(text);
+  });
 });

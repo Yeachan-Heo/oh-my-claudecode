@@ -14,6 +14,7 @@ import {
   ensureLspDaemonConnection,
   readLspDaemonStatus,
   resolveLspDaemonPaths,
+  SharedLspDaemon,
   type LspDaemonPaths,
 } from '../ensure.js';
 
@@ -357,6 +358,73 @@ describe('LSP daemon ensure', () => {
     process.env.OMC_LSP_IDLE_TIMEOUT_MS = '2000';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
   });
+});
+
+describe('LSP daemon failure memo', () => {
+  it('a daemon that never listens is started once, and the next call fails at once without a spawn or a wait', async () => {
+    const paths = pathsIn('never-listens');
+    let spawns = 0;
+    const shared = new SharedLspDaemon(() => ({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      spawnDaemon: () => {
+        spawns += 1;
+      },
+    }));
+
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    expect(spawns).toBe(1);
+
+    const started = Date.now();
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(spawns).toBe(1);
+  }, 20_000);
+
+  it('a minute after a failed start, the next call tries the daemon again', async () => {
+    const paths = pathsIn('retry');
+    let spawns = 0;
+    let clock = 0;
+    const shared = new SharedLspDaemon(
+      () => ({
+        paths,
+        entryPath: fileURLToPath(import.meta.url),
+        spawnDaemon: () => {
+          spawns += 1;
+        },
+      }),
+      () => clock,
+    );
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    clock += 60_000;
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    expect(spawns).toBe(2);
+  }, 30_000);
+
+  it('a daemon whose pid is alive but whose socket does not answer fails at once on the next call, with no spawn', async () => {
+    const paths = pathsIn('wedged');
+    const stop = await listenWith(paths.socketPath, () => undefined);
+    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: process.pid }));
+    let spawns = 0;
+    const shared = new SharedLspDaemon(() => ({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      spawnDaemon: () => {
+        spawns += 1;
+      },
+    }));
+    try {
+      await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toThrow(
+        'alive but its socket does not answer',
+      );
+      const started = Date.now();
+      await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(spawns).toBe(0);
+    } finally {
+      await stop();
+    }
+  }, 40_000);
 });
 
 describe('LSP tools switch', () => {

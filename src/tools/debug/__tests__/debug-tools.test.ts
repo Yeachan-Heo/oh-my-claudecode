@@ -9,7 +9,7 @@ import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { debugTool } from '../tool.js';
 import { shutdownDebugSessions } from '../session.js';
-import { loadAdapterConfig } from '../adapters.js';
+import { adaptersForProgram, loadAdapterConfig } from '../adapters.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { WORKSPACE_MARKER } from '../../../lib/worktree-paths.js';
 
@@ -39,7 +39,16 @@ function handle(request) {
   if (logPath) appendFileSync(logPath, JSON.stringify({ command: request.command, arguments: request.arguments ?? null }) + '\n');
   switch (request.command) {
     case 'initialize':
-      respond(request, { supportsConfigurationDoneRequest: true, supportsFunctionBreakpoints: true });
+      respond(request, {
+        supportsConfigurationDoneRequest: true,
+        supportsFunctionBreakpoints: true,
+        supportsInstructionBreakpoints: true,
+        supportsDataBreakpoints: true,
+        supportsDisassembleRequest: true,
+        supportsWriteMemoryRequest: true,
+        supportsModulesRequest: true,
+        supportsLoadedSourcesRequest: true,
+      });
       emit('initialized');
       return;
     case 'launch':
@@ -82,6 +91,37 @@ function handle(request) {
         return;
       }
       respond(request, { result: '2', variablesReference: 0 });
+      return;
+    case 'next':
+    case 'stepIn':
+    case 'stepOut':
+    case 'pause':
+      respond(request, {});
+      setTimeout(() => emit('stopped', { reason: request.command === 'pause' ? 'pause' : 'step', threadId: 1, allThreadsStopped: true }), 20);
+      return;
+    case 'setInstructionBreakpoints':
+      respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+      return;
+    case 'dataBreakpointInfo':
+      respond(request, { dataId: 'd1', description: 'x', accessTypes: ['write'] });
+      return;
+    case 'setDataBreakpoints':
+      respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+      return;
+    case 'disassemble':
+      respond(request, { instructions: [{ address: '0x1000', instruction: 'nop' }, { address: '0x1001', instruction: 'ret' }] });
+      return;
+    case 'writeMemory':
+      respond(request, { bytesWritten: Buffer.from(request.arguments.data, 'base64').length });
+      return;
+    case 'modules':
+      respond(request, { modules: [{ id: 1, name: 'libc.so.6', path: '/lib/libc.so.6' }] });
+      return;
+    case 'loadedSources':
+      respond(request, { sources: [{ name: 'prog.py', path: programPath }] });
+      return;
+    case 'x-echo':
+      respond(request, request.arguments);
       return;
     case 'disconnect':
       respond(request, {});
@@ -153,6 +193,7 @@ beforeAll(() => {
   writeFileSync(join(project, 'prog.py'), 'print(1 + 1)\n');
   writeFileSync(join(project, 'noisy.py'), 'print(1)\n');
   writeFileSync(join(project, 'prog.js'), 'console.log(1 + 1)\n');
+  writeFileSync(join(project, 'prog.fakelang'), 'x\n');
   mkdirSync(join(project, 'pkg'), { recursive: true });
   // The user file may define any adapter; the fake is started with the Node that runs the tests.
   writeFileSync(
@@ -161,6 +202,8 @@ beforeAll(() => {
       adapters: {
         fake: { command: process.execPath, args: [fakePath] },
         'fake-tcp': { command: process.execPath, args: [fakePath], connectMode: 'tcp' },
+        'fake-lang': { command: process.execPath, args: [fakePath], fileTypes: ['.fakelang'] },
+        'fake-skip': { command: process.execPath, args: [fakePath], skipAttachRequest: true },
       },
     }),
   );
@@ -327,11 +370,13 @@ describe('debug tool inputs and errors', () => {
     expect(text(result)).toContain('launch program resolves to a directory');
   });
 
-  it('asks for an adapter that is not installed and explains how to install js-debug-adapter', async () => {
-    const result = await call({ action: 'launch', program: 'prog.js', cwd: project, adapter: 'js-debug-adapter' });
-    expect(result.isError).toBe(true);
-    expect(text(result)).toContain('JS_DEBUG_DAP_SERVER');
-    expect(text(result)).not.toContain('npm i -g js-debug-adapter');
+  it('has no built-in adapter for JavaScript: a .js program matches none, and js-debug-adapter is unknown', async () => {
+    const matched = await call({ action: 'launch', program: 'prog.js', cwd: project });
+    expect(matched.isError).toBe(true);
+    expect(text(matched)).toContain('No debugger adapter matches');
+    const named = await call({ action: 'launch', program: 'prog.js', cwd: project, adapter: 'js-debug-adapter' });
+    expect(named.isError).toBe(true);
+    expect(text(named)).toContain('Unknown debug adapter: js-debug-adapter');
   });
 
   it('refuses read_memory when the adapter does not advertise memory reads, and sends nothing', async () => {
@@ -441,5 +486,194 @@ describe('debug tool registration', () => {
     const entries = buildListToolsResponse('', tools).tools;
     const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
     expect(bytes).toBeLessThanOrEqual(3800);
+  });
+});
+
+describe('debug tool run control and breakpoints', () => {
+  it.each([
+    ['step_over', 'next'],
+    ['step_in', 'stepIn'],
+    ['step_out', 'stepOut'],
+    ['pause', 'pause'],
+  ])('%s sends %s for the stopped thread and reports the stop', async (action, command) => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    const stepped = await call({ action, timeout: 10 });
+    expect(stepped.isError).toBeFalsy();
+    expect(text(stepped)).toContain('state: stopped');
+    expect(sentCommands(command).at(-1)).toEqual({ threadId: 1 });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends function breakpoints by name, and sends the list again without the removed one', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', function: 'main' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setFunctionBreakpoints').at(-1)).toEqual({ breakpoints: [{ name: 'main' }] });
+    const removed = await call({ action: 'remove_breakpoint', function: 'main' });
+    expect(removed.isError).toBeFalsy();
+    expect(sentCommands('setFunctionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends instruction breakpoints by memory reference', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_instruction_breakpoint', memory_reference: '0x1000' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x1000' }] });
+    const removed = await call({ action: 'remove_instruction_breakpoint', memory_reference: '0x1000' });
+    expect(removed.isError).toBeFalsy();
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('asks for a data id by name, then sends the data breakpoint with the write access type', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const info = await call({ action: 'data_breakpoint_info', name: 'x', variable_ref: 5 });
+    expect(info.isError).toBeFalsy();
+    expect(sentCommands('dataBreakpointInfo').at(-1)).toEqual({ name: 'x', variablesReference: 5 });
+    expect(text(info)).toContain('dataId: d1');
+    const set = await call({ action: 'set_data_breakpoint', data_id: 'd1' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd1', accessType: 'write' }] });
+    const removed = await call({ action: 'remove_data_breakpoint', data_id: 'd1' });
+    expect(removed.isError).toBeFalsy();
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('disassembles from a memory reference and needs an instruction count', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const missing = await call({ action: 'disassemble', memory_reference: '0x1000' });
+    expect(missing.isError).toBe(true);
+    expect(text(missing)).toContain('instruction_count is required for disassemble');
+    const result = await call({ action: 'disassemble', memory_reference: '0x1000', instruction_count: 2 });
+    expect(result.isError).toBeFalsy();
+    expect(sentCommands('disassemble').at(-1)).toEqual({ memoryReference: '0x1000', instructionCount: 2, resolveSymbols: true });
+    expect(text(result)).toContain('0x1000 nop');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('writes base64 bytes at a memory reference and reports the count the adapter wrote', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const result = await call({ action: 'write_memory', memory_reference: '0x1000', data: 'AAEC' });
+    expect(result.isError).toBeFalsy();
+    expect(sentCommands('writeMemory').at(-1)).toEqual({ memoryReference: '0x1000', data: 'AAEC' });
+    expect(text(result)).toContain('bytes written: 3');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('lists modules with their paging arguments, and lists the loaded sources', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const modules = await call({ action: 'modules', start_module: 0, module_count: 5 });
+    expect(modules.isError).toBeFalsy();
+    expect(sentCommands('modules').at(-1)).toEqual({ startModule: 0, moduleCount: 5 });
+    expect(text(modules)).toContain('libc.so.6');
+    const sources = await call({ action: 'loaded_sources' });
+    expect(sources.isError).toBeFalsy();
+    expect(text(sources)).toContain('prog.py');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends a custom request with its JSON arguments, returns the body, and refuses arguments that are not JSON', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const echoed = await call({ action: 'custom_request', command: 'x-echo', arguments: '{"a":1,"b":[2]}' });
+    expect(echoed.isError).toBeFalsy();
+    expect(sentCommands('x-echo').at(-1)).toEqual({ a: 1, b: [2] });
+    expect(text(echoed)).toContain('"a": 1');
+    const bad = await call({ action: 'custom_request', command: 'x-echo', arguments: '{nope' });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain('arguments must be a JSON value');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('lists the threads of the program', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const result = await call({ action: 'threads' });
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain('#1 main');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('launches with the adapter that matches the file type when none is named', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.fakelang', cwd: project });
+    expect(launched.isError).toBeFalsy();
+    expect(text(launched)).toContain('with adapter fake-lang');
+    await call({ action: 'terminate' });
+  }, 30_000);
+});
+
+describe('debug tool attach', () => {
+  it('attaches to a pid with the pid argument and the attach defaults of the adapter', async () => {
+    const attached = await call({ action: 'attach', pid: 4242, adapter: 'fake' });
+    expect(attached.isError).toBeFalsy();
+    expect(sentCommands('attach').at(-1)).toEqual({ pid: 4242 });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('attaches to a port with the host and the port as top-level arguments for a generic adapter', async () => {
+    const attached = await call({ action: 'attach', port: 5678, adapter: 'fake' });
+    expect(attached.isError).toBeFalsy();
+    expect(sentCommands('attach').at(-1)).toEqual({ port: 5678, host: '127.0.0.1' });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends no attach request for an adapter that skips it, and still completes the handshake', async () => {
+    const before = sentCommands('attach').length;
+    const attached = await call({ action: 'attach', pid: 4242, adapter: 'fake-skip' });
+    expect(attached.isError).toBeFalsy();
+    expect(sentCommands('attach')).toHaveLength(before);
+    expect(sentCommands('configurationDone').length).toBeGreaterThan(0);
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('gives each built-in adapter the attach arguments its DAP adapter reads', () => {
+    const { adapters } = loadAdapterConfig(project, emptyHome);
+    const target = { pid: 1234, host: '127.0.0.1' };
+    expect(adapters.gdb.attachArguments(target)).toEqual({ pid: 1234 });
+    expect(adapters['lldb-dap'].attachArguments(target)).toEqual({ pid: 1234 });
+    expect(adapters.debugpy.attachArguments(target)).toEqual({ processId: 1234 });
+    expect(adapters.dlv.attachArguments(target)).toEqual({ processId: 1234 });
+    expect(adapters.debugpy.attachArguments({ port: 5678, host: '127.0.0.1' })).toEqual({
+      connect: { host: '127.0.0.1', port: 5678 },
+    });
+  });
+
+  it('has no js-debug-adapter built-in', () => {
+    expect(loadAdapterConfig(project, emptyHome).adapters).not.toHaveProperty('js-debug-adapter');
+  });
+});
+
+describe('debug tool adapter table', () => {
+  it('a user entry that changes one field of a built-in keeps the rest of it', () => {
+    const userRoot = join(work, 'user-override');
+    mkdirSync(userRoot, { recursive: true });
+    writeFileSync(join(userRoot, 'dap.json'), JSON.stringify({ adapters: { gdb: { args: ['--batch-x'] } } }));
+    const gdb = loadAdapterConfig(join(work, 'no-project'), userRoot).adapters.gdb;
+    expect(gdb.args).toEqual(['--batch-x']);
+    expect(gdb.command).toBe('gdb');
+    expect(gdb.fileTypes).toContain('.c');
+    expect(gdb.launchDefaults).toEqual({ stopOnEntry: true, stopAtBeginningOfMainSubprogram: true });
+  });
+
+  it('lists the adapters of a file type with a root marker above the program first, then in table order', () => {
+    const root = join(work, 'select-root');
+    mkdirSync(join(root, 'app'), { recursive: true });
+    writeFileSync(join(root, 'Cargo.toml'), '');
+    const userRoot = join(work, 'select-user');
+    mkdirSync(userRoot, { recursive: true });
+    writeFileSync(
+      join(userRoot, 'dap.json'),
+      JSON.stringify({
+        adapters: {
+          plain: { command: 'plain-debugger', fileTypes: ['.zz'] },
+          rooted: { command: 'rooted-debugger', fileTypes: ['.zz'], rootMarkers: ['Cargo.toml'] },
+        },
+      }),
+    );
+    const config = loadAdapterConfig(join(work, 'no-project'), userRoot);
+    expect(adaptersForProgram(join(root, 'app', 'main.zz'), config)).toEqual(['rooted', 'plain']);
+    expect(adaptersForProgram(join(root, 'app', 'README'), config)).toEqual([]);
+    expect(adaptersForProgram(join(root, 'app', 'main.go'), config)).toEqual(['dlv']);
   });
 });
