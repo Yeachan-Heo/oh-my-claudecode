@@ -9,7 +9,17 @@
 
 import { mkdirSync } from "fs";
 import { dirname, join } from "path";
-import { appendAudit, chatDir, readAudit, readChatState, sessionKeyFor, writeChatState, type ChatState } from "./chat-state.js";
+import {
+  appendAudit,
+  appendChannelMemory,
+  chatDir,
+  readAudit,
+  readChannelMemory,
+  readChatState,
+  sessionKeyFor,
+  writeChatState,
+  type ChatState,
+} from "./chat-state.js";
 import { runHeadlessTurn } from "./headless-runner.js";
 import type { InboundMessage } from "./inbound-router.js";
 import { redactTokens } from "./redact.js";
@@ -61,11 +71,16 @@ export interface PersonaOptions {
  */
 export async function handleChatMessage(message: InboundMessage, options: PersonaOptions): Promise<"delivered" | "dropped"> {
   const dir = chatDir(options.stateRoot, options.adapter.id, message.chat);
-  const state = readChatState(dir);
   const now = options.now();
   const who = message.sender || message.senderId;
   const admin = options.admins.includes(message.senderId);
   const text = message.text.trim();
+  const state = readChatState(dir);
+  const members = withMember(state.members, message.senderId, who);
+  if (members !== state.members) {
+    state.members = members;
+    writeChatState(dir, state);
+  }
   // An answer is delivered when it was sent; a refusal or a failure is dropped, whether or not its text was sent.
   const reply = (body: string): Promise<"delivered" | "dropped"> => sendReply(options.adapter, message.chat, body);
   const refuse = async (body: string): Promise<"dropped"> => {
@@ -85,6 +100,16 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     writeChatState(dir, { ...state, generation: state.generation + 1 });
     appendAudit(dir, { sender: who, kind: "clear", outcome: "confirmed", detail: "" }, now);
     return reply("session cleared");
+  }
+  if (text === "/who") {
+    const names = state.members.map((member) => member.name);
+    return reply(names.length > 0 ? names.join(", ") : "no senders yet");
+  }
+  if (text === "/remember" || text.startsWith("/remember ")) {
+    const line = text.slice("/remember".length).trim();
+    if (line === "") return refuse("usage: /remember <text>");
+    appendChannelMemory(dir, `[${who}] ${line}`);
+    return reply("remembered");
   }
   if (text === "/audit") {
     const lines = readAudit(dir, AUDIT_SHOWN).map((entry) => {
@@ -108,7 +133,7 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     answer = await options.runTurn({
       sessionKey: sessionKeyFor(options.adapter.id, message.chat, state.generation),
       prompt,
-      context: "",
+      context: readChannelMemory(dir),
     });
   } catch (error) {
     const detail = redactTokens(error instanceof Error ? error.message : String(error));
@@ -168,6 +193,12 @@ async function sendReply(adapter: ChatAdapter, chat: string, body: string): Prom
 
 function withRuns(state: ChatState, day: string, runs: number): ChatState {
   return { ...state, runs: { [day]: runs } };
+}
+
+/** The senders with this one added at the end when it is new. Returns the same array when nothing changed. */
+function withMember(members: ChatState["members"], id: string, name: string): ChatState["members"] {
+  if (members.some((member) => member.id === id)) return members;
+  return [...members, { id, name }];
 }
 
 /** The local calendar day, so the budget resets at local midnight. */

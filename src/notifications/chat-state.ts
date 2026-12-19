@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import { atomicWriteJsonSync } from "../lib/atomic-write.js";
 
@@ -28,7 +28,10 @@ export interface AuditEntry {
 
 const STATE_FILE = "persona.json";
 const AUDIT_FILE = "audit.jsonl";
+const MEMORY_FILE = "memory.md";
 const AUDIT_DETAIL_LIMIT = 120;
+/** Bytes of channel memory read into a turn: the newest ones, from a whole line. */
+export const MEMORY_READ_BYTES = 2000;
 
 /** A directory name for a chat id: the readable part of the id, then a digest that keeps two ids apart. */
 export function chatDirName(chat: string): string {
@@ -71,6 +74,29 @@ export function sessionKeyFor(adapterId: string, chat: string, generation: numbe
 export function appendAudit(dir: string, entry: Omit<AuditEntry, "at">, now: Date): void {
   const line: AuditEntry = { at: now.toISOString(), ...entry, detail: entry.detail.slice(0, AUDIT_DETAIL_LIMIT) };
   appendFileSync(join(dir, AUDIT_FILE), `${JSON.stringify(line)}\n`, { mode: 0o600 });
+}
+
+/** Adds a line to the channel memory. Line breaks in the text become spaces, so one entry is one line. */
+export function appendChannelMemory(dir: string, line: string): void {
+  const oneLine = line.replace(/\s*\n\s*/g, " ").trim();
+  appendFileSync(join(dir, MEMORY_FILE), `- ${oneLine}\n`, { mode: 0o600 });
+}
+
+/**
+ * The newest channel memory that fits MEMORY_READ_BYTES. A cut that lands inside a line drops that line, unless the
+ * memory is one line without a break.
+ */
+export function readChannelMemory(dir: string): string {
+  const path = join(dir, MEMORY_FILE);
+  if (!existsSync(path)) return "";
+  const size = statSync(path).size;
+  const start = Math.max(0, size - MEMORY_READ_BYTES);
+  const tail = readFileSync(path).subarray(start).toString("utf8");
+  if (start === 0) return tail;
+  // The cut is inside the first line of the tail when the tail has no break before its last line break.
+  const body = tail.endsWith("\n") ? tail.slice(0, -1) : tail;
+  const firstBreak = body.indexOf("\n");
+  return firstBreak === -1 ? tail : tail.slice(firstBreak + 1);
 }
 
 /** The last `limit` entries of the audit log, oldest first. */
