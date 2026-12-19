@@ -54,11 +54,11 @@ A row without an artifact path is not PASS. A row reused without a commit is not
 
 | Excuse | Reality |
 |--------|---------|
-| "The tests passed before my last edit" | Evidence from an earlier commit does not cover later edits. Rerun on the current commit. |
-| "I'm confident it works" | Confidence is not evidence. Run the command and keep its output. |
-| "The change is trivial, so no check is needed" | Trivial edits are where unverified claims slip through. Check it. |
-| "A typecheck passed, so the behaviour is covered" | A typecheck does not run behaviour. Name the scenario it misses. |
-| "Manual check looks fine, no artifact needed" | Without an artifact the row is INCONCLUSIVE, not PASS. |
+| "The tests passed before my last edit" | Evidence without a commit, or produced before a change to a file it covers, is INCONCLUSIVE. Rerun on the current commit. |
+| "I'm confident it works" | Do not say a change is complete without evidence. Run the command and keep its output. |
+| "A typecheck passed, so the behaviour is covered" | Passing tests count only when they cover every stated requirement. Name the requirement a typecheck misses. |
+| "Manual check looks fine, no artifact needed" | A result without an artifact is INCONCLUSIVE, not PASS. |
+| "The full run is slow, so the final gate can skip it" | A `full run` of every check is mandatory before the final gate. |
 
 ## Output
 - What was verified
@@ -70,6 +70,6 @@ A row without an artifact path is not PASS. A row reused without a commit is not
 
 ```text
 This phase is complete ONLY when every evidence row has a PASS, FAIL, or INCONCLUSIVE verdict and an artifact.
-Then invoke `review` to judge the change against its intent. Do not begin new implementation from here.
+Then report. Do not start another skill (`omc-review` included) and do not begin new implementation from here.
 ```
 

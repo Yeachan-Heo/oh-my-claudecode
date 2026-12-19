@@ -108,10 +108,10 @@ NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE AND A CLEAN FINAL GATE
 
 | Excuse | Reality |
 |--------|---------|
-| "The story works, so I can mark it complete now" | A story completes only through `checkpoint` with evidence. Working code is not a checkpoint. |
-| "The final review had only minor notes" | Only a clean final gate completes the goal. Record the blockers with `record-review-blockers`. |
+| "The story works, so I can mark it complete now" | A story completes only through `checkpoint` with evidence. |
+| "The final review had only minor notes" | A finding without a criterion or evidence is a caveat. A finding that cites one blocks the round: record it with `record-review-blockers`. |
 | "The /goal snapshot is obvious, I can skip it" | The checkpoint carries the `--claude-goal-json` snapshot, which OMC checks for consistency. |
-| "I can start another story while this one is blocked" | Only one story is active. Resume or finish the active one first. |
+| "I can start another story while this one is blocked" | Only one story is active. Resume or finish it before starting another. |
 | "The ledger does not matter, I know what is done" | The ledger is the durable state across sessions. Record every event. |
 
 <Important_Limitations>

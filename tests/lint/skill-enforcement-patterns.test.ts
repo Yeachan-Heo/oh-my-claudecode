@@ -3,7 +3,9 @@
  * table, terminal state). Skills that author or design skills must link the
  * reference. Every skill listed in SKILLS_WITH_PATTERNS may carry at most one
  * Iron Law block, a rationalization table of 4 to 8 rows, a Terminal State that
- * names an existing skill, and no MANDATORY or CRITICAL beyond its baseline.
+ * names an existing skill by frontmatter name or states that it is terminal, and
+ * no MANDATORY or CRITICAL beyond its baseline. The Terminal State successors of
+ * all skills must form no cycle.
  */
 
 import {
@@ -11,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -50,6 +53,7 @@ const EMPHASIS_BASELINE: Readonly<Record<string, number>> = {
 
 const RATIONALIZATION_MIN_ROWS = 4;
 const RATIONALIZATION_MAX_ROWS = 8;
+const TERMINAL_MARKER = "Do not start another skill";
 const TEST_ENGINEER_RULE = "No production code without a failing test first.";
 
 function readSkill(root: string, skill: string): string {
@@ -105,8 +109,12 @@ function skillWithIronLaws(count: number): string {
   return ["---", "name: tdd", "description: fixture", "---", "", ...sections].join("\n");
 }
 
-function skillWithTerminalState(next: string): string {
-  return ["---", "name: tdd", "description: fixture", "---", "", "## Terminal State", "", `Then invoke \`${next}\`.`, ""].join("\n");
+function skillWithSection(name: string, body: string): string {
+  return ["---", `name: ${name}`, "description: fixture", "---", "", "## Terminal State", "", body, ""].join("\n");
+}
+
+function skillWithTerminalState(next: string, name = "tdd"): string {
+  return skillWithSection(name, `Then invoke \`${next}\`.`);
 }
 
 // Lines under the first heading that contains `title`, up to the next level-2 heading.
@@ -118,14 +126,86 @@ function sectionLines(text: string, title: string): string[] | undefined {
   return lines.slice(start + 1, next < 0 ? undefined : next);
 }
 
+// The skill name in a SKILL.md frontmatter block, or undefined when there is none.
+function frontmatterName(text: string): string | undefined {
+  const [open, ...rest] = text.split("\n");
+  if (open !== "---") return undefined;
+  const close = rest.indexOf("---");
+  const line = rest.slice(0, close < 0 ? undefined : close).find((l) => l.startsWith("name:"));
+  return line?.slice("name:".length).trim();
+}
+
+// Directory of each skill keyed by its frontmatter name: `omc-review` maps to `review`.
+function dirsByFrontmatterName(root: string): Map<string, string> {
+  const dirs = new Map<string, string>();
+  const skillsRoot = join(root, "skills");
+  if (!existsSync(skillsRoot)) return dirs;
+  for (const dir of readdirSync(skillsRoot).sort()) {
+    const path = join(skillsRoot, dir, "SKILL.md");
+    const name = existsSync(path) ? frontmatterName(readFileSync(path, "utf-8")) : undefined;
+    if (name) dirs.set(name, dir);
+  }
+  return dirs;
+}
+
+// Successor names are frontmatter names written as invoke `name`.
+function successorNames(section: string[]): string[] {
+  return section.flatMap((line) => [...line.matchAll(/invoke `([a-z0-9-]+)`/g)].map((m) => m[1]));
+}
+
 function terminalStateErrors(root: string, skill: string): string[] {
   const section = sectionLines(readSkill(root, skill), "Terminal State");
   if (!section) return [`${skill}: no Terminal State section`];
-  const successors = section.flatMap((line) => [...line.matchAll(/invoke `([a-z0-9-]+)`/g)].map((m) => m[1]));
-  if (successors.length === 0) return [`${skill}: Terminal State names no successor skill`];
-  return successors.flatMap((name) =>
-    existsSync(join(root, "skills", name, "SKILL.md")) ? [] : [`${skill}: Terminal State names missing skill ${name}`]
-  );
+  const names = successorNames(section);
+  if (names.length === 0) {
+    return section.some((line) => line.includes(TERMINAL_MARKER))
+      ? []
+      : [`${skill}: Terminal State names no successor and does not say "${TERMINAL_MARKER}"`];
+  }
+  const dirs = dirsByFrontmatterName(root);
+  return names.flatMap((name) => (dirs.has(name) ? [] : [`${skill}: Terminal State names missing skill ${name}`]));
+}
+
+// The first cycle of skill directories in the Terminal State graph, or undefined. Every skill with a Terminal State is a node.
+function terminalStateCycle(root: string): string[] | undefined {
+  const dirs = dirsByFrontmatterName(root);
+  const graph = new Map<string, string[]>();
+  for (const dir of new Set(dirs.values())) {
+    const section = sectionLines(readSkill(root, dir), "Terminal State");
+    if (!section) continue;
+    graph.set(
+      dir,
+      successorNames(section).flatMap((name) => {
+        const next = dirs.get(name);
+        return next ? [next] : [];
+      })
+    );
+  }
+  const state = new Map<string, "open" | "done">();
+  const path: string[] = [];
+  const visit = (node: string): string[] | undefined => {
+    if (state.get(node) === "done") return undefined;
+    if (state.get(node) === "open") return [...path.slice(path.indexOf(node)), node];
+    state.set(node, "open");
+    path.push(node);
+    for (const next of graph.get(node) ?? []) {
+      const cycle = visit(next);
+      if (cycle) return cycle;
+    }
+    path.pop();
+    state.set(node, "done");
+    return undefined;
+  };
+  for (const node of graph.keys()) {
+    const cycle = visit(node);
+    if (cycle) return cycle;
+  }
+  return undefined;
+}
+
+function terminalStateCycleErrors(root: string): string[] {
+  const cycle = terminalStateCycle(root);
+  return cycle ? [`Terminal State cycle: ${cycle.join(" -> ")}`] : [];
 }
 
 function rationalizationErrors(root: string, skill: string): string[] {
@@ -228,6 +308,36 @@ describe("enforcement patterns reference", () => {
   it("names a Terminal State that invokes a missing skill", () => {
     writeSkill(tmp, "tdd", skillWithTerminalState("nieistniejacy"));
     expect(terminalStateErrors(tmp, "tdd")).toEqual(["tdd: Terminal State names missing skill nieistniejacy"]);
+  });
+
+  it("resolves a successor by frontmatter name, not by directory name", () => {
+    writeSkill(tmp, "review", skillWithTerminalState("verify", "omc-review"));
+    writeSkill(tmp, "tdd", skillWithTerminalState("omc-review"));
+    expect(terminalStateErrors(tmp, "tdd")).toEqual([]);
+    writeSkill(tmp, "tdd", skillWithTerminalState("review"));
+    expect(terminalStateErrors(tmp, "tdd")).toEqual(["tdd: Terminal State names missing skill review"]);
+  });
+
+  it("accepts a Terminal State that names no successor and says so", () => {
+    writeSkill(tmp, "verify", skillWithSection("verify", `Report. ${TERMINAL_MARKER}.`));
+    expect(terminalStateErrors(tmp, "verify")).toEqual([]);
+  });
+
+  it("names a Terminal State with no successor and no terminal marker", () => {
+    writeSkill(tmp, "verify", skillWithSection("verify", "Report the result."));
+    expect(terminalStateErrors(tmp, "verify")).toEqual([
+      `verify: Terminal State names no successor and does not say "${TERMINAL_MARKER}"`,
+    ]);
+  });
+
+  it("keeps the Terminal State graph free of cycles", () => {
+    expect(terminalStateCycleErrors(REPO_ROOT)).toEqual([]);
+  });
+
+  it("names a Terminal State cycle between two skills", () => {
+    writeSkill(tmp, "tdd", skillWithTerminalState("verify"));
+    writeSkill(tmp, "verify", skillWithTerminalState("tdd", "verify"));
+    expect(terminalStateCycleErrors(tmp)).toEqual(["Terminal State cycle: tdd -> verify -> tdd"]);
   });
 
   it("keeps every listed skill's rationalization table between 4 and 8 rows", () => {

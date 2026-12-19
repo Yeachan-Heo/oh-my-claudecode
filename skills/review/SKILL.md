@@ -55,11 +55,11 @@ Keep each sub-agent brief under ~400 words and pointed at one axis. Aggregate wi
 
 | Excuse | Reality |
 |--------|---------|
-| "This is only style, it does not matter" | Report findings with a concrete failure scenario. Style noise is not a finding. |
-| "The author obviously meant this" | Check intent against the task or ticket and quote its line. Guessing intent is not review. |
+| "This is only style, it does not matter" | No finding is reported without a verified failure scenario. |
 | "It looks wrong, I will flag it without checking" | Verify before reporting. A plausible finding that does not reproduce is noise. |
+| "The author obviously meant this" | Check intent against the task, spec, or ticket, and quote its source line. |
 | "I will fix it myself to save time" | Review never authors the change it judges. Hand the fix back to the author. |
-| "Everything is severe, so rank it high" | State severity honestly. Padding the list is not thoroughness. |
+| "Everything is severe, so rank it high" | State severity honestly; do not pad the list to look thorough. |
 
 ## Output
 - Findings, most-severe first, each with file, line, and concrete failure scenario
@@ -76,5 +76,5 @@ When gates are configured, record `{ gate, mode, verdict }` for each gate in a Q
 
 ```text
 This phase is complete ONLY when every finding has file, line, severity and a failure scenario, or the result states no findings, and every configured gate has a verdict.
-Then invoke `verify` to prove any fix against the same scenario. Do not author the fix from here.
+Then invoke `verify` to prove any fix against the same scenario, only when there are findings to fix. With no findings, report and stop. Do not author the fix from here.
 ```

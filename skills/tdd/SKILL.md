@@ -33,11 +33,11 @@ One test → one implementation → repeat:
 
 | Excuse | Reality |
 |--------|---------|
-| "This change is too small for a test first" | Small changes break too. The red run takes seconds. |
-| "I will write the test right after the code" | A test written after the code mirrors the code. Watch it fail first. |
-| "The test passes on the first run, so red is a formality" | A test that cannot fail is not a test. Make it fail. |
-| "I will refactor while the test is green" | Refactoring belongs to the review stage. Finish the loop first. |
-| "The expected value is whatever the code returns" | Expected values come from a spec, an example, or a documented output. |
+| "This change is too small for a test first" | No production code without a test that failed first. |
+| "I will write the test right after the code" | Watch the test fail for the reason you expect. A test that cannot fail is not a test. |
+| "A bug fix only needs the code change" | A bug fix starts with the failing test that reproduces it. |
+| "I will refactor while the test is green" | Refactoring is not part of the loop. It belongs to the review stage. |
+| "The expected value is whatever the code returns" | Expected values come from an independent source of truth, never from the implementation under test. |
 
 ## When a conventional test is impractical
 
@@ -63,5 +63,5 @@ If the behavior cannot be tested at any approved seam, stop and say so: report t
 
 ```text
 This phase is complete ONLY when every seam has a failing run and a passing run.
-Then invoke `verify`. Do not refactor or review from here.
+Then invoke `verify` when run standalone; in a launch or team run, return to the caller. Do not refactor or review from here.
 ```
