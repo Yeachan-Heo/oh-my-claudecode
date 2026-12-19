@@ -21,15 +21,13 @@ export const REDACTED_VALUE = '[redacted]';
 
 /**
  * Keys whose values are masked in the exported configuration files (`.omc-config.json`, the user
- * and the project `omc.jsonc`): bot tokens, app and signing secrets, the webhook URLs and headers
- * that carry credentials, and API keys.
+ * and the project `omc.jsonc`) at any depth: the webhook URLs and headers that carry credentials.
+ * Every other secret is matched by name through SECRET_KEY_SUFFIX.
  */
-export const SECRET_KEYS: ReadonlySet<string> = new Set([
-  'botToken',
-  'appToken',
-  'signingSecret',
-  'webhookUrl',
-  'url',
-  'headers',
-  'apiKey',
-]);
+export const SECRET_KEYS: ReadonlySet<string> = new Set(['webhookUrl', 'url', 'headers']);
+
+/**
+ * Key names that end in a credential word, so `botToken`, `appSecret`, `signingSecret`, `apiKey`,
+ * `OPENAI_API_KEY` and `GITHUB_TOKEN` are masked. `maxTokens` is not.
+ */
+export const SECRET_KEY_SUFFIX = /(token|secret|password|passwd|api[-_]?key|credentials?|authorization)$/i;

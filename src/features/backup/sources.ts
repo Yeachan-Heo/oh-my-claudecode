@@ -1,11 +1,14 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseJsonc } from '../../utils/jsonc.js';
-import { CONFIG_PREFIX, REDACTED_VALUE, SECRET_KEYS } from './constants.js';
+import { CONFIG_PREFIX, REDACTED_VALUE, SECRET_KEY_SUFFIX, SECRET_KEYS } from './constants.js';
 import type { BackupFile, BackupLocations, CollectOptions } from './types.js';
 
 /** Temporary files written by atomic-write: `.<name>.tmp.<id>`. */
 const TEMP_FILE = /^\..+\.tmp\.[0-9a-f-]+$/;
+
+/** Error codes of a path that is not there, as opposed to one that cannot be read. */
+const MISSING_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR']);
 
 /**
  * Reads a file whose bytes are the same before and after the read. A file that changes during the
@@ -36,12 +39,20 @@ export function isExcluded(name: string, relPath: string, includeLogs: boolean):
   return relPath === 'logs' && !includeLogs;
 }
 
-function regularFile(path: string): boolean {
+/**
+ * A configuration location: false when nothing is there. Symbolic links are followed, as the application reads the file
+ * through them. A link whose target is missing, or a location that is not a regular file, fails the export rather than
+ * drop the file from the archive without a word.
+ */
+function configFileExists(path: string): boolean {
   try {
-    return lstatSync(path).isFile();
-  } catch {
-    return false;
+    lstatSync(path);
+  } catch (error) {
+    if (MISSING_CODES.has((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
   }
+  if (!statSync(path).isFile()) throw new Error(`${path} is not a regular file`);
+  return true;
 }
 
 /** Copies the state root: regular files only, symbolic links are not followed. */
@@ -59,12 +70,16 @@ function walkStateRoot(root: string, relDir: string, options: CollectOptions, ou
   }
 }
 
+function isSecretKey(key: string): boolean {
+  return SECRET_KEYS.has(key) || SECRET_KEY_SUFFIX.test(key);
+}
+
 /** Replaces every secret value in a parsed configuration document, at any depth. */
 export function maskSecrets(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(maskSecrets);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, SECRET_KEYS.has(key) ? REDACTED_VALUE : maskSecrets(child)]),
+      Object.entries(value).map(([key, child]) => [key, isSecretKey(key) ? REDACTED_VALUE : maskSecrets(child)]),
     );
   }
   return value;
@@ -94,7 +109,7 @@ export function collectBackupFiles(locations: BackupLocations, options: CollectO
     [`${CONFIG_PREFIX}omc-config.json`, locations.claudeConfigFile],
   ];
   for (const [path, file] of configs) {
-    if (!regularFile(file)) continue;
+    if (!configFileExists(file)) continue;
     const stable = readStableFile(file);
     files.push({
       path,
