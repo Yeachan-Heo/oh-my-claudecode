@@ -1307,7 +1307,7 @@ program
   .requiredOption('--out <dir>', 'Directory to write the evidence files into')
   .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
   .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
-  .option('--no-mask', 'Write the captured text unmasked (secrets are masked by default)')
+  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
   .action(async (options) => {
     process.exitCode = await captureTerminalCommand(options);
   });

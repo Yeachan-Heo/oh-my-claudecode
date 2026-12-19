@@ -681,7 +681,6 @@ export function getOMCConfig(): OMCConfig {
       claudeMdEnabled: config.claudeMdEnabled,
       autoUpgradePrompt: config.autoUpgradePrompt,
       nodeBinary: config.nodeBinary,
-      starReminder: config.starReminder ?? false,
     };
   } catch {
     // If config file is invalid, default to disabled for security

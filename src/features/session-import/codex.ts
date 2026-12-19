@@ -68,17 +68,22 @@ function readRolloutLines(text: string): RolloutLine[] {
   return rows;
 }
 
-/** An event_msg that carries a user or assistant message: the mirror of a response item message. */
-const isEventMessage = (record: Record<string, unknown>): boolean =>
-  record.type === 'event_msg' &&
-  isRecord(record.payload) &&
-  (record.payload.type === 'user_message' || record.payload.type === 'agent_message');
-
 /**
- * Parse a Codex rollout JSONL transcript. Some Codex versions write each message twice, as a response item and as an
- * event_msg mirror. The messages of a file come from one record family only: the event messages when the file has any,
- * otherwise the response item messages.
+ * The roles that the file carries as event messages: `user_message` gives user, `agent_message` gives assistant. Some Codex
+ * versions write each message twice, as a response item and as an event_msg mirror, so a role with event messages is read
+ * from them only. A role with no event messages is read from its response items.
  */
+function eventMirroredRoles(rows: RolloutLine[]): Set<string> {
+  const roles = new Set<string>();
+  for (const { record } of rows) {
+    if (record?.type !== 'event_msg' || !isRecord(record.payload)) continue;
+    if (record.payload.type === 'user_message') roles.add('user');
+    if (record.payload.type === 'agent_message') roles.add('assistant');
+  }
+  return roles;
+}
+
+/** Parse a Codex rollout JSONL transcript. See `eventMirroredRoles` for which record family gives each role's messages. */
 export function parseCodexRollout(text: string): ParsedImport {
   const builder = new ConversationBuilder();
   let sourceSessionId: string | undefined;
@@ -86,7 +91,7 @@ export function parseCodexRollout(text: string): ParsedImport {
   let cwd: string | undefined;
 
   const rows = readRolloutLines(text);
-  const useEventMessages = rows.some(({ record }) => record !== undefined && isEventMessage(record));
+  const mirroredRoles = eventMirroredRoles(rows);
 
   for (const { number: recordNumber, line, record } of rows) {
     if (!record) {
@@ -117,10 +122,10 @@ export function parseCodexRollout(text: string): ParsedImport {
         builder.mapped++;
         switch (payload.type) {
           case 'message': {
-            // Developer and system prompts are provider framing, not conversation. With event messages in the file, the
-            // response item messages are their mirror and are not read again.
+            // Developer and system prompts are provider framing, not conversation. A role that has event messages in the
+            // file is read from them, so its response item messages are not read again.
             const role = payload.role;
-            if (!useEventMessages && (role === 'user' || role === 'assistant')) {
+            if ((role === 'user' || role === 'assistant') && !mirroredRoles.has(role)) {
               const messageText = textFromContent(payload.content);
               const preamble = role === 'user' && isCodexPreamble(messageText);
               if (!preamble) builder.pushMessage(role, messageText);

@@ -23,16 +23,35 @@ export function codexHomeDirectory(): string {
   return process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 }
 
-const HEAD_BYTES = 64 * 1024;
+const CHUNK_BYTES = 64 * 1024;
+/** The first line of a rollout is its session_meta record; a larger first line is not a rollout this lists. */
+const FIRST_LINE_MAX_BYTES = 16 * 1024 * 1024;
 
-/** The session_meta record of a rollout, read from its first 64 KiB. */
+/** The first line of a file, read in chunks so a long line is read whole; undefined when it is longer than the cap. */
+function readFirstLine(fd: number): string | undefined {
+  const chunks: Buffer[] = [];
+  const chunk = Buffer.alloc(CHUNK_BYTES);
+  let total = 0;
+  for (;;) {
+    const read = readSync(fd, chunk, 0, CHUNK_BYTES, total);
+    if (read === 0) break;
+    const newline = chunk.subarray(0, read).indexOf(0x0a);
+    const kept = newline === -1 ? read : newline;
+    chunks.push(Buffer.from(chunk.subarray(0, kept)));
+    total += kept;
+    if (total > FIRST_LINE_MAX_BYTES) return undefined;
+    if (newline !== -1) break;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/** The session_meta record of a rollout: its first line. */
 function readSessionMeta(path: string): { id: string; cwd: string } | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
-    const buffer = Buffer.alloc(HEAD_BYTES);
-    const read = readSync(fd, buffer, 0, HEAD_BYTES, 0);
-    const firstLine = buffer.subarray(0, read).toString('utf8').split('\n')[0] ?? '';
+    const firstLine = readFirstLine(fd);
+    if (firstLine === undefined) return undefined;
     const record = JSON.parse(firstLine) as { type?: unknown; payload?: { id?: unknown; cwd?: unknown } };
     if (record.type !== 'session_meta' || typeof record.payload?.cwd !== 'string') return undefined;
     return { id: typeof record.payload.id === 'string' ? record.payload.id : parse(path).name, cwd: record.payload.cwd };

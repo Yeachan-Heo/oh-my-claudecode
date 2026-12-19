@@ -46,7 +46,8 @@ export type SessionImportErrorCode =
   | 'content_too_large'
   | 'unsupported_format'
   | 'format_mismatch'
-  | 'conversation_required';
+  | 'conversation_required'
+  | 'pointer_too_long';
 
 export class SessionImportError extends Error {
   readonly code: SessionImportErrorCode;
