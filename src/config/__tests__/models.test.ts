@@ -673,7 +673,7 @@ describe('isAltProviderModelId()', () => {
 // OMC_ALLOW_LOOPBACK_PROXY_PORT
 // ---------------------------------------------------------------------------
 describe('OMC_ALLOW_LOOPBACK_PROXY_PORT', () => {
-  const KEYS = [...ALL_KEYS, 'OMC_ALLOW_LOOPBACK_PROXY_PORT'] as const;
+  const KEYS = [...ALL_KEYS, 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL'] as const;
   const PORT = '33177';
   let saved: Record<string, string | undefined>;
   let errors: ReturnType<typeof vi.spyOn>;
