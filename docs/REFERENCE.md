@@ -1092,7 +1092,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (95 Total)
+## Skills (96 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1184,6 +1184,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `skill`                   | Manage local skills (list/add/remove/search/edit)                              | `/oh-my-claudecode:skill`                   |
 | `skillify`                | Extract a reusable skill from the current session                              | `/oh-my-claudecode:skillify`                |
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
+| `streamdeck-cmux`         | Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only | `/oh-my-claudecode:streamdeck-cmux` |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
