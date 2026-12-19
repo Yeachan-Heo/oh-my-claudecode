@@ -78,6 +78,8 @@ const MODEL_ON = { OMC_TDD_GUARD_MODEL: '1' };
 const SKILL_TDD = { tool_name: 'Skill', tool_input: { skill: 'tdd' } };
 const EDIT_SOURCE = { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } };
 
+// The 20 s limit of the hook (MODEL_TIMEOUT_MS) is not run through the hook: a stub that hangs would take that long. The launcher
+// test below covers the kill of a hanging child with a short limit; the hook passes the same limit to the launcher.
 describe('TDD model check through the production hook entry (command variant, OMC_TDD_GUARD_MODEL=1)', () => {
   it('a DENY answer of the model refuses a source write while the tdd skill is armed', () => {
     runHook(SKILL_TDD, MODEL_ON);
@@ -91,12 +93,23 @@ describe('TDD model check through the production hook entry (command variant, OM
     runHook(SKILL_TDD, MODEL_ON);
     const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'ALLOW' });
     expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(existsSync(mark), 'the model was asked before it allowed the write').toBe(true);
   });
 
-  it('a failing claude process lets the source write pass (fail-open)', () => {
+  it('an answer that is neither ALLOW nor DENY lets the source write pass (fail-open)', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'maybe' });
+    expect(run.denied, `fail-open on an unclear answer: ${run.detail}`).toBe(false);
+    expect(existsSync(mark), 'the model was asked').toBe(true);
+  });
+
+  it('a failing claude process lets the source write pass (fail-open) and says so on stderr', () => {
     runHook(SKILL_TDD, MODEL_ON);
     const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_MODE: 'fail' });
     expect(run.denied, `fail-open: ${run.detail}`).toBe(false);
+    expect(existsSync(mark), 'the model was asked').toBe(true);
+    expect(run.detail, 'the skipped check is visible on stderr').toContain('model check skipped');
+    expect(run.detail, 'the exit code is named').toContain('exited with code 1');
   });
 
   it('without the tdd skill the model is not asked', () => {

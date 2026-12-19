@@ -126,6 +126,17 @@ describe("session-idle carries the last assistant reply", () => {
     expect(message).not.toContain("abc123def456");
   });
 
+  it("keeps the words bot and robot in the reply as prose", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "I fixed the telegram bot handler and the chatbot framework; a robot arm too" });
+    expect(message).toContain("I fixed the telegram bot handler and the chatbot framework; a robot arm too");
+  });
+
+  it("masks a Bot value in the reply when it has the shape of a token", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "token Bot 7f83B2kd9LpQw0rT5vXy1zAa koniec" });
+    expect(message).toContain("token Bot ****");
+    expect(message).not.toContain("7f83B2kd9LpQw0rT5vXy1zAa");
+  });
+
   it("masks the token shapes that are always on", async () => {
     const message = await idleMessage({ lastAssistantMessage: "klucz sk-ant-api03-abcdefghijklmnop koniec" });
     expect(message).toContain("klucz sk-ant-api****");

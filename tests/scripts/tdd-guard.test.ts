@@ -108,12 +108,34 @@ const FAIL_BASH = (command: string, env: Record<string, string>) => runHook('pos
 const TDD_ALWAYS = { OMC_TDD_GUARD: 'always' };
 const TDD_ORDER = { OMC_TDD_GUARD: '1' };
 const ORDER_REFUSAL = 'write the failing test first';
+// Test commands of the forms that isTestCommand accepts (scripts/lib/tdd-guard.mjs), one per form.
+const TEST_FORMS = [
+  'npm run test',
+  'pnpm run test:unit',
+  'yarn run test',
+  'bun run test',
+  'pnpm exec vitest run',
+  'uv run pytest',
+  'make test',
+  'mvn test',
+  './gradlew test',
+  'dotnet test',
+  'deno test',
+  'node --test',
+  'cd pkg && npm test',
+];
 
 describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production hook entries', () => {
   it('refuses an Edit of a source file before any test edit', () => {
     const run = PRE_EDIT('src/a.ts');
     expect(run.denied, `permissionDecision is deny; ${run.detail}`).toBe(true);
     expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('says that no test file was edited yet when there is no green run and no test edit', () => {
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain('no test file was edited yet');
   });
 
   it('an Edit of a test file passes and does not open the way for the source file', () => {
@@ -178,6 +200,12 @@ describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order
     POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
     editTest();
     expect(PRE_EDIT('src/a.ts').denied, 'a new test edit allows the source file').toBe(false);
+  });
+
+  it.each(TEST_FORMS)('the test form %s records a green run', (command) => {
+    editTest();
+    POST_BASH(command, PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} records green, so the source file is refused again`).toBe(true);
   });
 
   it.each([
@@ -245,6 +273,19 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(run.denied, `no red run yet ${run.detail}`).toBe(true);
     expect(run.reason).toContain(STRICT_TEXT);
     expect(run.reason).toContain('pipe');
+    expect(run.reason).toContain('npm run test');
+  });
+
+  it.each(TEST_FORMS)('the test form %s records a red run after a failure', (command) => {
+    editTest();
+    FAIL_BASH(command, STRICT);
+    expect(preEditSource().denied, `${command} records red, so the source file passes`).toBe(false);
+  });
+
+  it('a passing run whose output says exit code: 1 in the middle of a line is not a red run', () => {
+    editTest();
+    POST_BASH('npx vitest run', `${PASS}\n returns exit code: 1 on bad input`, STRICT);
+    expect(preEditSource().denied, 'no red run: the source write stays refused').toBe(true);
   });
 
   it('a failed test run (PostToolUseFailure) after the test edit lets the source write pass', () => {

@@ -121,5 +121,14 @@ Test content for ${name}.
 
       expect(matches.map(s => s.metadata.id)).not.toContain('untrusted-false');
     });
+
+    it.each(['FALSE', ' 0 ', 'off', 'no'])('does not match project skills when the switch is %j', (value) => {
+      vi.stubEnv('OMC_TRUST_PROJECT_SKILLS', value);
+      createSkillFile('untrusted-spelling', { id: 'untrusted-spelling', triggers: ['zzz-spelling-trigger'] });
+
+      const matches = findMatchingSkills('zzz-spelling-trigger', projectRoot);
+
+      expect(matches.map(s => s.metadata.id)).not.toContain('untrusted-spelling');
+    });
   });
 });

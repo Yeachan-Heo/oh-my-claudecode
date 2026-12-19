@@ -219,6 +219,39 @@ describe('memory-tools payload validation', () => {
     expect(saved.userDirectives).toHaveLength(0);
   });
 
+  it('reports an existing active duplicate and keeps its expiry instead of a success', async () => {
+    const memoryPath = writeBaseMemory();
+    const first = await projectMemoryAddDirectiveTool.handler({ directive: 'Use staging DB', ttl: '1h', workingDirectory: TEST_DIR });
+    const firstText = first.content[0].text;
+    expect(firstText).toContain('Successfully added directive');
+    expect(firstText).toMatch(/- \*\*Id:\*\* dir-[0-9a-f]{8}/);
+    expect(firstText).toContain('- **Expires:** ');
+
+    const second = await projectMemoryAddDirectiveTool.handler({ directive: 'Use staging DB', ttl: '1d', workingDirectory: TEST_DIR });
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(second.content[0].text).toContain('already in project memory');
+    expect(second.content[0].text).not.toContain('Successfully added directive');
+    expect(second.content[0].text).toContain('was not applied');
+    expect(saved.userDirectives).toHaveLength(1);
+    expect(saved.userDirectives[0].expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+  });
+
+  it('rejects an expiresAt in the past without writing the directive', async () => {
+    const memoryPath = writeBaseMemory();
+
+    // Seconds passed where milliseconds are expected: a date in 1970.
+    const result = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Seconds, not milliseconds',
+      expiresAt: 1_800_000_000,
+      workingDirectory: TEST_DIR,
+    });
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(result.content[0].text).toContain('expiresAt is in the past');
+    expect(saved.userDirectives).toHaveLength(0);
+  });
+
   it('lists directives with a stable id and an active flag', async () => {
     writeBaseMemory([
       { timestamp: 1_700_000_000_000, directive: 'Legacy rule', context: '', source: 'explicit', priority: 'normal' },
