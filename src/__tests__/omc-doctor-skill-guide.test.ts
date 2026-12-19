@@ -56,6 +56,15 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
     }
   });
 
+  test('Step 9 keeps no shell block in the skill: guide section step-9 holds the locator and the secret-scan-hint call', () => {
+    const step9 = heading('Step 9: Check for a Secret Scanner');
+    expect(step9).not.toContain('```');
+    expect(step9).toContain('Print guide section `step-9` with the Guide block above');
+    const section = guideSection('step-9');
+    expect(section).toContain(locatorLine);
+    expect(section).toContain('node "$S" secret-scan-hint');
+  });
+
   test('the guide does not point at a place of the skill by its position', () => {
     expect(guideText).not.toMatch(/\b(next item|previous item|rule below|command below|line below|block above)\b/);
   });

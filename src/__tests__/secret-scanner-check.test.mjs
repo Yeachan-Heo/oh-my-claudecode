@@ -7,7 +7,7 @@
  * the fixtures see.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -143,5 +143,17 @@ describe('secret-scan-hint command', () => {
     const run = runHint(dir, { OMC_SECRET_HINT: '0' });
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
+  });
+
+  it('runs alone: a copy of the script in a directory without the rest of the package prints the hint', () => {
+    const copy = join(sandbox, 'alone', 'scripts', 'omc-doctor.mjs');
+    mkdirSync(dirname(copy), { recursive: true });
+    copyFileSync(DOCTOR, copy);
+    const env = { ...process.env };
+    delete env.OMC_SECRET_HINT;
+    const run = spawnSync(process.execPath, [copy, 'secret-scan-hint', gitRepo()], { encoding: 'utf8', env });
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('gitleaks');
   });
 });
