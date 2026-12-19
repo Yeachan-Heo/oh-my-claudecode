@@ -241,17 +241,18 @@ describe("mission-board CLI", () => {
         {
           sessionId,
           agentId: "worker-4",
-          agentType: "oh-my-claudecode:executor",
-          parentMode: "ultrawork",
-          taskDescription: "Deploy with xoxb-123456789012-abcDEF",
+          agentType: "oh-my-claudecode:test-engineer",
+          parentMode: "verification",
+          taskDescription: "Verify aggregation with xoxb-123456789012-abcDEF",
+          at: "2026-10-29T18:05:00.000Z",
         },
         sessionId,
       );
       const file = join(getOmcRoot(workspace), "state", "sessions", sessionId, "mission-state.json");
 
       const state = await runMissionBoard(workspace);
-      expect(state.missions.map((mission) => mission.id)).toEqual([`session:${sessionId}:ultrawork`]);
-      expect(JSON.stringify(state)).toContain("Deploy with xoxb-****");
+      expect(state.missions.map((mission) => mission.id)).toEqual([`session:${sessionId}:verification`]);
+      expect(JSON.stringify(state)).toContain("aggregation with xoxb-****");
       expect(JSON.stringify(state)).not.toContain("123456789012-abcDEF");
 
       // The second read checks only that a read leaves the file alone; its output is not asserted.
