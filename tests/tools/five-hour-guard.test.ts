@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { delimiter, join, relative } from 'node:path';
+import { delimiter, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, join, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
@@ -10792,6 +10792,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
       expect(lstatSync(file).isSymbolicLink()).toBe(true);
       expect(h.out.trim()).toBe('None');
       expect(readText(f.hookLog)).not.toMatch(/hold-start/);
+    } finally { await h.stop(); }
+  });
+
+  it('the event on stdin is read as UTF-8 whatever the code page of stdin: a session id and a transcript path with letters that cp1252 cannot decode (A with acute is C3 81, and 0x81 is undefined in cp1252) are read as written, so a model-only pause holds the session', async () => {
+    const f = fixture('stdin-utf8');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }]);
+    const transcript = join(f.dir, 'Łukasz-Á.jsonl');
+    writeTranscript(transcript, 'claude-fable-5');
+    // stdin is given the text layer of a Windows code page (cp1252, strict); the hook is run as a script, so what it reads is what the driver gives it
+    const driver = [
+      'import io, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      "sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding='cp1252')",
+      'runpy.run_path(sys.argv[0], run_name="__main__")',
+    ].join('\n');
+    const h = spawnPyCode(driver, [HOOK, '--pause-file', f.pause, '--log', f.hookLog, '--poll', '0.1'],
+      { input: hookInput('Łukasz-Á-session', { transcript_path: transcript }) });
+    try {
+      await waitFor(() => /hold-start/.test(readText(f.hookLog)) || h.exited, 20000, 'hold-start');
+      await sleep(400);
+      expect(h.exited, `the call is held, not passed: ${h.out}${h.err}`).toBe(false);
+      expect(readText(f.hookLog)).toMatch(/hold-start/);
     } finally { await h.stop(); }
   });
 
