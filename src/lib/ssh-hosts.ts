@@ -165,6 +165,13 @@ export function onSshHostsChanged(listener: () => void): () => void {
   };
 }
 
+/** Calls every listener. A listener that throws is reported and does not stop the others or the caller. */
 export function notifySshHostsChanged(): void {
-  for (const listener of changeListeners) listener();
+  for (const listener of changeListeners) {
+    try {
+      listener();
+    } catch (error) {
+      console.error(`ssh host registry listener failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
