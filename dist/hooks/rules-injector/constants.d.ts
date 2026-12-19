@@ -15,6 +15,11 @@ export declare const RULES_INJECTOR_STORAGE: string;
 export declare const PROJECT_MARKERS: string[];
 /** Subdirectories to search for rules within projects */
 export declare const PROJECT_RULE_SUBDIRS: [string, string][];
+/**
+ * Subdirectories searched for content rules (rule files with a `condition`): the path rules above plus `.omc/rules`. The
+ * path injector does not search `.omc/rules`, so content rules add it only for their own search.
+ */
+export declare const CONTENT_RULE_PROJECT_SUBDIRS: [string, string][];
 /** Single-file rules that always apply */
 export declare const PROJECT_RULE_FILES: string[];
 /** Pattern for GitHub instructions files */
