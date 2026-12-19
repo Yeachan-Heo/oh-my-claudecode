@@ -76,7 +76,8 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  // The telegram_send_file entry measures 626 bytes in the tree that merges the C2 steps.
+  telegram: 650,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
