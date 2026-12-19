@@ -4,18 +4,41 @@ import { tmpdir } from "os";
 import { join } from "path";
 import type { TelegramNotificationConfig } from "../types.js";
 
-// One fake Telegram endpoint: every https.request is recorded with its options and the bytes written to it.
+// One fake Telegram endpoint: every https.request is recorded with its options, the bytes written to it and what happened to it.
 const telegram = vi.hoisted(() => ({
-  requests: [] as Array<{ options: Record<string, unknown>; body: Buffer }>,
+  requests: [] as Array<{
+    options: Record<string, unknown>;
+    body: Buffer;
+    destroyed: boolean;
+    responseTimeoutMs?: number;
+  }>,
   status: 200,
   responseBody: JSON.stringify({ ok: true, result: { message_id: 12345 } }),
+  // How the answer ends: with its whole body, or aborted or closed before the body ends.
+  responseEnd: "complete" as "complete" | "aborted" | "closed",
+  // A request-level error or timeout in place of any answer.
+  requestError: undefined as string | undefined,
+  requestTimeout: false,
 }));
+
+// Replaces what fs.statSync reports for one path, so the file looks changed or missing between the check and the read.
+const fsHooks = vi.hoisted(() => ({
+  statOverride: undefined as ((path: string) => { isFile(): boolean; size: number } | undefined) | undefined,
+}));
+
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return {
+    ...actual,
+    statSync: (path: string) => fsHooks.statOverride?.(path) ?? actual.statSync(path),
+  };
+});
 
 vi.mock("https", async () => {
   const { EventEmitter } = await import("events");
   return {
     request: vi.fn((options: Record<string, unknown>, callback: (res: unknown) => void) => {
-      const record = { options, body: Buffer.alloc(0) };
+      const record = { options, body: Buffer.alloc(0), destroyed: false, responseTimeoutMs: undefined as number | undefined };
       telegram.requests.push(record);
       const req = new EventEmitter() as import("events").EventEmitter & {
         write(chunk: Buffer | string): boolean;
@@ -27,15 +50,39 @@ vi.mock("https", async () => {
         record.body = Buffer.concat([record.body, Buffer.from(chunk)]);
         return true;
       };
-      req.destroy = () => {};
+      req.destroy = () => {
+        record.destroyed = true;
+      };
       // ClientRequest has setTimeout; the upload sets the response wait after the file is sent.
-      req.setTimeout = () => req;
+      req.setTimeout = (ms: number) => {
+        record.responseTimeoutMs = ms;
+        return req;
+      };
       req.end = (chunk?: Buffer | string) => {
         if (chunk !== undefined) req.write(chunk);
         setImmediate(() => {
+          if (telegram.requestError !== undefined) {
+            req.emit("error", new Error(telegram.requestError));
+            return;
+          }
+          if (telegram.requestTimeout) {
+            req.emit("timeout");
+            return;
+          }
           const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
           res.statusCode = telegram.status;
+          res.complete = false;
           callback(res);
+          req.emit("response", res);
+          if (telegram.responseEnd === "aborted") {
+            res.emit("aborted");
+            return;
+          }
+          if (telegram.responseEnd === "closed") {
+            res.emit("close");
+            return;
+          }
+          res.complete = true;
           res.emit("data", Buffer.from(telegram.responseBody));
           res.emit("end");
         });
@@ -58,10 +105,16 @@ beforeEach(() => {
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 12345 } });
+  telegram.responseEnd = "complete";
+  telegram.requestError = undefined;
+  telegram.requestTimeout = false;
+  fsHooks.statOverride = undefined;
   delete process.env.HTTPS_PROXY;
   delete process.env.https_proxy;
   delete process.env.HTTP_PROXY;
   delete process.env.http_proxy;
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
 });
 
 afterEach(() => {
@@ -70,6 +123,10 @@ afterEach(() => {
 
 function bodyText(index = 0): string {
   return telegram.requests[index].body.toString("latin1");
+}
+
+function declaredLength(index = 0): number {
+  return (telegram.requests[index].options.headers as Record<string, number>)["Content-Length"];
 }
 
 describe("sendTelegramDocument", () => {
@@ -97,8 +154,18 @@ describe("sendTelegramDocument", () => {
 
     await sendTelegramDocument(config, { filePath, fileName: "data.bin", caption: "Caption with ünïcode" });
 
-    const declared = (telegram.requests[0].options.headers as Record<string, number>)["Content-Length"];
-    expect(declared).toBe(telegram.requests[0].body.length);
+    expect(declaredLength()).toBe(telegram.requests[0].body.length);
+  });
+
+  it("uploads an empty file with the exact Content-Length of its body", async () => {
+    const filePath = join(dir, "empty.log");
+    writeFileSync(filePath, "");
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "empty.log" });
+
+    expect(result).toEqual({ platform: "telegram", success: true, messageId: "12345" });
+    expect(bodyText()).toContain('filename="empty.log"');
+    expect(declaredLength()).toBe(telegram.requests[0].body.length);
   });
 
   it("adds the caption field when a caption is given", async () => {
@@ -136,7 +203,7 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath: subdir, fileName: "folder" });
 
-    expect(result.success).toBe(false);
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Not a regular file" });
     expect(telegram.requests).toHaveLength(0);
   });
 
@@ -155,7 +222,7 @@ describe("sendTelegramDocument", () => {
   it("refuses a missing file without sending a request", async () => {
     const result = await sendTelegramDocument(config, { filePath: join(dir, "missing.txt"), fileName: "missing.txt" });
 
-    expect(result.success).toBe(false);
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Cannot read file (ENOENT)" });
     expect(telegram.requests).toHaveLength(0);
   });
 
@@ -188,5 +255,107 @@ describe("sendTelegramDocument", () => {
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
     expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 401: Unauthorized" });
+  });
+
+  it("sends only the bytes of the size it checked when the file grows after the check", async () => {
+    const filePath = join(dir, "build.log");
+    writeFileSync(filePath, "0123456789");
+    fsHooks.statOverride = (path) => (path === filePath ? { isFile: () => true, size: 5 } : undefined);
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "build.log" });
+
+    expect(result.success).toBe(true);
+    expect(bodyText()).toContain("01234");
+    expect(bodyText()).not.toContain("56789");
+    expect(declaredLength()).toBe(telegram.requests[0].body.length);
+  });
+
+  it("fails and destroys the request when the file shrinks after the check", async () => {
+    const filePath = join(dir, "partial.log");
+    writeFileSync(filePath, "01234");
+    fsHooks.statOverride = (path) => (path === filePath ? { isFile: () => true, size: 10 } : undefined);
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "partial.log" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "File changed while reading" });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("fails and destroys the request when the file cannot be read after the check", async () => {
+    const filePath = join(dir, "removed.log");
+    fsHooks.statOverride = (path) => (path === filePath ? { isFile: () => true, size: 3 } : undefined);
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "removed.log" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Cannot read file (ENOENT)" });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("masks the bot token in a request error", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.requestError = `connect ECONNREFUSED api.telegram.org/bot${TOKEN}/sendDocument`;
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "connect ECONNREFUSED api.telegram.org/bot****/sendDocument",
+    });
+  });
+
+  it("reports a request timeout and destroys the request", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.requestTimeout = true;
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout" });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("reports a response that is aborted before its body ends", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.responseEnd = "aborted";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted" });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("resolves when the response closes before its body ends", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.responseEnd = "closed";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted" });
+  });
+
+  it("waits 60 s for the answer once the file is sent, not the 10 s limit of the upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+
+    await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(telegram.requests[0].options.timeout).toBe(10_000);
+    expect(telegram.requests[0].responseTimeoutMs).toBe(60_000);
+  });
+
+  it("routes the upload through the HTTPS proxy only when one is configured", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+
+    await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+    process.env.HTTPS_PROXY = "http://proxy.example:3128";
+    await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(telegram.requests[0].options.createConnection).toBeUndefined();
+    expect(typeof telegram.requests[1].options.createConnection).toBe("function");
   });
 });
