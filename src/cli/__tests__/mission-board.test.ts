@@ -242,7 +242,7 @@ describe("mission-board CLI", () => {
           sessionId,
           agentId: "worker-4",
           agentType: "oh-my-claudecode:executor",
-          parentMode: "deploy",
+          parentMode: "ultrawork",
           taskDescription: "Deploy with xoxb-123456789012-abcDEF",
         },
         sessionId,
@@ -259,6 +259,7 @@ describe("mission-board CLI", () => {
       const state = await runMissionBoard(workspace);
 
       expect(statSync(file).mtimeMs).toBe(past.getTime());
+      expect(state.missions.map((mission) => mission.id)).toEqual([`session:${sessionId}:ultrawork`]);
       expect(JSON.stringify(state)).toContain("finished with xoxb-****");
       expect(JSON.stringify(state)).not.toContain("987654321098-zyxWVU");
     } finally {
