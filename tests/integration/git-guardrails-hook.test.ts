@@ -717,6 +717,24 @@ describe('git-guardrails hook', () => {
     ['git -c alias.q=\'!git checkout "$@"\' q .', 'git alias to inspect'],
     ['git --config-env=alias.r=NOPE r', 'git alias to inspect'],
     ['git -c alias.r=\'reset $HOME\' r', 'git alias to inspect'],
+    // An alias name or setting the guard cannot read: a name a shell may expand (a $ or a backtick), a -c setting without '=', a GIT_CONFIG_KEY_n with
+    // no GIT_CONFIG_VALUE_n in the text, a GIT_CONFIG_PARAMETERS the guard cannot split. The subcommand is not a builtin, so it may be such an alias.
+    ['N=r; git -c "alias.$N=reset --hard" r', 'git alias to inspect'],
+    ['git -c "alias.$(echo r)=reset --hard" r', 'git alias to inspect'],
+    ['S=\'alias.r=reset --hard\'; git -c "$S" r', 'git alias to inspect'],
+    ['N=r GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.$N GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git alias to inspect'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r git r', 'git alias to inspect'],
+    ['git -c alias.r r', 'git alias to inspect'],
+    ['GIT_CONFIG_PARAMETERS=bogus git r', 'git alias to inspect'],
+    // GIT_CONFIG_PARAMETERS is git's own list of the -c settings: single-quoted key=value entries.
+    ['GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git r', 'git reset --hard'],
+    ['export GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'"; git r', 'git reset --hard'],
+    // An alias that an earlier export or assignment defines reaches the git command that find or a shell runs.
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git r \\;', 'git reset --hard'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' find . -exec sh -c \'git r\' \\;', 'git reset --hard'],
+    ['export GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'"; find . -exec git r \\;', 'git reset --hard'],
+    // A text read under one set of assignments is read again under another: the second reading runs the alias.
+    ['sh -c \'git r\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' sh -c \'git r\'"', 'git reset --hard'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -736,6 +754,17 @@ describe('git-guardrails hook', () => {
     'git -c alias.l=\'!git log --oneline\' l',
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git status',
     'git -c alias.r=\'reset --hard\' -c alias.s=\'status --short\' s',
+    // The contrasts of the unreadable settings: a builtin runs in place of an alias, and a setting that defines no alias is read.
+    'git -c "alias.$N=reset --hard" status',
+    'git -c color.ui status',
+    'GIT_CONFIG_PARAMETERS=bogus git status',
+    'GIT_CONFIG_PARAMETERS="\'user.name=x\'" git commit',
+    'GIT_CONFIG_PARAMETERS="\'alias.l=log --oneline\'" git l',
+    'GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git status',
+    // The contrasts of the earlier assignments: the alias they define is not destructive, or the git command does not run it.
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',
+    'sh -c \'git l\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\' sh -c \'git l\'"',
     'timeout 5 git status',
     'nice git log',
     'stdbuf -o0 git status',
