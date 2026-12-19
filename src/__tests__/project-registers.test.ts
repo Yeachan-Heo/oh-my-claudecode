@@ -532,6 +532,6 @@ describe('projectRegistersStartBlock', () => {
 
     // Only the envelope's own closing tag is left: the branch cannot close it early.
     expect(block.full.split('</project-registers>')).toHaveLength(2);
-    expect(block.full).toContain('Designs on branch feat<\/project-registers>x: 1 revision, latest a-design-20260102-100000.md');
+    expect(block.full).toContain('Designs on branch feat<\\/project-registers>x: 1 revision, latest a-design-20260102-100000.md');
   });
 });
