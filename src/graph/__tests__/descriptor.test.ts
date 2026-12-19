@@ -1110,7 +1110,7 @@ describe("human-ask node (E12-05 sub-step 2)", () => {
   it("seals with the switch on and defaults timeout_ms to seven days", () => {
     withWaits(() => {
       const input = humanAskDescriptor();
-      const ask = input.nodes.find((node) => node.id === "ask") as Record<string, unknown>;
+      const ask = input.nodes.find((node) => node.id === "ask") as unknown as Record<string, unknown>;
       delete ask.timeout_ms;
       const sealed = sealGraphDescriptor(input);
       const sealedAsk = sealed.nodes.find((node) => node.id === "ask");
@@ -1121,7 +1121,7 @@ describe("human-ask node (E12-05 sub-step 2)", () => {
   it("caps timeout_ms at thirty days", () => {
     withWaits(() => {
       const input = humanAskDescriptor();
-      const ask = input.nodes.find((node) => node.id === "ask") as Record<string, unknown>;
+      const ask = input.nodes.find((node) => node.id === "ask") as unknown as Record<string, unknown>;
       ask.timeout_ms = 2_592_000_001;
       expect(() => sealGraphDescriptor(input)).toThrow();
     });
@@ -1155,7 +1155,7 @@ describe("human-ask node (E12-05 sub-step 2)", () => {
   it("requires enum fields to list values and publish only filepath fields", () => {
     withWaits(() => {
       const enumWithoutValues = humanAskDescriptor();
-      const askField = (enumWithoutValues.nodes.find((node) => node.id === "ask") as {
+      const askField = (enumWithoutValues.nodes.find((node) => node.id === "ask") as unknown as {
         fields: { values?: string[] }[];
       }).fields[0];
       delete askField.values;

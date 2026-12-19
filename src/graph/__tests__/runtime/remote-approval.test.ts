@@ -385,7 +385,7 @@ describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
     { name: "env", type: "enum" as const, required: true, values: ["staging", "prod"] },
   ];
   const FILE_FIELDS = [{ name: "report", type: "filepath" as const, required: true }];
-  const ASK = (fields = FIELDS, publish: string[] = []): HumanAskRequest => ({
+  const ASK = (fields: HumanAskRequest["fields"] = FIELDS, publish: string[] = []): HumanAskRequest => ({
     run_id: "run-1",
     node_id: "ask",
     activation_id: "ask-act0",
