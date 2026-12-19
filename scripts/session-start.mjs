@@ -1759,6 +1759,12 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
+      // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
+      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
+        clearReadDedupSession(join(await resolveOmcStateRoot(rawDirectory), 'state'), noWorkspaceSessionId);
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);

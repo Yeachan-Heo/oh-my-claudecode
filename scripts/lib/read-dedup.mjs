@@ -17,11 +17,15 @@
 // notebooks, images and empty files are never refused either. Every function fails open: an I/O error or a malformed
 // state file lets the read through.
 
-import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'path';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, countLines, isAllowlisted } from './read-budget-preflight.mjs';
 
 const STATE_SUBDIR = 'read-dedup';
+// A state file that no session has written for this long is removed when a new session creates its file.
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// At most this many records per state file: the least recently read are dropped first.
+const MAX_RECORDS = 500;
 const MAIN_AGENT = 'main';
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 const NEVER_REFUSED_EXTENSIONS = new Set(['.pdf', '.ipynb', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
@@ -47,6 +51,20 @@ function loadRecords(file) {
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
+  }
+}
+
+// Removes the state files of other sessions that have not been written within the retention window.
+function pruneStaleFiles(dir, keep) {
+  const cutoff = Date.now() - RETENTION_MS;
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    if (path === keep) continue;
+    try {
+      if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
+    } catch {
+      // Best effort: a file that cannot be read or removed stays.
+    }
   }
 }
 
@@ -125,9 +143,12 @@ export function recordReadDedup({ stateDir, sessionId, agentId = '', toolName, t
     const found = regularFile(filePath);
     if (!found) return;
     const { real, stats } = found;
+    const created = !existsSync(file);
     const records = loadRecords(file);
     const previous = sameFile(records[real], stats) ? records[real] : null;
     const range = rangeKey(input);
+    // Re-inserted at the end, so the record order is the order of the last read.
+    delete records[real];
     records[real] = {
       mtimeMs: stats.mtimeMs,
       size: stats.size,
@@ -136,7 +157,10 @@ export function recordReadDedup({ stateDir, sessionId, agentId = '', toolName, t
       residentRange: range,
       deniedKey: null,
     };
+    const keys = Object.keys(records);
+    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_RECORDS))) delete records[key];
     saveRecords(file, records);
+    if (created) pruneStaleFiles(dirname(file), file);
   } catch {
     // Fail open: a record that could not be written means the next repeat is read again.
   }
