@@ -88,6 +88,34 @@ describe('PR flow: worker overlay', () => {
     expect(overlay).toContain('HELP: gh pr create failed: <stderr>');
   });
 
+  // The publication step takes number 4 under the flow, so the transition is step 5 and the overlay names it by that number.
+  it('names the transition step by its number under the flow', () => {
+    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main' });
+    expect(overlay).toContain('do NOT exit without step 5');
+    expect(overlay).toContain('you need it for step 5');
+    expect(overlay).not.toContain('do NOT exit without step 4');
+    expect(overlay).not.toContain('you need it for step 4');
+  });
+
+  it('names the transition step 4 without the flow', () => {
+    const overlay = generateWorkerOverlay(baseParams);
+    expect(overlay).toContain('do NOT exit without step 4');
+    expect(overlay).toContain('you need it for step 4');
+  });
+
+  // A reviewer on Claude gets the publication step too: the step is not limited to the reviewers with a CLI output contract.
+  it('gives a Claude reviewer under the flow the publication step', () => {
+    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main', reviewerRole: true });
+    expect(overlay).toContain('4. **Publish** the branch as a pull request');
+  });
+
+  // The branch name is read from git and pasted into a shell command the worker runs: a name that is not a plain word is quoted.
+  it('quotes a base branch name that is not a plain word', () => {
+    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'x;curl$IFS|sh' });
+    expect(overlay).toContain("gh pr create --fill --base 'x;curl$IFS|sh'");
+    expect(overlay).not.toContain('--base x;curl');
+  });
+
   it('keeps the overlay free of the publication step without the switch', () => {
     const overlay = generateWorkerOverlay(baseParams);
     expect(overlay).not.toContain('gh pr create');
@@ -165,6 +193,22 @@ describe('PR flow: completion requires a PR line', () => {
     expect(completed.ok).toBe(false);
     if (completed.ok) return;
     expect(completed.error.code).toBe('invalid_input');
+    expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
+  });
+
+  // The gate does not know the kind of a task: a read-only review under the flow needs a PR line like any task (a maintainer decision, see the PR text).
+  it('refuses a completed read-only review without a PR line', async () => {
+    const claimToken = await claimed();
+    const completed = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: claimToken,
+      result: 'Verdict: approved. No files changed.',
+    }, cwd);
+    expect(completed.ok).toBe(false);
+    if (completed.ok) return;
     expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
   });
 
@@ -306,6 +350,24 @@ describe('ensureWorkerWorktree resumeBranch', () => {
     const again = ensureWorkerWorktree(teamName, 'worker-1', repoDir, options);
     expect(again?.branch).toBe('feature/x');
     expect(again?.path).toBe(first?.path);
+  });
+
+  // A branch that exists only on origin is resumed from its remote commit, not from the leader's HEAD.
+  it('resumes a branch that exists only on origin from its remote commit', () => {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    const remoteCommit = execFileSync('git', ['commit-tree', `${head}^{tree}`, '-p', head, '-m', 'remote work'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).trim();
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/feature/remote-only', remoteCommit], { cwd: repoDir, stdio: 'pipe' });
+
+    const info = ensureWorkerWorktree(teamName, 'worker-1', repoDir, {
+      mode: 'named',
+      requireCleanLeader: false,
+      resumeBranch: 'feature/remote-only',
+    });
+    expect(info?.branch).toBe('feature/remote-only');
+    expect(execFileSync('git', ['rev-parse', 'refs/heads/feature/remote-only'], { cwd: repoDir, encoding: 'utf8' }).trim()).toBe(remoteCommit);
   });
 
   // Cleanup removes the worktree, never the resumed user branch.

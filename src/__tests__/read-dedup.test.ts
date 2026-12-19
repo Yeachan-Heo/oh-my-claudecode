@@ -201,6 +201,23 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(denied(readPre('a.txt', { input: { offset: 1, limit: 1 } }))).toBe(false);
   });
 
+  // After a full read every targeted read is refused once, so the refusal must not advise another range: that range is refused too.
+  it('after a full read, the refusal of a targeted read advises the identical repeat only', () => {
+    readPost('a.txt');
+    const reason = readPre('a.txt', { input: { offset: 1, limit: 1 } }).hookSpecificOutput?.permissionDecisionReason ?? '';
+    expect(reason).toContain('repeat the identical call right away');
+    expect(reason).not.toContain('different offset and limit');
+  });
+
+  // With the denial counter on, the refusal keeps its own advice: the identical repeat is the way out, so no do-not-repeat sentence is added.
+  it('adds no do-not-repeat sentence to the refusal when the denial counter is on', () => {
+    const env = { ...ON, OMC_JEV_DENIAL_COUNTER: '1' };
+    readPost('a.txt', { env });
+    const reason = readPre('a.txt', { env }).hookSpecificOutput?.permissionDecisionReason ?? '';
+    expect(reason).toContain(REASON);
+    expect(reason).not.toContain('Do not repeat the same call');
+  });
+
   it('keeps the records of each agent apart', () => {
     readPost('a.txt', { agent: 'sub-1' });
     expect(denied(readPre('a.txt'))).toBe(false);
@@ -264,7 +281,8 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(denied(readPre('a.txt', { dir: notes }))).toBe(false);
   }, 90_000);
 
-  // A state file that no session has touched for a month is removed when a new session creates its file; the file keeps at most 500 records.
+  // A state file that no session has touched for a month is removed when a new session creates its file; a recent file is kept. The stale
+  // file is older than the window by a day, so the test does not sit on the cutoff. The file keeps at most 500 records.
   it('removes the state files of long-gone sessions when a new session records a read', async () => {
     const { recordReadDedup } = (await import(pathToFileURL(READ_DEDUP_MODULE).href)) as {
       recordReadDedup: (args: Record<string, unknown>) => void;
@@ -274,11 +292,14 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     mkdirSync(dir, { recursive: true });
     const stale = join(dir, 'old-session--main.json');
     writeFileSync(stale, '{}');
-    const monthAgo = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+    const monthAgo = new Date(Date.now() - 31 * 24 * 3600 * 1000);
     utimesSync(stale, monthAgo, monthAgo);
+    const recent = join(dir, 'recent-session--main.json');
+    writeFileSync(recent, '{}');
 
     recordReadDedup({ stateDir, sessionId: 'new-session', toolName: 'Read', toolInput: {}, filePath: join(proj, 'a.txt'), env: ON });
     expect(existsSync(stale)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
     expect(existsSync(join(dir, 'new-session--main.json'))).toBe(true);
   });
 

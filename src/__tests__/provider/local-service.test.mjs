@@ -298,6 +298,23 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.called).toBe(false);
   }, 30000);
 
+  // The mark is only a hold: when the supervisor clears it while the server still answers, the waiting launcher takes that server and starts its child.
+  it('(12b) a launcher that waits on the stopping mark starts its child once the mark is cleared, on the same server', async () => {
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
+    expect((await launch(f)).status).toBe(0);
+    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    const pidFile = findFile(f.dir, 'service.pid');
+    expect(pidFile).not.toBeNull();
+    const record = JSON.parse(readFileSync(pidFile, 'utf8'));
+    writeFileSync(pidFile, JSON.stringify({ ...record, stopping: true }));
+    rmSync(join(f.home, 'fake.argv'), { force: true });
+    setTimeout(() => writeFileSync(pidFile, JSON.stringify(record)), 700);
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(starts(f)).toHaveLength(1);
+  }, 30000);
+
   it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 3000 });
     expect((await launch(f)).status).toBe(0);

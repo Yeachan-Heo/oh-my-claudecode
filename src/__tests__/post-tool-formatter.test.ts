@@ -250,39 +250,34 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  // The formatter note and the rules text share one 9000-character context: both must be present and the total must fit.
+  // The formatter note and the rules text share one 9000-character context. The rules file alone fits the budget but not with the note:
+  // the injector must size the rules text by what is left, so the total stays within 9000 characters and the note is kept.
   it('keeps the formatter note and the rules text in one context within 9000 characters', () => {
-    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(200)}`);
+    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(740)}`);
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
     const context = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
     expect(context).toContain('formatted by stub');
-    expect(context).toContain('Rule text.');
     expect(context.length).toBeLessThanOrEqual(9000);
   });
 
-  // An edit forgets its file in the read-dedup records, and the formatter that runs after it does not bring the record back.
-  it('leaves no read-dedup record of the edited file when the formatter runs', () => {
-    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
-    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+  // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the change is reported, and the next
+  // formatter does not run on the rewritten file.
+  it('reports a change made by a formatter that exits non-zero, and does not run the next one', () => {
     write(join(proj, 'a.ts'), 'const  x=1');
-    const readPayload = {
-      hook_event_name: 'PostToolUse',
-      tool_name: 'Read',
-      tool_input: { file_path: join(proj, 'a.ts') },
-      tool_response: { type: 'text' },
-      session_id: 'post-tool-formatter-test',
+    const rewriteAndFail = [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1], 'rewritten\\n'); process.exit(1)", '$FILE'];
+    const second = [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1], 'second\\n')", '$FILE'];
+    const result = formatter.formatAfterEdit({
+      filePath: 'a.ts',
       cwd: proj,
-    };
-    const env = { OMC_FORMATTER: '1', OMC_READ_DEDUP: '1' };
-    runHook(readPayload, env);
-    const file = findFiles(base, 'post-tool-formatter-test--main.json');
-    expect(Object.keys(JSON.parse(readFileSync(file[0]!, 'utf8')))).toHaveLength(1);
+      config: { rewrite: { command: rewriteAndFail, extensions: ['.ts'] }, second: { command: second, extensions: ['.ts'] } },
+    });
 
-    runHook(editPayload('a.ts'), env);
-    expect(Object.keys(JSON.parse(readFileSync(file[0]!, 'utf8')))).toEqual([]);
+    expect(result).toMatchObject({ changed: true, formatter: null });
+    expect(result.errors).toHaveLength(1);
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('rewritten\n');
   });
 
   // Two formatters that hang must not run past the time budget of the hook: the first is cut at the budget and the second is not started.

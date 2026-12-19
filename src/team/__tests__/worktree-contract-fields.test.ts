@@ -4,7 +4,7 @@ import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 
 import { readTeamConfig, saveTeamConfig } from '../monitor.js';
-import { teamWriteWorkerIdentity } from '../team-ops.js';
+import { teamReadConfig, teamWriteWorkerIdentity } from '../team-ops.js';
 import type { TeamConfig, TeamManifestV2, WorkerInfo } from '../types.js';
 
 function isolateFixtureRoot(cwd: string): () => void {
@@ -150,6 +150,9 @@ describe('native worktree contract fields', () => {
         worktree_repo_root: resolve(cwd),
         worktree_created: false,
       });
+      // The completion gate and scale-up read the config through team-ops, which has its own copy of the manifest normalization.
+      const gateRead = await teamReadConfig('demo-team', cwd);
+      expect(gateRead?.pr_flow_base_branch).toBe('main');
     } finally {
       restoreEnv();
       await rm(cwd, { recursive: true, force: true });
