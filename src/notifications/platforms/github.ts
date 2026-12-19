@@ -138,7 +138,8 @@ function gh(options: GithubChannelOptions, args: string[], input?: string): stri
     windowsHide: true,
   });
   if (result.error !== undefined || result.status !== 0) {
-    const detail = result.stderr.trim() || result.error?.message || `exit ${result.status}`;
+    // stderr is null when the command did not start, so the spawn error is the detail then.
+    const detail = (result.stderr ?? "").trim() || result.error?.message || `exit ${result.status}`;
     throw new Error(`gh failed: ${detail.slice(0, 300)}`);
   }
   return result.stdout;
@@ -315,4 +316,38 @@ export async function pollGithubOnce(options: GithubChannelOptions): Promise<Cha
 
   save(started);
   return decisions;
+}
+
+/** Polls until `signal` aborts. A failed poll is logged and tried again at the next interval. */
+export async function runGithubChannel(
+  options: GithubChannelOptions,
+  intervalMs: number,
+  signal: AbortSignal,
+  log: (line: string) => void,
+): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      for (const decision of await pollGithubOnce(options)) log(JSON.stringify(decision));
+    } catch (error) {
+      log(`github poll failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await sleep(intervalMs, signal);
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
