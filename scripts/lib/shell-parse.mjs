@@ -134,10 +134,20 @@ class BashLexer {
     this.level--;
   }
 
+  // A $( ), <( ) or array group reads its commands with a queue of its own: the body of a here-document that the line before it opened
+  // starts after the line that ends the command, not after a newline inside the substitution. A here-document that the substitution
+  // opens and never reads has no body in the text, so it is unterminated.
   nested() {
     if (!this.enter()) return { tokens: [], closed: false };
     this.depth++;
-    try { return this.list(true); } finally { this.depth--; this.leave(); }
+    const outer = this.pending;
+    this.pending = [];
+    try { return this.list(true); } finally {
+      for (const h of this.pending) this.heredocs.push({ ...h, start: this.n, end: this.n, body: '', terminated: false, nested: true });
+      this.pending = outer;
+      this.depth--;
+      this.leave();
+    }
   }
 
   // A command list until the end of the text or, with untilParen, until the ')' that closes it (not consumed). Subshell
