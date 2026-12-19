@@ -3,7 +3,7 @@
 // starts a real detached server against a fake provider on 127.0.0.1 and talks to it over HTTP.
 // The fake provider records every request; reference models, the aggregator and the model list
 // are answered by the fake, so no test needs a live endpoint or an account.
-import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -14,7 +14,7 @@ import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
-const { describePresets, normalizeMoa, referenceBody } = require('../../../scripts/provider/lib/moa.cjs');
+const { describePresets, normalizeMoa, referenceBody, boundReferenceCall } = require('../../../scripts/provider/lib/moa.cjs');
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const CLIENT_CREDENTIAL = 'client-placeholder-credential';
@@ -662,6 +662,42 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(res.status).toBe(200);
     expect(main.requests.filter(isRef)).toHaveLength(1);
   }, 30_000);
+
+  it('(25) a reference call takes no gate slot: with one slot, the references of a request wait while that request alone holds it', async () => {
+    // The references are held until the test releases them, so the request is in flight with both of them pending.
+    const held = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const json = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+        const answer = () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(json ? JSON.stringify(message(json.model)) : '{"data":[]}');
+        };
+        if (json && isRef({ json })) held.push(answer);
+        else answer();
+      });
+    });
+    await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
+    fakes.push({ close: () => new Promise((closed) => { server.closeAllConnections(); server.close(() => closed()); }) });
+    counter++;
+    const dir = join(tmp.dir, `gate-${counter}`);
+    const { env } = writeProfile(dir, { baseUrl: `http://127.0.0.1:${server.address().port}`, proxy: { clientToken: 'none' }, moa: { presets: PRESETS } });
+    const c = { dir, stateDir: join(dir, 'state', 'proxy') };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120', '--max-concurrency', '1'], { env: { ...env, OMC_MOA: '1' } });
+    expect(started.code, started.err).toBe(0);
+
+    const pending = request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    await waitFor(() => held.length === 2);
+    expect(held).toHaveLength(2);
+    const health = await request(c, { method: 'GET', path: '/health' });
+    expect(health.json.active).toBe(1);
+    expect(health.json.queued).toBe(0);
+
+    held.splice(0).forEach((answer) => answer());
+    expect((await pending).status).toBe(200);
+  }, 30_000);
 });
 
 // Rules of the mixture-of-agents module that need no running proxy.
@@ -710,5 +746,51 @@ describe('mixture of agents: reference calls and the listing', () => {
     const { warning } = describePresets({ moa: { presets: {} } }, {});
     expect(warning).toContain('billed by the provider of each model it calls');
     expect(warning).toContain('receives the user and assistant text of the conversation');
+  });
+});
+
+// A reference call runs under its own deadline, the same per-request timeout a worker call has (responseHeaderTimeoutMs).
+describe('mixture of agents: reference call deadline', () => {
+  const parent = new AbortController().signal;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('(22) a reference that never answers ends with the timeout reason when its time is up, and its call is aborted', async () => {
+    let aborted = false;
+    const never = (signal) => {
+      signal.addEventListener('abort', () => { aborted = true; });
+      return new Promise(() => {});
+    };
+    let settled = false;
+    const pending = boundReferenceCall(5000, 'ref-a', parent, never);
+    pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(settled).toBe(false);
+    expect(aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ model: 'ref-a', text: null, reason: 'timeout' });
+    expect(aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('(23) a reference that answers in time keeps its answer and leaves no timer behind', async () => {
+    const answer = boundReferenceCall(5000, 'ref-a', parent, async () => ({ model: 'ref-a', text: 'advice' }));
+    await expect(answer).resolves.toEqual({ model: 'ref-a', text: 'advice' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('(24) an abort of the client ends the reference call at once, with its reason, and leaves no timer behind', async () => {
+    const client = new AbortController();
+    const pending = boundReferenceCall(5000, 'ref-a', client.signal, (signal) => new Promise((done) => {
+      signal.addEventListener('abort', () => done({ model: 'ref-a', text: null, reason: 'aborted' }));
+    }));
+    client.abort();
+    await expect(pending).resolves.toEqual({ model: 'ref-a', text: null, reason: 'aborted' });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
