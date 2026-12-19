@@ -3,13 +3,16 @@
 // script in a child process inside a temporary directory and checks only its output and exit code (0 selected, 1 error,
 // 2 a choice is needed).
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'doc-delivery', 'scripts', 'document-renderer.mjs');
+const SKILL_DIR = join(SCRIPT, '..', '..');
+const PLUGIN_ROOT = join(SKILL_DIR, '..', '..');
+const SKILL_MD = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 
 const dirs: string[] = [];
 
@@ -172,6 +175,115 @@ describe('document-renderer.mjs: templates and the omc docs export fallback', ()
     const r = run(['--format', 'pptx', '--available-skill', 'anthropic-skills:docx', 'notes.md']);
     expect(r.status).toBe(0);
     expect(json(r)).toMatchObject({ format: 'pptx', renderer: 'omc-docs-export' });
+  });
+});
+
+// The shell block of SKILL.md that locates the script and runs it: the only fenced block that names the script.
+function locatorBlock(): string {
+  const block = [...SKILL_MD.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((m) => m[1]).find((b) => b.includes('document-renderer.mjs'));
+  if (block === undefined) throw new Error('SKILL.md has no shell block for the script');
+  return block;
+}
+
+// Runs the locator block the way the host gives it: `${CLAUDE_SKILL_DIR}` substituted with the skill directory (host), or left
+// for bash to expand against an unset variable (the file read as a compacted install gives it). `npmCopy` installs a copy of
+// the skill in the global npm package, under a private prefix.
+function runLocator({ host, plugin, omc, npmCopy }: { host: boolean; plugin?: string; omc?: string; npmCopy?: boolean }) {
+  const dir = tempDir();
+  write(join(dir, 'notes.md'), '# Notes\n');
+  const env: NodeJS.ProcessEnv = { ...process.env, npm_config_prefix: join(dir, 'npm prefix'), HOME: dir, USERPROFILE: dir };
+  delete env.CLAUDE_SKILL_DIR;
+  delete env.CLAUDE_PLUGIN_ROOT;
+  delete env.OMC_PLUGIN_ROOT;
+  if (plugin !== undefined) env.CLAUDE_PLUGIN_ROOT = plugin;
+  if (omc !== undefined) env.OMC_PLUGIN_ROOT = omc;
+  if (npmCopy) {
+    const globalRoot = spawnSync('npm root -g', { encoding: 'utf8', cwd: dir, env, shell: true, timeout: 30_000 }).stdout.trim();
+    cpSync(SKILL_DIR, join(globalRoot, 'oh-my-claude-sisyphus', 'skills', 'doc-delivery'), { recursive: true });
+  }
+  const text = locatorBlock()
+    .split('<format>').join('pdf')
+    .split(' --available-skill <name>').join('')
+    .split('<file.md>').join('notes.md');
+  const run = host ? text.split('${CLAUDE_SKILL_DIR}').join(SKILL_DIR) : text;
+  const r = spawnSync('bash', ['-c', run], { encoding: 'utf8', cwd: dir, env, timeout: 60_000 });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+describe('doc-delivery SKILL.md: the locator block reaches the script', () => {
+  it('host-substituted skill directory: the script runs and selects the builtin export', () => {
+    const r = runLocator({ host: true });
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ renderer: 'omc-docs-export' });
+  }, 60_000);
+
+  it('file read without substitution, plugin root set: the script runs', () => {
+    const r = runLocator({ host: false, plugin: PLUGIN_ROOT });
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ renderer: 'omc-docs-export' });
+  }, 60_000);
+
+  it('file read without substitution, only OMC_PLUGIN_ROOT set: the script runs', () => {
+    const r = runLocator({ host: false, omc: PLUGIN_ROOT });
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ renderer: 'omc-docs-export' });
+  }, 60_000);
+
+  it('a plugin root that holds no script and no OMC root: the script is found in the global npm package', () => {
+    const r = runLocator({ host: false, plugin: '/nonexistent-omc-root', npmCopy: true });
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ renderer: 'omc-docs-export' });
+  }, 60_000);
+
+  it('no root and no global package: the block says the script was not found and exits 0, so step 4 follows', () => {
+    const r = runLocator({ host: false });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('script not found');
+    expect(r.stderr).toBe('');
+  }, 60_000);
+});
+
+describe('doc-delivery SKILL.md: step 4 runs the script command', () => {
+  it('step 4 runs the command the script returns, which carries --reference-doc for a template', () => {
+    const step4 = SKILL_MD.split('\n').find((line) => line.startsWith('4. '));
+    expect(step4).toBeDefined();
+    expect(step4).toContain('`command`');
+    expect(step4).toContain('--reference-doc');
+  });
+});
+
+describe('document-renderer.mjs: a template the builtin export cannot apply', () => {
+  it('--template with pdf and no advertised skill is refused (exit 1), not a command that export rejects', () => {
+    const dir = tempDir();
+    const template = write(join(dir, 'brand.pdf'), 'template');
+    const r = run(['--format', 'pdf', '--template', template, 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('applies only to pptx and docx');
+  });
+});
+
+describe('document-renderer.mjs: the saved choice is read from the nearest .git only', () => {
+  it('a .omc-workspace marker above a sub-repo does not supply its saved choice', () => {
+    const ws = tempDir();
+    write(join(ws, '.omc-workspace'), '{}');
+    write(join(ws, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    const repo = join(ws, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], repo);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'discovered' });
+  });
+
+  it('a linked worktree (a .git file) does not read the saved choice of its main checkout', () => {
+    const main = tempDir();
+    mkdirSync(join(main, '.git'));
+    write(join(main, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    const worktree = join(tempDir(), 'wt');
+    write(join(worktree, '.git'), `gitdir: ${join(main, '.git')}\n`);
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], worktree);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'discovered' });
   });
 });
 
