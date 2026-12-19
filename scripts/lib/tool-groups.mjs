@@ -34,6 +34,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'binary': 'binary',
+  'memory-directives': 'memory-directives',
   'artifact': 'artifact',
 };
 
@@ -51,6 +52,7 @@ const OPT_IN_GROUPS = [
   'ssh',
   'image',
   'binary',
+  'memory-directives',
   'artifact',
 ];
 
