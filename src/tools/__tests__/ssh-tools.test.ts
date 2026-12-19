@@ -44,6 +44,11 @@ function argv(): string[] {
   return readFileSync(log, 'utf8').split('\n').filter((line) => line.length > 0);
 }
 
+/** The host info of the registry entry `prod`, so that no probe runs before the command. */
+function storeHostInfo(info: SshHostInfo): void {
+  writeSshHostInfo({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 }, info);
+}
+
 function writeUserHosts(entries: unknown): void {
   mkdirSync(process.env.OMC_HOME as string, { recursive: true });
   writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), JSON.stringify(entries));
@@ -232,10 +237,6 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     installFakeSsh(`for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf '%s\\n' '${probe}' ;; *) printf 'hello\\n' ;; esac`);
   }
 
-  /** The host info of the registry entry `prod`, so that no probe runs before the command. */
-  function storeHostInfo(info: SshHostInfo): void {
-    writeSshHostInfo({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 }, info);
-  }
 
   function hostInfoFiles(): string[] {
     const dir = join(process.env.OMC_HOME as string, 'state', 'ssh-host-info');
@@ -259,7 +260,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
   });
 
   it('stores the probe result after a successful connection and shows it in the description', async () => {
-    installProbingSsh('linux-gnu|/bin/bash|5.2');
+    installProbingSsh('OMC_HOSTINFO|linux-gnu|/bin/bash|5.2');
     await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(hostInfoFiles()).toHaveLength(1);
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
