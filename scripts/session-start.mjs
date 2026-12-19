@@ -21,6 +21,7 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1042,11 +1043,15 @@ function buildSessionStartAdditionalContext(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
 
   const sections = messages.map((message, index) => ({ index, message }));
+  // Order of the SessionStart blocks that take part in the priority queue (one place; each step adds its own pattern here):
+  // model routing override, autopilot restore, ralph loop restore, project memory, auto memory (OMC_AUTO_MEMORY=1),
+  // session audit pointer, notepad priority context, pending tasks. The post-compaction restore is added before the queue.
   const priorityOrder = [
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
+    /\[AUTO MEMORY\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
@@ -1452,6 +1457,26 @@ async function runUpdateChecks() {
 
 // Refresh the update caches in a detached child so a slow or unreachable
 // registry cannot delay the SessionStart response (the hook budget is 5s).
+// Autonomous memory (OMC_AUTO_MEMORY=1): the rebuild runs as a detached child and this hook does not wait for it. The child takes
+// the project lease itself, so a second session start while a rebuild runs only finds the lease taken.
+function startAutoMemoryInBackground(directory, sessionId) {
+  if (process.env.OMC_AUTO_MEMORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--project', directory];
+  if (sessionId) args.push('--exclude-session', sessionId);
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Best-effort: a failed start leaves the stored summary as it was.
+  }
+}
+
 function refreshUpdateCacheInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
@@ -1685,14 +1710,15 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
-  const [wiki, summary, tree] = await Promise.all([
+  const [wiki, summary, autoMemory, tree] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+    autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
-  return { advisories: [wikiMessage, summary, ...(await runs)].filter(Boolean), tree };
+  return { advisories: [wikiMessage, summary, autoMemory, ...(await runs)].filter(Boolean), tree };
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -1724,6 +1750,32 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 
 function settledStep(step) {
   return step.catch(() => null);
+}
+
+// Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
+// heuristic, so the block says so and asks for a check against the repository. The project memory frame stays with the project
+// memory block, which comes first, so it is written once before both blocks.
+async function autoMemoryMessage(directory) {
+  if (process.env.OMC_AUTO_MEMORY !== '1') return null;
+  try {
+    const memoryRoot = projectMemoryRootOf(directory);
+    const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
+    if (!summary) return null;
+    return `<auto-memory-context>
+
+[AUTO MEMORY]
+Summary of earlier sessions (heuristic, verify against the repo before relying on it).
+
+${cleanBlock(summary)}
+
+</auto-memory-context>
+
+---
+`;
+  } catch {
+    // Auto memory is additive only; never break session start.
+    return null;
+  }
 }
 
 async function projectMemorySummaryMessage(directory, projectMemoryModules) {
@@ -1800,6 +1852,7 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    startAutoMemoryInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
