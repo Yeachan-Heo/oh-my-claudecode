@@ -292,11 +292,14 @@ describe("mission-board CLI", () => {
     const workspace = createWorkspace();
     try {
       useWorkspace(workspace);
-      addTeam(workspace, "team-token-value", "Call the API with Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijklmnop; Discord Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.abcdef.ghijklmnopqrstuvwxyz");
+      // Each text is shorter than the 56 to 72 characters the board keeps, so the token is whole when it is masked.
+      addTeam(workspace, "team-bearer-value", "Call the API with Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijklmnop");
+      addTeam(workspace, "team-bot-value", "Discord Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.abcdef.ghijklmnop");
 
       const state = await runMissionBoard(workspace);
       const text = JSON.stringify(state);
-      expect(text).toContain("Call the API with Bearer ****; Discord Bot ****");
+      expect(text).toContain("Call the API with Bearer ****");
+      expect(text).toContain("Discord Bot ****");
       expect(text).not.toContain("eyJhbGciOiJIUzI1NiJ9");
       expect(text).not.toContain("MTIzNDU2Nzg5MDEyMzQ1Njc4");
     } finally {

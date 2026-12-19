@@ -830,16 +830,16 @@ Reads a desktop window through the accessibility tree and acts on one element of
 Tools: `desktop_observe` and `desktop_act`.
 
 - `desktop_observe(window)` reads the tree of a top-level window by its title. The first call, or a call the tree cannot be diffed for, returns `mode: "full"` with a `reason`; later calls return `mode: "diff"` with the changed elements, or `mode: "no_change"`. An element with an action, or focusable or editable, carries a `token`.
-- `desktop_act(token, action, text?, keys?, foreground?)` acts on the element of a token from the last observation of its window. `action` is `invoke`, `focus`, `set_text` (needs `text`), `click` or `key` (needs `keys`, in xdotool syntax). A token of an element that was removed or changed is refused with `element_stale` before anything is sent.
+- `desktop_act(token, action, text?, keys?, foreground?)` acts on the element of a token from the last observation of its window. `action` is `invoke`, `focus`, `set_text` (needs `text`), `click` or `key` (needs `keys`, in xdotool syntax). A token of an element that was removed or changed is refused with `element_stale` before anything is sent. The confirmation carries `target`: the role and the name of the element acted on.
 
 Limits:
 
 - An element is identified by its position in the tree (the application and the index path), not by an object id. A token stays valid while the content at its position is unchanged, so an element that moves into the position of a removed one is acted on. `desktop_act` checks the role and the name again when it runs.
 - A text longer than 1000 characters, or a name longer than 200, is cut. The element then carries `textTruncated` or `nameTruncated` and a digest of the whole value.
-- A window of more than 2000 nodes, or one whose child could not be read, gives `complete: false`: that tree has no tokens and is no base for a diff.
+- A window of more than 2000 nodes, or one whose child or node could not be read (an application that does not answer is left out), gives `complete: false`: that tree has no tokens and is no base for a diff. Each AT-SPI call gives up after 2 s.
 - An observation over 512 KiB is refused with `too_large`.
 - A helper that does not finish in 10 s is `backend_unavailable`. An action that does not finish in 10 s is `action_unknown`: it may have been applied, so observe before repeating it.
-- `click` and `key` act on the screen, not on the element. The input goes to whatever is at that point or to the focused window. They raise the window of the element by default (`foreground: true`); `invoke`, `focus` and `set_text` do not, unless `foreground` is set.
+- `click` and `key` act on the screen, not on the element. The input goes to whatever is at that point or to the focused window. They raise the window of the element by default (`foreground: true`); `invoke`, `focus` and `set_text` do not, unless `foreground` is set. A `click` is refused, before any input is sent, when the element is not showing, has no size, is off the screen, or is not the element on top at its centre (`write_not_applied`).
 
 ```
 desktop_observe(window="Notes")

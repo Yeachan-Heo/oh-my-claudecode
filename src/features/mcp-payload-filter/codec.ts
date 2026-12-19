@@ -22,6 +22,23 @@ export interface TermMatcher {
 
 const TOKEN = /\[\[x:([0-9a-fA-F]*)\]\]/g;
 
+/**
+ * Words of the MCP messages: keys (`tools`, `content`, `inputSchema`), discriminator values (`text`, `image`) and JSON Schema
+ * words. A key that is one of these words is never rewritten, so the client still finds it. A term inside one of them is
+ * reported when the config loads (config.ts); a value that equals one is still filtered.
+ */
+export const MCP_PROTOCOL_WORDS: readonly string[] = [
+  'jsonrpc', 'id', 'method', 'params', 'result', 'error', 'code', 'message', 'data', 'name', 'version', 'type', 'text',
+  'uri', 'mimeType', 'blob', 'content', 'isError', 'structuredContent', 'tools', 'tool', 'resources', 'prompts',
+  'description', 'inputSchema', 'outputSchema', 'arguments', 'annotations', 'capabilities', 'protocolVersion',
+  'serverInfo', 'clientInfo', 'nextCursor', 'role', 'input', 'output',
+  'properties', 'required', 'items', 'enum', 'title', 'default', 'object', 'string', 'number', 'boolean', 'array', 'integer',
+  'image', 'audio', 'resource', 'resource_link', '_meta', 'instructions', 'listChanged', 'progressToken', 'level', 'logger',
+  'cursor', 'messages', 'model', 'stopReason', 'uriTemplate', 'resourceTemplates', 'size', 'audience', 'priority',
+];
+
+const PROTOCOL_KEYS: ReadonlySet<string> = new Set(MCP_PROTOCOL_WORDS);
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -73,19 +90,23 @@ function mapValue(value: unknown, transform: (text: string) => string): unknown 
     const record = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
-      out[transform(key)] = isBinaryField(record, key) ? item : mapValue(item, transform);
+      const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key);
+      out[outKey] = isBinaryField(record, key) && typeof item === 'string' ? item : mapValue(item, transform);
     }
     return out;
   }
   return value;
 }
 
-/** Encodes every string in a payload, including object keys. Image and audio `data` and every `blob` are kept. */
+/**
+ * Encodes every string in a payload, including object keys, except a protocol key. A base64 string under `blob`, or under
+ * `data` of an image or audio block, is kept whole; an object there is filtered like any other value.
+ */
 export function encodeValue(value: unknown, matcher: TermMatcher): unknown {
   return mapValue(value, (text) => encodeString(text, matcher));
 }
 
-/** Decodes every string in a payload, including object keys. Image and audio `data` and every `blob` are kept. */
+/** Decodes every string in a payload, including object keys, except a protocol key (see encodeValue). */
 export function decodeValue(value: unknown, matcher: TermMatcher): unknown {
   return mapValue(value, (text) => decodeString(text, matcher));
 }

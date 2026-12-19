@@ -23,6 +23,8 @@ MAX_NODES = 2000
 NAME_LIMIT = 200
 TEXT_LIMIT = 1000
 TEXT_BUDGET = 100000
+# Time limit of every AT-SPI call (delay and timeout, in ms): a frozen application fails its call instead of holding the dump.
+AT_SPI_CALL_TIMEOUT_MS = 2000
 STATES = ("showing", "focusable", "focused", "enabled", "editable")
 
 
@@ -48,13 +50,16 @@ def _windows(Atspi):
     desktop = Atspi.get_desktop(0)
     found = []
     for app_index in range(desktop.get_child_count()):
-        app = desktop.get_child_at_index(app_index)
-        if app is None:
+        try:
+            app = desktop.get_child_at_index(app_index)
+            if app is None:
+                continue
+            for window_index in range(app.get_child_count()):
+                window = app.get_child_at_index(window_index)
+                if window is not None:
+                    found.append((window, app.get_name() or "", "%d/%d" % (app_index, window_index)))
+        except Exception:  # PyGObject raises GLib.Error; an application that cannot be read is skipped, not the desktop
             continue
-        for window_index in range(app.get_child_count()):
-            window = app.get_child_at_index(window_index)
-            if window is not None:
-                found.append((window, app.get_name() or "", "%d/%d" % (app_index, window_index)))
     return found
 
 
@@ -114,6 +119,23 @@ def _name(acc, node, budget):
     return budget - keep
 
 
+def _children(acc, path):
+    # The children of an accessible as (child, path) pairs, and whether all of them could be read. A child that is None or
+    # whose read raises leaves the list incomplete.
+    children = []
+    complete = True
+    try:
+        for index in range(acc.get_child_count()):
+            child = acc.get_child_at_index(index)
+            if child is None:
+                complete = False
+                continue
+            children.append((child, "%s/%d" % (path, index)))
+    except Exception:  # PyGObject raises GLib.Error for a child that cannot be read
+        complete = False
+    return children, complete
+
+
 def _text(acc, node, budget):
     # Adds "text" to the node: at most TEXT_LIMIT characters and at most the budget left in the dump. A cut text gets
     # "text_truncated" and "text_digest", the digest of the whole text, so a change past the cut is visible. Nodes
@@ -156,23 +178,22 @@ def dump(request, Atspi):
         if len(nodes) >= MAX_NODES:
             complete = False
             break
-        node = {
-            "identity": {"owner": owner, "path": path},
-            "parent": parent,
-            "role": acc.get_role_name(),
-            "actions": _actions(acc),
-            "states": _states(acc, Atspi),
-        }
-        budget = _name(acc, node, budget)
-        budget = _text(acc, node, budget)
+        try:
+            node = {
+                "identity": {"owner": owner, "path": path},
+                "parent": parent,
+                "role": acc.get_role_name(),
+                "actions": _actions(acc),
+                "states": _states(acc, Atspi),
+            }
+            budget = _name(acc, node, budget)
+            budget = _text(acc, node, budget)
+        except Exception:  # PyGObject raises GLib.Error: a node whose reads fail is left out, and the tree is incomplete
+            complete = False
+            continue
         nodes.append(node)
-        children = []
-        for index in range(acc.get_child_count()):
-            child = acc.get_child_at_index(index)
-            if child is None:
-                complete = False
-                continue
-            children.append((child, "%s/%d" % (path, index)))
+        children, children_read = _children(acc, path)
+        complete = complete and children_read
         for child, child_path in reversed(children):
             stack.append((child, child_path, path))
     return {"root": {"owner": owner, "path": root_path}, "complete": complete, "nodes": nodes}
@@ -193,6 +214,28 @@ def _same_name(acc, request):
     if request.get("nameDigest") is not None:
         return _digest(full) == request["nameDigest"]
     return full == request["name"]
+
+
+def _window_of(acc):
+    # The top-level window of an element: its nearest frame, dialog or window, or None.
+    window = acc
+    while window is not None and window.get_role_name() not in ("frame", "dialog", "window"):
+        window = window.get_parent()
+    return window
+
+
+def _is_on_top_at(window, acc, point, Atspi):
+    # True when the accessible at the point is the element or one of its descendants. The window's hit test gives the
+    # deepest accessible at the point, so the element is on top there when that accessible is the element or below it.
+    component = window.get_component_iface() if window is not None else None
+    if component is None:
+        return False
+    hit = component.get_accessible_at_point(point[0], point[1], Atspi.CoordType.SCREEN)
+    while hit is not None:
+        if hit == acc:
+            return True
+        hit = hit.get_parent()
+    return False
 
 
 def _click_point(acc, Atspi):
@@ -220,13 +263,15 @@ def act(request, Atspi):
 
     kind = request["action"]["kind"]
     point = _click_point(acc, Atspi) if kind == "click" else None
-    if request.get("foreground"):
-        window = acc
-        while window is not None and window.get_role_name() not in ("frame", "dialog", "window"):
-            window = window.get_parent()
-        component = window.get_component_iface() if window is not None else None
+    window = _window_of(acc)
+    if request.get("foreground") and window is not None:
+        component = window.get_component_iface()
         if component is not None:
             component.grab_focus()
+    # The raise is only a request to the window manager: the click goes to whatever is on top at the point, so it is sent
+    # only when the element is the one on top there.
+    if kind == "click" and not _is_on_top_at(window, acc, point, Atspi):
+        raise HelperError("write_not_applied", "The element is not at the top at that point.")
 
     if kind == "invoke":
         action = acc.get_action_iface()
@@ -272,6 +317,7 @@ def main():
         request = json.loads(sys.stdin.read() or "{}")
         Atspi = _load_atspi()
         Atspi.init()
+        Atspi.set_timeout(AT_SPI_CALL_TIMEOUT_MS, AT_SPI_CALL_TIMEOUT_MS)
         if command == "dump":
             result = dump(request, Atspi)
         elif command == "act":

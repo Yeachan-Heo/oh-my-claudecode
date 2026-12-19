@@ -11,7 +11,8 @@ import { decodeValue, encodeValue, type TermMatcher } from './codec.js';
  * fields are decoded, so a tool name, a schema key, a resource uri or an argument
  * that the client sends back is restored. JSON-RPC ids and methods are never
  * changed. A JSON-RPC batch is filtered message by message. A line that is not JSON is not an MCP message and is
- * forwarded unchanged, in both directions. Without a matcher the proxy forwards every line unchanged.
+ * forwarded unchanged, in both directions. Without a matcher the proxy forwards every line unchanged, and so does a line
+ * that no term changes. A line that a term changes is written again, and its numbers beyond 2^53 may lose digits.
  */
 
 export interface McpPayloadFilterProxyOptions {
@@ -63,16 +64,13 @@ function transformLine(
   } catch {
     return line;
   }
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      if (isMessage(item)) transformMessage(item, matcher, transform);
-    }
-  } else if (isMessage(parsed)) {
-    transformMessage(parsed, matcher, transform);
-  } else {
-    return line;
-  }
-  return JSON.stringify(parsed);
+  const messages = Array.isArray(parsed) ? parsed.filter(isMessage) : isMessage(parsed) ? [parsed] : [];
+  if (messages.length === 0) return line;
+  const before = JSON.stringify(parsed);
+  for (const message of messages) transformMessage(message, matcher, transform);
+  const after = JSON.stringify(parsed);
+  // A line that the transform leaves as it is is forwarded as it came, so only the lines a term changes are written again.
+  return after === before ? line : after;
 }
 
 function encodeServerLine(line: string, matcher: TermMatcher | null): string {

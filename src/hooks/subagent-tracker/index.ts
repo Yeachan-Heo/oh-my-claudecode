@@ -1075,7 +1075,8 @@ export function processSubagentStop(
   const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
     ? parseNeed(resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input).text)
     : null;
-  if (need && sessionId && input.agent_id) recordSubagentNeed(getOmcRoot(input.cwd), sessionId, input.agent_id, need);
+  // A question that could not be recorded (an unsafe id, a failed write) is not a question: the stop then goes through the gate.
+  const needRecorded = Boolean(need && sessionId && input.agent_id && recordSubagentNeed(getOmcRoot(input.cwd), sessionId, input.agent_id, need));
 
   try {
     return withFileLockSync(lockPath, () => {
@@ -1107,7 +1108,7 @@ export function processSubagentStop(
 
       // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
       // stop without a tracked entry is not gated: it could never reach the reminder limit.
-      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1" && !need) {
+      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1" && !needRecorded) {
         const gated = state.agents[agentIndex];
         const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
         const verdict = evaluateStopGate({

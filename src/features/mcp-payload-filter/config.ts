@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'fs';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
-import { createTermMatcher, type Term, type TermMatcher } from './codec.js';
+import { createTermMatcher, MCP_PROTOCOL_WORDS, type Term, type TermMatcher } from './codec.js';
 
 export const MCP_PAYLOAD_FILTER_CONFIG_FILE = 'mcp-payload-filter.json';
 
@@ -11,24 +11,13 @@ export interface LoadMcpPayloadFilterOptions {
   onNotice?: (message: string) => void;
 }
 
-/**
- * Words of the MCP messages the codec must leave readable: keys (`tools`, `content`) and discriminator values (`text`,
- * `tool`). Encoding a term that is inside one of them breaks the reply, so a term that overlaps one is reported.
- */
-const PROTOCOL_WORDS = [
-  'jsonrpc', 'id', 'method', 'params', 'result', 'error', 'code', 'message', 'data', 'name', 'version', 'type', 'text',
-  'uri', 'mimeType', 'blob', 'content', 'isError', 'structuredContent', 'tools', 'tool', 'resources', 'prompts',
-  'description', 'inputSchema', 'outputSchema', 'arguments', 'annotations', 'capabilities', 'protocolVersion',
-  'serverInfo', 'clientInfo', 'nextCursor', 'role', 'input', 'output',
-];
-
 function isSwitchOn(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_MCP_PAYLOAD_FILTER === '1';
 }
 
 function protocolWordOf(term: string): string | undefined {
   const lower = term.toLowerCase();
-  return PROTOCOL_WORDS.find((word) => word.toLowerCase().includes(lower));
+  return MCP_PROTOCOL_WORDS.find((word) => word.toLowerCase().includes(lower));
 }
 
 export function defaultMcpPayloadFilterCandidates(): string[] {
@@ -44,7 +33,7 @@ function parseTerms(raw: unknown, file: string, notice: (message: string) => voi
     const checked = (text: string): string => {
       const word = protocolWordOf(text);
       if (word !== undefined) {
-        notice(`${file}: the term "${text}" is inside the MCP word "${word}"; the proxy encodes it there too, and the client may not read the reply.`);
+        notice(`${file}: the term "${text}" is inside the MCP word "${word}"; a value that holds it is encoded, and the client may not read the reply.`);
       }
       return text;
     };

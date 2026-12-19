@@ -21,7 +21,7 @@ const actSchema = {
   action: z
     .enum(['invoke', 'focus', 'set_text', 'click', 'key'])
     .describe(
-      'invoke: default action of the element. focus: give it keyboard focus. set_text: replace the text of an editable field (needs focus). click: pointer click at its centre, on the screen. key: send keys to the focused window.',
+      'invoke: default action of the element. focus: give it keyboard focus. set_text: replace the text of an editable field (needs focus). click: pointer click at its centre, on the screen; refused when another element is on top at that point. key: send keys to the focused window.',
     ),
   text: z.string().max(4000).optional().describe('Text for set_text.'),
   keys: z.string().max(200).optional().describe('Keys for key, in xdotool syntax, for example "ctrl+s".'),
@@ -113,7 +113,7 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const act: ToolDefinition<typeof actSchema> = {
     name: 'desktop_act',
     description:
-      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed or changed since then is refused with error "element_stale" before anything is sent. An element is identified by its position in the tree, so an element that moves into the position of the observed one, with the same content, is not refused; the helper checks the role and name again when the action runs. key sends keys to the focused window and is not tied to the token element. An action that does not finish in 10 s is an error action_unknown: it may have been applied, so observe before repeating it. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
+      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed or changed since then is refused with error "element_stale" before anything is sent. An element is identified by its position in the tree, so an element that moves into the position of the observed one, with the same content, is not refused; the helper checks the role and name again when the action runs. key sends keys to the focused window and is not tied to the token element. An action that does not finish in 10 s is an error action_unknown: it may have been applied, so observe before repeating it. Returns a short confirmation with the role and name of the element it acted on, not an observation; call desktop_observe to see the result.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     schema: actSchema,
@@ -131,7 +131,8 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
           action,
           foreground: args.foreground ?? screen,
         });
-        return text({ ok: true, action: args.action, ...(screen ? { note: SCREEN_ACTION_NOTE } : {}) });
+        const target = { role: resolved.role, name: resolved.name };
+        return text({ ok: true, action: args.action, target, ...(screen ? { note: SCREEN_ACTION_NOTE } : {}) });
       } catch (error) {
         return errorResult(error);
       }

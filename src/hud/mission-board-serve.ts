@@ -49,12 +49,13 @@ export function collectMissionBoardSnapshot(directory: string, sessionIds: strin
 }
 
 /**
- * A copy of `value` with every string redacted. Keys, numbers, booleans and nulls are kept. The Bearer and Bot rules are
- * left out: the text is mission text, and those rules also mask ordinary prose ("Slack bot handler" prints as "Slack bot ****").
- * Token-shaped values (Slack, GitHub, AWS, Anthropic keys, and the Telegram bot tokens) are still masked.
+ * A copy of `value` with every string redacted. Keys, numbers, booleans and nulls are kept. The Bearer and Bot values are
+ * masked only in token shape: the text is mission text, where those words also come up in prose ("Slack bot handler"
+ * prints as it is, and "Bearer <jwt>" is masked). Token-shaped values (Slack, GitHub, AWS, Anthropic keys, and the Telegram bot
+ * tokens) are masked too.
  */
 function redactStrings<T>(value: T): T {
-  if (typeof value === 'string') return redactTokens(value, { authorizationValues: false }) as T;
+  if (typeof value === 'string') return redactTokens(value, { tokenShapedAuthorization: true }) as T;
   if (Array.isArray(value)) return value.map((item) => redactStrings(item)) as T;
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item)])) as T;
