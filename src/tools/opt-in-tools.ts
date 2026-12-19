@@ -8,6 +8,7 @@ import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { sandboxTools } from './sandbox-tools.js';
+import { effectTools } from './effect-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -28,6 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_snapshot, _fork, _destroy, _release and _list fork the working tree into worktrees.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect to the provider command.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 
@@ -41,6 +43,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),

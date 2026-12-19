@@ -34,6 +34,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
 };
 
@@ -51,6 +52,7 @@ const OPT_IN_GROUPS = [
   'ssh',
   'image',
   'sandbox',
+  'effect',
   'artifact',
 ];
 

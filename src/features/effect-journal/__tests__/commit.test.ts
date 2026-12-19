@@ -11,6 +11,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
 import { readEffectRecord } from '../journal.js';
+import { effectResolveCommand } from '../../../cli/commands/effect.js';
+import { buildOptInTools } from '../../../tools/opt-in-tools.js';
+import { runEffectCommitTool } from '../../../tools/effect-tools.js';
 
 const FAKE_PROVIDER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-provider.mjs');
 const RELEASE_INPUT = { effect_kind: 'release', effect_id: 'e1', args: { tag: 'v1' } };
@@ -216,6 +219,41 @@ describe('effect_commit', () => {
       error: 'effect_not_found',
     });
     expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
+    expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('exposes the owner command with the same rules and refuses it without a terminal', () => {
+    const c = freshCase();
+    expect(effectResolveCommand(['e7', '--accepted'], { stateDir: c.stateDir, stdinIsTTY: false })).toMatchObject({ exitCode: 1 });
+    expect(effectResolveCommand(['e7', '--accepted', '--rejected'], { stateDir: c.stateDir, stdinIsTTY: true })).toMatchObject({
+      exitCode: 1,
+    });
+    expect(effectResolveCommand(['e7', '--accepted'], { stateDir: c.stateDir, stdinIsTTY: false }).message).toContain('terminal');
+  });
+
+  it('is an opt-in tool of group effect, hidden when the group is disabled', () => {
+    expect(buildOptInTools({}).map((tool) => tool.name)).toEqual([]);
+    const enabled = buildOptInTools({ OMC_ENABLE_TOOLS: 'effect' });
+    expect(enabled.map((tool) => tool.name)).toEqual(['effect_commit']);
+    expect(enabled[0].category).toBe('effect');
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'effect', OMC_DISABLE_TOOLS: 'effect' }).map((tool) => tool.name)).toEqual([]);
+  });
+
+  it('refuses the tool unless OMC_EFFECT_ACCEPT=1, then runs the provider and returns its receipt', async () => {
+    const c = freshCase();
+    const command = c.providerCommand;
+    const refused = await runEffectCommitTool(RELEASE_INPUT, {
+      projectRoot: c.root,
+      env: { OMC_EFFECT_PROVIDER_CMD: command },
+      sessionId: 'session-1',
+    });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('OMC_EFFECT_ACCEPT');
+
+    const env = { OMC_EFFECT_ACCEPT: '1', OMC_EFFECT_PROVIDER_CMD: command, OMC_STATE_DIR: join(c.root, 'custom-state') };
+    const accepted = await runEffectCommitTool({ ...RELEASE_INPUT, effect_id: 'e8' }, { projectRoot: c.root, env, sessionId: 'session-1' });
+    expect(accepted.isError).toBeFalsy();
+    expect(JSON.parse(accepted.content[0].text)).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e8' });
     expect(callCounts(c).accept).toBe(1);
   });
 
