@@ -68,7 +68,7 @@ if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.s
 let scenario = {};
 try { scenario = JSON.parse(fs.readFileSync(process.env.OMC_FAKE_SCENARIO, 'utf8')); } catch { /* no scenario: empty answers */ }
 // No process.exit here: exit can cut a large write to the pipe short; the script then ends by itself (exit code 0).
-const print = (o) => { process.stdout.write(JSON.stringify(o) + '\n'); };
+const print = (o) => { process.stdout.write(JSON.stringify(o) + '\\n'); };
 if (args[0] === 'team' && args[1] === 'api' && args[2] === 'list-tasks') {
   if (scenario.listTasksExit) process.exit(scenario.listTasksExit);
   print(scenario.listTasks ?? { ok: true, data: { count: 0, tasks: [] } });
