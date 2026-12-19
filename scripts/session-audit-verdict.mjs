@@ -2,14 +2,14 @@
 // Verdict of the session premise audit: checks the critic's answer and writes the verdict for the next session.
 //
 //   node scripts/session-audit-verdict.mjs --session <id> [--cwd <dir>] [--in <file>]   (the answer on stdin without --in)
-//   node scripts/session-audit-verdict.mjs --hook   (SubagentStop payload on stdin; see hooks/hooks.json)
 //
 // The answer must start with `TOKEN: <control token>` from pending.json, carry `VERDICT: <word>` with one of the
 // four audit words (OKAY, ITERATE, REJECT, INSUFFICIENT_EVIDENCE) and one `SUMMARY:` line (advisor-verdict.cjs, profile
 // `audit`). A valid answer is masked, cut to 2000 characters and written to <state root>/audits/<id>/verdict.md; the
 // pointer <state root>/audits/latest.json {sessionId, verdictPath, verdict, consumed: false} lets the next start after
 // /clear show it once. Exit codes: 0 written, 2 usage error, 3 invalid answer (nothing written).
-// The hook mode never fails the session: it writes only when the payload is the critic's and carries the token.
+// verdictHook (called by subagent-tracker.mjs on every stop) never fails the session: it writes only when the payload is the
+// critic's and carries the token.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
@@ -42,7 +42,7 @@ export async function judgeAnswer({ sessionId, cwd, answer }) {
 }
 
 function parseArgs(argv) {
-  const opts = { session: null, cwd: process.cwd(), input: null, hook: false };
+  const opts = { session: null, cwd: process.cwd(), input: null };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => {
@@ -55,24 +55,21 @@ function parseArgs(argv) {
       case '--session': opts.session = value(); break;
       case '--cwd': opts.cwd = value(); break;
       case '--in': opts.input = value(); break;
-      case '--hook': opts.hook = true; break;
       default: throw new Error(`unknown argument: ${flag}`);
     }
   }
   return opts;
 }
 
-// SubagentStop: the critic of the audit (agent_type ends with `critic`) whose last message carries the pending token.
-async function runHook() {
-  let payload;
-  try { payload = JSON.parse(readFileSync(0, 'utf8')); } catch { return 0; }
-  if (!payload || typeof payload !== 'object') return 0;
-  if (!/(^|:)critic$/.test(String(payload.agent_type ?? ''))) return 0;
-  if (typeof payload.session_id !== 'string' || typeof payload.last_assistant_message !== 'string') return 0;
+// SubagentStop payload: the critic of the audit (agent_type ends with `critic`) whose last message carries the pending token.
+// subagent-tracker.mjs calls it on every stop; it never throws.
+export async function verdictHook(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  if (!/(^|:)critic$/.test(String(payload.agent_type ?? ''))) return;
+  if (typeof payload.session_id !== 'string' || typeof payload.last_assistant_message !== 'string') return;
   try {
     await judgeAnswer({ sessionId: payload.session_id, cwd: payload.cwd || process.cwd(), answer: payload.last_assistant_message });
-  } catch { /* the hook never fails the session; an invalid or missing bundle writes nothing */ }
-  return 0;
+  } catch { /* an invalid or missing bundle writes nothing */ }
 }
 
 async function main(argv) {
@@ -81,7 +78,6 @@ async function main(argv) {
     process.stderr.write(`session audit verdict: ${error.message}\n`);
     return 2;
   }
-  if (opts.hook) return runHook();
   if (!opts.session || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(opts.session)) {
     process.stderr.write('session audit verdict: give --session <id>\n');
     return 2;

@@ -101,6 +101,11 @@ async function main() {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
       verdictBlock = decideVerdictGate(data);
     }
+    // The session premise audit judges the critic's last message in this process, so it needs no hook entry of its own.
+    if (action === 'stop') {
+      const { verdictHook } = await import('./session-audit-verdict.mjs');
+      await verdictHook(data);
+    }
     const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
