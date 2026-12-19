@@ -186,7 +186,8 @@ describe('Stop gate after PostToolUse counters', () => {
 
 describe('session start', () => {
   function sessionStart(env: Record<string, string>): string {
-    const stdout = runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup' }, env);
+    // No detached background children (cache refresh, failure cleanup) write into the sandbox while it is removed.
+    const stdout = runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup' }, { OMC_HOOK_BACKGROUND_CHILD: '1', ...env });
     const lines = stdout.trim().split('\n').filter(Boolean);
     if (lines.length === 0) return '';
     return String((JSON.parse(lines[lines.length - 1]) as { hookSpecificOutput?: { additionalContext?: string } })
