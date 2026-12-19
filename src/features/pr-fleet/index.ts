@@ -21,14 +21,9 @@ import { type GhRunner } from '../../factory/map-ingest.js';
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
 export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
 export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
-export const AUTO_RELEASE_MARKER = '<!-- omc-fleet auto-release -->';
 
 const DEFAULT_MAX_ROUNDS = 8;
-const DEFAULT_AUTO_RELEASE_DAYS = 3;
 const CONSECUTIVE_FAILURE_LIMIT = 3;
-/** Takeovers released by one sweep at most. */
-export const AUTO_RELEASE_LIMIT = 3;
-const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
@@ -44,7 +39,6 @@ export function fleetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 
 export interface FleetSettings {
   maxRounds: number;
-  autoReleaseDays: number;
 }
 
 function readPositive(raw: string | undefined, name: string, fallback: number, integer: boolean): number {
@@ -60,7 +54,6 @@ function readPositive(raw: string | undefined, name: string, fallback: number, i
 export function readFleetSettings(env: NodeJS.ProcessEnv = process.env): FleetSettings {
   return {
     maxRounds: readPositive(env.OMC_FLEET_MAX_ROUNDS, 'OMC_FLEET_MAX_ROUNDS', DEFAULT_MAX_ROUNDS, true),
-    autoReleaseDays: readPositive(env.OMC_FLEET_AUTO_RELEASE_DAYS, 'OMC_FLEET_AUTO_RELEASE_DAYS', DEFAULT_AUTO_RELEASE_DAYS, false),
   };
 }
 
@@ -69,6 +62,8 @@ export interface FleetContext {
   stateDir: string;
   gh: GhRunner;
   settings: FleetSettings;
+  /** Set by the caller from fleetEnabled(). Recording and rearming refuse to run while it is false. */
+  enabled: boolean;
   now: number;
   /** How long a registry write waits for the lock. Defaults to 10 s; tests shorten it. */
   stateLockTimeoutMs?: number;
@@ -86,7 +81,6 @@ export interface FleetEntry {
   armedAt: string;
   /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
-  releasedAt: string | null;
 }
 
 export interface FleetState {
@@ -155,14 +149,21 @@ function parseJson<T>(text: string, what: string): T {
   }
 }
 
-/** Creates the two fleet labels the repository lacks (same first-use shape as harbor). */
+/**
+ * Creates the two fleet labels. Each label is created directly rather than looked up first: a label list is capped and
+ * can miss a label that exists, so "already exists" is the answer that means the label is in place.
+ */
 function ensureFleetLabels(ctx: FleetContext, repo: string): void {
-  const existing = new Set(
-    parseJson<Array<{ name: string }>>(run(ctx, ['label', 'list', '--repo', repo, '--json', 'name', '--limit', '200']), 'label list').map((l) => l.name),
-  );
   for (const label of [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]) {
-    if (!existing.has(label)) run(ctx, ['label', 'create', label, '--repo', repo, '--color', '7c7c7c']);
+    const result = ctx.gh(['label', 'create', label, '--repo', repo, '--color', '7c7c7c']);
+    if (result.status !== 0 && !/already exists/i.test(result.stderr)) {
+      throw new FleetError(`gh label create failed:\n${result.stderr.trim().slice(0, 400)}`);
+    }
   }
+}
+
+function assertFleetEnabled(ctx: FleetContext): void {
+  if (!ctx.enabled) throw new FleetError('the PR fleet is off; set OMC_FLEET=1 to use it');
 }
 
 function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-label' | '--remove-label', label: string): void {
@@ -207,6 +208,7 @@ export interface RoundInput {
  * the next record instead of losing the count.
  */
 export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
+  assertFleetEnabled(ctx);
   const key = prKey(input.repo, input.pr);
   if (!readFleetState(ctx.stateDir).prs[key]) {
     ensureFleetLabels(ctx, input.repo);
@@ -223,7 +225,6 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       takeover: true,
       armedAt: iso(ctx.now),
       needsHumanAt: null,
-      releasedAt: null,
     };
     const next: FleetEntry = {
       ...previous,
@@ -241,7 +242,8 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     entry = escalate(ctx, entry);
     const escalated = entry;
     updateFleetState(ctx, (state) => {
-      state.prs[key] = escalated;
+      // Merge into the stored entry: a round recorded while escalate's gh calls ran must survive this write.
+      state.prs[key] = { ...state.prs[key], needsHumanAt: escalated.needsHumanAt };
     });
   }
   return entry;
@@ -378,6 +380,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  * before the rearm no longer count, so the next escalation comments again.
  */
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
+  assertFleetEnabled(ctx);
   const key = prKey(repo, pr);
   const entry = readFleetState(ctx.stateDir).prs[key];
   if (!entry) throw new FleetError(`no fleet record for ${key}`);
@@ -396,7 +399,6 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       takeover: true,
       armedAt: iso(ctx.now),
       needsHumanAt: null,
-      releasedAt: null,
     };
     state.prs[key] = rearmed;
     return rearmed;
