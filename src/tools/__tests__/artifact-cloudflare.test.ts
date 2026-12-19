@@ -41,6 +41,8 @@ let stored: Set<string>;
 let denyScripts: boolean;
 /** Migration names the fake D1 database has recorded in d1_migrations. */
 let applied: Set<string>;
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
 
 const send = (res: ServerResponse, status: number, json: unknown) => {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -49,6 +51,11 @@ const send = (res: ServerResponse, status: number, json: unknown) => {
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'artifact-cf-'));
+  // Receipts resolve through the canonical state root; a non-git root falls back to home.
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
   seen = [];
   stored = new Set();
   applied = new Set();
@@ -105,6 +112,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
   rmSync(root, { recursive: true, force: true });
 });
 

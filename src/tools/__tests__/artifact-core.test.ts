@@ -16,14 +16,25 @@ import {
 let root: string;
 const calls: string[] = [];
 let target = 'fake:one';
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'artifact-core-'));
+  // Receipts resolve through the canonical state root; a non-git root falls back to home.
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
   calls.length = 0;
   target = 'fake:one';
 });
 
 afterEach(() => {
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
   rmSync(root, { recursive: true, force: true });
 });
 

@@ -25,9 +25,16 @@ let deployment: 'ready' | 'failed';
 let denyProjects: boolean;
 let projectsCreated: number;
 let storeCount: number;
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'artifact-vercel-'));
+  // Receipts resolve through the canonical state root; a non-git root falls back to home.
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
   seen = [];
   deployment = 'ready';
   denyProjects = false;
@@ -72,6 +79,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
   rmSync(root, { recursive: true, force: true });
 });
 

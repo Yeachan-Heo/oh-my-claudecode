@@ -20,9 +20,16 @@ let root: string;
 let server: Server;
 let base: string;
 let seen: Seen[];
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'artifact-s3-'));
+  // Receipts resolve through the canonical state root; a non-git root falls back to home.
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
   seen = [];
   // A fake S3: it records each request and answers 200, 204, or 403 for a key that contains "fail".
   server = createServer((req, res) => {
@@ -54,6 +61,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
   rmSync(root, { recursive: true, force: true });
 });
 

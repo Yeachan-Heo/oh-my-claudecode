@@ -12,6 +12,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync 
 import { join, posix, resolve } from 'path';
 import { z } from 'zod';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { redactTokens } from '../../notifications/redact.js';
 import { resolveToolFile } from '../tool-output.js';
 
@@ -286,7 +287,7 @@ export function resolveArtifactId(given: string | undefined, dir: string): strin
 }
 
 function receiptDir(root: string): string {
-  return join(root, '.omc', 'artifacts');
+  return join(getOmcRoot(root), 'artifacts');
 }
 
 function receiptPath(root: string, id: string): string {
