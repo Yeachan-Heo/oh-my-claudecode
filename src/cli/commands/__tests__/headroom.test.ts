@@ -5,6 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -48,6 +49,18 @@ async function waitUntilDead(pid: number): Promise<boolean> {
     await new Promise((resolve) => { setTimeout(resolve, 50); });
   }
   return false;
+}
+
+/** A live process whose command line names neither `proxy` nor headroom. */
+function spawnForeignProcess(): { pid: number; kill: () => void } {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  if (child.pid === undefined) throw new Error('foreign process did not start');
+  return { pid: child.pid, kill: () => { child.kill(); } };
+}
+
+function writeHeadroomPidfile(pid: number, port: number): void {
+  mkdirSync(dirname(headroomStatePath()), { recursive: true });
+  writeFileSync(headroomStatePath(), JSON.stringify({ pid, port }));
 }
 
 describe('omc headroom', () => {
@@ -100,7 +113,7 @@ describe('omc headroom', () => {
     const calls = readFakeHeadroomCalls(process.env.FAKE_HEADROOM_LOG as string);
     expect(calls.at(-1)?.args).toEqual(['proxy', '--host', '127.0.0.1', '--port', String(port), '--mode', 'cache']);
 
-    expect(headroomStatusCommand()).toBe(0);
+    expect(await headroomStatusCommand()).toBe(0);
     expect(logged).toContain(`running 127.0.0.1:${port}`);
   });
 
@@ -150,9 +163,50 @@ describe('omc headroom', () => {
     expect(await waitUntilDead(pid)).toBe(true);
   });
 
-  it('status prints stopped and exits 1 when no pidfile exists', () => {
-    expect(headroomStatusCommand()).toBe(1);
+  it('status prints stopped and exits 1 when no pidfile exists', async () => {
+    expect(await headroomStatusCommand()).toBe(1);
     expect(logged).toContain('stopped');
+  });
+
+  it('start does not adopt a stale pidfile whose pid is a live foreign process', async () => {
+    const foreign = spawnForeignProcess();
+    try {
+      writeHeadroomPidfile(foreign.pid, await freePort());
+      const port = await freePort();
+      expect(await headroomStartCommand({ port: String(port) })).toBe(0);
+      const state = readHeadroomState();
+      expect(state).toEqual({ pid: expect.any(Number), port });
+      expect(state?.pid).not.toBe(foreign.pid);
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      expect(isProcessAlive(foreign.pid)).toBe(true);
+    } finally {
+      foreign.kill();
+    }
+  });
+
+  it('stop never signals a live foreign process named by a stale pidfile', async () => {
+    const foreign = spawnForeignProcess();
+    try {
+      writeHeadroomPidfile(foreign.pid, await freePort());
+      expect(headroomStopCommand()).toBe(0);
+      expect(existsSync(headroomStatePath())).toBe(false);
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      expect(isProcessAlive(foreign.pid)).toBe(true);
+    } finally {
+      foreign.kill();
+    }
+  });
+
+  it('status reports a stale pidfile whose pid is a live foreign process as stopped', async () => {
+    const foreign = spawnForeignProcess();
+    try {
+      writeHeadroomPidfile(foreign.pid, await freePort());
+      expect(await headroomStatusCommand()).toBe(1);
+      expect(logged).toContain('stopped');
+      expect(logged.join('\n')).not.toContain('running');
+    } finally {
+      foreign.kill();
+    }
   });
 
   it('setup-mcp prints the claude command without running it, and runs it with --write', () => {

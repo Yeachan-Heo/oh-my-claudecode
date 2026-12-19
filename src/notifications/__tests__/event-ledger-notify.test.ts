@@ -6,7 +6,7 @@ import { join } from "node:path";
 const mockDispatch = vi.fn(async () => ({
   event: "session-start",
   results: [],
-  anySuccess: false,
+  anySuccess: true,
 }));
 vi.mock("../dispatcher.js", () => ({
   dispatchNotifications: (...args: unknown[]) => mockDispatch(...(args as [])),
@@ -62,6 +62,24 @@ describe("notify() with the event ledger switch", () => {
     const rows = readFileSync(join(omcHome, "state", "event-ledger", "raw", `events-${day}.jsonl`), "utf8")
       .trim()
       .split("\n");
+    expect(rows).toHaveLength(1);
+  });
+
+  it("dispatches again when the first attempt failed, with the same timestamp (session-end retry)", async () => {
+    process.env.OMC_EVENT_LEDGER = "1";
+    const timestamp = new Date().toISOString();
+    const data = { sessionId: "s2", timestamp };
+    mockDispatch.mockRejectedValueOnce(new Error("network down"));
+
+    expect(await notify("session-end", data)).toBeNull();
+    const retry = await notify("session-end", data);
+
+    expect(retry?.anySuccess).toBe(true);
+    expect(mockDispatch).toHaveBeenCalledTimes(2);
+    const rows = readFileSync(
+      join(omcHome, "state", "event-ledger", "raw", `events-${timestamp.slice(0, 10)}.jsonl`),
+      "utf8",
+    ).trim().split("\n");
     expect(rows).toHaveLength(1);
   });
 

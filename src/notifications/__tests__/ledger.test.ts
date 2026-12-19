@@ -5,7 +5,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -173,7 +172,20 @@ describe("event ledger", () => {
     expect(result.errors.map((e) => e.file)).toContain(`events-${dayOf(Date.now())}.jsonl`);
   });
 
-  it("creates no ledger directory when nothing was appended", () => {
-    expect(readdirSync(omcHome)).toEqual([]);
+  it("creates no ledger directory for a payload that is rejected", async () => {
+    await expect(
+      appendEvent("session-start", { sessionId: "s1", eventId: "e5", rawPayload: { body: "x" } }),
+    ).rejects.toThrow(/rawPayload/);
+
+    expect(existsSync(ledgerDir())).toBe(false);
+  });
+
+  it("keeps appending after a torn line, and still reports the duplicate", async () => {
+    // A crash in the middle of a line leaves no newline; the next record must not be glued to it.
+    mkdirSync(join(ledgerDir(), "raw"), { recursive: true });
+    writeFileSync(rawFile(dayOf(Date.now())), '{"v":1,"id":"torn');
+
+    expect(await appendEvent("session-start", { sessionId: "s1", eventId: "torn-1" })).toBe("appended");
+    expect(await appendEvent("session-start", { sessionId: "s1", eventId: "torn-1" })).toBe("duplicate");
   });
 });
