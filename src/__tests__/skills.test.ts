@@ -211,6 +211,7 @@ describe('Builtin Skills', () => {
         'tdd',
         'teach',
         'team',
+        'team-report',
         'technical-writing',
         'trace',
         'typescript-best-practices',

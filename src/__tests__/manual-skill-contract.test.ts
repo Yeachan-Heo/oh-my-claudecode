@@ -11,6 +11,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'co-change', maxBytes: 6000 },
   { name: 'mobile-qa', maxBytes: 3072 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'team-report', maxBytes: 4096 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
