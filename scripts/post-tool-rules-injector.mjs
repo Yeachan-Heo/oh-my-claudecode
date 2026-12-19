@@ -7,6 +7,7 @@
  * - rule files (.claude/rules, .github/instructions, .cursor/rules, ~/.claude/rules) that apply to the accessed file;
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
  *   (post-tool-directory-context-injector.mjs, loaded as a module).
+ * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed first.
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many
@@ -16,14 +17,17 @@
  * path via findProjectRoot, not from data.cwd. A .git FILE at the worktree
  * root stops the upward walk, preventing parent-repo rules from leaking in.
  *
- * Both parts together fit CONTEXT_LIMIT_CHARS. Whole entries are packed into the budget; an entry that does not fit is left
+ * The parts together fit CONTEXT_LIMIT_CHARS. Whole entries are packed into the budget; an entry that does not fit is left
  * out and not marked as injected, and a notice names its path.
  */
 
 import { isAbsolute, join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { readFileSync, statSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { scanConflictLines } from './lib/conflict-scan.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -49,6 +53,38 @@ try {
 // Measure each candidate with identifier escaping and the decode note before marking it injected.
 const CONTEXT_LIMIT_CHARS = 9000;
 const PART_SEPARATOR = '\n\n';
+
+// Conflict hint (opt-in, OMC_CONFLICT_HINT=1): a Read of a file with git conflict markers gets one line with its block count
+// and line ranges. The parts are bounded (the path to 300 characters, ten ranges), so the hint is well within 1200 characters.
+const CONFLICT_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+const CONFLICT_HINT_RANGES = 10;
+const CONFLICT_HINT_PATH_MAX = 300;
+
+function conflictHintFor({ toolName, filePath }, offset, displayPath) {
+  if (process.env.OMC_CONFLICT_HINT !== '1' || toolName !== 'Read') return '';
+  if (offset !== undefined && offset !== null && offset !== '' && Number(offset) !== 1) return '';
+  let content;
+  try {
+    if (statSync(filePath).size > CONFLICT_SCAN_MAX_BYTES) return '';
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+  if (!content.includes('<<<<<<< ')) return '';
+  const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  const blocks = scanConflictLines(lines, 1);
+  if (blocks.length === 0) return '';
+  const shown = displayPath.length > CONFLICT_HINT_PATH_MAX
+    ? `...${displayPath.slice(-(CONFLICT_HINT_PATH_MAX - 3))}`
+    : displayPath;
+  const ranges = blocks.slice(0, CONFLICT_HINT_RANGES).map((block) => `L${block.startLine}-${block.endLine}`).join(', ');
+  const more = blocks.length > CONFLICT_HINT_RANGES ? ` and ${blocks.length - CONFLICT_HINT_RANGES} more` : '';
+  const word = blocks.length === 1 ? 'conflict' : 'conflicts';
+  const next = isToolGroupEnabled('conflict', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
+    ? 'Use conflict_list to see the blocks and conflict_resolve to replace one.'
+    : 'See the fix-merge-conflicts skill for the procedure.';
+  return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
+}
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the rules file text read from disk is cleaned before it is
 // injected. The header of each rule names its file and says which glob made it apply, so the paths of the rule files and
@@ -143,13 +179,15 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
-    // context gets the budget that the rules left.
-    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null);
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint is counted first and
+    // comes first; the rules get the budget that the hint left, and the directory context gets what the rules left.
+    const hintText = conflictHintFor(args, toolInput.offset, rawPath);
+    const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
+    const rules = await rulesContextFor(args, hintBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = CONTEXT_LIMIT_CHARS - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = hintBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [rulesText, directoryText].filter(Boolean);
+    const texts = [hintText, rulesText, directoryText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({
