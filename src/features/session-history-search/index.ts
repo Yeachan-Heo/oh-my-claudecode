@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import {
   probeGitTopLevel,
@@ -8,7 +8,7 @@ import {
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
@@ -149,7 +149,7 @@ function workspaceProjectMatcher(projectRoot: string): (projectPath: string | un
   };
 }
 
-function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
+function listConfinedJsonFiles(rootDir: string): string[] {
   const files: string[] = [];
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -158,7 +158,7 @@ function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
       if (!isConfinedPath(current, rootDir) || !lstatSync(current).isDirectory()) continue;
       for (const entry of readdirSync(current, { withFileTypes: true })) {
         const filePath = join(current, entry.name);
-        if (entry.isDirectory() && recursive) {
+        if (entry.isDirectory()) {
           stack.push(filePath);
         } else if (entry.isFile() && /\.jsonl?$/.test(entry.name) && isConfinedPath(filePath, rootDir)) {
           files.push(filePath);
@@ -214,22 +214,14 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     // Missing configuration has no transcripts, and never triggers legacy discovery.
   }
 
-  // Shared state, including HOME .omc, requires explicit ownership in each entry.
-  const stateRoot = join(projectRoot, '.omc');
-  const artifactProject = isProjectStateRoot(projectRoot, stateRoot) ? projectRoot : undefined;
-  for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
-    const replay = sourceType === 'omc-session-replay';
-    const dir = join(stateRoot, replay ? 'state' : 'sessions');
-    for (const filePath of listConfinedJsonFiles(dir, false)) {
-      const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(basename(filePath))?.[1];
-      if (!id) continue;
-      try {
-        validateSessionId(id);
-      } catch {
-        continue;
-      }
-      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject, workspaceBoundary: dir });
-    }
+  // Use the writers' resolved state root and shared ownership rules, including
+  // HOME-backed state that can contain unrelated non-Git sessions.
+  for (const target of listSessionArtifacts(projectRoot)) {
+    if (!target.fileSessionId) continue;
+    const dir = dirname(target.filePath);
+    if (!isConfinedPath(dir, dir) || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    if (!isConfinedPath(target.filePath, dir)) continue;
+    targets.push({ ...target, workspaceBoundary: dir });
   }
   return targets;
 }

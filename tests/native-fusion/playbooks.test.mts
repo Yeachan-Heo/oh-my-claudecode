@@ -112,17 +112,17 @@ test('bare flags select one ID, with optional equals or a fully quoted value', (
   for (const args of cases) assert.equal(parsePlaybookInvocation(args), 'feature', args);
 });
 
-test('word-internal apostrophes preserve playbook selectors without exposing quoted flags', () => {
-  for (const prose of ["update the user's guide", "don't change behavior"]) {
-    for (const selector of ['--playbook feature', '--playbook=feature']) {
-      const args = `${prose} ${selector}`;
-      assert.equal(parsePlaybookInvocation(args), 'feature', args);
-      assert.equal(parsePlaybookInvocation(`${prose} '--playbook bug-fix' ${selector}`), 'feature');
-      assert.equal(parsePlaybookInvocation(`"${args}"`), undefined);
-      assert.equal(parsePlaybookInvocation(`${prose} '${selector}'`), undefined);
-      assert.equal(parsePlaybookInvocation(`${prose} -- ${selector}`), undefined);
-    }
-  }
+test('in-word apostrophes in task prose do not hide explicit selectors', () => {
+  assert.equal(parsePlaybookInvocation("don't alter behavior --playbook feature"), 'feature');
+  assert.equal(parsePlaybookInvocation("we're keeping users' behavior --playbook=bug-fix"), 'bug-fix');
+  assert.equal(parsePlaybookInvocation("'don't alter --playbook feature'"), undefined);
+  const selected = selectSkillPlaybook('execute', "don't alter behavior --playbook feature", skills);
+  assert.equal(selected?.id, 'feature');
+  assert.equal(selected?.owner, 'execute');
+  assert.throws(
+    () => selectSkillPlaybook('execute', "don't alter behavior --playbook not-shipped", skills),
+    failsWith('unknown-playbook'),
+  );
 });
 
 test('quoted, escaped, embedded, and post-terminator flags remain task text', () => {
