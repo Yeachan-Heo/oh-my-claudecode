@@ -109,10 +109,11 @@ export interface SubagentStopInput {
     output?: string;
     /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
     success?: boolean;
+    /** True when this Stop follows a block of a Stop hook of the same agent. */
+    stop_hook_active?: boolean;
+    last_assistant_message?: string;
     /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
     agent_transcript_path?: string;
-    last_assistant_message?: string;
-    stop_hook_active?: boolean;
 }
 export interface SubagentStopOptions {
     /** Clock in ms (test seam). Defaults to Date.now. */
@@ -120,6 +121,9 @@ export interface SubagentStopOptions {
 }
 export interface HookOutput {
     continue: boolean;
+    /** 'block' sends `reason` back to the agent, which then keeps working (SubagentStop). */
+    decision?: "block";
+    reason?: string;
     hookSpecificOutput?: {
         hookEventName: string;
         additionalContext?: string;
@@ -127,8 +131,6 @@ export interface HookOutput {
         stale_agents?: string[];
     };
     suppressOutput?: boolean;
-    decision?: "block";
-    reason?: string;
     systemMessage?: string;
 }
 export interface AgentIntervention {
