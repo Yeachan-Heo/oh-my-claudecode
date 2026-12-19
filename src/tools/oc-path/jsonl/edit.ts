@@ -1,5 +1,5 @@
 /** Ported from openclaw extensions/oc-path/src/oc-path/jsonl/edit.ts (MIT License). */
-import { parseTree } from "jsonc-parser/lib/esm/main.js";
+import { parseTree } from "jsonc-parser";
 import { OcPathEditError } from "../edit-error.js";
 import { emitJsoncObjectEntries } from "../emit.js";
 import type { JsoncValue } from "../jsonc/ast.js";

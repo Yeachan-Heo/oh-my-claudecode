@@ -7,7 +7,7 @@ import {
   type FormattingOptions,
   modify,
   parseTree,
-} from "jsonc-parser/lib/esm/main.js";
+} from "jsonc-parser";
 import { OcPathEditError } from "../edit-error.js";
 import { emitJsoncObjectEntries, guardedJsoncKeyPath } from "../emit.js";
 import type { OcPath } from "../oc-path.js";

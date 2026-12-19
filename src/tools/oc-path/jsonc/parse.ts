@@ -5,7 +5,7 @@ import {
   type ParseError,
   parseTree,
   printParseErrorCode,
-} from "jsonc-parser/lib/esm/main.js";
+} from "jsonc-parser";
 import type { JsoncAst, JsoncEntry, JsoncValue } from "./ast.js";
 
 const MAX_PARSE_DEPTH = 256;
