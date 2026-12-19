@@ -96,7 +96,7 @@ describe('omc fleet', () => {
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual(['recorded round 1 for o/r#5: 1 rounds, 0 failed in a row']);
     const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => args.slice(0, 2).join(' '));
-    expect(calls).toEqual(['label list', 'pr edit']);
+    expect(calls).toEqual(['label create', 'label create', 'pr edit']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
     expect(registry.prs['o/r#5']).toMatchObject({ repo: 'o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
   });

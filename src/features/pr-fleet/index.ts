@@ -220,7 +220,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   const key = prKey(input.repo, input.pr);
   if (!readFleetState(ctx.stateDir).prs[key]) {
     ensureFleetLabels(ctx, input.repo);
-    editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    // RED MUTATION: the takeover label is never added.
   }
   let entry = updateFleetState(ctx, (state) => {
     const previous: FleetEntry = state.prs[key] ?? {
