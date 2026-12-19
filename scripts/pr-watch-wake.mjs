@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global Buffer, process, setTimeout */
 // PR watch wake: a Stop hook with asyncRewake. It waits in the background; when a watched PR bound to this session has
 // a pending event it writes the event to stderr and exits with 2, which wakes the idle session (the host passes stderr
 // to Claude as a system reminder). Off unless OMC_PR_WATCH=1. Exits 0 at its time limit, or when a newer waiter of the

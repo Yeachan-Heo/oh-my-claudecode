@@ -1,3 +1,4 @@
+/* global process */
 // PR watch inbox for the hooks: the pending events of the PRs bound to this session, as text for additionalContext.
 // The events carry titles and comments from GitHub, so the text is framed as untrusted data (scripts/lib/context-text-sanitize.mjs).
 // Everything here is fail-open: a hook never fails because the watch failed.
