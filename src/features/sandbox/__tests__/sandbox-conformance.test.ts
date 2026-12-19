@@ -74,13 +74,13 @@ function conformance(name: string, make: () => Subject): void {
       expect(codeOf(() => subject.provider.fork('ffffffffffff'))).toBe('snapshot_not_found');
     });
 
-    it('destroys a branch idempotently', () => {
+    it('destroys a branch idempotently and reports whether it removed anything', () => {
       const snapshot = subject.provider.snapshot(subject.handle, { target_tier: 'filesystem_only' });
       const branch = subject.provider.fork(snapshot.snapshot_id);
 
-      subject.provider.destroy(branch.branch_isolation_id);
-      expect(() => subject.provider.destroy(branch.branch_isolation_id)).not.toThrow();
-      expect(() => subject.provider.destroy('000000000000')).not.toThrow();
+      expect(subject.provider.destroy(branch.branch_isolation_id)).toBe(true);
+      expect(subject.provider.destroy(branch.branch_isolation_id)).toBe(false);
+      expect(subject.provider.destroy('000000000000')).toBe(false);
     });
 
     it('keeps a snapshot another branch still holds when one branch is destroyed', () => {
@@ -99,12 +99,13 @@ function conformance(name: string, make: () => Subject): void {
       const snapshot = subject.provider.snapshot(subject.handle, { target_tier: 'filesystem_only' });
       const branch = subject.provider.fork(snapshot.snapshot_id);
 
-      subject.provider.release(snapshot.snapshot_id);
+      expect(subject.provider.release(snapshot.snapshot_id)).toBe(true);
       expect(subject.provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
 
       subject.provider.destroy(branch.branch_isolation_id);
       expect(subject.provider.list().snapshots).toEqual([]);
       expect(codeOf(() => subject.provider.fork(snapshot.snapshot_id))).toBe('snapshot_not_found');
+      expect(subject.provider.release(snapshot.snapshot_id)).toBe(false);
     });
   });
 }

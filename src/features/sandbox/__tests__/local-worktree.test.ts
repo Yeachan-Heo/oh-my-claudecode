@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -11,6 +11,16 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-q']);
+  git(dir, ['config', 'user.email', 'owner@example.invalid']);
+  git(dir, ['config', 'user.name', 'owner']);
+  writeFileSync(join(dir, 'a.txt'), 'original\n');
+  git(dir, ['add', 'a.txt']);
+  git(dir, ['commit', '-q', '-m', 'init']);
+}
+
 function codeOf(fn: () => unknown): string | undefined {
   try {
     fn();
@@ -18,6 +28,21 @@ function codeOf(fn: () => unknown): string | undefined {
     return error instanceof SandboxError ? error.code : 'not-a-sandbox-error';
   }
   return undefined;
+}
+
+/** Runs `fn` with a fixed commit clock, so the same tree and parent give the same shadow commit. */
+function withFixedCommitClock(fn: () => void): void {
+  const saved = { author: process.env.GIT_AUTHOR_DATE, committer: process.env.GIT_COMMITTER_DATE };
+  process.env.GIT_AUTHOR_DATE = '1700000000 +0000';
+  process.env.GIT_COMMITTER_DATE = '1700000000 +0000';
+  try {
+    fn();
+  } finally {
+    if (saved.author === undefined) delete process.env.GIT_AUTHOR_DATE;
+    else process.env.GIT_AUTHOR_DATE = saved.author;
+    if (saved.committer === undefined) delete process.env.GIT_COMMITTER_DATE;
+    else process.env.GIT_COMMITTER_DATE = saved.committer;
+  }
 }
 
 describe('local_worktree sandbox provider', () => {
@@ -72,11 +97,24 @@ describe('local_worktree sandbox provider', () => {
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     const branch = provider.fork(snapshot.snapshot_id);
 
-    provider.destroy(branch.branch_isolation_id);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
 
     expect(existsSync(branch.location)).toBe(false);
     expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(branch.location);
-    expect(() => provider.destroy(branch.branch_isolation_id)).not.toThrow();
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(false);
+  });
+
+  it('destroys a branch whose worktree was deleted by hand', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    rmSync(branch.location, { recursive: true, force: true });
+
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+
+    expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(branch.location);
+    expect(provider.list().branches).toEqual([]);
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
   });
 
   it('refuses to destroy a branch whose registry location is outside the sandboxes directory', () => {
@@ -90,9 +128,12 @@ describe('local_worktree sandbox provider', () => {
     registry.branches[branch.branch_isolation_id]!.location = outside;
     writeFileSync(registryPath, JSON.stringify(registry));
 
-    expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
-    expect(existsSync(join(outside, 'a.txt'))).toBe(true);
-    rmSync(join(outside, '..'), { recursive: true, force: true });
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
+      expect(existsSync(join(outside, 'a.txt'))).toBe(true);
+    } finally {
+      rmSync(join(outside, '..'), { recursive: true, force: true });
+    }
   });
 
   it('keeps the snapshot while another holder remains, and drops it when the last holder is released', () => {
@@ -115,4 +156,96 @@ describe('local_worktree sandbox provider', () => {
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
   });
 
+  it('keeps a branch holder when the same unchanged tree is snapshotted again', () => {
+    // .omc is ignored here so the fork leaves the tree as it was: the same tree and clock give the same snapshot.
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');
+    withFixedCommitClock(() => {
+      const provider = createLocalWorktreeProvider(repo);
+      const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(first.snapshot_id);
+
+      const again = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(again.snapshot_id).toBe(first.snapshot_id);
+
+      provider.release(first.snapshot_id);
+      expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([first.snapshot_id]);
+      expect(provider.fork(first.snapshot_id).snapshot_id).toBe(first.snapshot_id);
+      provider.destroy(branch.branch_isolation_id);
+    });
+  });
+
+  it('leaves the sandbox files out of later snapshots when .omc is not ignored', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    provider.fork(first.snapshot_id);
+
+    const second = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const paths = git(repo, ['ls-tree', '-r', '--name-only', second.rootfs_digest]).split('\n');
+    expect(paths.sort()).toEqual(['a.txt', 'b.txt']);
+    expect(second.byte_size).toBe('original\n'.length + 'untracked\n'.length);
+  });
+
+  it('removes the new worktree when the registry cannot be saved after fork', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    // A directory where the temporary registry file goes makes the save fail after git has added the worktree.
+    const blocker = `${resolveOmcPath('state/sandbox/registry.json', repo)}.${process.pid}.tmp`;
+    mkdirSync(blocker);
+    try {
+      expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
+  });
+
+  it('refuses a registry file that is not valid JSON or has the wrong shape', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const registryPath = resolveOmcPath('state/sandbox/registry.json', repo);
+
+    writeFileSync(registryPath, '{"snapshots":');
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+
+    writeFileSync(registryPath, JSON.stringify({ snapshots: {}, branches: [] }));
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+
+    writeFileSync(registryPath, JSON.stringify({ snapshots: { abc: { holders: 'parent' } }, branches: {} }));
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+  });
+
+  it('reports git_failed outside a git repository', () => {
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-nongit-')));
+    try {
+      expect(codeOf(() => createLocalWorktreeProvider(outside))).toBe('git_failed');
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the registries of sub-repositories that share a workspace .omc apart', () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-ws-')));
+    try {
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      const repoA = join(workspace, 'a');
+      const repoB = join(workspace, 'b');
+      initRepo(repoA);
+      initRepo(repoB);
+      const providerA = createLocalWorktreeProvider(repoA);
+      const providerB = createLocalWorktreeProvider(repoB);
+      const snapshot = providerA.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = providerA.fork(snapshot.snapshot_id);
+
+      expect(providerB.list()).toEqual({ snapshots: [], branches: [] });
+      expect(codeOf(() => providerB.fork(snapshot.snapshot_id))).toBe('snapshot_not_found');
+      expect(providerB.destroy(branch.branch_isolation_id)).toBe(false);
+      expect(existsSync(join(branch.location, 'a.txt'))).toBe(true);
+      expect(providerA.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });
