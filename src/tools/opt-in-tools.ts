@@ -41,12 +41,12 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images, make_gif and gif_frames handle GIFs.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image and make_gif make and edit images and GIFs.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: tools defined by the user in the custom tools directories.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads the text of docx, xlsx and pptx files.',
-  [TOOL_CATEGORIES.INFO]: 'info: omc_info reports the harness state: version, paths, tool groups, permission mode, hooks, LSP.',
+  [TOOL_CATEGORIES.INFO]: 'info: omc_info reports the harness state.',
 };
 
 /**
