@@ -1,3 +1,4 @@
+/* global process */
 import { afterAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
