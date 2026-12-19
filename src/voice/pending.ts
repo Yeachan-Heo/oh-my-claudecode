@@ -1,6 +1,6 @@
 /**
- * Marker written after a spoken request reaches a pane. The UserPromptSubmit
- * hook reads it (scripts/lib/voice-pending.mjs) to add a short answer-style note.
+ * Marker written after a spoken request reaches a pane. No reader exists in this
+ * change: the hook that reads the marker (scripts/lib/voice-pending.mjs) lands with the spoken-request note, later in the chain.
  */
 
 import { mkdirSync, writeFileSync } from "fs";

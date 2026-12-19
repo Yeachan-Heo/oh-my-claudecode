@@ -1003,7 +1003,7 @@
     },
     {
       "name": "OMC_VOICE_TTS_CMD",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_VOICE_WAKE_CMD",
