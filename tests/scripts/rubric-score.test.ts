@@ -120,6 +120,7 @@ describe('scoreRubric', () => {
   it('returns unverified, never pass, when a criterion is null', () => {
     const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 4]);
     expect(result.verdict).toBe('unverified');
+    expect(result.aggregate).toBe(80);
     expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
     expect(result.failingCriteria).toEqual([]);
   });
@@ -163,6 +164,7 @@ describe('scripts/rubric-score.mjs CLI', () => {
   it('prints unverified criteria by name', () => {
     const { json } = cliScore('plan', [4, 4, null, 4, 4]);
     expect(json.verdict).toBe('unverified');
+    expect(json.aggregate).toBe(80);
     expect(json.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
   });
 
