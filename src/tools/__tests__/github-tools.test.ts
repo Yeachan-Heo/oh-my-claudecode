@@ -35,6 +35,7 @@ const TOUCHED_ENV = [
   'GITHUB_ENTERPRISE_TOKEN',
   'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
   'OMC_GITHUB_CACHE_HARD_TTL_SEC',
+  'OMC_HOME',
   'FAKE_GH_LOG',
   'FAKE_GH_FAIL',
   'FAKE_GH_BODY_BYTES',
@@ -120,6 +121,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'GITHUB_ENTERPRISE_TOKEN',
       'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
       'OMC_GITHUB_CACHE_HARD_TTL_SEC',
+      'OMC_HOME',
       'FAKE_GH_FAIL',
       'FAKE_GH_BODY_BYTES',
     ]) {
@@ -178,6 +180,47 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     const again = await tool.handler(issue1);
     expect(firstLine(again)).toBe('Fetched live');
     expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('reads the hard TTL from OMC_GITHUB_CACHE_HARD_TTL_SEC', async () => {
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '60';
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + 59_000);
+    expect(firstLine(await tool.handler(issue1))).toBe('Cached: 59s ago');
+    vi.setSystemTime(T0 + 61_000);
+    const again = await tool.handler(issue1);
+    expect(firstLine(again)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it.each(['-1', 'abc', ''])('uses the 300 s soft TTL when OMC_GITHUB_CACHE_SOFT_TTL_SEC is %j', async (value) => {
+    process.env.OMC_GITHUB_CACHE_SOFT_TTL_SEC = value;
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + 200_000);
+    const cached = await tool.handler(issue1);
+    expect(firstLine(cached)).toBe('Cached: 3m ago');
+    expect(callsOf('issue')).toHaveLength(1);
+  });
+
+  it.each(['-1', 'abc', ''])('uses the 7 day hard TTL when OMC_GITHUB_CACHE_HARD_TTL_SEC is %j', async (value) => {
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = value;
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + DAY_MS);
+    const stale = await tool.handler(issue1);
+    expect(firstLine(stale)).toBe('Cached: 24h ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+  });
+
+  it('keeps the views in the OMC state directory when CLAUDE_PLUGIN_DATA is unset', async () => {
+    delete process.env.CLAUDE_PLUGIN_DATA;
+    const omcHome = join(root, 'omc-home');
+    process.env.OMC_HOME = omcHome;
+    await tool.handler(issue1);
+    expect(firstLine(await tool.handler(issue1))).toBe('Cached: 0s ago');
+    expect(callsOf('issue')).toHaveLength(1);
+    const stateDir = join(omcHome, 'state', 'github-cache');
+    expect(readdirSync(stateDir).filter((file) => file.endsWith('.json'))).toHaveLength(1);
+    expect(existsSync(cacheDir)).toBe(false);
   });
 
   it('removes the stored views past the hard TTL on the next call', async () => {
