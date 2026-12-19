@@ -49,7 +49,7 @@ describe('session-audit skill in a compacted plugin install', () => {
 
       const shim = readFileSync(join(work, 'skills', 'session-audit', 'SKILL.md'), 'utf8');
       expect(shim).toContain('skill-bodies/session-audit/SKILL.md');
-      expect(shim).not.toContain('session-audit-bundle.mjs');
+      expect(shim).not.toContain('Run the script once');
 
       const body = readFileSync(join(work, 'skill-bodies', 'session-audit', 'SKILL.md'), 'utf8');
       expect(body.split(/\r?\n/).filter((line) => line.startsWith('!'))).toEqual([]);

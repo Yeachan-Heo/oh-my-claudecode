@@ -294,6 +294,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
 }> = {
   name: 'project_memory_remove_directive',
   description: 'Remove a user directive from project memory by the id listed in project_memory_read (section: directives).',
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   schema: {
     id: z.string().max(20).describe('Directive id (e.g. dir-1a2b3c4d)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
@@ -337,12 +338,12 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
 };
 
 /**
- * All memory tools for registration
+ * Memory tools of the default registry. projectMemoryRemoveDirectiveTool is not here: it is registered only by the
+ * opt-in memory-directives group (see opt-in-tools.ts).
  */
 export const memoryTools = [
   projectMemoryReadTool,
   projectMemoryWriteTool,
   projectMemoryAddNoteTool,
   projectMemoryAddDirectiveTool,
-  projectMemoryRemoveDirectiveTool,
 ];

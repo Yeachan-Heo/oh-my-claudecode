@@ -158,11 +158,12 @@ export async function notify(
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
 
-    // The last reply is sent only at a verbosity that shows the pane tail; it then replaces the tail.
+    // Opt-in (OMC_NOTIFY_LAST_REPLY=1): the last reply is sent only at a verbosity that shows the pane tail; it then
+    // replaces the tail. Off, the payload and the message are the same as without the switch.
     // Redact before cutting: redactedPrefix masks key shapes only with OMC_REDACT_KEY_SHAPES=1, but the token
     // rules must always apply to text that leaves the machine.
     const lastAssistantMessage =
-      shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
+      process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
         ? redactTokens(data.lastAssistantMessage.trim()).slice(0, 1500) || undefined
         : undefined;
 
