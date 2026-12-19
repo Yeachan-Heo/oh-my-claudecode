@@ -21,7 +21,6 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1669,18 +1668,16 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) is returned apart: the main path fits it after the advisories.
-// The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
-  const [wiki, summary, tree, beads] = await Promise.all([
+  const [wiki, summary, tree] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
-    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, ...(await runs), beads].filter(Boolean), tree };
+  return { advisories: [wiki, summary, ...(await runs)].filter(Boolean), tree };
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -1768,12 +1765,9 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
-      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
-        beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({

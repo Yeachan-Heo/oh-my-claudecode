@@ -131,10 +131,11 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
+| `beads-prime.mjs` | `*` | Beads task-memory context: `bd prime` output for `taskTool: beads`, static instructions for `beads-rust`, the `.beads/` hint with `OMC_BEADS_DETECT=1`; optional `bd` install in web sessions with `OMC_BEADS_WEB_INSTALL=1` | 10s |
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, only `session-start.mjs` (matcher `*`) executes.
+The `init` and `maintenance` matchers only run in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute.
 
 ### PreToolUse
 
