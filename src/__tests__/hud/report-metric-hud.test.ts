@@ -131,6 +131,14 @@ describe('HUD report_metric bars and line limit', () => {
     expect(chartLines).toHaveLength(2);
   });
 
+  it('a context warning stays on screen when a long chart is shown, with the line limit at 4', async () => {
+    const SIX = { title: 'Long', rows: Array.from({ length: 6 }, (_, i) => ({ label: `r${i}`, value: i + 1 })) };
+    const context = createContext({ contextPercent: 95, metricsDetailed: true, metricCharts: [{ agent: 'main', updated_at: 1, charts: [SIX] }] });
+    const config = { ...createConfig(true), elements: { ...createConfig(true).elements, maxOutputLines: 4 } };
+    const output = await render(context, config);
+    expect(output).toContain('ctx 95%');
+  });
+
   it('the full form is used in watch mode and in the full preset, not in the others', async () => {
     const context = createContext({ metricCharts: [{ agent: 'main', updated_at: 1, charts: [THREE_ROWS] }] });
     const chartLines = (out: string) => out.split('\n').filter((line) => line.includes('Work:') || /^ {2}[abc] /.test(line));

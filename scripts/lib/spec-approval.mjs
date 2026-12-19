@@ -10,8 +10,9 @@ import { isAbsolute, join } from 'path';
 const EXECUTION_SKILLS = new Set(['autopilot', 'ralph', 'team', 'ultragoal']);
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
-export const SPEC_CHANGED_REASON = 'spec changed after approval, approve it again';
-export const SPEC_MISSING_REASON = 'approved spec file is missing, approve it again';
+// The recovery step is named in the reason: the approval is kept until it is approved again or cleared.
+export const SPEC_CHANGED_REASON = 'spec changed after approval, approve it again, or clear the approval with state_clear(mode="spec-approval")';
+export const SPEC_MISSING_REASON = 'approved spec file is missing, approve it again, or clear the approval with state_clear(mode="spec-approval")';
 
 function readApprovalState(omcRoot, sessionId) {
   const stateDir = join(omcRoot, 'state');

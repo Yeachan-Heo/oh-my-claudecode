@@ -748,7 +748,8 @@ export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
     'callCounts', 'lastTool', 'sessionSummary', 'jev',
   ],
-  detail: ['missionBoard', 'metrics', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
+  // metrics comes after the warnings: the output is cut from its end, and a warning must not be cut by a chart.
+  detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'metrics', 'updateHint', 'todos'],
 };
 
 export interface HudConfig {

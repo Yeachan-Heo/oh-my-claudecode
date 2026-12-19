@@ -232,18 +232,22 @@ export async function saveModeSummary(
     };
   }
 
-  const ralplan = readModeState<{ active?: boolean; current_phase?: string; phase?: string }>(
-    "ralplan",
-    directory,
-    sessionId,
-    (error) => console.error("[PreCompact] Error reading ralplan-state.json:", error),
-  );
-  if (ralplan?.active) {
-    modes.ralplan = { phase: ralplan.current_phase || ralplan.phase || "unknown" };
-  }
+  // Opt-in (OMC_PRECOMPACT_MODES=1): the ralplan phase and the ultragoal story join the checkpoint. Off by default, so the
+  // checkpoint, its restore block and the state reads at PreCompact stay as they were.
+  if (process.env.OMC_PRECOMPACT_MODES === "1") {
+    const ralplan = readModeState<{ active?: boolean; current_phase?: string; phase?: string }>(
+      "ralplan",
+      directory,
+      sessionId,
+      (error) => console.error("[PreCompact] Error reading ralplan-state.json:", error),
+    );
+    if (ralplan?.active) {
+      modes.ralplan = { phase: ralplan.current_phase || ralplan.phase || "unknown" };
+    }
 
-  const ultragoal = await activeUltragoalMode(directory, sessionId);
-  if (ultragoal) modes.ultragoal = ultragoal;
+    const ultragoal = await activeUltragoalMode(directory, sessionId);
+    if (ultragoal) modes.ultragoal = ultragoal;
+  }
 
   return modes;
 }
@@ -269,7 +273,10 @@ async function activeUltragoalMode(
   }
   if (!plan.activeGoalId) return undefined;
   const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
-  return { cycle, story: plan.activeGoalId, artifact: plan.goalsPath };
+  // goals.json is project data: control characters become spaces, so the restore line stays one line.
+  // eslint-disable-next-line no-control-regex -- the control characters are what this removes
+  const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
+  return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(plan.goalsPath) };
 }
 
 /**

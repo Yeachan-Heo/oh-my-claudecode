@@ -12,12 +12,15 @@
  * Writing never throws and never changes an exit code. The file rotates at 2 MiB and keeps two older files.
  */
 
-const { createHash } = require('crypto');
+const { createHash, randomBytes } = require('crypto');
 const fs = require('fs');
 const { homedir } = require('os');
 const { basename, dirname, join } = require('path');
 
 const FILE_NAME = 'crashes.jsonl';
+// The journal holds command output and paths: owner-only, on creation (the umask cannot widen it).
+const PRIVATE_DIR_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
 const ROTATE_BYTES = 2 * 1024 * 1024;
 const TOP_FRAMES = 3;
 const MAX_MESSAGE_CHARS = 500;
@@ -96,8 +99,12 @@ function crashSignature({ kind, hook, exitCode, stack }) {
   return createHash('sha256').update(parts.join('\n')).digest('hex');
 }
 
+// Control characters (an escape sequence among them) become spaces, so a row never carries terminal codes.
+// eslint-disable-next-line no-control-regex -- the control characters are what this removes
+const CONTROL = /[\u0000-\u001f\u007f]/g;
+
 function oneLine(text) {
-  return String(text || '').replace(/\s+/g, ' ').trim().slice(0, MAX_MESSAGE_CHARS);
+  return String(text || '').replace(CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_MESSAGE_CHARS);
 }
 
 function rotateIfNeeded(file) {
@@ -135,10 +142,10 @@ function recordCrash(entry, env = process.env) {
       message: oneLine(entry.message || stack.split('\n').find((line) => line.trim()) || ''),
     };
     const dir = crashLogDir(env);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
     const file = join(dir, FILE_NAME);
     rotateIfNeeded(file);
-    fs.appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
+    fs.appendFileSync(file, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: PRIVATE_FILE_MODE });
     return row;
   } catch {
     return undefined;
@@ -179,9 +186,18 @@ function readCrashIndex(dir) {
   }
 }
 
+// Written whole to a temporary file and renamed over the index, so a reader never sees a half-written file.
 function writeCrashIndex(dir, index) {
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(join(dir, INDEX_FILE), `${JSON.stringify(index, null, 2)}\n`, 'utf8');
+  fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  const file = join(dir, INDEX_FILE);
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(index, null, 2)}\n`, { encoding: 'utf8', mode: PRIVATE_FILE_MODE });
+  try {
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 
 /** Groups rows by signature, newest group first. `index` is the parsed crash-index.json. */

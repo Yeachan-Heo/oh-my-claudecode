@@ -1214,6 +1214,24 @@ export const stateReadTool: ToolDefinition<{
 // state_write - Write state for a mode
 // ============================================================================
 
+/**
+ * The fields of a spec approval. The hash is computed here from the file as it is now: a hash the model copies from a shell
+ * is never trusted, and a path that is not an absolute, readable file is refused at approval time, not at every later
+ * execution skill.
+ */
+function specApprovalFields(path: unknown): { approved_spec_path: string; approved_spec_sha256: string } {
+  if (typeof path !== 'string' || !isAbsolute(path)) {
+    throw new Error('spec-approval needs approved_spec_path: the absolute path of the spec file.');
+  }
+  let content: Buffer;
+  try {
+    content = readFileSync(path);
+  } catch {
+    throw new Error(`spec-approval: ${path} is not a readable file.`);
+  }
+  return { approved_spec_path: path, approved_spec_sha256: createHash('sha256').update(content).digest('hex') };
+}
+
 export const stateWriteTool: ToolDefinition<{
   mode: z.ZodEnum<typeof STATE_WRITE_MODES>;
   active: z.ZodOptional<z.ZodBoolean>;
@@ -1331,6 +1349,7 @@ export const stateWriteTool: ToolDefinition<{
       if (mode === 'ralplan' && builtState.current_phase === 'intent' && process.env.OMC_RALPLAN_INTENT !== '1') {
         throw new Error('the ralplan intent phase is opt-in: set OMC_RALPLAN_INTENT=1 to use the intent stage');
       }
+      if (mode === 'spec-approval') Object.assign(builtState, specApprovalFields(builtState.approved_spec_path));
 
       const requestedRunId = typeof builtState.workflowRunId === 'string' ? builtState.workflowRunId : undefined;
       const requestedStateDigest = typeof builtState.target_state_sha256 === 'string' ? builtState.target_state_sha256 : undefined;

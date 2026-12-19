@@ -44,11 +44,18 @@ describe("deep-interview --crystallize", () => {
     expect(section).toContain("Open Assumptions");
   });
 
-  it("requires AskUserQuestion approval and records the path and hash in state", () => {
+  it("requires AskUserQuestion approval and records only the path; the tool computes the hash", () => {
     const section = crystallizeSection();
     expect(section).toContain("AskUserQuestion");
     expect(section).toContain("approved_spec_path");
-    expect(section).toContain("approved_spec_sha256");
+    expect(section).not.toContain("approved_spec_sha256");
+    expect(section).not.toContain("sha256sum");
+  });
+
+  it("gives crystallize its own metadata and names the checklist items that do not apply", () => {
+    const section = crystallizeSection();
+    expect(section).toContain("Status: CRYSTALLIZED");
+    expect(section).toContain("Final_Checklist");
   });
 
   it("records the approval in its own spec-approval state, not in the deep-interview state the release write replaces", () => {

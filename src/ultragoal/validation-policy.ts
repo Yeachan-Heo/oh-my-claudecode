@@ -92,9 +92,10 @@ export function resolveValidationBase(cwd: string, explicitBase?: string): strin
   }
 }
 
+// -z keeps a non-ASCII path as it is: without it git quotes and escapes such a name, and the path rules would not match it.
 function committedPaths(cwd: string, base: string): string[] {
   const range = base === EMPTY_TREE ? [EMPTY_TREE, 'HEAD'] : [`${base}...HEAD`];
-  return git(cwd, ['diff', '--name-only', ...range]).split('\n').filter(Boolean);
+  return git(cwd, ['diff', '--name-only', '-z', ...range]).split('\0').filter(Boolean);
 }
 
 // Staged, unstaged and untracked paths. With -z a rename carries its old path as a second entry, which is skipped.

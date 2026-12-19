@@ -319,7 +319,20 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       if (risk !== undefined && !['low', 'medium', 'high'].includes(risk)) {
         throw new UltragoalError(`Unknown --risk "${risk}"; use low, medium or high.`);
       }
-      const plan = buildValidationPlan(cwd, { base: readValue(rest, '--base'), risk: risk as ValidationLevel | undefined });
+      // A flag with no value, or one followed by another flag, is an error: `--base --json` must not make "--json" the base.
+      for (const flag of ['--base', '--risk']) {
+        const index = rest.indexOf(flag);
+        if (index >= 0 && (rest[index + 1] === undefined || rest[index + 1].startsWith('--'))) {
+          throw new UltragoalError(`Missing value for ${flag}.`);
+        }
+      }
+      let plan: ReturnType<typeof buildValidationPlan>;
+      try {
+        plan = buildValidationPlan(cwd, { base: readValue(rest, '--base'), risk: risk as ValidationLevel | undefined });
+      } catch (error) {
+        // A bad base or a directory outside git: a message for the user, not a stack trace.
+        throw new UltragoalError(error instanceof Error ? error.message : String(error));
+      }
       if (json) printJson({ ok: true, ...plan });
       else {
         console.log(`validation level: ${plan.level}`);

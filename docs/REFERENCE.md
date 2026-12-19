@@ -1643,7 +1643,7 @@ Inspired by [oh-my-opencode](https://github.com/code-yeongyu/oh-my-opencode) by 
 
 `OMC_CRASH_LOG=1` turns on the crash journal. Off by default: nothing is written and nothing is read. With it on, these failures are recorded as one JSON row each in `crashes.jsonl`:
 
-- a hook that exits with a code other than 0 or 2 (exit code 2 is the legal block of the hook protocol), and a hook that runs past its time limit (`timeout`);
+- a hook that exits with a code other than 0 or 2 (exit code 2 is the legal block of the hook protocol), including a hook killed by a signal (its row names the signal and has no exit code), and a hook that runs past its time limit (`timeout`);
 - an uncaught exception or unhandled rejection in the MCP server or the CLI, which then exits with code 1.
 
 Rows with the same signature (kind, script name and the top three stack frames, without absolute paths) are one group. The journal rotates at 2 MiB and keeps two older files.
@@ -1656,5 +1656,5 @@ Rows with the same signature (kind, script name and the top three stack frames, 
 
 Script-only settings (read by `scripts/`):
 
-- `OMC_CRASH_LOG_DIR`: the journal directory, default `~/.omc/state/crash/`. `CLAUDE_PLUGIN_DATA` is not used.
+- `OMC_CRASH_LOG_DIR`: the journal directory, default `~/.omc/state/crash/`. `CLAUDE_PLUGIN_DATA` is not used. The directory is created owner-only (0700) and the files are 0600. The row's message has control characters removed; the text is sanitized only when `omc crash report` or the relay reads it.
 - `OMC_CRASH_SENTRY_DSN`: an optional Sentry DSN. Only with `OMC_CRASH_LOG=1` and a DSN set does session start launch a detached process that sends each unsent signature as one envelope, after sanitizing it (a sanitizer refusal skips that signature). The code contains no DSN; the operator sets it.

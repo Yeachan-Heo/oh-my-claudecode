@@ -11,6 +11,8 @@
 
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 import { CRASH_RULES, sanitizeCrashText } from './crash-sanitize.mjs';
@@ -28,14 +30,19 @@ const {
 } = require('./crash-log.cjs');
 
 const SEND_TIMEOUT_MS = 5000;
+// A claim older than this was left by a relay that stopped; the signature is then claimed again.
+const CLAIM_STALE_MS = 10 * 60 * 1000;
 
 /** { key, endpoint, dsn } from a Sentry DSN, or undefined when the text is not a usable DSN. */
 export function parseDsn(raw) {
   if (!raw) return undefined;
   let url;
+  let key;
   try {
     url = new URL(raw);
+    key = decodeURIComponent(url.username);
   } catch {
+    // Not a URL, or a malformed percent escape in the key: both mean no usable DSN.
     return undefined;
   }
   if ((url.protocol !== 'https:' && url.protocol !== 'http:') || !url.username) return undefined;
@@ -44,7 +51,7 @@ export function parseDsn(raw) {
   if (!projectId) return undefined;
   const base = segments.length ? `/${segments.join('/')}` : '';
   return {
-    key: decodeURIComponent(url.username),
+    key,
     dsn: raw,
     endpoint: `${url.protocol}//${url.host}${base}/api/${projectId}/envelope/`,
   };
@@ -67,6 +74,29 @@ function buildEnvelope(parsed, group, text, now) {
     extra: { occurrences: group.count },
   };
   return `${JSON.stringify(header)}\n${JSON.stringify({ type: 'event' })}\n${JSON.stringify(event)}`;
+}
+
+// One relay per signature at a time: the claim file is created exclusively. Undefined when another relay holds it.
+function claimSignature(dir, signature) {
+  const file = join(dir, `${signature}.relay-claim`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(file, String(process.pid), { flag: 'wx', mode: 0o600 });
+      return file;
+    } catch (error) {
+      if (error.code !== 'EEXIST') return undefined;
+      let age;
+      try {
+        age = Date.now() - statSync(file).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age < CLAIM_STALE_MS) return undefined;
+      rmSync(file, { force: true });
+    }
+  }
+  return undefined;
 }
 
 async function postEnvelope(parsed, body) {
@@ -99,22 +129,31 @@ export async function relayCrashes({ env = process.env, rules = CRASH_RULES, now
   let refused = 0;
   let reason;
   for (const group of unsent) {
-    const groupRows = rows.filter((row) => row.signature === group.signature);
-    const sanitized = sanitizeCrashText(crashReportBody(group, groupRows), { env, rules });
-    if (sanitized.refused) {
-      refused += 1;
-      continue;
-    }
+    const claim = claimSignature(dir, group.signature);
+    if (!claim) continue;
     try {
-      await post(parsed, buildEnvelope(parsed, group, `signature: ${group.signature}\n${sanitized.text}`, now));
-    } catch {
-      reason = 'post-failed';
-      break;
+      // Read again under the claim: a relay that finished this signature meanwhile must not be repeated.
+      if (readCrashIndex(dir)[group.signature]?.relayed_at) continue;
+      const groupRows = rows.filter((row) => row.signature === group.signature);
+      const sanitized = sanitizeCrashText(crashReportBody(group, groupRows), { env, rules });
+      if (sanitized.refused) {
+        refused += 1;
+        continue;
+      }
+      try {
+        await post(parsed, buildEnvelope(parsed, group, `signature: ${group.signature}\n${sanitized.text}`, now));
+      } catch {
+        reason = 'post-failed';
+        break;
+      }
+      // Merge into the index as it is now: an issue_url written by `omc crash report` during the relay stays.
+      const current = readCrashIndex(dir);
+      writeCrashIndex(dir, { ...current, [group.signature]: { ...current[group.signature], relayed_at: new Date(now).toISOString() } });
+      sent += 1;
+    } finally {
+      rmSync(claim, { force: true });
     }
-    index[group.signature] = { ...index[group.signature], relayed_at: new Date(now).toISOString() };
-    sent += 1;
   }
-  if (sent > 0) writeCrashIndex(dir, index);
   return reason ? { sent, refused, reason } : { sent, refused };
 }
 

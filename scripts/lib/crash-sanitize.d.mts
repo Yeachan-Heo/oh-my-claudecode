@@ -6,7 +6,6 @@ export type SanitizeResult = { refused: false; text: string } | { refused: true;
 
 export interface SanitizeOptions {
   env?: NodeJS.ProcessEnv;
-  pluginRoot?: string;
   rules?: readonly CrashRule[];
 }
 

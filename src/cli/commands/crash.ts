@@ -100,6 +100,14 @@ function reportRepository(env: NodeJS.ProcessEnv): string | undefined {
   return env.OMC_CRASH_REPO || packageRepository();
 }
 
+/** Writes the issue address of a signature into crash-index.json, so the group reads as reported. */
+function recordIssueUrl(env: NodeJS.ProcessEnv, signature: string, url: string): void {
+  const dir = crashLogDir(env);
+  const index = readCrashIndex(dir);
+  index[signature] = { ...index[signature], issue_url: url };
+  writeCrashIndex(dir, index);
+}
+
 function gh(args: string[]): { status: number; stdout: string } {
   const result = spawnSync('gh', args, { encoding: 'utf8', windowsHide: true });
   return { status: result.status ?? -1, stdout: result.stdout ?? '' };
@@ -140,16 +148,17 @@ export function crashReportCommand(
   } catch {
     return { status: 'manual', text, exitCode: 2 };
   }
-  if (found.length > 0) return { status: 'existing', url: found[0].url, exitCode: 0 };
+  if (found.length > 0) {
+    recordIssueUrl(env, signature, found[0].url);
+    return { status: 'existing', url: found[0].url, exitCode: 0 };
+  }
 
   const title = `Hook crash: ${group.hook} ${group.kind} (${signature.slice(0, 12)})`;
   const created = gh(['issue', 'create', '--repo', repo, '--title', title, '--body', text]);
   const url = created.stdout.trim().split('\n').pop() ?? '';
   if (created.status !== 0 || !url) return { status: 'failed', text, error: 'gh issue create failed', exitCode: 1 };
 
-  const index = readCrashIndex(crashLogDir(env));
-  index[signature] = { ...index[signature], issue_url: url };
-  writeCrashIndex(crashLogDir(env), index);
+  recordIssueUrl(env, signature, url);
   return { status: 'reported', url, exitCode: 0 };
 }
 

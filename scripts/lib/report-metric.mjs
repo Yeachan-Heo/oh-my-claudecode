@@ -117,12 +117,13 @@ export async function recordReportMetric(data, now = Date.now()) {
 }
 
 // HUD side: the agents whose charts are still shown. completedAtOf(agent) gives the completion time in ms from the subagent
-// tracker, or undefined for an agent the tracker does not know or that still runs (its charts stay).
+// tracker, or undefined for an agent the tracker does not know (still running, or pruned from the tracker's completed list).
+// Such an agent is judged by its own last update, so its charts cannot stay on the HUD for the rest of the session.
 export function selectVisibleCharts(agents, now, completedAtOf) {
   return agents.filter((entry) => {
     if (entry.agent === MAIN) return now - entry.updated_at <= REPORT_METRIC_MAIN_TTL_MS;
-    const completed = completedAtOf(entry.agent);
-    return completed === undefined || now - completed <= REPORT_METRIC_AGENT_TTL_MS;
+    const completed = completedAtOf(entry.agent) ?? entry.updated_at;
+    return now - completed <= REPORT_METRIC_AGENT_TTL_MS;
   });
 }
 

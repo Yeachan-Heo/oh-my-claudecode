@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
@@ -125,6 +125,80 @@ describe('checkApprovedSpec (spec approval gate)', () => {
     writeFileSync(specPath, `${SPEC_TEXT}changed\n`);
     try {
       expect(checkApprovedSpec(omcRoot, SESSION_ID, 'oh-my-claudecode:ralph').allowed).toBe(false);
+    } finally {
+      writeFileSync(specPath, SPEC_TEXT);
+    }
+  });
+});
+
+describe('state_write spec-approval computes the hash itself', () => {
+  const HASH_SESSION = 'spec-approval-hash-session';
+
+  // A repository of its own with one spec file; state_write reads the file from the working directory it is given.
+  async function withRepo(run: (repo: string, repoSpec: string, stateRoot: string) => Promise<void>): Promise<void> {
+    const repo = mkdtempSync(join(tmpdir(), 'spec-approval-hash-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(repo);
+    try {
+      spawnSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+      mkdirSync(join(repo, '.omc', 'specs'), { recursive: true });
+      const repoSpec = join(repo, '.omc', 'specs', 'deep-interview-hash.md');
+      writeFileSync(repoSpec, SPEC_TEXT);
+      await run(repo, repoSpec, await resolveOmcStateRoot(repo));
+    } finally {
+      cwd.mockRestore();
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+
+  it('a hash the caller passes is replaced by the hash of the file, so the approval holds', async () => {
+    await withRepo(async (repo, repoSpec, stateRoot) => {
+      const result = await stateWriteTool.handler({
+        mode: 'spec-approval',
+        session_id: HASH_SESSION,
+        workingDirectory: repo,
+        state: { approved_spec_path: repoSpec, approved_spec_sha256: '0'.repeat(64) },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(checkApprovedSpec(stateRoot, HASH_SESSION, 'ralph')).toEqual({ allowed: true });
+    });
+  });
+
+  it('a relative path is refused and no approval is written', async () => {
+    await withRepo(async (repo, _repoSpec, stateRoot) => {
+      const result = await stateWriteTool.handler({
+        mode: 'spec-approval',
+        session_id: HASH_SESSION,
+        workingDirectory: repo,
+        state: { approved_spec_path: '.omc/specs/deep-interview-hash.md' },
+      });
+      expect(result.isError).toBe(true);
+      expect(existsSync(join(stateRoot, 'state', 'sessions', HASH_SESSION, 'spec-approval-state.json'))).toBe(false);
+    });
+  });
+
+  it('a path that is not a readable file is refused at approval time', async () => {
+    await withRepo(async (repo) => {
+      const result = await stateWriteTool.handler({
+        mode: 'spec-approval',
+        session_id: HASH_SESSION,
+        workingDirectory: repo,
+        state: { approved_spec_path: join(repo, '.omc', 'specs', 'missing.md') },
+      });
+      expect(result.isError).toBe(true);
+    });
+  });
+
+  it('the denial names the recovery step, state_clear with mode spec-approval', () => {
+    approve();
+    writeFileSync(specPath, `${SPEC_TEXT}## Changed\n`);
+    try {
+      const verdict = checkApprovedSpec(omcRoot, SESSION_ID, 'ralph');
+      expect(verdict).toEqual({ allowed: false, reason: SPEC_CHANGED_REASON });
+      expect(verdict.reason).toContain('state_clear(mode="spec-approval")');
     } finally {
       writeFileSync(specPath, SPEC_TEXT);
     }

@@ -261,7 +261,8 @@ function recordHookCrash(entry) {
   } catch { /* fail-open */ }
 }
 
-function recordExitNonzero(targetPath, exitCode, error, stderrTail) {
+// A hook killed by a signal has no exit code: exitCode is null and the message names the signal.
+function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
   if (process.env.OMC_CRASH_LOG !== '1') return;
   if (exitCode === 0 || exitCode === 2) return;
   const stack = (error && error.stack) || stderrTail || '';
@@ -269,7 +270,7 @@ function recordExitNonzero(targetPath, exitCode, error, stderrTail) {
     hook: basename(targetPath),
     kind: 'exit-nonzero',
     exitCode,
-    message: error ? error.message : '',
+    message: error ? error.message : signal ? `killed by ${signal}` : '',
     stack: String(stack),
   });
 }
@@ -854,7 +855,7 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       });
     }, timeoutMs);
 
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       if (terminal) return;
       if (destinationClosed) return;
       settling = true;
@@ -880,7 +881,9 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
         }
         releaseGenericChild(child);
         const childStatus = typeof code === 'number' ? code : 0;
-        if (complete && !sink.hasClosedDestination()) recordExitNonzero(targetPath, childStatus, null, stderrTail.toString('utf8'));
+        if (complete && !sink.hasClosedDestination()) {
+          recordExitNonzero(targetPath, typeof code === 'number' ? code : null, null, stderrTail.toString('utf8'), signal);
+        }
         finish(complete ? (sink.hasClosedDestination() ? 0 : childStatus) : 1);
       });
     });

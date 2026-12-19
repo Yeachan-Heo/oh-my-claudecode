@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { recordCrash } from '../../scripts/lib/crash-log.cjs';
+import { readCrashRows, recordCrash } from '../../scripts/lib/crash-log.cjs';
 import { listCrashGroups, showCrash } from '../cli/commands/crash.js';
 
 const runCjs = require('../../scripts/run.cjs');
@@ -71,10 +71,9 @@ describe('omc crash list and show', () => {
         else process.env[key] = value;
       }
     }
+    // The row sits in the default directory under HOME, where `omc crash list` (no OMC_CRASH_LOG_DIR) reads it.
     expect(existsSync(join(home, '.omc', 'state', 'crash', 'crashes.jsonl'))).toBe(true);
-    const groups = listCrashGroups({});
-    expect(groups).toHaveLength(1);
-    expect(groups[0].count).toBe(1);
+    expect(readCrashRows(join(home, '.omc', 'state', 'crash'))).toHaveLength(1);
   });
 
   it('omc crash list --json prints the groups as JSON through the CLI', async () => {

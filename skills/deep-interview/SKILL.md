@@ -76,7 +76,7 @@ When arguments include `--autoresearch`, Deep Interview becomes the zero-learnin
 </Escalation_And_Stop_Conditions>
 
 <Steps>
-After a compaction, re-read this file from Phase 2 onward.
+After a compaction, re-read this file from Phase 2 onward, or from Crystallize Mode when `--crystallize` was given.
 
 ## Native Plugin Invocation Guard (Issue #3030)
 
@@ -108,11 +108,13 @@ Deep Interview threshold: <resolvedThresholdPercent> (source: <resolvedThreshold
 
 When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversation so far instead of interviewing.
 - Phase 0 still runs first and emits the threshold line. Do not skip it.
+- Phase 4 metadata in this mode: `- Rounds: 0`, `- Status: CRYSTALLIZED`, and no `Final Ambiguity Score` line. The Final_Checklist items about rounds, ambiguity scores, challenge agents, topology and ontology do not apply here.
 - Skip Phase 1 through Phase 3: no brownfield exploration, no Round 0, no questions, no ambiguity scoring. Go to Phase 4 with the conversation as the source.
 - The Phase 4 metadata adds `- Source: conversation`. Add an `## Open Assumptions` section: each point the conversation did not settle, with the default you will use.
 - Approval: show the spec path and a short summary, then ask with AskUserQuestion (`Approve spec` / `Revise spec`). Silence or a plain-text "ok" is not approval.
-- Only after Approve: run `sha256sum` on the spec file, then `state_write(mode="spec-approval", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>", "approved_spec_sha256": "<hex>"})`. The approval has its own state, so the Phase 5 release write below does not erase it.
-- Any later edit to the spec makes the hook refuse autopilot, ralph, team and ultragoal with "spec changed after approval, approve it again". Approve the changed spec again to proceed.
+- Only after Approve: `state_write(mode="spec-approval", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>"})`. Pass only the path: the tool computes the hash of the file itself and refuses a relative path or a file it cannot read. The approval has its own state, so the Phase 5 release write below does not erase it.
+- Any later edit to the spec makes the hook refuse autopilot, ralph, team and ultragoal with "spec changed after approval". Approve the changed spec again to proceed, or clear the approval with `state_clear(mode="spec-approval", session_id=<current_session_id>)`.
+- The gate guards against accidental edits to an approved spec. It does not stop the model from re-approving an edited spec, so an approval is only as strong as the Approve answer.
 - Then continue with Phase 5 as usual.
 
 ## Phase 1: Initialize
@@ -448,7 +450,7 @@ After the spec is written and all available blocking quality gates pass, mark it
 
 5. **Refine further**
    - Description: "Continue interviewing to improve clarity (current: {score}%)"
-   - Action: Return to Phase 2 interview loop.
+   - Action: Return to Phase 2 interview loop. In Crystallize Mode there is no interview state: revise the spec from the conversation and return to the Crystallize approval step instead.
 
 **IMPORTANT:** On explicit execution selection, first call `state_write(mode="deep-interview", active=false, current_phase="pending_approval", session_id=<current_session_id>)` to release this interview's state, then **MUST** invoke the chosen skill via `Skill()`. Do NOT implement directly. The deep-interview agent is a requirements agent, not an execution agent. If oversized initial context was summarized, pass the spec and prompt-safe summary forward, not the raw oversized source material. Without explicit execution selection, stop with the spec marked `pending approval`.
 
