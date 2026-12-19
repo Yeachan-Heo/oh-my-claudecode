@@ -59,15 +59,20 @@ type InflateResult = { data: Uint8Array } | { overLimit: true };
 export function normalizeEntryPath(raw: string): string {
   const slashed = raw.replace(/\\/g, '/');
   if (slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) {
-    throw new Error(`Archive path is absolute: ${raw}`);
+    throw new Error(`Archive path is absolute: ${shortName(raw)}`);
   }
   const parts: string[] = [];
   for (const part of slashed.split('/')) {
     if (part === '' || part === '.') continue;
-    if (part === '..') throw new Error(`Archive path climbs out of the archive: ${raw}`);
+    if (part === '..') throw new Error(`Archive path climbs out of the archive: ${shortName(raw)}`);
     parts.push(part);
   }
   return parts.join('/');
+}
+
+/** An entry name from the archive, cut for an error message: archive-controlled text is never printed whole. */
+function shortName(name: string): string {
+  return name.length > 120 ? `${name.slice(0, 120)}…` : name;
 }
 
 function checkDepth(path: string): void {
@@ -334,7 +339,7 @@ function addZipEntry(entries: Map<string, ArchiveEntry>, handle: FileHandle, rec
 /** Reads one file entry: the local header is checked against the name, then the data is stored or inflated. */
 async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint8Array> {
   if (record.flags & ZIP_FLAG_ENCRYPTED) {
-    throw new Error(`Archive entry is encrypted and cannot be read: ${record.name}`);
+    throw new Error(`Archive entry is encrypted and cannot be read: ${shortName(record.name)}`);
   }
   if (record.size > MAX_ENTRY_BYTES) throw entryLimitError(record.name);
 
@@ -363,6 +368,10 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
     throw headerMismatch(record.name);
   }
   const dataStart = record.localOffset + 30 + nameLength + extraLength;
+  // The size comes from the central directory, which the archive controls. The data must lie inside the file, and the
+  // buffer for it is capped, before anything is allocated.
+  const { size: fileSize } = await handle.stat();
+  if (record.compressedSize > MAX_ARCHIVE_BYTES || dataStart + record.compressedSize > fileSize) throw invalidZip();
   const packed = await readExact(handle, dataStart, record.compressedSize);
 
   if (record.method === 0) {
@@ -370,7 +379,7 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
     return packed;
   }
   if (record.method !== 8) {
-    throw new Error(`Archive entry uses an unsupported compression method (${record.method}): ${record.name}`);
+    throw new Error(`Archive entry uses an unsupported compression method (${record.method}): ${shortName(record.name)}`);
   }
   const result = (await runInWorker(
     'inflate',
