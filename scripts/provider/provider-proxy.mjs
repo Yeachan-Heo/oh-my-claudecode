@@ -65,6 +65,7 @@ const proxyState = require('./lib/proxy-state.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
+const moa = require('./lib/moa.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
@@ -351,6 +352,28 @@ function resolveStateDir(parsed, env, profile) {
   throw new OptionError('no state directory: use --profile, --state-dir or OMC_PROVIDER_PROXY_DIR');
 }
 
+// Upstream and key of every profile that a mixture-of-agents reference names. Read only with OMC_MOA=1.
+function resolveMoaTargets(profile, env) {
+  const targets = new Map();
+  if (!profile || env.OMC_MOA !== '1') return targets;
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (!slot.profile || targets.has(slot.profile)) continue;
+      let other;
+      try {
+        other = loadProfile(env, { name: slot.profile, file: profile.file }).profile;
+      } catch (error) {
+        if (error instanceof ProfileError) throw new OptionError(error.message);
+        throw error;
+      }
+      const key = obtainKey(keySourcesOf(accountsOf(other)[0].key), env);
+      if (key.error) throw new OptionError(`moa reference profile "${slot.profile}": ${key.error}`);
+      targets.set(slot.profile, { upstream: parseUpstream(other.baseUrl), key: key.key });
+    }
+  }
+  return targets;
+}
+
 // Complete server options. Layers: command line, environment, profile, defaults.
 function resolveOptions(parsed, env) {
   const profile = loadProfileOption(parsed, env);
@@ -430,6 +453,8 @@ function resolveOptions(parsed, env) {
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
   const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
+  opts.moaEnabled = env.OMC_MOA === '1';
+  opts.moaTargets = resolveMoaTargets(profile, env);
   if (opts.pool && profile.accountPool.fallbackProfile) checkFallbackStateDir(profile, env);
   return opts;
 }
@@ -902,7 +927,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, moa_reference_calls: 0, moa_degraded: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -920,6 +945,8 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    moa_reference_calls: counters.moa_reference_calls,
+    moa_degraded: counters.moa_degraded,
   });
   const writeCounters = () => {
     try {
@@ -954,6 +981,107 @@ function startServer(opts, auth, clientToken, onReady) {
       if (inflight === 0 && gate.queued === 0) void shutdown('idle');
       else armIdle();
     }, opts.idleTimeoutSeconds * 1000);
+  }
+
+  // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
+  // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
+  // The advice is keyed by session, agent, preset and turn (moa.adviceKeyOf), so no request reads the advice of another conversation.
+  const advice = new moa.AdviceCache();
+
+  // The key of a request made outside the pool's retry loop (the model list, mixture-of-agents references): the single key,
+  // or the key of the account the pool picks for the session. Null when the pool has no account to pick.
+  function keyOutsidePool(req) {
+    if (!pool) return key;
+    pool.refresh();
+    const pick = accountsLib.select(pool.view(), env, { session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), avoid: [], now: Date.now() });
+    return pick.ok ? pool.key(pick.account) : null;
+  }
+
+  // One reference call with no retry. Returns the answer text, or null with the reason; a failed reference is left out.
+  async function askReference(req, body, slot, target, signal) {
+    if (target.key === null) return { model: slot.model, text: null, reason: 'no account key' };
+    const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}/v1/messages`, method: 'POST' };
+    const payload = Buffer.from(JSON.stringify(body));
+    const headers = buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST');
+    const result = await attemptOnce(ctx, headers, payload, signal);
+    if (!result.res) return { model: slot.model, text: null, reason: result.failure ?? 'aborted' };
+    const res = result.res;
+    const read = await readHeld(res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
+    if (!read.complete) {
+      res.destroy();
+      return { model: slot.model, text: null, reason: 'body not read' };
+    }
+    if (res.statusCode !== 200) return { model: slot.model, text: null, reason: `status ${res.statusCode}` };
+    let text = '';
+    try {
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding']) ?? '');
+      text = moa.textOf(json.content);
+    } catch { /* an unreadable answer is left out below */ }
+    return text === '' ? { model: slot.model, text: null, reason: 'no text answer' } : { model: slot.model, text };
+  }
+
+  // Runs the references of a preset in parallel. Returns the advice block, or null when no reference answered.
+  async function referenceAdvice(req, parsed, preset, signal) {
+    const calls = preset.reference_models.map((slot) => {
+      const target = slot.profile ? opts.moaTargets.get(slot.profile) : { upstream: opts.upstream, key: keyOutsidePool(req) };
+      return askReference(req, moa.referenceBody(parsed, slot, preset.reference_temperature), slot, target, signal);
+    });
+    const outcomes = await Promise.all(calls);
+    counters.moa_reference_calls += outcomes.length;
+    for (const outcome of outcomes) {
+      if (outcome.text === null) logger.line(`moa reference ${outcome.model} left out: ${outcome.reason}`);
+    }
+    if (outcomes.some((outcome) => outcome.text === null)) counters.moa_degraded++;
+    const answers = outcomes.filter((outcome) => outcome.text !== null);
+    return answers.length > 0 ? moa.adviceBlock(answers) : null;
+  }
+
+  // The body to send for a claude-moa-<preset> request: the aggregator's body, or an error answer for the client.
+  // Requests for other models return null and go on unchanged.
+  async function prepareMoa(req, raw, signal) {
+    if (raw.indexOf('claude-moa-') === -1) return null;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return null;
+    }
+    const name = moa.presetOfModel(parsed && parsed.model);
+    if (name === null) return null;
+    if (!opts.moaEnabled) return { status: 400, message: 'claude-moa-* models need OMC_MOA=1 on the provider proxy' };
+    const preset = opts.profile && Object.hasOwn(opts.profile.moa.presets, name) ? opts.profile.moa.presets[name] : null;
+    if (preset === null || !preset.enabled) return { status: 400, message: `no enabled mixture-of-agents preset named ${name}` };
+    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    const key = moa.adviceKeyOf({
+      preset: name,
+      session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+      agent: req.headers['x-claude-code-agent-id'] || null,
+      messages,
+    });
+    const entry = (key === null ? null : advice.get(key)) ?? { count: 0, block: null };
+    entry.count++;
+    if (key !== null) {
+      if (moa.runsReferences(preset.fanout, entry.count, messages)) entry.block = await referenceAdvice(req, parsed, preset, signal);
+      advice.set(key, entry);
+    }
+    return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, entry.block))) };
+  }
+
+  // The model list of the upstream. An empty list when the upstream fails, so the presets are still offered.
+  async function upstreamModelList(ctx, headers, signal) {
+    const result = await attemptOnce(ctx, headers, Buffer.alloc(0), signal);
+    if (!result.res) return [];
+    const read = await readHeld(result.res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
+    if (result.res.statusCode !== 200 || !read.complete) {
+      result.res.destroy();
+      return [];
+    }
+    try {
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), result.res.headers['content-encoding']) ?? '');
+      return Array.isArray(json.data) ? json.data : [];
+    } catch {
+      return [];
+    }
   }
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
@@ -1022,22 +1150,40 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target };
+      const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
+      if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
+        const outside = keyOutsidePool(req);
+        const listed = outside === null ? [] : await upstreamModelList(ctx, buildUpstreamHeaders(req.headers, opts.upstream.url.host, outside, 0, req.method), abort.signal);
+        status = 200;
+        sendJson(res, 200, { data: [...listed, ...moa.presetModels(opts.profile)] });
+        return;
+      }
+      let upstreamBody = body.body;
+      if (req.method === 'POST' && requestPath === '/v1/messages') {
+        const prepared = await prepareMoa(req, body.body, abort.signal);
+        if (prepared && prepared.status) {
+          status = prepared.status;
+          sendJson(res, prepared.status, errorBody(prepared.message));
+          return;
+        }
+        if (prepared) upstreamBody = prepared.body;
+      }
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: body.body, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), route: mainRoute,
+          req, res, body: upstreamBody, ctx, abort, session, route: mainRoute,
           agent: req.headers['x-claude-code-agent-id'],
         });
         status = outcome.status;
         attempts = outcome.attempts;
         return;
       }
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
+      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, upstreamBody.length, req.method);
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, body.body, abort.signal);
+        const result = await attemptOnce(ctx, headers, upstreamBody, abort.signal);
         if (result.aborted) return;
 
         let held = null;
@@ -1645,6 +1791,8 @@ function serverArguments(opts, tokenFile) {
   if (opts.pool) {
     args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
   } else {
+    // Without the pool the server reads the profile only for the mixture-of-agents section and its reference profiles.
+    if (opts.profile && opts.moaEnabled) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
     if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
     if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
     if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);

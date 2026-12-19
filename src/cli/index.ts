@@ -47,6 +47,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { escalateCommand } from './commands/escalate.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -60,6 +61,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { moaCommand, MOA_HELP } from './commands/moa.js';
 import {
   teleportCommand,
   teleportListCommand,
@@ -1088,6 +1090,8 @@ waitCmd
     });
   });
 
+program.addCommand(escalateCommand());
+
 
 /**
  * Teleport command - Quick worktree creation
@@ -1679,6 +1683,21 @@ program
   .addHelpText('after', `\n${ALIAS_RETIREMENT_HELP}`)
   .action(async (args: string[]) => {
     await aliasRetirementCommand(args ?? []);
+  });
+
+/**
+ * Mixture-of-agents presets of the provider proxy (claude-moa-<preset>)
+ */
+program
+  .command('moa')
+  .description('Mixture-of-agents presets of the provider proxy')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'moa subcommand arguments')
+  .addHelpText('after', `\n${MOA_HELP}`)
+  .action((args: string[]) => {
+    moaCommand(args ?? []);
   });
 
 /**

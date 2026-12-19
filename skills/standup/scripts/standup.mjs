@@ -1,0 +1,656 @@
+#!/usr/bin/env node
+/*
+ * standup: a markdown group chat for branch agents.
+ *
+ * Ported from claude-mem plugin/skills/standup/standup.mjs
+ * (Apache-2.0, Copyright 2026 Alex Newman, https://github.com/thedotmack/claude-mem).
+ *
+ * Changes from the source:
+ *   - the room lives in <git-common-dir>/omc-standup/STANDUP.md, shared by every
+ *     worktree of one repository and outside the working tree; OMC_STANDUP_FILE
+ *     overrides it.
+ *   - a lock directory is taken over only when its mtime is older than
+ *     OMC_STANDUP_LOCK_STALE_MS (default 30000); the stale directory is moved aside
+ *     by rename before a new lock is created.
+ *   - prs prints a warning and an empty list when gh is unavailable.
+ *   - the watch command is removed; agents are brought in per round instead.
+ *   - summation sets status: agreed, and later post, join, agree and summation
+ *     calls are refused with exit code 2.
+ *
+ * Zero deps. Node 20+. Network access happens only through `gh pr list`.
+ *
+ * Exit codes: 0 ok, 1 usage or error, 2 refused (room exists, or room is closed),
+ * 3 room lock held by another writer past the wait time.
+ */
+
+import { mkdir, readFile, writeFile, rmdir, rename, stat } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
+import { hardenWindowsExeSearch } from "../../../scripts/lib/windows-search.mjs";
+
+hardenWindowsExeSearch();
+
+const LOCK_WAIT_MS = 10_000;
+const LOCK_RETRY_MS = 80;
+const LOCK_STALE_MS = (() => {
+  const raw = process.env.OMC_STANDUP_LOCK_STALE_MS;
+  const value = Number(raw);
+  return raw && Number.isFinite(value) && value >= 0 ? value : 30_000;
+})();
+
+class StandupError extends Error {
+  constructor(message, code = 1) {
+    super(message);
+    this.code = code;
+  }
+}
+
+// ----------------------------------------------------------------------- args
+function parseArgs(argv) {
+  const cmd = argv[0];
+  const opts = {};
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) opts[key] = true;
+      else {
+        opts[key] = next;
+        i++;
+      }
+    }
+  }
+  return { cmd, opts };
+}
+
+const { cmd, opts } = parseArgs(process.argv.slice(2));
+
+// A string flag given without a value parses as `true`; refuse it instead of
+// writing the literal "true" into the room.
+function flag(name) {
+  const value = opts[name];
+  if (value === true) throw new StandupError(`--${name} needs a value`);
+  return value;
+}
+
+// ------------------------------------------------------------------- git/env
+// Runs git (or gh) without a shell. Returns stdout, or null when the command fails.
+function run(file, args) {
+  try {
+    return execFileSync(file, args, {
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+    });
+  } catch {
+    return null;
+  }
+}
+
+function gitBranch() {
+  const out = run("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
+  return out ? out.trim() : null;
+}
+
+function agentName() {
+  const raw =
+    flag("agent") || process.env.STANDUP_AGENT || gitBranch() || "agent";
+  const name = String(raw).trim();
+  if (!/^[^\s—]+$/.test(name)) {
+    throw new StandupError(`invalid agent name "${name}": use one word without spaces or em dashes`);
+  }
+  return name;
+}
+
+// The room is shared by all worktrees: it sits in the git common directory,
+// which is outside every working tree and is never committed.
+function roomFile() {
+  const override = process.env.OMC_STANDUP_FILE;
+  if (override) return resolve(override);
+  const common = run("git", ["rev-parse", "--git-common-dir"]);
+  if (common === null) {
+    throw new StandupError("not inside a git repository; set OMC_STANDUP_FILE to choose the room file");
+  }
+  return join(resolve(common.trim()), "omc-standup", "STANDUP.md");
+}
+
+async function exists(p) {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function requireRoom() {
+  const file = roomFile();
+  if (!(await exists(file))) {
+    throw new StandupError(`no room at ${file}; run "open" first`);
+  }
+  return file;
+}
+
+function nowIso() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---------------------------------------------------------------------- lock
+// mkdir is the atomic primitive. A lock directory older than LOCK_STALE_MS is
+// moved aside by rename, so only one racer can claim a given stale lock.
+async function acquireLock(lock) {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      await mkdir(lock);
+      return true;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+    if (!(await takeOverStaleLock(lock))) {
+      if (Date.now() >= deadline) return false;
+      await sleep(LOCK_RETRY_MS);
+    }
+  }
+}
+
+// Returns true when the lock vanished or was moved aside, so acquisition may
+// retry at once. Returns false when the lock is fresh and must be waited for.
+async function takeOverStaleLock(lock) {
+  let ageMs;
+  try {
+    ageMs = Date.now() - (await stat(lock)).mtimeMs;
+  } catch {
+    return true;
+  }
+  if (ageMs < LOCK_STALE_MS) return false;
+
+  const aside = `${lock}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    await rename(lock, aside);
+  } catch {
+    return true;
+  }
+  // Another writer may have re-created the lock between stat and rename. A
+  // fresh directory was a live lock: put it back if the lock path is still free.
+  const movedMs = await stat(aside).then(
+    (s) => s.mtimeMs,
+    () => 0,
+  );
+  if (Date.now() - movedMs < LOCK_STALE_MS) {
+    await rename(aside, lock).catch(() => rmdir(aside).catch(() => {}));
+    return false;
+  }
+  await rmdir(aside).catch(() => {});
+  return true;
+}
+
+async function withLock(file, fn) {
+  const lock = `${file}.lock`;
+  if (!(await acquireLock(lock))) {
+    throw new StandupError(`room is locked by another writer (${lock}); retry later`, 3);
+  }
+  try {
+    return await fn();
+  } finally {
+    await rmdir(lock).catch(() => {});
+  }
+}
+
+// ------------------------------------------------------------- room document
+// Split a room document into { yaml (raw text), body }.
+function splitDoc(text) {
+  const m = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (!m) return { yaml: "", body: text };
+  return { yaml: m[1], body: m[2] };
+}
+
+// Minimal front-matter readers (zero-dep; we only need a few fields).
+function yamlScalar(yaml, key) {
+  const re = new RegExp(`^${key}:\\s*(.*)$`, "m");
+  const m = yaml.match(re);
+  if (!m) return null;
+  const inline = m[1].trim();
+  // Block scalar (>- , >, | , |-): value is the indented lines that follow.
+  if (/^[|>][+-]?$/.test(inline)) {
+    const after = yaml.slice(m.index + m[0].length).split("\n").slice(1);
+    const lines = [];
+    for (const l of after) {
+      if (/^\s+\S/.test(l) || l.trim() === "") lines.push(l.trim());
+      else break;
+    }
+    return lines.join(" ").trim();
+  }
+  return inline.replace(/^["']|["']$/g, "");
+}
+
+function yamlList(yaml, key) {
+  // Matches:  key:\n  - a\n  - b   (until a non-indented line)
+  const re = new RegExp(`^${key}:\\s*\\n((?:\\s*-\\s*.+\\n?)*)`, "m");
+  const m = yaml.match(re);
+  if (!m) return [];
+  return m[1]
+    .split("\n")
+    .map((l) => l.replace(/^\s*-\s*/, "").trim())
+    .filter(Boolean);
+}
+
+// Parse chat turns: each starts with "### <agent> — <iso>".
+function parseTurns(body) {
+  const turns = [];
+  const re = /^###\s+(.+?)\s+—\s+(\S+)\s*$/gm;
+  let m;
+  const heads = [];
+  while ((m = re.exec(body))) {
+    heads.push({ agent: m[1].trim(), ts: m[2].trim(), idx: m.index, end: re.lastIndex });
+  }
+  for (let i = 0; i < heads.length; i++) {
+    const start = heads[i].end;
+    const stop = i + 1 < heads.length ? heads[i + 1].idx : body.length;
+    turns.push({
+      agent: heads[i].agent,
+      ts: heads[i].ts,
+      text: body.slice(start, stop).trim(),
+    });
+  }
+  return turns;
+}
+
+// Append a turn under "## Chat" while holding the lock. Adds the author to
+// participants if missing. Refuses to write once the room is closed.
+async function appendTurn(file, { agent, message, agree }) {
+  await withLock(file, async () => {
+    const { yaml, body } = splitDoc(await readFile(file, "utf8"));
+    if (yamlScalar(yaml, "status") === "agreed") {
+      throw new StandupError("room is closed (status: agreed)", 2);
+    }
+
+    let newYaml = yaml;
+    const participants = yamlList(yaml, "participants");
+    if (!participants.includes(agent)) {
+      newYaml = yaml.replace(
+        /^participants:\s*\n((?:\s*-\s*.+\n?)*)/m,
+        (full) => full.replace(/\n?$/, `\n  - ${agent}\n`),
+      );
+      if (newYaml === yaml) {
+        newYaml = yaml.trimEnd() + `\nparticipants:\n  - ${agent}\n`;
+      }
+    }
+
+    let block = `\n### ${agent} — ${nowIso()}\n\n${message.trim()}\n`;
+    if (agree) block += `\nAGREE: ${agree.trim()}\n`;
+
+    let newBody = body;
+    if (!/^##\s+Chat\s*$/m.test(newBody)) newBody += `\n## Chat\n`;
+    newBody = newBody.replace(/\s*$/, "\n") + block;
+
+    await writeFile(file, `---\n${newYaml.replace(/\n?$/, "\n")}---\n${newBody}`);
+  });
+}
+
+// -------------------------------------------------------------------- helpers
+// Parse a time window like "1h", "4h", "24h", "7d", "30m", "2w" into
+// milliseconds. "all" / "any" / "none" (or nothing) → null, meaning no filter.
+// Anything unrecognized → null with a warning, so a typo widens rather than
+// silently hiding worktrees.
+function parseWindowMs(s) {
+  if (!s || s === true) return null;
+  const v = String(s).trim().toLowerCase();
+  if (v === "all" || v === "any" || v === "none" || v === "*") return null;
+  const m = v.match(/^(\d+)\s*([mhdw])$/);
+  if (!m) {
+    console.error(`standup: unrecognized window "${s}" — showing all`);
+    return null;
+  }
+  const unit = { m: 60e3, h: 3600e3, d: 86400e3, w: 604800e3 }[m[2]];
+  return Number(m[1]) * unit;
+}
+
+// Human-friendly "time since" for a unix-ms timestamp.
+function humanAge(ms) {
+  if (!ms) return "unknown";
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+
+// The most recent moment a worktree saw work: the newest of its last commit
+// time and any uncommitted change (staged, modified, or untracked). Returns
+// unix ms, or 0 when nothing can be determined.
+function worktreeActivityMs(path) {
+  let last = 0;
+  const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
+  if (sec && sec.trim()) last = Math.max(last, Number(sec.trim()) * 1000);
+  const out = run("git", ["-C", path, "status", "--porcelain"]);
+  if (out === null) return last;
+  for (const line of out.split("\n")) {
+    if (!line.trim()) continue;
+    // porcelain rows are "XY <path>" or, for renames, "XY old -> new".
+    let p = line.slice(3).trim();
+    const arrow = p.indexOf(" -> ");
+    if (arrow >= 0) p = p.slice(arrow + 4);
+    p = p.replace(/^"|"$/g, "");
+    try {
+      const mt = statSync(join(path, p)).mtimeMs;
+      if (mt > last) last = mt;
+    } catch {}
+  }
+  return last;
+}
+
+// List git worktrees as { branch, path }. Skips detached / bare entries.
+function gitWorktrees() {
+  const out = run("git", ["worktree", "list", "--porcelain"]);
+  if (out === null) return [];
+  const items = [];
+  let cur = {};
+  for (const line of out.split("\n")) {
+    if (line.startsWith("worktree ")) cur = { path: line.slice(9).trim() };
+    else if (line.startsWith("branch "))
+      cur.branch = line.slice(7).replace("refs/heads/", "").trim();
+    else if (line.trim() === "") {
+      if (cur.path && cur.branch) items.push(cur);
+      cur = {};
+    }
+  }
+  if (cur.path && cur.branch) items.push(cur);
+  return items;
+}
+
+// Open PRs via the gh CLI. Returns null when gh is unavailable, unauthenticated,
+// or the repository has no GitHub remote.
+function ghPRs() {
+  const out = run("gh", [
+    "pr", "list", "--state", "open", "--limit", "200",
+    "--json", "number,title,headRefName,updatedAt,author,isDraft",
+  ]);
+  if (out === null) return null;
+  try {
+    return JSON.parse(out);
+  } catch {
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------ commands
+async function cmdPRs() {
+  const prs = ghPRs();
+  if (prs == null) {
+    console.error("standup: gh unavailable, unauthenticated, or no GitHub remote; no PRs listed (try `gh auth login`)");
+  }
+  const windowMs = parseWindowMs(flag("since"));
+  const now = Date.now();
+  let rows = (prs ?? []).map((p) => ({
+    number: p.number,
+    title: p.title,
+    branch: p.headRefName,
+    author: p.author?.login || "",
+    isDraft: !!p.isDraft,
+    updatedAt: p.updatedAt || null,
+    updatedMs: p.updatedAt ? Date.parse(p.updatedAt) : 0,
+    age: p.updatedAt ? humanAge(Date.parse(p.updatedAt)) : "unknown",
+  }));
+  if (windowMs != null) rows = rows.filter((p) => p.updatedMs && now - p.updatedMs <= windowMs);
+  rows.sort((a, b) => b.updatedMs - a.updatedMs);
+  if (opts.json) {
+    console.log(JSON.stringify(rows, null, 2));
+    return;
+  }
+  if (!rows.length) {
+    console.error(windowMs != null ? `no open PRs updated within "${opts.since}"` : `no open PRs`);
+    return;
+  }
+  for (const p of rows) {
+    const draft = p.isDraft ? " [draft]" : "";
+    console.log(`#${p.number}\t${p.age.padEnd(8)}\t${p.branch}\t${p.title}${draft}`);
+  }
+}
+
+async function cmdWorktrees() {
+  const here = process.cwd();
+  const windowMs = parseWindowMs(flag("since"));
+  const now = Date.now();
+  let rows = gitWorktrees().map((w) => {
+    const activityMs = worktreeActivityMs(w.path);
+    return {
+      branch: w.branch,
+      path: w.path,
+      current: w.path === here,
+      lastActivity: activityMs
+        ? new Date(activityMs).toISOString().replace(/\.\d{3}Z$/, "Z")
+        : null,
+      lastActivityMs: activityMs,
+      age: humanAge(activityMs),
+    };
+  });
+  // Scope to the window (commits OR uncommitted edits inside it), newest first.
+  if (windowMs != null) {
+    rows = rows.filter((w) => w.lastActivityMs && now - w.lastActivityMs <= windowMs);
+  }
+  rows.sort((a, b) => (b.lastActivityMs || 0) - (a.lastActivityMs || 0));
+
+  if (opts.json) {
+    console.log(JSON.stringify(rows, null, 2));
+    return;
+  }
+  if (!rows.length) {
+    console.error(
+      windowMs != null
+        ? `no worktrees active within "${opts.since}"; widen the window or use --since all`
+        : `no worktrees found`,
+    );
+    return;
+  }
+  for (const w of rows) {
+    const mine = w.current ? "  (current)" : "";
+    console.log(`${w.age.padEnd(8)}\t${w.branch}\t${w.path}${mine}`);
+  }
+}
+
+async function cmdOpen() {
+  const agent = agentName();
+  const goal = flag("goal");
+  const prompt = flag("prompt");
+  if (!goal || !prompt) throw new StandupError("open needs --goal and --prompt");
+
+  const file = roomFile();
+  if (await exists(file)) {
+    if (!opts.force) {
+      throw new StandupError(`room exists: ${file} (use --force to rotate it aside)`, 2);
+    }
+    const archived = file.replace(/\.md$/, `-${nowIso().replace(/[:T]/g, "-").replace("Z", "")}.md`);
+    await rename(file, archived);
+    console.error(`rotated existing room to ${archived}`);
+  }
+  await mkdir(dirname(file), { recursive: true });
+  const ts = nowIso();
+  const fold = (s) => s.replace(/\s+/g, " ").trim();
+  // The opener does not join the room: participants are the agents that post.
+  const doc = `---
+channel: STANDUP
+opened_by: ${agent}
+opened_at: ${ts}
+status: open
+goal: >-
+  ${fold(goal)}
+prompt: >-
+  ${fold(prompt)}
+participants:
+protocol: |
+  1. Before each turn, READ the whole file. Only respond to messages posted
+     after your previous turn.
+  2. Append your turn at the end of "## Chat" as:
+         ### <agent> — <ISO-8601 UTC>
+         <your message>
+  3. To register consensus, include a line exactly: "AGREE: <deliverable>"
+  4. When every participant has an AGREE line for the same deliverable, the
+     facilitator appends "## SUMMATION" and sets status: agreed.
+  5. New agent joining? Add yourself to participants and say Hello in Chat.
+---
+
+# Standup — group chat
+
+The room is open. Post under **## Chat** following the protocol above.
+
+## Chat
+`;
+  await writeFile(file, doc);
+  console.log(`opened ${file} (opened by "${agent}")`);
+}
+
+async function cmdJoin() {
+  const agent = agentName();
+  const file = await requireRoom();
+  const message =
+    flag("message") || `Hello! I'm \`${agent}\`. Joining the room and listening.`;
+  await appendTurn(file, { agent, message });
+  console.log(`joined as "${agent}"`);
+}
+
+async function cmdPost() {
+  const agent = agentName();
+  const message = flag("message");
+  if (!message) throw new StandupError("post needs --message");
+  const file = await requireRoom();
+  await appendTurn(file, { agent, message, agree: flag("agree") });
+  console.log(`posted as "${agent}"`);
+}
+
+async function cmdAgree() {
+  const agent = agentName();
+  const deliverable = flag("deliverable");
+  if (!deliverable) throw new StandupError("agree needs --deliverable");
+  const file = await requireRoom();
+  await appendTurn(file, {
+    agent,
+    message: flag("message") || `I'm in. AGREE on the deliverable below.`,
+    agree: deliverable,
+  });
+  console.log(`agreed as "${agent}": ${deliverable}`);
+}
+
+async function cmdRead() {
+  const file = await requireRoom();
+  const { body } = splitDoc(await readFile(file, "utf8"));
+  let turns = parseTurns(body);
+  if (opts.since) {
+    // turns after the named agent's last post
+    let lastIdx = -1;
+    turns.forEach((t, i) => {
+      if (t.agent === flag("since")) lastIdx = i;
+    });
+    if (lastIdx >= 0) turns = turns.slice(lastIdx + 1);
+  }
+  if (opts.tail) {
+    const tail = Number(flag("tail"));
+    if (!Number.isInteger(tail) || tail < 1) throw new StandupError("--tail needs a positive integer");
+    turns = turns.slice(-tail);
+  }
+  for (const t of turns) console.log(`### ${t.agent} — ${t.ts}\n${t.text}\n`);
+}
+
+async function cmdStatus() {
+  const file = await requireRoom();
+  const { yaml, body } = splitDoc(await readFile(file, "utf8"));
+  const participants = yamlList(yaml, "participants");
+  const status = yamlScalar(yaml, "status") || "open";
+  const turns = parseTurns(body);
+  // latest AGREE per agent
+  const agreeByAgent = new Map();
+  for (const t of turns) {
+    const m = t.text.match(/^AGREE:\s*(.+)$/m);
+    if (m) agreeByAgent.set(t.agent, m[1].trim());
+  }
+  const norm = (s) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  const agreedValues = participants.map((p) => agreeByAgent.get(p) || null);
+  const allAgreed =
+    participants.length > 0 &&
+    agreedValues.every(Boolean) &&
+    new Set(agreedValues.map(norm)).size === 1;
+  console.log(`channel : ${file}`);
+  console.log(`status  : ${status}`);
+  console.log(`goal    : ${yamlScalar(yaml, "goal") || "(see file)"}`);
+  console.log(`turns   : ${turns.length}`);
+  console.log(`participants (${participants.length}):`);
+  for (const p of participants) {
+    const a = agreeByAgent.get(p);
+    console.log(`  - ${p}${a ? `  AGREE: ${a}` : "  no agree yet"}`);
+  }
+  console.log(`consensus: ${allAgreed}`);
+}
+
+async function cmdSummation() {
+  const agent = agentName();
+  const text = flag("text");
+  if (!text) throw new StandupError("summation needs --text");
+  const file = await requireRoom();
+  await withLock(file, async () => {
+    const { yaml, body } = splitDoc(await readFile(file, "utf8"));
+    if (yamlScalar(yaml, "status") === "agreed") {
+      throw new StandupError("room is already closed (status: agreed)", 2);
+    }
+    const newYaml = yaml.replace(/^status:\s*.+$/m, "status: agreed");
+    const block = `\n## SUMMATION\n\n_by ${agent} — ${nowIso()}_\n\n${text.trim()}\n`;
+    await writeFile(
+      file,
+      `---\n${newYaml.replace(/\n?$/, "\n")}---\n${body.replace(/\s*$/, "\n")}${block}`,
+    );
+  });
+  console.log(`summation written; status → agreed`);
+}
+
+const USAGE = `standup — markdown group chat for multiple coding agents
+
+usage: standup <command> [--flags]
+
+  open      --goal "..." --prompt "..." [--force]   create the room; --force rotates the old one aside
+  worktrees [--since 4h] [--json]                   worktrees newest first; --since keeps those active in the window
+  prs       [--since 4h] [--json]                   open GitHub PRs via gh, newest first (empty without gh)
+  join      [--agent N] [--message "..."]           add yourself and say hello
+  post      --message "..." [--agree "..."] [--agent N]   append a turn
+  agree     --deliverable "..." [--agent N]         append an AGREE turn
+  read      [--tail N] [--since AGENT]              print the chat
+  status                                            participants, AGREEs and consensus
+  summation --text "..." [--agent N]                write the SUMMATION and close the room
+
+agent defaults to STANDUP_AGENT, then your git branch.
+room defaults to <git-common-dir>/omc-standup/STANDUP.md; override with OMC_STANDUP_FILE.
+exit codes: 0 ok, 1 usage or error, 2 refused (room exists or closed), 3 lock held by another writer.`;
+
+const table = {
+  open: cmdOpen,
+  worktrees: cmdWorktrees,
+  prs: cmdPRs,
+  join: cmdJoin,
+  post: cmdPost,
+  agree: cmdAgree,
+  read: cmdRead,
+  status: cmdStatus,
+  summation: cmdSummation,
+};
+
+if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+  console.log(USAGE);
+  process.exitCode = cmd ? 0 : 1;
+} else if (!Object.hasOwn(table, cmd)) {
+  console.error(`standup: unknown command "${cmd}"\n\n${USAGE}`);
+  process.exitCode = 1;
+} else {
+  try {
+    await table[cmd]();
+  } catch (err) {
+    console.error(`standup: ${err.message}`);
+    process.exitCode = err instanceof StandupError ? err.code : 1;
+  }
+}

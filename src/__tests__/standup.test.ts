@@ -1,0 +1,294 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const STANDUP = join(REPO_ROOT, 'skills', 'standup', 'scripts', 'standup.mjs');
+const SKILL_MD = join(REPO_ROOT, 'skills', 'standup', 'SKILL.md');
+const AGENT_BRIEF = join(REPO_ROOT, 'skills', 'standup', 'agent-brief.md');
+const posixIt = process.platform === 'win32' ? it.skip : it;
+
+const GIT_IDENTITY = {
+  GIT_AUTHOR_NAME: 'Standup Test',
+  GIT_AUTHOR_EMAIL: 'standup@example.test',
+  GIT_COMMITTER_NAME: 'Standup Test',
+  GIT_COMMITTER_EMAIL: 'standup@example.test',
+};
+
+let tempRoots: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempRoots) rmSync(dir, { recursive: true, force: true });
+  tempRoots = [];
+});
+
+function tempRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-standup-'));
+  tempRoots.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[], env: Record<string, string> = {}): string {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    env: { ...process.env, ...GIT_IDENTITY, ...env },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function commitAt(cwd: string, message: string, epochSeconds: number): void {
+  const date = `@${epochSeconds} +0000`;
+  git(cwd, ['commit', '-q', '-m', message], { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
+}
+
+// A repository with one commit on its default branch.
+function makeRepo(root: string): string {
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  git(repo, ['init', '-q']);
+  writeFileSync(join(repo, 'README.md'), 'base\n');
+  git(repo, ['add', 'README.md']);
+  commitAt(repo, 'init', Math.floor(Date.now() / 1000) - 10_800);
+  return repo;
+}
+
+// A repository with two extra worktrees on feat-a and feat-b, committed an hour apart.
+function makeWorktreeRepo(): { repo: string; wtA: string; wtB: string; mainBranch: string } {
+  const root = tempRoot();
+  const repo = makeRepo(root);
+  const now = Math.floor(Date.now() / 1000);
+  const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+
+  const wtA = join(root, 'wt-a');
+  git(repo, ['worktree', 'add', '-q', '-b', 'feat-a', wtA]);
+  writeFileSync(join(wtA, 'a.txt'), 'a\n');
+  git(wtA, ['add', 'a.txt']);
+  commitAt(wtA, 'feat a', now - 7_200);
+
+  const wtB = join(root, 'wt-b');
+  git(repo, ['worktree', 'add', '-q', '-b', 'feat-b', wtB]);
+  writeFileSync(join(wtB, 'b.txt'), 'b\n');
+  git(wtB, ['add', 'b.txt']);
+  commitAt(wtB, 'feat b', now - 3_600);
+
+  return { repo, wtA, wtB, mainBranch };
+}
+
+function roomPath(repo: string): string {
+  return join(repo, '.git', 'omc-standup', 'STANDUP.md');
+}
+
+interface RunResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+function childEnv(extra: Record<string, string>, path?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.OMC_STANDUP_FILE;
+  delete env.STANDUP_AGENT;
+  delete env.OMC_STANDUP_LOCK_STALE_MS;
+  if (path !== undefined) env.PATH = path;
+  Object.assign(env, extra);
+  return env;
+}
+
+function standup(cwd: string, args: string[], extra: Record<string, string> = {}, path?: string): RunResult {
+  const result = spawnSync(process.execPath, [STANDUP, ...args], {
+    cwd,
+    env: childEnv(extra, path),
+    encoding: 'utf8',
+  });
+  return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+}
+
+function standupAsync(cwd: string, args: string[]): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [STANDUP, ...args], {
+      cwd,
+      env: childEnv({}),
+      stdio: 'ignore',
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code ?? -1));
+  });
+}
+
+function openRoom(repo: string, goal = 'G', prompt = 'P'): void {
+  const result = standup(repo, ['open', '--agent', 'facilitator', '--goal', goal, '--prompt', prompt]);
+  expect(result.status, result.stderr).toBe(0);
+}
+
+describe('standup skill: worktrees and prs', () => {
+  it('lists the main worktree and two extra worktrees, newest activity first', () => {
+    const { repo, mainBranch } = makeWorktreeRepo();
+    const result = standup(repo, ['worktrees', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{
+      path: string;
+      branch: string;
+      lastActivity: string | null;
+      lastActivityMs: number;
+    }>;
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.branch)).toEqual(['feat-b', 'feat-a', mainBranch]);
+    for (const row of rows) {
+      expect(typeof row.path).toBe('string');
+      expect(row.lastActivity).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    }
+  });
+
+  posixIt('returns open PRs from gh in PATH, and an empty list with a warning without gh', () => {
+    const { repo } = makeWorktreeRepo();
+    const bin = join(tempRoot(), 'bin');
+    mkdirSync(bin);
+    const fakeGh = join(bin, 'gh');
+    const pr = [
+      { number: 7, title: 'Fix', headRefName: 'fix-7', updatedAt: new Date().toISOString(), author: { login: 'x' }, isDraft: false },
+    ];
+    writeFileSync(fakeGh, `#!/bin/sh\ncat <<'EOF'\n${JSON.stringify(pr)}\nEOF\n`);
+    chmodSync(fakeGh, 0o755);
+
+    const withGh = standup(repo, ['prs', '--json'], {}, `${bin}:${process.env.PATH ?? ''}`);
+    expect(withGh.status, withGh.stderr).toBe(0);
+    const rows = JSON.parse(withGh.stdout) as Array<{ number: number; branch: string }>;
+    expect(rows).toEqual([expect.objectContaining({ number: 7, branch: 'fix-7' })]);
+
+    const emptyBin = join(tempRoot(), 'empty');
+    mkdirSync(emptyBin);
+    const withoutGh = standup(repo, ['prs', '--json'], {}, emptyBin);
+    expect(withoutGh.status, withoutGh.stderr).toBe(0);
+    expect(JSON.parse(withoutGh.stdout)).toEqual([]);
+    expect(withoutGh.stderr).toContain('gh unavailable');
+  });
+});
+
+describe('standup skill: room protocol', () => {
+  it('shares one room across worktrees and reports consensus when the AGREE texts match', () => {
+    const { repo, wtA, wtB } = makeWorktreeRepo();
+    openRoom(repo, 'G', 'P');
+
+    expect(standup(repo, ['post', '--agent', 'a', '--message', 'm1']).status).toBe(0);
+    expect(standup(wtB, ['post', '--agent', 'b', '--message', 'm2', '--agree', 'X']).status).toBe(0);
+    expect(standup(wtA, ['agree', '--agent', 'a', '--deliverable', 'X']).status).toBe(0);
+
+    const status = standup(repo, ['status']);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain('participants (2):');
+    expect(status.stdout.match(/AGREE: X/g)).toHaveLength(2);
+    expect(status.stdout).toContain('consensus: true');
+  });
+
+  it('keeps all eight turns when eight posts run at the same time, and removes the lock', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+
+    const codes = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => standupAsync(repo, ['post', '--agent', `agent-${i}`, '--message', `message ${i}`])),
+    );
+
+    expect(codes).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc.match(/^### /gm)).toHaveLength(8);
+    expect(existsSync(`${roomPath(repo)}.lock`)).toBe(false);
+  }, 30_000);
+
+  it('takes over a lock directory older than the stale threshold', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    mkdirSync(lock);
+    const sixtySecondsAgo = new Date(Date.now() - 60_000);
+    utimesSync(lock, sixtySecondsAgo, sixtySecondsAgo);
+
+    const result = standup(repo, ['post', '--agent', 'late', '--message', 'written after takeover']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(roomPath(repo), 'utf8')).toContain('written after takeover');
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('exits 3 and leaves the room untouched when a fresh lock outlasts the wait time', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    mkdirSync(lock);
+    const before = readFileSync(roomPath(repo), 'utf8');
+
+    const result = standup(repo, ['post', '--agent', 'blocked', '--message', 'never written']);
+
+    expect(result.status).toBe(3);
+    expect(readFileSync(roomPath(repo), 'utf8')).toBe(before);
+    rmSync(lock, { recursive: true, force: true });
+  }, 30_000);
+
+  it('closes the room with a SUMMATION and refuses later turns with exit 2', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+
+    const summation = standup(repo, ['summation', '--agent', 'facilitator', '--text', 'T-SUMMARY']);
+    expect(summation.status, summation.stderr).toBe(0);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc).toMatch(/^status: agreed$/m);
+    expect(doc).toContain('## SUMMATION');
+    expect(doc).toContain('T-SUMMARY');
+
+    const late = standup(repo, ['post', '--agent', 'late', '--message', 'too late']);
+    expect(late.status).toBe(2);
+  });
+
+  it('refuses open over an existing room without --force, and --force rotates the old room aside', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo, 'FIRST-GOAL', 'P');
+
+    const refused = standup(repo, ['open', '--agent', 'facilitator', '--goal', 'SECOND-GOAL', '--prompt', 'P']);
+    expect(refused.status).toBe(2);
+
+    const forced = standup(repo, ['open', '--agent', 'facilitator', '--goal', 'SECOND-GOAL', '--prompt', 'P', '--force']);
+    expect(forced.status, forced.stderr).toBe(0);
+    expect(readFileSync(roomPath(repo), 'utf8')).toContain('SECOND-GOAL');
+
+    const dir = dirname(roomPath(repo));
+    const archived = readdirSync(dir).filter((name) => name !== 'STANDUP.md' && name.startsWith('STANDUP-'));
+    expect(archived).toHaveLength(1);
+    expect(readFileSync(join(dir, archived[0]), 'utf8')).toContain('FIRST-GOAL');
+  });
+});
+
+describe('standup skill: bundled files', () => {
+  it('SKILL.md names the explore subagent, keeps no /do reference and ships the brief', () => {
+    const skill = readFileSync(SKILL_MD, 'utf8');
+    expect(skill).toContain('oh-my-claudecode:explore');
+    expect(skill).not.toContain('/do');
+    expect(existsSync(AGENT_BRIEF)).toBe(true);
+    expect(readFileSync(AGENT_BRIEF, 'utf8')).not.toContain('/do');
+  });
+});
+
+describe('standup entry point: Windows executable search', () => {
+  // The script runs git and gh with the room's working tree as cwd, so it must harden the search
+  // before its first spawn. It lives under scripts/ so the repo-wide entry point test covers it.
+  it('lives in skills/standup/scripts and hardens the executable search before the first spawn', () => {
+    expect(existsSync(STANDUP)).toBe(true);
+    const source = readFileSync(STANDUP, 'utf8');
+    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from ["']\.\.\/\.\.\/\.\.\/scripts\/lib\/windows-search\.mjs["'];$/m);
+    expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
+    expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf('execFileSync('));
+  });
+});

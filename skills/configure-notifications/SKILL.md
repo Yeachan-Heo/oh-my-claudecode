@@ -777,6 +777,22 @@ Env vars are auto-detected by the notification system without needing `.omc-conf
 
 ---
 
+## Escalations
+
+`omc escalate` records a problem at MEDIUM, HIGH, or CRITICAL and sends it by severity. Run it from Bash when something needs the user's attention:
+
+```bash
+omc escalate -s high "Build is red on main" --source ci
+omc escalate list --unacked
+omc escalate ack <id> --note "looking into it"
+omc escalate stale --dry-run
+omc escalate close <id> --reason "fixed"
+```
+
+Routes per severity are set in the `escalation` section of `.omc-config.json` (`routes`: `inbox`, `telegram`, `discord`, `slack`, `webhook`). The `inbox` route shows the entry at the next session start. A platform sends only when its own notification config is enabled and its activation flag is set for the session.
+
+Set `OMC_ESCALATION=1` to show the unacknowledged escalations at session start and to re-escalate stale ones at each start. An acknowledged entry leaves the session view; it is closed with `omc escalate close`. An unacknowledged entry that has not been raised for `stale_threshold_minutes` (default 240) rises one level, up to `max_reescalations` (default 2). Each raise restarts the threshold, so the next level comes one threshold after the previous one.
+
 ## Platform Activation Flags
 
 All notification platforms require activation via CLI flags per session:

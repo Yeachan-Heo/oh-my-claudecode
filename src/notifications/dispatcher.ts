@@ -809,8 +809,12 @@ export async function dispatchNotifications(
   event: NotificationEvent,
   payload: NotificationPayload,
   platformMessages?: Map<NotificationPlatform, string>,
+  /** When given, only these platforms are sent to; omitted means every configured platform. */
+  platforms?: readonly NotificationPlatform[],
 ): Promise<DispatchResult> {
   const promises: Promise<NotificationResult>[] = [];
+  const allowed = (platform: NotificationPlatform): boolean =>
+    !platforms || platforms.includes(platform);
 
   /** Get payload for a platform, using per-platform message if available. */
   const payloadFor = (platform: NotificationPlatform): NotificationPayload =>
@@ -824,7 +828,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (discordConfig?.enabled) {
+  if (discordConfig?.enabled && allowed("discord")) {
     promises.push(sendDiscord(discordConfig, payloadFor("discord")));
   }
 
@@ -834,7 +838,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (telegramConfig?.enabled) {
+  if (telegramConfig?.enabled && allowed("telegram")) {
     promises.push(sendTelegram(telegramConfig, payloadFor("telegram")));
   }
 
@@ -844,7 +848,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (slackConfig?.enabled) {
+  if (slackConfig?.enabled && allowed("slack")) {
     promises.push(sendSlack(slackConfig, payloadFor("slack")));
   }
 
@@ -854,7 +858,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (webhookConfig?.enabled) {
+  if (webhookConfig?.enabled && allowed("webhook")) {
     promises.push(sendWebhook(webhookConfig, payloadFor("webhook")));
   }
 
@@ -865,7 +869,7 @@ export async function dispatchNotifications(
       config,
       event,
     );
-  if (discordBotConfig?.enabled) {
+  if (discordBotConfig?.enabled && allowed("discord-bot")) {
     promises.push(sendDiscordBot(discordBotConfig, payloadFor("discord-bot")));
   }
 
@@ -876,7 +880,7 @@ export async function dispatchNotifications(
       config,
       event,
     );
-  if (slackBotConfig?.enabled) {
+  if (slackBotConfig?.enabled && allowed("slack-bot")) {
     promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
   }
 
@@ -886,7 +890,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (feishuConfig?.enabled) {
+  if (feishuConfig?.enabled && allowed("feishu")) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
   }
 

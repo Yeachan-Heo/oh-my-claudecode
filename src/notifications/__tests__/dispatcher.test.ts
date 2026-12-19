@@ -1287,6 +1287,86 @@ describe("dispatchNotifications", () => {
     expect(result.results[0].platform).toBe("discord-bot");
   });
 
+  it("platforms sends only to the listed platform when slack and discord are both configured", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" },
+      discord: { enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" },
+    };
+    const result = await dispatchNotifications(config, "session-end", basePayload, undefined, ["discord"]);
+    expect(result.results.map((r) => r.platform)).toEqual(["discord"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://discord.com/api/webhooks/123/abc"]);
+  });
+
+  it("platforms keeps discord and discord-bot apart, and slack and slack-bot apart", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      discord: { enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" },
+      "discord-bot": { enabled: true, botToken: "test-token", channelId: "123456" },
+      slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" },
+      "slack-bot": { enabled: true, botToken: "xoxb-test-token", channelId: "C123456" },
+    };
+
+    const discordBot = await dispatchNotifications(config, "session-end", basePayload, undefined, ["discord-bot"]);
+    expect(discordBot.results.map((r) => r.platform)).toEqual(["discord-bot"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).not.toContain("https://discord.com/api/webhooks/123/abc");
+
+    vi.mocked(fetch).mockClear();
+    const discord = await dispatchNotifications(config, "session-end", basePayload, undefined, ["discord"]);
+    expect(discord.results.map((r) => r.platform)).toEqual(["discord"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://discord.com/api/webhooks/123/abc"]);
+
+    vi.mocked(fetch).mockClear();
+    const slackBot = await dispatchNotifications(config, "session-end", basePayload, undefined, ["slack-bot"]);
+    expect(slackBot.results.map((r) => r.platform)).toEqual(["slack-bot"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://slack.com/api/chat.postMessage"]);
+
+    vi.mocked(fetch).mockClear();
+    const slack = await dispatchNotifications(config, "session-end", basePayload, undefined, ["slack"]);
+    expect(slack.results.map((r) => r.platform)).toEqual(["slack"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://hooks.slack.com/services/T00/B00/xxx"]);
+  });
+
+  it("platforms sends to the webhook and leaves a telegram platform alone when only webhook is listed", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      webhook: { enabled: true, url: "https://hooks.example.test/x" },
+      // An invalid token: the telegram send refuses before any network call.
+      telegram: { enabled: true, botToken: "not-a-token", chatId: "1" },
+    };
+    const webhookOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["webhook"]);
+    expect(webhookOnly.results.map((r) => r.platform)).toEqual(["webhook"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://hooks.example.test/x"]);
+
+    vi.mocked(fetch).mockClear();
+    const telegramOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["telegram"]);
+    expect(telegramOnly.results.map((r) => r.platform)).toEqual(["telegram"]);
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("an empty platforms list sends nothing", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" },
+    };
+    const result = await dispatchNotifications(config, "session-end", basePayload, undefined, []);
+    expect(result).toEqual({ event: "session-end", results: [], anySuccess: false });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("platforms keeps Feishu out unless it is listed", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      feishu: { enabled: true },
+      webhook: { enabled: true, url: "https://hooks.example.test/x" },
+    };
+    const webhookOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["webhook"]);
+    expect(webhookOnly.results.map((r) => r.platform)).toEqual(["webhook"]);
+
+    const none = await dispatchNotifications(config, "session-end", basePayload, undefined, []);
+    expect(none.results).toEqual([]);
+  });
+
   it("completes within timeout when sends resolve quickly", async () => {
     const config: NotificationConfig = {
       enabled: true,

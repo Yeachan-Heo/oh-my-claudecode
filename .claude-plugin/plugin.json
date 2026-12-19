@@ -18,6 +18,7 @@
   "skills": [
     "./skills/accounts/",
     "./skills/agent-doc-discipline/",
+    "./skills/agent-topology/",
     "./skills/ai-slop-cleaner/",
     "./skills/architect/",
     "./skills/architecture-survey/",
@@ -93,6 +94,7 @@
     "./skills/skill/",
     "./skills/skillify/",
     "./skills/stacked-delivery/",
+    "./skills/standup/",
     "./skills/statechart/",
     "./skills/task-list/",
     "./skills/tdd/",
@@ -103,6 +105,7 @@
     "./skills/typescript-best-practices/",
     "./skills/ultragoal/",
     "./skills/verify/",
+    "./skills/video-pipeline/",
     "./skills/visual-verdict/",
     "./skills/what-did-i-get-done/",
     "./skills/why/",

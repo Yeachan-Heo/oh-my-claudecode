@@ -1,0 +1,567 @@
+/* global process, Buffer, URL, setTimeout, clearTimeout */
+// Acceptance tests of the mixture-of-agents presets in the local provider proxy. Each case
+// starts a real detached server against a fake provider on 127.0.0.1 and talks to it over HTTP.
+// The fake provider records every request; reference models, the aggregator and the model list
+// are answered by the fake, so no test needs a live endpoint or an account.
+import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
+const { describePresets } = require('../../../scripts/provider/lib/moa.cjs');
+
+const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
+const CLIENT_CREDENTIAL = 'client-placeholder-credential';
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function waitFor(check, ms = 5000, step = 50) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) return value;
+    await sleep(step);
+  }
+}
+
+// Server processes (command line carries `_serve`) whose command line mentions the directory.
+function serverProcesses(dir) {
+  const found = [];
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const cmdline = readFileSync(`/proc/${name}/cmdline`, 'utf8');
+      if (cmdline.includes('_serve') && cmdline.includes('provider-proxy') && cmdline.includes(dir)) found.push(Number(name));
+    } catch { /* process gone */ }
+  }
+  return found;
+}
+
+function killServers(dir) {
+  for (const pid of serverProcesses(dir)) {
+    for (const target of [-pid, pid]) {
+      try {
+        process.kill(target, 'SIGKILL');
+      } catch { /* gone */ }
+    }
+  }
+}
+
+const PRESETS = {
+  duo: {
+    reference_models: [{ model: 'ref-a' }, { model: 'ref-b' }],
+    aggregator: { model: 'agg' },
+    reference_temperature: 0.3,
+    aggregator_temperature: 0.7,
+  },
+  trio: {
+    reference_models: [{ model: 'ref-a' }, { model: 'ref-b' }],
+    aggregator: { model: 'agg' },
+    fanout: 'every_n:3',
+  },
+  quiet: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' }, enabled: false },
+};
+
+const message = (model) => ({
+  id: 'msg_test',
+  type: 'message',
+  role: 'assistant',
+  model,
+  content: [{ type: 'text', text: `answer from ${model}` }],
+  stop_reason: 'end_turn',
+  stop_sequence: null,
+  usage: { input_tokens: 1, output_tokens: 1 },
+});
+
+const user = (text) => ({ role: 'user', content: text });
+const toolUse = (id) => ({ role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: 'a.txt' } }] });
+const toolResult = (id) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'file body' }] });
+const moaBody = (model, messages) => ({ model, max_tokens: 256, system: 'S', tools: [{ name: 'Read' }], messages, stream: false });
+
+// The session of the requests of one conversation: the advice of its turns is shared by these requests only.
+const SESSION = { 'x-claude-code-session-id': 'session-1' };
+
+const isRef = (r) => ['ref-a', 'ref-b'].includes(r.json.model);
+const isAgg = (r) => r.json.model === 'agg';
+
+describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents presets', () => {
+  let tmp;
+  let counter = 0;
+  const fakes = [];
+
+  beforeAll(() => {
+    tmp = makeTmp('provider-moa-');
+  });
+  afterEach(async () => {
+    killServers(tmp.dir);
+    while (fakes.length) await fakes.pop().close();
+  });
+  afterAll(() => {
+    killServers(tmp.dir);
+    expect(serverProcesses(tmp.dir)).toEqual([]);
+    tmp.cleanup();
+  });
+
+  // Control command, asynchronous so the fake provider in this process keeps answering.
+  function run(args, { env = {}, timeoutMs = 40000 } = {}) {
+    return new Promise((done) => {
+      const child = spawn(process.execPath, [SCRIPT, ...args], {
+        env: { PATH: process.env.PATH, HOME: tmp.home, ...env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        done({ code, out, err });
+      });
+    });
+  }
+
+  // Fake provider: records every request. Chat requests whose model is in `failing` answer 500;
+  // `list` is the model list answered to GET (or 'fail' for a 500). `override(req, json)` may answer a chat request
+  // with { status, body, headers } instead.
+  function makeFake() {
+    const requests = [];
+    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], url: '', close: null, override: null };
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        const json = text ? JSON.parse(text) : null;
+        requests.push({ method: req.method, url: req.url, headers: req.headers, body: text, json });
+        const reply = (status, value, headers = {}) => {
+          res.writeHead(status, { 'content-type': 'application/json', ...headers });
+          res.end(JSON.stringify(value));
+        };
+        if (req.method === 'GET') {
+          if (fake.list === 'fail') return reply(500, { type: 'error' });
+          return reply(200, { data: fake.list });
+        }
+        const override = fake.override ? fake.override(req, json) : null;
+        if (override) return reply(override.status, override.body, override.headers);
+        if (fake.failing.has(json.model)) return reply(500, { type: 'error', error: { type: 'overloaded_error' } });
+        return reply(200, message(json.model));
+      });
+    });
+    return new Promise((done) => {
+      server.listen(0, '127.0.0.1', () => {
+        fake.url = `http://127.0.0.1:${server.address().port}`;
+        fake.close = () => new Promise((closed) => { server.closeAllConnections(); server.close(() => closed()); });
+        fakes.push(fake);
+        done(fake);
+      });
+    });
+  }
+
+  // A proxy started with --profile acme. `moaSwitch` puts OMC_MOA=1 into the server environment.
+  async function startMoa(name, { moa = { default_preset: 'duo', presets: PRESETS }, moaSwitch = true } = {}) {
+    counter++;
+    const dir = join(tmp.dir, `${name}-${counter}`);
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, proxy: { clientToken: 'none' }, moa });
+    const serverEnv = moaSwitch ? { ...env, OMC_MOA: '1' } : env;
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env: serverEnv });
+    expect(started.code, started.err).toBe(0);
+    return { dir, fake, env: serverEnv, stateDir: join(dir, 'state', 'proxy') };
+  }
+
+  const proxyPort = (c) => Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
+  const counters = (c) => JSON.parse(readFileSync(join(c.stateDir, 'counters.json'), 'utf8'));
+
+  function request(c, { method = 'POST', path = '/v1/messages', body, headers = {} } = {}) {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    return new Promise((done, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: proxyPort(c),
+        method,
+        path,
+        headers: {
+          authorization: `Bearer ${CLIENT_CREDENTIAL}`,
+          'content-type': 'application/json',
+          ...headers,
+          ...(payload === undefined ? {} : { 'content-length': Buffer.byteLength(payload) }),
+        },
+      }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { raw += d; });
+        res.on('end', () => {
+          let json = null;
+          try { json = JSON.parse(raw); } catch { /* not JSON */ }
+          done({ status: res.statusCode, text: raw, json });
+        });
+      });
+      req.on('error', reject);
+      req.end(payload);
+    });
+  }
+
+  it('(1) a preset calls the reference models without tools or system, then the aggregator gets the advice in its last user message', async () => {
+    const c = await startMoa('m1');
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+    const refs = c.fake.requests.filter(isRef);
+    expect(refs.map((r) => r.json.model).sort()).toEqual(['ref-a', 'ref-b']);
+    for (const r of refs) {
+      expect(r.json.tools).toBeUndefined();
+      expect(r.json.system).toBeUndefined();
+      expect(r.json.stream).toBe(false);
+      expect(r.json.temperature).toBe(0.3);
+    }
+    const agg = c.fake.requests.filter(isAgg);
+    expect(agg).toHaveLength(1);
+    expect(agg[0].json.tools).toEqual([{ name: 'Read' }]);
+    expect(agg[0].json.system).toBe('S');
+    expect(agg[0].json.temperature).toBe(0.7);
+    const last = agg[0].json.messages.at(-1);
+    expect(last.role).toBe('user');
+    expect(last.content[0]).toEqual({ type: 'text', text: 'plan X' });
+    const block = last.content.at(-1);
+    expect(block.type).toBe('text');
+    expect(block.text.startsWith('<moa-advice>')).toBe(true);
+    expect(block.text).toContain('answer from ref-a');
+    expect(block.text).toContain('answer from ref-b');
+  });
+
+  it('(2) a second request of the same turn with a tool_result gets no new reference calls and the same advice block', async () => {
+    const c = await startMoa('m2');
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', [user('plan X')]) });
+    const first = c.fake.requests.filter(isAgg)[0].json.messages.at(-1).content.at(-1);
+    const before = c.fake.requests.length;
+    const second = [user('plan X'), toolUse('t1'), toolResult('t1')];
+    const res = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', second) });
+    expect(res.status).toBe(200);
+    expect(c.fake.requests.length - before).toBe(1);
+    const agg = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1);
+    expect(agg.content.slice(0, -1)).toEqual(second[2].content);
+    expect(JSON.stringify(agg.content.at(-1))).toBe(JSON.stringify(first));
+  });
+
+  it('(3) a new user message starts a new turn: two new reference calls', async () => {
+    const c = await startMoa('m3');
+    await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    const before = c.fake.requests.length;
+    const messages = [user('plan X'), toolUse('t1'), toolResult('t1'), { role: 'assistant', content: [{ type: 'text', text: 'done' }] }, user('second question')];
+    const res = await request(c, { body: moaBody('claude-moa-duo', messages) });
+    expect(res.status).toBe(200);
+    expect(c.fake.requests.slice(before).filter(isRef)).toHaveLength(2);
+    expect(c.fake.requests.length - before).toBe(3);
+  });
+
+  it('(4) every_n:3 runs the references on requests 1, 4 and 7 of a turn; reference bodies carry text blocks only', async () => {
+    const c = await startMoa('m4');
+    const messages = [user('plan Y')];
+    const deltas = [];
+    for (let k = 1; k <= 7; k++) {
+      messages.push(toolUse(`t${k}`), toolResult(`t${k}`));
+      const before = c.fake.requests.length;
+      const res = await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', messages.slice()) });
+      expect(res.status).toBe(200);
+      deltas.push(c.fake.requests.length - before);
+    }
+    expect(deltas).toEqual([3, 1, 1, 3, 1, 1, 3]);
+    for (const r of c.fake.requests.filter(isRef)) {
+      for (const m of r.json.messages) {
+        if (typeof m.content === 'string') continue;
+        expect(m.content.every((b) => b.type === 'text')).toBe(true);
+      }
+    }
+  });
+
+  it('(5) a failing reference is left out: the aggregator gets the other advice and moa_degraded grows by one; with every reference failing the aggregator gets no advice', async () => {
+    const c = await startMoa('m5');
+    c.fake.failing.add('ref-b');
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    const agg = c.fake.requests.filter(isAgg)[0].json;
+    const text = agg.messages.at(-1).content.at(-1).text;
+    expect(text).toContain('answer from ref-a');
+    expect(text).not.toContain('answer from ref-b');
+    expect(await waitFor(async () => counters(c).moa_degraded === 1)).toBeTruthy();
+    expect(counters(c).moa_reference_calls).toBe(2);
+
+    c.fake.failing.add('ref-a');
+    const again = await request(c, { body: moaBody('claude-moa-duo', [user('plan Z')]) });
+    expect(again.status).toBe(200);
+    const bare = c.fake.requests.filter(isAgg).at(-1).json;
+    expect(JSON.stringify(bare)).not.toContain('<moa-advice>');
+    expect(await waitFor(async () => counters(c).moa_degraded === 2)).toBeTruthy();
+  });
+
+  it('(6) GET /v1/models adds the enabled presets to the upstream list; an upstream failure leaves only the presets', async () => {
+    const c = await startMoa('m6');
+    const listed = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
+    expect(listed.status).toBe(200);
+    expect(listed.json.data).toContainEqual({ id: 'claude-x' });
+    const duo = listed.json.data.find((m) => m.id === 'claude-moa-duo');
+    expect(duo.display_name).toBe('MoA duo');
+    expect(typeof duo.description).toBe('string');
+    expect(listed.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
+    const upstreamQuery = c.fake.requests.filter((r) => r.method === 'GET').at(-1).url;
+    expect(upstreamQuery).toBe('/v1/models?limit=1000');
+
+    c.fake.list = 'fail';
+    const degraded = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
+    expect(degraded.status).toBe(200);
+    expect(degraded.json.data.map((m) => m.id)).toEqual(['claude-moa-duo', 'claude-moa-trio']);
+  });
+
+  it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
+    const c = await startMoa('m7');
+    const body = moaBody('sonnet', [user('hello')]);
+    const res = await request(c, { body });
+    expect(res.status).toBe(200);
+    expect(c.fake.requests).toHaveLength(1);
+    expect(c.fake.requests[0].json).toEqual(body);
+  });
+
+  it('(8) without OMC_MOA a claude-moa- model gets 400 naming the switch, no upstream request; the model list is passed through unchanged', async () => {
+    const c = await startMoa('m8', { moaSwitch: false });
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(400);
+    expect(res.json.error.message).toContain('OMC_MOA');
+    expect(c.fake.requests).toHaveLength(0);
+    const listed = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
+    expect(listed.json).toEqual({ data: [{ id: 'claude-x' }] });
+  });
+
+  it('(9) the moa section is validated: a preset needs a reference and an aggregator, names are [a-z0-9-], default_preset must name a preset, references must name a defined profile; an unknown fanout means user_turn', () => {
+    counter++;
+    const load = (moa) => loadProfile(writeProfile(join(tmp.dir, `schema-${counter}-${Math.random().toString(36).slice(2)}`), { moa }).env).profile;
+    const single = (extra) => ({ presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' }, ...extra } } });
+
+    const sometimes = load(single({ fanout: 'sometimes' }));
+    expect(sometimes.moa.presets.duo.fanout).toBe('user_turn');
+    expect(sometimes.moa.presets.duo.enabled).toBe(true);
+    expect(load(single({ fanout: 'every_n:4' })).moa.presets.duo.fanout).toBe('every_n:4');
+    expect(load({ default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a', profile: 'acme' }], aggregator: { model: 'agg' } } } }).moa.default_preset).toBe('duo');
+    expect(load(undefined).moa.presets).toEqual({});
+
+    const bad = [
+      { presets: { duo: { reference_models: [], aggregator: { model: 'agg' } } } },
+      { presets: { duo: { reference_models: [{ model: 'ref-a' }] } } },
+      { presets: { 'Duo!': { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
+      { default_preset: 'nope', presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
+      { presets: { duo: { reference_models: [{ model: 'ref-a', profile: 'ghost' }], aggregator: { model: 'agg' } } } },
+    ];
+    for (const moa of bad) expect(() => load(moa), JSON.stringify(moa)).toThrow(/moa|ghost/);
+  });
+
+  it('(10) a reference with a profile field is called on that profile: its base URL and key; the key never reaches the log', async () => {
+    counter++;
+    const dir = join(tmp.dir, `profile-ref-${counter}`);
+    const main = await makeFake();
+    const other = await makeFake();
+    const mainKey = fakeKeyFile(dir);
+    const otherKey = fakeKeyFile(join(dir, 'other'), 'FAKE-KEY-OTHER-9876543210');
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: mainKey },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+        },
+        other: { baseUrl: other.url, apiKey: { file: otherKey }, models: model, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file, OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(other.requests).toHaveLength(1);
+    expect(other.requests[0].json.model).toBe('ref-b');
+    expect(other.requests[0].headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
+    expect(main.requests.filter(isRef).map((r) => r.json.model)).toEqual(['ref-a']);
+    const log = readFileSync(join(c.stateDir, 'proxy.log'), 'utf8');
+    expect(log).not.toContain('FAKE-KEY-OTHER-9876543210');
+  });
+
+  it('(11) omc moa list data: every preset with its enabled flag, the default marked, OMC_MOA shown, and the billing warning', () => {
+    counter++;
+    const { env } = writeProfile(join(tmp.dir, `list-${counter}`), { moa: { default_preset: 'duo', presets: PRESETS } });
+    const { profile } = loadProfile(env);
+    const on = describePresets(profile, { OMC_MOA: '1' });
+    expect(on.enabled).toBe(true);
+    expect(on.presets.map((p) => [p.name, p.enabled, p.default])).toEqual([['duo', true, true], ['trio', true, false], ['quiet', false, false]]);
+    expect(on.presets[0].references).toEqual(['ref-a', 'ref-b']);
+    expect(on.presets[0].aggregator).toBe('agg');
+    expect(on.warning).toMatch(/aggregator/);
+    expect(describePresets(profile, {}).enabled).toBe(false);
+  });
+
+  it('(12) with the account pool, the model list, the references and the aggregator carry the key of the picked account; a quota answer to the aggregator moves it to the other account', async () => {
+    counter++;
+    const dir = join(tmp.dir, `pool-${counter}`);
+    const main = await makeFake();
+    const keys = { alpha: 'FAKE-KEY-ALPHA-0001', beta: 'FAKE-KEY-BETA-0002' };
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const accounts = Object.entries(keys).map(([id, key]) => ({ id, label: id, type: 'api-key', key: { file: fakeKeyFile(join(dir, id), key) } }));
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          accounts,
+          accountPool: { enabled: true },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { default_preset: 'duo', presets: PRESETS },
+        },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file, OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    // The model list comes first: no account is benched yet, so the pool picks the account the references will use too.
+    const listed = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
+    expect(listed.status).toBe(200);
+    expect(listed.json.data).toContainEqual({ id: 'claude-x' });
+    const bearers = Object.values(keys).map((key) => `Bearer ${key}`);
+    const picked = main.requests.filter((r) => r.method === 'GET').at(-1).headers.authorization;
+    expect(bearers).toContain(picked);
+    const other = bearers.find((auth) => auth !== picked);
+
+    // A quota answer to the aggregator on the picked account, once: a 429 with a retry-after beyond the quota limit (60 s by
+    // default) is a quota answer, so the pool moves the aggregator to the other account. A plain 429 would retry the same account.
+    let quota = true;
+    main.override = (req, json) => {
+      if (!quota || json.model !== 'agg' || req.headers.authorization !== picked) return null;
+      quota = false;
+      return { status: 429, headers: { 'retry-after': '3600' }, body: { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } } };
+    };
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+
+    const chat = main.requests.filter((r) => r.method === 'POST');
+    const refs = chat.filter(isRef);
+    expect(refs).toHaveLength(2);
+    for (const r of refs) expect(r.headers.authorization).toBe(picked);
+    const aggs = chat.filter(isAgg);
+    expect(aggs.map((r) => r.headers.authorization)).toEqual([picked, other]);
+    expect(aggs[1].body).toBe(aggs[0].body);
+    for (const r of aggs) expect(Number(r.headers['content-length'])).toBe(Buffer.byteLength(r.body));
+    expect(JSON.parse(aggs[1].body).messages.at(-1).content.at(-1).text.startsWith('<moa-advice>')).toBe(true);
+    expect(await waitFor(async () => counters(c).rotations === 1)).toBeTruthy();
+  });
+
+  it('(13) --profiles-file alone is enough: without OMC_MOA the server starts from the flag and forwards the request', async () => {
+    counter++;
+    const dir = join(tmp.dir, `flag-${counter}`);
+    const fake = await makeFake();
+    const { file } = writeProfile(dir, { baseUrl: fake.url, proxy: { clientToken: 'none' } });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home') };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake, stateDir: join(dir, 'state', 'proxy') };
+    const res = await request(c, { body: moaBody('sonnet', [user('hello')]) });
+    expect(res.status).toBe(200);
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it('(14) with OMC_MOA=1 and --profiles-file alone, a reference on another profile is called on that profile', async () => {
+    counter++;
+    const dir = join(tmp.dir, `flag-moa-${counter}`);
+    const main = await makeFake();
+    const other = await makeFake();
+    const mainKey = fakeKeyFile(dir);
+    const otherKey = fakeKeyFile(join(dir, 'other'), 'FAKE-KEY-OTHER-9876543210');
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: mainKey },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+        },
+        other: { baseUrl: other.url, apiKey: { file: otherKey }, models: model, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(other.requests).toHaveLength(1);
+    expect(other.requests[0].json.model).toBe('ref-b');
+    expect(other.requests[0].headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
+  });
+
+  it('(15) two sessions with the same opening text keep their own advice: a tool_result request gets the advice of its own session only', async () => {
+    const c = await startMoa('m15');
+    c.fake.override = (req, json) => {
+      if (!['ref-a', 'ref-b'].includes(json.model)) return null;
+      const text = `answer from ${json.model} for ${req.headers['x-claude-code-session-id']}`;
+      return { status: 200, body: { ...message(json.model), content: [{ type: 'text', text }] } };
+    };
+    const sessionA = { 'x-claude-code-session-id': 'session-a' };
+    const sessionB = { 'x-claude-code-session-id': 'session-b' };
+    await request(c, { headers: sessionA, body: moaBody('claude-moa-duo', [user('continue')]) });
+    await request(c, { headers: sessionB, body: moaBody('claude-moa-duo', [user('continue')]) });
+
+    const before = c.fake.requests.length;
+    const messages = [user('continue'), toolUse('t1'), toolResult('t1')];
+    const res = await request(c, { headers: sessionA, body: moaBody('claude-moa-duo', messages) });
+    expect(res.status).toBe(200);
+    expect(c.fake.requests.length - before).toBe(1);
+    const agg = c.fake.requests.at(-1).json;
+    expect(agg.model).toBe('agg');
+    const advice = agg.messages.at(-1).content.at(-1).text;
+    expect(advice).toContain('answer from ref-a for session-a');
+    expect(advice).not.toContain('session-b');
+  });
+
+  it('(16) without a session header nothing is shared: two requests with the same opening text each run their references', async () => {
+    const c = await startMoa('m16');
+    await request(c, { body: moaBody('claude-moa-duo', [user('continue')]) });
+    await request(c, { body: moaBody('claude-moa-duo', [user('continue')]) });
+    expect(c.fake.requests.filter(isRef)).toHaveLength(4);
+  });
+
+  it('(17) the docs name the switch, the claude-moa- ids, the preset fields and omc moa list', () => {
+    const providerDoc = readFileSync(fileURLToPath(new URL('../../../docs/PROVIDER-WORKERS.md', import.meta.url)), 'utf8');
+    expect(providerDoc).toContain('## Mixture of agents');
+    for (const term of ['OMC_MOA=1', 'claude-moa-', 'reference_models', 'aggregator', 'fanout', 'omc moa list']) {
+      expect(providerDoc, term).toContain(term);
+    }
+    const reference = readFileSync(fileURLToPath(new URL('../../../docs/REFERENCE.md', import.meta.url)), 'utf8');
+    expect(reference).toContain('omc moa list');
+  });
+});

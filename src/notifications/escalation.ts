@@ -1,0 +1,263 @@
+/**
+ * Escalation protocol: severity levels, acknowledgement, and stale re-escalation.
+ *
+ * State lives in `.omc/state/escalations.json` (written atomically). Settings live in the
+ * `escalation` section of `.omc-config.json`, next to `notifications`.
+ *
+ * Design source: gastown docs/design/escalation.md (MIT): severity levels, routes per level,
+ * acknowledgement, and re-escalation of entries nobody acknowledged.
+ */
+
+import { existsSync, readFileSync } from "fs";
+import { randomBytes } from "crypto";
+import { atomicWriteJsonSync } from "../lib/atomic-write.js";
+import { resolveOmcPath } from "../lib/worktree-paths.js";
+import { getEscalationSection } from "./config.js";
+import { notify } from "./index.js";
+import type { DispatchResult, NotificationPlatform } from "./types.js";
+
+export const ESCALATION_SEVERITIES = ["MEDIUM", "HIGH", "CRITICAL"] as const;
+export type EscalationSeverity = (typeof ESCALATION_SEVERITIES)[number];
+
+/** Where an escalation goes: `inbox` is the SessionStart view, the others are notification platforms. */
+export const ESCALATION_ROUTES = ["inbox", "telegram", "discord", "slack", "feishu", "webhook"] as const;
+export type EscalationRoute = (typeof ESCALATION_ROUTES)[number];
+
+export interface EscalationSettings {
+  routes: Record<EscalationSeverity, EscalationRoute[]>;
+  stale_threshold_minutes: number;
+  max_reescalations: number;
+}
+
+export interface EscalationRecord {
+  id: string;
+  severity: EscalationSeverity;
+  original_severity: EscalationSeverity;
+  source: string;
+  message: string;
+  details?: string;
+  created_at: string;
+  /** When the entry was last raised: its creation, or the last re-escalation. Stale time is measured from here. */
+  last_escalated_at: string;
+  acked_at: string | null;
+  ack_note?: string;
+  reescalation_count: number;
+  closed_at: string | null;
+  close_reason?: string;
+}
+
+export interface EscalationInput {
+  severity: EscalationSeverity;
+  message: string;
+  details?: string;
+  source?: string;
+}
+
+const DEFAULT_ROUTES: Record<EscalationSeverity, EscalationRoute[]> = {
+  MEDIUM: ["inbox"],
+  HIGH: ["inbox", "telegram", "discord", "slack"],
+  CRITICAL: ["inbox", "telegram", "discord", "slack", "webhook"],
+};
+const DEFAULT_STALE_THRESHOLD_MINUTES = 240;
+const DEFAULT_MAX_REESCALATIONS = 2;
+
+/** The store file of the current project (`.omc/state/escalations.json`, honours OMC_STATE_DIR). */
+export function escalationStorePath(): string {
+  return resolveOmcPath("state/escalations.json");
+}
+
+function wholeNumber(value: unknown, min: number): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min ? value : undefined;
+}
+
+/** Effective settings: each configured value replaces its default; unknown route names are dropped. */
+export function getEscalationSettings(): EscalationSettings {
+  const section = getEscalationSection();
+  const raw = section && typeof section === "object" ? (section as Record<string, unknown>) : {};
+  const configuredRoutes =
+    raw.routes && typeof raw.routes === "object" ? (raw.routes as Record<string, unknown>) : {};
+  const routes = { ...DEFAULT_ROUTES };
+  for (const severity of ESCALATION_SEVERITIES) {
+    // Keys in .omc-config.json are the lowercase level names: medium, high, critical.
+    const configured = configuredRoutes[severity.toLowerCase()];
+    if (!Array.isArray(configured)) continue;
+    routes[severity] = configured.filter(
+      (route): route is EscalationRoute =>
+        typeof route === "string" && (ESCALATION_ROUTES as readonly string[]).includes(route),
+    );
+  }
+  return {
+    routes,
+    stale_threshold_minutes: wholeNumber(raw.stale_threshold_minutes, 1) ?? DEFAULT_STALE_THRESHOLD_MINUTES,
+    max_reescalations: wholeNumber(raw.max_reescalations, 0) ?? DEFAULT_MAX_REESCALATIONS,
+  };
+}
+
+export function readEscalations(file: string): EscalationRecord[] {
+  if (!existsSync(file)) return [];
+  const parsed = JSON.parse(readFileSync(file, "utf8")) as { escalations?: unknown };
+  return Array.isArray(parsed.escalations) ? (parsed.escalations as EscalationRecord[]) : [];
+}
+
+function writeEscalations(file: string, escalations: EscalationRecord[]): void {
+  atomicWriteJsonSync(file, { escalations });
+}
+
+/** A new open record. Nothing is stored; see appendEscalation. */
+export function buildEscalation(input: EscalationInput, now: Date = new Date()): EscalationRecord {
+  const raisedAt = now.toISOString();
+  return {
+    id: `esc-${now.getTime().toString(36)}-${randomBytes(3).toString("hex")}`,
+    severity: input.severity,
+    original_severity: input.severity,
+    source: input.source ?? "cli",
+    message: input.message,
+    ...(input.details !== undefined ? { details: input.details } : {}),
+    created_at: raisedAt,
+    last_escalated_at: raisedAt,
+    acked_at: null,
+    reescalation_count: 0,
+    closed_at: null,
+  };
+}
+
+export function appendEscalation(file: string, record: EscalationRecord): void {
+  writeEscalations(file, [...readEscalations(file), record]);
+}
+
+function updateEscalation(
+  file: string,
+  id: string,
+  change: (record: EscalationRecord) => EscalationRecord,
+): EscalationRecord {
+  const escalations = readEscalations(file);
+  const index = escalations.findIndex((record) => record.id === id);
+  if (index < 0) throw new Error(`unknown escalation id: ${id}`);
+  const updated = change(escalations[index]);
+  escalations[index] = updated;
+  writeEscalations(file, escalations);
+  return updated;
+}
+
+/** Marks the entry acknowledged. The first acknowledgement time is kept. */
+export function ackEscalation(file: string, id: string, note: string | undefined, now: Date = new Date()): EscalationRecord {
+  return updateEscalation(file, id, (record) => ({
+    ...record,
+    acked_at: record.acked_at ?? now.toISOString(),
+    ...(note !== undefined ? { ack_note: note } : {}),
+  }));
+}
+
+export function closeEscalation(file: string, id: string, reason: string | undefined, now: Date = new Date()): EscalationRecord {
+  return updateEscalation(file, id, (record) => ({
+    ...record,
+    closed_at: record.closed_at ?? now.toISOString(),
+    ...(reason !== undefined ? { close_reason: reason } : {}),
+  }));
+}
+
+export interface EscalationListOptions {
+  /** Only entries nobody acknowledged yet. */
+  unacked?: boolean;
+  /** Unacknowledged entries not raised within the stale threshold. */
+  stale?: boolean;
+}
+
+/** Open (not closed) entries, optionally narrowed. */
+export function listEscalations(file: string, options: EscalationListOptions = {}, now: Date = new Date()): EscalationRecord[] {
+  const threshold = getEscalationSettings().stale_threshold_minutes;
+  return readEscalations(file).filter((record) => {
+    if (record.closed_at) return false;
+    if ((options.unacked || options.stale) && record.acked_at) return false;
+    if (options.stale && !isStale(record, threshold, now)) return false;
+    return true;
+  });
+}
+
+/** True when the entry was last raised more than `thresholdMinutes` ago. */
+export function isStale(record: EscalationRecord, thresholdMinutes: number, now: Date): boolean {
+  return now.getTime() - Date.parse(record.last_escalated_at) > thresholdMinutes * 60_000;
+}
+
+/** Notification platforms behind each route; `discord` and `slack` cover both the webhook and the bot form. */
+const ROUTE_PLATFORMS: Record<Exclude<EscalationRoute, "inbox">, NotificationPlatform[]> = {
+  telegram: ["telegram"],
+  discord: ["discord", "discord-bot"],
+  slack: ["slack", "slack-bot"],
+  feishu: ["feishu"],
+  webhook: ["webhook"],
+};
+
+export function escalationPlatforms(routes: readonly EscalationRoute[]): NotificationPlatform[] {
+  return routes.flatMap((route) => (route === "inbox" ? [] : ROUTE_PLATFORMS[route]));
+}
+
+export function escalationMessage(record: EscalationRecord): string {
+  return `[ESCALATION ${record.severity}] ${record.message}\n`
+    + `Source: ${record.source}. Id: ${record.id}. Acknowledge with: omc escalate ack ${record.id}`;
+}
+
+export interface ReescalationChange {
+  record: EscalationRecord;
+  from: EscalationSeverity;
+  to: EscalationSeverity;
+}
+
+const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
+  MEDIUM: "HIGH",
+  HIGH: "CRITICAL",
+};
+
+/**
+ * Raises each open, unacknowledged entry that has not been raised for longer than the stale threshold by one level
+ * (MEDIUM to HIGH to CRITICAL), while its re-escalation count is below max_reescalations, and routes it at the new level.
+ * A raise sets last_escalated_at to now, so the next level comes one threshold later.
+ * The state is written before anything is sent, so a send that is cut off is not repeated by the next run.
+ * With dryRun, nothing is written or sent: the planned changes are returned.
+ */
+export async function reescalateStale(
+  file: string,
+  options: { dryRun?: boolean; now?: Date } = {},
+): Promise<ReescalationChange[]> {
+  const now = options.now ?? new Date();
+  const settings = getEscalationSettings();
+  const escalations = readEscalations(file);
+  const changes: ReescalationChange[] = [];
+  escalations.forEach((record, index) => {
+    const to = NEXT_SEVERITY[record.severity];
+    if (!to || record.acked_at || record.closed_at) return;
+    if (record.reescalation_count >= settings.max_reescalations) return;
+    if (!isStale(record, settings.stale_threshold_minutes, now)) return;
+    const updated: EscalationRecord = {
+      ...record,
+      severity: to,
+      reescalation_count: record.reescalation_count + 1,
+      last_escalated_at: now.toISOString(),
+    };
+    escalations[index] = updated;
+    changes.push({ record: updated, from: record.severity, to });
+  });
+  if (options.dryRun || changes.length === 0) return changes;
+  writeEscalations(file, escalations);
+  for (const change of changes) {
+    await routeEscalation(change.record, settings);
+  }
+  return changes;
+}
+
+/**
+ * Sends the entry to the platforms its severity routes to. The `inbox` route is the SessionStart view and sends nothing.
+ * An entry whose route names no platform sends nothing.
+ */
+export async function routeEscalation(
+  record: EscalationRecord,
+  settings: EscalationSettings = getEscalationSettings(),
+): Promise<DispatchResult | null> {
+  const platforms = escalationPlatforms(settings.routes[record.severity]);
+  if (platforms.length === 0) return null;
+  return notify("escalation", {
+    sessionId: record.id,
+    message: escalationMessage(record),
+    platforms,
+  });
+}
