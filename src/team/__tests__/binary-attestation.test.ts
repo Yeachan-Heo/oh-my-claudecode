@@ -16,8 +16,9 @@ const roots: string[] = [];
 // The user's private group is the group whose gid is the user's uid (the layout `useradd -U` makes); root has none.
 const ownUid = process.getuid?.();
 const isRootOrUnknown = ownUid === undefined || ownUid === 0;
-const fixtureGroupIsPrivate = !isRootOrUnknown && process.getgid?.() === ownUid;
 const canChownToPrivateGroup = !isRootOrUnknown && (process.getgroups?.() ?? []).includes(ownUid);
+// A group the user belongs to that is not the user's private group, when there is one.
+const canChownToSharedGroup = (process.getgroups?.() ?? []).find((gid) => gid !== ownUid);
 
 function fixture(): { dir: string; binary: string } {
   const root = mkdtempSync(join(tmpdir(), 'omc-binary-attest-'));
@@ -80,8 +81,9 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
   });
 
-  it.skipIf(fixtureGroupIsPrivate)('refuses a 0775 ancestor owned by the user whose group is not the user private group', () => {
+  it.skipIf(canChownToSharedGroup === undefined)('refuses a 0775 ancestor owned by the user whose group is not the user private group', () => {
     const { dir, binary } = fixture();
+    chownSync(dir, -1, canChownToSharedGroup as number);
     chmodSync(dir, 0o775);
     expect(refusalCode(() => attestBinary(binary))).toBe('ancestor_writable');
   });
