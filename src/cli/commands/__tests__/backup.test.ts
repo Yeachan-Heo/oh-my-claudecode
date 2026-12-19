@@ -119,6 +119,31 @@ describe('omc backup', () => {
       expect(config).toContain('123:abc');
     });
 
+    it('masks API keys in the user and project configuration files unless --include-secrets is given', async () => {
+      write(
+        join(root, 'xdg', 'claude-omc', 'config.jsonc'),
+        '{\n  // Exa search key\n  "mcpServers": { "exa": { "enabled": true, "apiKey": "exa-user-key" } },\n}\n',
+      );
+      write(join(cwd, '.claude', 'omc.jsonc'), '{"mcpServers": {"exa": {"apiKey": "exa-project-key"}}}');
+
+      const masked = await exportTo('keys-masked.ndjson');
+      const maskedText = readFileSync(masked.file, 'utf8');
+      const maskedFiles = decodeFiles(maskedText);
+
+      expect(masked.code).toBe(0);
+      expect(maskedText).not.toContain('exa-user-key');
+      expect(maskedText).not.toContain('exa-project-key');
+      expect(maskedFiles.get('omc-config/user-config.jsonc')?.toString('utf8')).toContain('"apiKey": "[redacted]"');
+      expect(maskedFiles.get('omc-config/project-config.jsonc')?.toString('utf8')).toContain('"apiKey": "[redacted]"');
+
+      const kept = await exportTo('keys-kept.ndjson', { includeSecrets: true });
+      const keptFiles = decodeFiles(readFileSync(kept.file, 'utf8'));
+
+      expect(kept.code).toBe(0);
+      expect(keptFiles.get('omc-config/user-config.jsonc')?.toString('utf8')).toContain('exa-user-key');
+      expect(keptFiles.get('omc-config/project-config.jsonc')?.toString('utf8')).toContain('exa-project-key');
+    });
+
     it('adds the logs directory only with --include-logs', async () => {
       const plain = await exportTo('plain.ndjson');
       const withLogs = await exportTo('logs.ndjson', { includeLogs: true });
