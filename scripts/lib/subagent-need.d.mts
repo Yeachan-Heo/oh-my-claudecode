@@ -14,4 +14,4 @@ export function parseNeed(text: unknown): SubagentNeedText | null;
 export function needReminder(need: { agentId: string; question: string; options?: string[] }): string;
 export function recordSubagentNeed(omcRoot: string, sessionId: string, agentId: string, need: SubagentNeedText): boolean;
 export function takeSubagentNeeds(omcRoot: string, sessionId: string): SubagentNeed[];
-export function forgetSubagentNeed(omcRoot: string, sessionId: string, agentId: string): void;
+export function claimForegroundNeed(omcRoot: string, sessionId: string, agentId: string): boolean;

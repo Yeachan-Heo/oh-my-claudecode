@@ -135,14 +135,13 @@ function runHelper(
     let stdout = '';
     let size = 0;
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const settle = (action: () => void): void => {
       if (settled) return;
       settled = true;
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
       action();
     };
-    timer = setTimeout(() => {
+    const timer = setTimeout(() => {
       settle(() => reject(onTimeout()));
       child.kill('SIGKILL');
     }, timeoutMs);
