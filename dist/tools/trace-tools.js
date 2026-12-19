@@ -52,6 +52,7 @@ function formatEventType(event) {
         skill_activated: 'SKILL',
         skill_invoked: 'SKILL',
         mode_change: 'MODE',
+        tool_error: 'ERROR',
     };
     return (map[event] || event.toUpperCase()).padEnd(9);
 }
@@ -127,6 +128,9 @@ function formatTimelineEvent(event) {
         case 'mode_change':
             detail = `${event.mode_from} -> ${event.mode_to}`;
             break;
+        case 'tool_error':
+            detail = `[${event.agent}] ${event.tool} ${event.error_class}${event.shell_class ? ` (${event.shell_class})` : ''}: ${event.error_excerpt ?? ''}`;
+            break;
         default:
             detail = JSON.stringify(event);
     }
@@ -146,6 +150,7 @@ function filterEvents(events, filter) {
         keywords: ['keyword_detected'],
         tools: ['tool_start', 'tool_end'],
         modes: ['mode_change'],
+        errors: ['tool_error'],
     };
     const allowed = filterMap[filter];
     if (!allowed)
@@ -209,7 +214,7 @@ export const traceTimelineTool = {
     description: 'Show chronological agent flow trace timeline. Displays hooks, keywords, skills, agents, and tools in time order. Use filter to show specific event types.',
     schema: {
         sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
-        filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes']).optional().describe('Filter to show specific event types (default: all)'),
+        filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
         last: z.number().optional().describe('Limit to last N events'),
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     },
@@ -375,6 +380,15 @@ export const traceSummaryTool = {
                 for (let i = 0; i < flowEvents.length; i++) {
                     lines.push(`${i + 1}. ${flowEvents[i]}`);
                 }
+                lines.push('');
+            }
+            // Failed tool calls (tool_error events, OMC_TOOL_ERROR_TRACE=1)
+            if (summary.tool_errors) {
+                const counts = (record) => Object.entries(record).map(([name, count]) => `${name}: ${count}`).join(', ');
+                lines.push(`### Tool Errors`);
+                lines.push(`- **Total:** ${summary.tool_errors.total}`);
+                lines.push(`- **By class:** ${counts(summary.tool_errors.by_class)}`);
+                lines.push(`- **By tool:** ${counts(summary.tool_errors.by_tool)}`);
                 lines.push('');
             }
             // Tool summary
