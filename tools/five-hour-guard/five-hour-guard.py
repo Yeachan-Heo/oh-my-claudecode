@@ -336,6 +336,10 @@ class ScanIncomplete(Exception):
     """A command that command_programs cannot read to its end (a limit was reached, or a construct whose result it cannot know): what it names
     may be a file of the guard (see UNSCANNED)."""
 
+    def __init__(self, message, cwd=()):
+        super().__init__(message)
+        self.cwd = list(cwd)   # the directories that a cd of the command names, when known before the scan stopped (windows_literal_entries)
+
 
 class ShadowedGuardFile(ScanIncomplete):
     """A file the guard writes that does not exist yet, in a directory of the PATH of a command that comes before the program of that name: the
@@ -755,7 +759,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
         suffix = name_key(os.sep.join(n.rstrip('. ') for n in tail))
         part = os.sep + suffix + os.sep
         if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(part in name_key(path_key(out)) + os.sep for _label, out in written_files()):
-            raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows')
+            raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows', cwd=named)
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path:
         return False
     # An operand can look like an assignment, option or quoted command. Check its
@@ -1602,9 +1606,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 continue
             if re.search(r'[ \t\n]', word) and not is_operator(word):   # (the blanks of the lexer, and a new line inside quotes; a carriage return is a character of a word, not a blank, so a word that holds one is read as a word; a newline outside quotes is an operator: not a command to read)
                 if depth >= 2:
-                    raise ScanIncomplete('quoted commands nested too deeply to scan')
+                    raise ScanIncomplete('quoted commands nested too deeply to scan', cwd=named)
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
-                found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
+                try:
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
+                except ScanIncomplete as e:
+                    if type(e) is ScanIncomplete and not e.cwd:
+                        e.cwd = list(named)
+                    raise
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
             known = path_known(path_values, path_unknown, settled_at[k][index])
             operand = prog is not None and index > prog and not wrapped   # a word after the program that is no operand of a wrapper: on a known PATH it may be a name the program has (session_dependent)
@@ -1622,7 +1631,13 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             path_assignment = word.startswith('PATH=') and index not in redirected and (
                 index < len(head) or (prog is not None and index > prog and words[prog] in ASSIGNMENT_BUILTINS)
             )
-            for piece in word_pieces(word, assigned):
+            try:
+                word_piece_list = word_pieces(word, assigned)
+            except ScanIncomplete as e:
+                if type(e) is ScanIncomplete and not e.cwd:
+                    e.cwd = list(named)
+                raise
+            for piece in word_piece_list:
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
@@ -1636,7 +1651,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     if path not in found:
                         found.append(path)
                 if len(found) > MAX_COMMAND_PROGRAMS:
-                    raise ScanIncomplete('command names too many files to scan')
+                    raise ScanIncomplete('command names too many files to scan', cwd=named)
     return found
 
 
@@ -1700,8 +1715,9 @@ def literal_parameter_variants(piece, assigned):
 
 
 def windows_literal_entries(command, env, recovered, search=(), cwd=()):
-    """Keep literal candidates outside the word that interrupted the scan. `cwd`: the directories that a cd of the command names, where a bare word
-    is looked up as a file too (an operand of a program, `python audit.py` after `cd DIR`)."""
+    """Keep literal candidates outside the word that interrupted the scan, with bounded brace expansion of the literal pieces. `cwd`: the
+    directories that a cd of the command names, where a bare word or a relative path is looked up as a file too (an operand of a program,
+    `python audit.py` or `python ./audit.py` after `cd DIR`)."""
     tokens = []
 
     def collect(text, depth):
@@ -1750,7 +1766,25 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
                     values.append(own)
             except Exception:
                 pass
-    words = dict.fromkeys(pieces)
+    expanded = list(pieces)
+    seen = set(expanded)
+    brace_budget = MAX_COMMAND_PROGRAMS
+    for piece in pieces:
+        if brace_budget <= 0 or '{' not in piece:
+            continue
+        try:
+            variants = brace_variants(piece)
+        except ScanIncomplete:
+            continue
+        for variant in variants:
+            if variant in seen:
+                continue
+            if brace_budget <= 0:
+                break
+            seen.add(variant)
+            expanded.append(variant)
+            brace_budget -= 1
+    words = dict.fromkeys(expanded)
     for word in words:
         for path in dict.fromkeys((msys_drive(word), word)):
             if os.path.isabs(path) and path not in recovered:
@@ -1758,12 +1792,28 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
                 yield OTHER_PROGRAM, path
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
                     return
+    cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
+    for word in words:
+        if not word or is_operator(word):
+            continue
+        for path in dict.fromkeys((msys_drive(word), word)):
+            if not path or os.path.isabs(path) or path[:1] in ('/', '\\') or path.startswith('-') or ':' in path or not os.path.dirname(path) or is_operator(path):
+                continue
+            for directory in cwd_dirs:
+                joined = os.path.join(directory, path)
+                for candidate in dict.fromkeys((os.path.normpath(joined), joined)):
+                    if candidate in recovered:
+                        continue
+                    recovered.add(candidate)
+                    yield OTHER_PROGRAM, candidate
+                    if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                        return
     directories = dict.fromkeys(search)
     path_values = env.get('PATH', [])
     for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
         if isinstance(value, str):
             directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
-    directories.update(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
+    directories.update(dict.fromkeys(cwd_dirs))
     # Check output joins directly: unrelated arguments can consume the entire
     # budget before the script name is reached in the Cartesian product.
     bare = {os.path.normcase(w) for w in words if w and not os.path.dirname(w) and not is_operator(w)}
@@ -1862,7 +1912,7 @@ def registered_runtime_files():
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
-                    found.extend(windows_literal_entries(scan_text, env, recovered))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
