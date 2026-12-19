@@ -80,4 +80,44 @@ describe('sandbox tool handlers', () => {
     expect(failure.isError).toBe(true);
     expect(failure.content[0].text).toContain('snapshot_not_found');
   });
+
+  it('rejects malformed arguments in the handler, so the standalone server cannot pass them through', async () => {
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
+    const call = (name: string, args: unknown = {}) => {
+      const tool = tools.find((candidate) => candidate.name === name);
+      if (!tool) throw new Error(`missing tool ${name}`);
+      return tool.handler(args);
+    };
+
+    const missingBranch = await call('sandbox_destroy', {});
+    expect(missingBranch.isError).toBe(true);
+    expect(missingBranch.content[0].text).toContain('branch_id');
+
+    const prototypeBranch = await call('sandbox_destroy', { branch_id: '__proto__' });
+    expect(prototypeBranch.isError).toBe(true);
+
+    const missingSnapshot = await call('sandbox_release');
+    expect(missingSnapshot.isError).toBe(true);
+    expect(missingSnapshot.content[0].text).toContain('snapshot_id');
+
+    const malformedFork = await call('sandbox_fork', { snapshot_id: 'zz' });
+    expect(malformedFork.isError).toBe(true);
+  });
+
+  it('says when a destroy or release removed nothing, and does not claim it did', async () => {
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
+    const call = (name: string, args: unknown) => {
+      const tool = tools.find((candidate) => candidate.name === name);
+      if (!tool) throw new Error(`missing tool ${name}`);
+      return tool.handler(args);
+    };
+
+    const destroyed = await call('sandbox_destroy', { branch_id: '000000000000' });
+    expect(destroyed.isError).toBeUndefined();
+    expect(destroyed.content[0].text).toBe('Branch 000000000000 not found: nothing destroyed.');
+
+    const released = await call('sandbox_release', { snapshot_id: 'ffffffffffff' });
+    expect(released.isError).toBeUndefined();
+    expect(released.content[0].text).toBe('Snapshot ffffffffffff not found or not held by the parent: nothing released.');
+  });
 });

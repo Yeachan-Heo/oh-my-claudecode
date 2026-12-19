@@ -2,8 +2,10 @@
  * effect_commit: a protected effect is performed by the provider, never by the model's own tool call.
  *
  * The journal record is written before the provider is called. A key that was already dispatched, or whose outcome is
- * unknown, is only ever queried: the provider is never asked to accept the same key twice. A lost answer leaves the
- * record as outcome_unknown until the owner settles it with `omc effect resolve`.
+ * unknown, is only ever queried: the provider is never asked to accept the same key twice. A record left in intent was
+ * never sent (the creator marks it dispatched before it calls the provider), so the first retry claims it and sends the
+ * accept; the claim is one locked transition, so two racing retries send one accept. A lost answer leaves the record as
+ * outcome_unknown until the owner settles it.
  */
 
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
@@ -95,6 +97,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
+  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
 }
@@ -128,6 +131,24 @@ export function resolveEffectByOwner(input: {
   return { ok: true, record: settled.record };
 }
 
+/**
+ * Move an intent record to dispatched, which makes this caller the one that sends accept. Another caller that moved the
+ * record first makes the transition throw; that caller is not the sender, so it returns false and queries instead.
+ */
+function claimIntent(locator: Locator): boolean {
+  try {
+    return transitionEffect({
+      stateDir: locator.stateDir,
+      scope: locator.scope,
+      key: locator.key,
+      bindingSha256: locator.bindingSha256,
+      to: 'dispatched',
+    }).status === 'updated';
+  } catch {
+    return false;
+  }
+}
+
 /** Canonical JSON: object keys sorted at every level, so one set of arguments has one binding digest. */
 export function canonicalJson(value: unknown): string {
   return JSON.stringify(sortKeys(value));
@@ -150,11 +171,15 @@ function requiredGuarantee(rules: EffectRule[], effectKind: string): string | un
   return undefined;
 }
 
-/** Refuse before dispatch unless the provider declares the guarantee. Nothing is written and nothing is sent. */
+/**
+ * Refuse before dispatch unless the provider declares the guarantee and can read back a decision. A provider that cannot
+ * read back leaves every lost answer in outcome_unknown for good, so it does not qualify. Nothing is written and nothing is
+ * sent.
+ */
 async function qualifyProvider(locator: Locator, guarantee: string): Promise<EffectCommitOutcome | undefined> {
   const call = await callProvider(locator.providerCommand, { op: 'describe' }, locator.timeoutMs);
   const description = call.ok ? readProviderDescription(call.value) : undefined;
-  if (description?.guarantees.includes(guarantee)) return undefined;
+  if (description?.guarantees.includes(guarantee) && description.readback) return undefined;
   return { ok: false, error: 'provider_not_qualified', message: `the provider does not declare ${guarantee}; the effect was not sent` };
 }
 
@@ -178,6 +203,11 @@ function inputProblem(input: EffectCommitInput): string | undefined {
 
 async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
   transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
+  return sendAccept(locator);
+}
+
+/** Send accept for a record this caller has already moved to dispatched. */
+async function sendAccept(locator: Locator): Promise<EffectCommitOutcome> {
   const call = await callProvider(
     locator.providerCommand,
     { op: 'accept', effect_id: locator.key, binding: locator.binding },
@@ -185,8 +215,7 @@ async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const decision = call.ok ? readProviderDecision(call.value) : undefined;
   if (decision) return settleWith(locator, decision, false);
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'outcome_unknown' });
-  return unknownOutcome(locator.key);
+  return unconfirmed(locator);
 }
 
 async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
@@ -197,14 +226,31 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const known = call.ok ? readProviderDecision(call.value) : undefined;
   if (known) return settleWith(locator, known, true);
-  const unknown = transitionEffect({
-    stateDir: locator.stateDir,
-    scope: locator.scope,
-    key: locator.key,
-    bindingSha256: locator.bindingSha256,
-    to: 'outcome_unknown',
-  });
-  if (isTerminalState(unknown.record.state)) return outcomeOf(unknown.record, true);
+  return unconfirmed(locator);
+}
+
+/**
+ * The provider did not confirm the effect: a dispatched record becomes outcome_unknown. A record that is already
+ * outcome_unknown keeps that state, and a record that the owner or a racing caller settled keeps its decision.
+ */
+function unconfirmed(locator: Locator): EffectCommitOutcome {
+  let record: EffectRecord;
+  try {
+    record = transitionEffect({
+      stateDir: locator.stateDir,
+      scope: locator.scope,
+      key: locator.key,
+      bindingSha256: locator.bindingSha256,
+      to: 'outcome_unknown',
+    }).record;
+  } catch (error) {
+    // The state graph refuses outcome_unknown -> outcome_unknown and intent -> outcome_unknown. Only the first is a state
+    // that is already right; anything else is a real error.
+    const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+    if (current?.state !== 'outcome_unknown') throw error;
+    record = current;
+  }
+  if (isTerminalState(record.state)) return outcomeOf(record, true);
   return unknownOutcome(locator.key);
 }
 
@@ -234,6 +280,6 @@ function unknownOutcome(key: string): EffectCommitOutcome {
   return {
     ok: false,
     error: 'outcome_unknown',
-    message: `the provider did not confirm effect ${key}; a retry asks the provider and never accepts again; the owner settles it with omc effect resolve`,
+    message: `the provider did not confirm effect ${key}; a retry asks the provider and never accepts again; the owner must settle it`,
   };
 }

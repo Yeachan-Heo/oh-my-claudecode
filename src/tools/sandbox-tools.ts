@@ -13,6 +13,22 @@ type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: bo
 const SNAPSHOT_ID = /^[0-9a-f]{4,64}$/;
 const BRANCH_ID = /^[0-9a-f]{12}$/;
 
+const SnapshotArgs = z.object({
+  snapshot_id: z.string().regex(SNAPSHOT_ID).describe('Snapshot id from sandbox_snapshot'),
+});
+const BranchArgs = z.object({
+  branch_id: z.string().regex(BRANCH_ID).describe('Branch id from sandbox_fork'),
+});
+
+/** Parses the arguments inside the handler: the standalone server passes them through without checking. Throws on bad input; `run` turns that into an error result. */
+function parseWith<T>(schema: z.ZodType<T>, args: unknown): T {
+  const parsed = schema.safeParse(args ?? {});
+  if (!parsed.success) {
+    throw new Error(parsed.error.issues.map((issue) => `${issue.path.join('.') || '(args)'}: ${issue.message}`).join('; '));
+  }
+  return parsed.data;
+}
+
 /** Runs one action; a SandboxError becomes an error result that names its code. */
 function run(action: () => string): ToolResult {
   try {
@@ -44,13 +60,11 @@ export const sandboxSnapshotTool = {
 
 export const sandboxForkTool = {
   name: 'sandbox_fork',
-  description: 'Fork a snapshot into an isolated detached worktree. The parent working tree is not changed.',
+  description: 'Fork a snapshot into an isolated detached worktree. The parent tracked files are not changed.',
   annotations: WRITES,
-  schema: {
-    snapshot_id: z.string().regex(SNAPSHOT_ID).describe('Snapshot id from sandbox_snapshot'),
-  },
+  schema: SnapshotArgs.shape,
   handler: async (args: unknown): Promise<ToolResult> => run(() => {
-    const { snapshot_id } = args as { snapshot_id: string };
+    const { snapshot_id } = parseWith(SnapshotArgs, args);
     const branch = createLocalWorktreeProvider(process.cwd()).fork(snapshot_id);
     return `Branch ${branch.branch_isolation_id} at ${branch.location}`;
   }),
@@ -60,13 +74,11 @@ export const sandboxDestroyTool = {
   name: 'sandbox_destroy',
   description: 'Remove a forked branch worktree and release its hold on the snapshot. Repeating it is a no-op.',
   annotations: REMOVES,
-  schema: {
-    branch_id: z.string().regex(BRANCH_ID).describe('Branch id from sandbox_fork'),
-  },
+  schema: BranchArgs.shape,
   handler: async (args: unknown): Promise<ToolResult> => run(() => {
-    const { branch_id } = args as { branch_id: string };
-    createLocalWorktreeProvider(process.cwd()).destroy(branch_id);
-    return `Branch ${branch_id} destroyed.`;
+    const { branch_id } = parseWith(BranchArgs, args);
+    const removed = createLocalWorktreeProvider(process.cwd()).destroy(branch_id);
+    return removed ? `Branch ${branch_id} destroyed.` : `Branch ${branch_id} not found: nothing destroyed.`;
   }),
 };
 
@@ -74,13 +86,13 @@ export const sandboxReleaseTool = {
   name: 'sandbox_release',
   description: 'Release the parent hold on a snapshot. The snapshot is removed once no branch holds it. Repeating it is a no-op.',
   annotations: REMOVES,
-  schema: {
-    snapshot_id: z.string().regex(SNAPSHOT_ID).describe('Snapshot id from sandbox_snapshot'),
-  },
+  schema: SnapshotArgs.shape,
   handler: async (args: unknown): Promise<ToolResult> => run(() => {
-    const { snapshot_id } = args as { snapshot_id: string };
-    createLocalWorktreeProvider(process.cwd()).release(snapshot_id);
-    return `Snapshot ${snapshot_id} released.`;
+    const { snapshot_id } = parseWith(SnapshotArgs, args);
+    const released = createLocalWorktreeProvider(process.cwd()).release(snapshot_id);
+    return released
+      ? `Snapshot ${snapshot_id} released.`
+      : `Snapshot ${snapshot_id} not found or not held by the parent: nothing released.`;
   }),
 };
 

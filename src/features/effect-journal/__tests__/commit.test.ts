@@ -8,10 +8,11 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
-import { effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
-import { readEffectRecord } from '../journal.js';
+import { EFFECT_ACCEPT_RULES_FILE, type EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
+import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
+import { beginEffect, readEffectRecord, sha256Hex } from '../journal.js';
 import { effectResolveCommand } from '../../../cli/commands/effect.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
 import { runEffectCommitTool } from '../../../tools/effect-tools.js';
 
@@ -222,13 +223,35 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
-  it('exposes the owner command with the same rules and refuses it without a terminal', () => {
+  it('settles an unconfirmed effect as the flag says, and refuses the owner command without a terminal', async () => {
     const c = freshCase();
-    expect(effectResolveCommand(['e7', '--accepted'], { stateDir: c.stateDir, stdinIsTTY: false })).toMatchObject({ exitCode: 1 });
-    expect(effectResolveCommand(['e7', '--accepted', '--rejected'], { stateDir: c.stateDir, stdinIsTTY: true })).toMatchObject({
+    setMode(c, 'garbage');
+    for (const effectId of ['e6', 'e7']) {
+      expect(await effectCommit({ ...RELEASE_INPUT, effect_id: effectId }, c.options())).toMatchObject({ error: 'outcome_unknown' });
+    }
+
+    const refused = effectResolveCommand(['e6', '--accepted'], { stateDir: c.stateDir, stdinIsTTY: false });
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(refused.message).toContain('terminal');
+    // e6 exists, so only the usage check can refuse two flags.
+    expect(effectResolveCommand(['e6', '--accepted', '--rejected'], { stateDir: c.stateDir, stdinIsTTY: true })).toEqual({
       exitCode: 1,
+      message: 'usage: omc effect resolve <effect_id> --accepted|--rejected',
     });
-    expect(effectResolveCommand(['e7', '--accepted'], { stateDir: c.stateDir, stdinIsTTY: false }).message).toContain('terminal');
+    expect(readEffectRecord(c.stateDir, 'release', 'e6')?.state).toBe('outcome_unknown');
+
+    expect(effectResolveCommand(['e6', '--rejected'], { stateDir: c.stateDir, stdinIsTTY: true })).toEqual({
+      exitCode: 0,
+      message: 'effect e6 settled as rejected',
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e6')).toMatchObject({ state: 'rejected', receipt: { source: 'owner' } });
+
+    expect(effectResolveCommand(['e7', '--accepted'], { stateDir: c.stateDir, stdinIsTTY: true })).toEqual({
+      exitCode: 0,
+      message: 'effect e7 settled as accepted',
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e7')?.state).toBe('accepted');
+    expect(effectResolveCommand(['e7', '--rejected'], { stateDir: c.stateDir, stdinIsTTY: true })).toMatchObject({ exitCode: 1 });
   });
 
   it('is an opt-in tool of group effect, hidden when the group is disabled', () => {
@@ -255,6 +278,131 @@ describe('effect_commit', () => {
     expect(accepted.isError).toBeFalsy();
     expect(JSON.parse(accepted.content[0].text)).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e8' });
     expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('reads the rules file of the omc root: a strict rule refuses an unqualified provider, an invalid file is refused', async () => {
+    const c = freshCase();
+    const env = { OMC_EFFECT_ACCEPT: '1', OMC_EFFECT_PROVIDER_CMD: c.providerCommand, OMC_STATE_DIR: join(c.root, 'custom-state') };
+    const root = getOmcRoot(c.root, env);
+    mkdirSync(root, { recursive: true });
+    const rulesPath = join(root, EFFECT_ACCEPT_RULES_FILE);
+    writeFileSync(rulesPath, JSON.stringify([{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }]));
+    const call = (effectId: string) => runEffectCommitTool({ ...RELEASE_INPUT, effect_id: effectId }, { projectRoot: c.root, env, sessionId: 'session-1' });
+
+    setMode(c, 'unqualified');
+    const refused = await call('e40');
+    expect(refused.isError).toBe(true);
+    expect(JSON.parse(refused.content[0].text)).toMatchObject({ ok: false, error: 'provider_not_qualified' });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+
+    setMode(c, 'accept');
+    expect(JSON.parse((await call('e41')).content[0].text)).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(existsSync(join(root, 'state', 'effects', 'release'))).toBe(true);
+
+    writeFileSync(rulesPath, '{not json');
+    const invalid = await call('e42');
+    expect(invalid.isError).toBe(true);
+    expect(JSON.parse(invalid.content[0].text)).toMatchObject({ ok: false, error: 'rules_invalid' });
+    expect(callCounts(c).accept).toBe(1);
+  });
+
+  it.each([['describe_down'], ['describe_bad_shape'], ['unqualified'], ['no_readback']])(
+    'refuses before dispatch when describe does not qualify the provider (%s)',
+    async (mode) => {
+      const c = freshCase();
+      setMode(c, mode);
+      const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+      const out = await effectCommit({ ...RELEASE_INPUT, effect_id: 'e30' }, c.options({ rules }));
+      expect(out).toMatchObject({ ok: false, error: 'provider_not_qualified' });
+      expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+      expect(readEffectRecord(c.stateDir, 'release', 'e30')).toBeUndefined();
+    },
+  );
+
+  it('refuses before dispatch under an explicit_no_blind_retry rule when the provider lacks that guarantee', async () => {
+    const c = freshCase();
+    setMode(c, 'unqualified');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'explicit_no_blind_retry' }];
+    expect(await effectCommit({ ...RELEASE_INPUT, effect_id: 'e31' }, c.options({ rules }))).toMatchObject({
+      ok: false,
+      error: 'provider_not_qualified',
+    });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+  });
+
+  it('dispatches under an explicit_no_blind_retry rule when describe names that guarantee', async () => {
+    const c = freshCase();
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'explicit_no_blind_retry' }];
+    expect(await effectCommit({ ...RELEASE_INPUT, effect_id: 'e32' }, c.options({ rules }))).toMatchObject({
+      ok: true,
+      decision: 'accepted',
+    });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
+  });
+
+  it.each(['rejected', 'no_change'] as const)('stores a %s answer from accept and returns it from a query', async (decision) => {
+    const c = freshCase();
+    setMode(c, decision);
+    expect(await effectCommit({ ...RELEASE_INPUT, effect_id: 'e33' }, c.options())).toMatchObject({
+      ok: true,
+      decision,
+      replayed: false,
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e33')?.state).toBe(decision);
+
+    setMode(c, `crash_${decision}`);
+    const input = { effect_kind: 'release', effect_id: 'e34', args: { tag: 'v1' } };
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision, replayed: true });
+  });
+
+  it('claims an intent record left by a crash before dispatch, and sends the one accept', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e13', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e13', bindingSha256 }).status).toBe('created');
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+    expect(readEffectRecord(c.stateDir, 'release', 'e13')?.state).toBe('accepted');
+  });
+
+  it('sends one accept when two calls for the same key run at once', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e14', args: { tag: 'v1' } };
+    const [first, second] = await Promise.all([effectCommit(input, c.options()), effectCommit(input, c.options())]);
+    expect(callCounts(c).accept).toBe(1);
+    for (const out of [first, second]) expect(out.ok || out.error === 'outcome_unknown').toBe(true);
+    expect(readEffectRecord(c.stateDir, 'release', 'e14')?.state).toBe('accepted');
+  });
+
+  it('refuses owner settlement when the same key exists in two scopes', async () => {
+    const c = freshCase();
+    setMode(c, 'garbage');
+    await effectCommit({ effect_kind: 'release', effect_id: 'e20', args: { tag: 'v1' } }, c.options());
+    await effectCommit({ effect_kind: 'deploy', effect_id: 'e20', args: { tag: 'v1' } }, c.options());
+
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e20', decision: 'accepted', stdinIsTTY: true })).toMatchObject({
+      ok: false,
+      error: 'effect_ambiguous',
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e20')?.state).toBe('outcome_unknown');
+    expect(readEffectRecord(c.stateDir, 'deploy', 'e20')?.state).toBe('outcome_unknown');
+  });
+
+  it('keeps the owner decision when a retry query answers unknown after the owner settled the effect', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e23', args: { tag: 'v1' } };
+    setMode(c, 'garbage');
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+
+    setMode(c, 'slow_query');
+    const retry = effectCommit(input, c.options());
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e23', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+      ok: true,
+    });
+    expect(await retry).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
   });
 
   it('stores the provider receipt and never the argument payload', async () => {

@@ -7,10 +7,13 @@
  */
 
 import { spawn, type ChildProcess } from 'child_process';
+import { killProcessTree } from '../../platform/process-utils.js';
 import type { EffectDecision } from './journal.js';
 
 export const PROVIDER_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
+/** Time a provider tree gets between SIGTERM and SIGKILL after a timeout. */
+const KILL_GRACE_MS = 2_000;
 
 export type ProviderFailure = 'spawn_failed' | 'timeout' | 'exit_code' | 'invalid_output';
 export type ProviderCall = { ok: true; value: unknown } | { ok: false; failure: ProviderFailure };
@@ -40,13 +43,19 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
 
     let child: ChildProcess;
     try {
-      child = spawn(command, { shell: true, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      // On POSIX the command leads its own process group, so a timeout can signal everything the command started.
+      child = spawn(command, {
+        shell: true,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
     } catch {
       finish({ ok: false, failure: 'spawn_failed' });
       return;
     }
     timer = setTimeout(() => {
-      child.kill();
+      stopProvider(child);
       finish({ ok: false, failure: 'timeout' });
     }, timeoutMs);
 
@@ -70,6 +79,22 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
     child.stdin?.on('error', () => undefined);
     child.stdin?.end(`${JSON.stringify(request)}\n`);
   });
+}
+
+/**
+ * End a provider that did not answer in time: close its pipes, signal its whole process tree, and send SIGKILL to the tree
+ * after a grace period in case it ignores SIGTERM.
+ */
+function stopProvider(child: ChildProcess): void {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  if (child.pid === undefined) {
+    child.kill();
+    return;
+  }
+  const pid = child.pid;
+  void killProcessTree(pid, 'SIGTERM');
+  setTimeout(() => void killProcessTree(pid, 'SIGKILL'), KILL_GRACE_MS);
 }
 
 /** What the provider declares about itself: its guarantees, and whether it can read back a decision. */

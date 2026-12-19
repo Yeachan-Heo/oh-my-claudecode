@@ -1,4 +1,7 @@
 import { spawn } from 'child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { describe, expect, it, vi } from 'vitest';
 import { callProvider, readProviderDecision } from '../provider.js';
 
@@ -23,6 +26,26 @@ describe('callProvider', () => {
 
   it('reports a timeout when the provider does not answer in time', async () => {
     await expect(callProvider('sleep 5', { op: 'accept' }, 200)).resolves.toEqual({ ok: false, failure: 'timeout' });
+  });
+
+  it.skipIf(process.platform === 'win32')('ends the whole command on timeout, not only its shell', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'provider-tree-'));
+    try {
+      const beat = join(dir, 'beat');
+      // A compound command: the shell waits for node, so the node process is a grandchild of the command.
+      const code = `setInterval(() => require('fs').appendFileSync(${JSON.stringify(beat)}, '.'), 20)`;
+      const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)} && true`;
+
+      await expect(callProvider(command, { op: 'accept' }, 1_000)).resolves.toEqual({ ok: false, failure: 'timeout' });
+      expect(existsSync(beat)).toBe(true);
+      // Let a signal that reached the tree land, then check that the beats stopped.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const settled = readFileSync(beat, 'utf8').length;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(readFileSync(beat, 'utf8').length).toBe(settled);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('reports spawn_failed when the process cannot be started', async () => {
