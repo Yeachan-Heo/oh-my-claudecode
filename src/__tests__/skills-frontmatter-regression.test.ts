@@ -82,7 +82,6 @@ function skillAndCommandListingChars(skillsDir: string, commandsDir: string): nu
   }
   return chars;
 }
-}
 
 describe('shipped skill frontmatter', () => {
   it('parses every shipped SKILL.md frontmatter with a real YAML parser', () => {
