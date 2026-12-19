@@ -4,11 +4,13 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'fs';
-import { basename, join } from 'path';
+import { basename, dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.js';
 
 const CLAUDE_SKILLS_DIR = join(getClaudeConfigDir(), 'skills');
@@ -85,6 +87,59 @@ export function ensureClaudeCodeUserSkillCompat(
       }
       return false;
     }
+  }
+}
+
+/**
+ * The compat skill name of a file in the omc-learned directory, in either form the compat entries mirror:
+ * `omc-learned/<name>.md` or `omc-learned/<name>/SKILL.md`. Null for any other path.
+ */
+export function omcLearnedCompatName(path: string): string | null {
+  if (dirname(path) === OMC_LEARNED_DIR && path.endsWith('.md')) return basename(path, '.md');
+  if (basename(path) === CLAUDE_SKILL_FILENAME && dirname(dirname(path)) === OMC_LEARNED_DIR) {
+    return basename(dirname(path));
+  }
+  return null;
+}
+
+/** Removes the directory of a nested omc-learned skill after its file moved away. Does nothing when it is not empty. */
+export function removeEmptyOmcLearnedSourceDir(path: string): void {
+  const dir = dirname(path);
+  if (dir === OMC_LEARNED_DIR) return;
+  try {
+    rmdirSync(dir);
+  } catch {
+    // Not empty, or already gone.
+  }
+}
+
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes the compat entry of a skill that was moved from `sourceSkillPath` to `archivedCopy`. The entry is removed
+ * only while it is still the one ensureClaudeCodeUserSkillCompat made: a symlink to the source, or a file with the
+ * archived bytes (the copy fallback where symlinks are refused).
+ */
+export function removeClaudeCodeUserSkillCompat(skillName: string, sourceSkillPath: string, archivedCopy: string): void {
+  const targetDir = getCompatSkillDir(skillName);
+  const targetSkillPath = getCompatSkillPath(skillName);
+  const stats = lstatOrNull(targetSkillPath);
+  if (!stats) return;
+  const isCompatEntry = stats.isSymbolicLink()
+    ? resolve(dirname(targetSkillPath), readlinkSync(targetSkillPath)) === resolve(sourceSkillPath)
+    : stats.isFile() && isSameSkillContent(archivedCopy, targetSkillPath);
+  if (!isCompatEntry) return;
+  rmSync(targetSkillPath, { force: true });
+  try {
+    if (readdirSync(targetDir).length === 0) rmdirSync(targetDir);
+  } catch {
+    // The directory stays when it cannot be read or still holds other files.
   }
 }
 

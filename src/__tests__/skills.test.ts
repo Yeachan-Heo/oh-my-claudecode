@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (95 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (100 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 97 entries: 95 canonical skills (88 + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(97);
+      // 102 entries: 100 canonical skills (88 + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(102);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -125,6 +125,7 @@ describe('Builtin Skills', () => {
       // which were ungated in 5.0.0.
       const expectedSkills = [
         'accounts',
+        'actions-audit',
         'agent-doc-discipline',
         'ai-slop-cleaner',
         'architect',
@@ -139,6 +140,7 @@ describe('Builtin Skills', () => {
         'blast-radius',
         'blocked-page-recovery',
         'blue-green-deploy',
+        'bot-webhook-ui',
         'bro',
         'browser',
         'cancel',
@@ -148,6 +150,8 @@ describe('Builtin Skills', () => {
         'correct',
         'create-formal-verification-skill',
         'create-verification-skill',
+        'curate-skills',
+        'data-analysis',
         'debug',
         'deep-interview',
         'deepinit',
@@ -198,6 +202,7 @@ describe('Builtin Skills', () => {
         'refit',
         'release',
         'remember',
+        'repo-health',
         'research',
         'sdd',
         'self-improve',
@@ -966,7 +971,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(95);
+      expect(names).toHaveLength(100); // 88 + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1008,7 +1013,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(97); // 95 canonical + 2 aliases
+      expect(names).toHaveLength(102); // 100 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
