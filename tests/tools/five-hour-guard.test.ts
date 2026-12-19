@@ -5,6 +5,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { delimiter, join, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
@@ -1330,6 +1331,22 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
     writePause(f, { pid: deadPid() });
     expect(runSync(GUARD, guardArgs(f, ['--once'])).status, 'a leftover pause of the guard is still removed').toBe(0);
+    expect(existsSync(f.pause)).toBe(false);
+  });
+
+  it('a version 3 pause file whose entries name an id that is not a text or a since that is not a number is refused at start, and kept', () => {
+    const f = fixture('v3-entry-shape', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const entry = (over: Record<string, unknown>) => ({ kind: 'model_weekly', id: 'opus', family: 'opus', since: now(), resume_at: now() + 600, percent: 98, ...over });
+    for (const over of [{ id: ['opus'] }, { id: {} }, { id: '' }, { since: {} }, { since: 'now' }]) {
+      writePauseV3(f, [entry(over)], { pid: deadPid() });
+      const text = readText(f.pause);
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${JSON.stringify(over)}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr).toMatch(/is not a pause file of this guard/);
+      expect(readText(f.pause), 'the file is untouched').toBe(text);
+    }
+    writePauseV3(f, [entry({})], { pid: deadPid() });
+    expect(runSync(GUARD, guardArgs(f, ['--once'])).status, 'the same entry with a text id and a number since is a leftover pause of the guard').toBe(0);
     expect(existsSync(f.pause)).toBe(false);
   });
 
@@ -10083,5 +10100,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
       await waitFor(() => /WARNING \(pause-command-ended\): pause_command ended with status/.test(g.out), 20000, 'the guard says the holder ended');
       await waitFor(() => new RegExp(`WARNING \\(pause-command-started\\): pause_command started again \\(pid ${second}\\)`).test(g.out), 20000, 'the guard says it started the holder that now holds the slot');
     } finally { await stopGuard(g); }
+  });
+});
+
+describe('the macOS job of the guard tests', () => {
+  it('runs for a change to the package manifest and the TypeScript config, as well as to the test runner config and the lockfile', () => {
+    const workflow = createRequire(import.meta.url)('js-yaml').load(readFileSync(new URL('../../.github/workflows/five-hour-guard-macos.yml', import.meta.url), 'utf8')) as { on: Record<'push' | 'pull_request', { paths: string[] }> };
+    for (const event of ['push', 'pull_request'] as const) {
+      expect(workflow.on[event].paths, event).toEqual(expect.arrayContaining(['package.json', 'tsconfig.json', 'vitest.config.ts', 'package-lock.json']));
+    }
   });
 });
