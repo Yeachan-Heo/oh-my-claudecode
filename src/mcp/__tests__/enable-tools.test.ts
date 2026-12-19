@@ -87,7 +87,7 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   binary: 2500,
   artifact: 1800,
-  x: 700,
+  x: 3000,
   gitlab: 3400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
@@ -156,7 +156,10 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+      // With a key set, the x group also registers x_search, so the budget counts it.
+      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_X_API_KEY: 'budget-probe' }).filter(
+        (tool) => tool.category === group,
+      );
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
