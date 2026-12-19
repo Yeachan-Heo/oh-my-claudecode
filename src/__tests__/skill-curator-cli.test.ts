@@ -10,7 +10,7 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { skillCuratorCommand } from '../cli/commands/skill-curator.js';
-import { archiveSkill, skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
+import { archiveSkill, recordSkillUsage, skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
@@ -200,6 +200,33 @@ describe('omc skill-curator (sub-step c)', () => {
     expect(run(['run'])).toBe(0);
 
     expect(existsSync(path)).toBe(true);
+  });
+
+  it('run and status say the idle clock is not running when no observation run is recorded, with usage from the real writer', () => {
+    const path = writeSkill('U', 'extracted', NOW - 90 * DAY);
+    recordSkillUsage([path], NOW - 40 * DAY);
+
+    expect(run(['run'])).toBe(0);
+
+    expect(existsSync(path)).toBe(true);
+    expect(out).toContain('archived=0 stale=0');
+    expect(err.join('\n')).toMatch(/idle clock is not running/);
+    err = [];
+    expect(run(['status', '--json'])).toBe(0);
+    expect(err.join('\n')).toMatch(/idle clock is not running/);
+  });
+
+  it('run reports a failed archive on stderr, exits 1 and does not mark the run', () => {
+    const { paths } = fixture();
+    // The ledger path is a directory, so the archive of A fails after its file moved; archiveSkill moves it back.
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(run(['run'])).toBe(1);
+
+    expect(err.join('\n')).toContain(`failed ${paths.A}:`);
+    expect(out).toContain('archived=0 stale=1');
+    expect(existsSync(paths.A)).toBe(true);
+    expect(JSON.parse(readFileSync(skillCuratorPaths().stateFile, 'utf8')).lastRunAt).toBeNull();
   });
 
   it('run without the switch on archives nothing: usage is not recorded, so no skill is idle', () => {

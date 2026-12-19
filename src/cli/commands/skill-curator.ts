@@ -12,6 +12,7 @@ import {
   archiveSkill,
   archiveStamp,
   idleClockStart,
+  isSkillCuratorEnabled,
   latestArchiveOf,
   listArchived,
   markCurationRun,
@@ -66,6 +67,15 @@ function resolveSkill(skills: CuratorSkill[], name: string): { skill?: CuratorSk
 
 function describeEntry(entry: CurationEntry): string {
   return `${entry.decision}\t${entry.path}\t${entry.reason}`;
+}
+
+/**
+ * With the switch on, the idle clock starts now when no observation run is recorded (idleClockStart returns now). Every
+ * skill is then idle for 0 days, so the plan cannot archive anything; say so instead of printing zeros without a reason.
+ */
+function idleClockNote(now: number): string | null {
+  if (!isSkillCuratorEnabled() || idleClockStart(now) !== now) return null;
+  return 'skill-curator: the idle clock is not running (no observation run is recorded), so no skill is idle yet and nothing is archived';
 }
 
 /**
@@ -129,6 +139,8 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       const usage = readSkillUsage();
       const plan = planCuration(now, skills, usage, idleClockStart(now));
       const decisions = new Map(plan.map((entry): [string, CurationEntry] => [entry.path, entry]));
+      const note = idleClockNote(now);
+      if (note) fail(note);
       const rows = skills.map((skill) => {
         const record = usage[skill.path];
         return {
@@ -158,14 +170,20 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
 
     case 'run': {
       const entries = planCuration(now, scanCuratorSkills(cwd, 'all'), readSkillUsage(), idleClockStart(now));
+      const note = idleClockNote(now);
+      if (note) fail(note);
       if (flags.has('--dry-run')) {
         for (const entry of entries) out(describeEntry(entry));
         return 0;
       }
       const result = applyCuration(entries, now);
-      markCurationRun(now);
       for (const entry of entries) out(describeEntry(entry));
       out(`archived=${result.archived.length} stale=${result.stale.length}`);
+      if (result.failed.length > 0) {
+        for (const failure of result.failed) fail(`failed ${failure.path}: ${failure.reason}`);
+        return 1;
+      }
+      markCurationRun(now);
       return 0;
     }
 
