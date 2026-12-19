@@ -1365,6 +1365,7 @@ export function addUnifiedMcpRegistryEntry(
   writeMcpFileSync(registryPath, JSON.stringify({ ...registry, [name]: normalized }, null, 2), true);
 
   return syncUnifiedMcpRegistryTargets({}).result;
+}
 
 /**
  * The unified registry as the next sync reads it: the registry file when it
