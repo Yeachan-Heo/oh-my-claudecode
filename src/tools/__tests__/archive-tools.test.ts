@@ -190,6 +190,18 @@ function paxRecord(key: string, value: string): Buffer {
   }
 }
 
+/** A ustar header in GNU format: magic 'ustar  \0', and atime and ctime digits at 345 where a ustar prefix would be. */
+function gnuTarHeader(name: string, size: number): Buffer {
+  const header = tarHeader(name, size, '0');
+  header.write('ustar  \0', 257, 'latin1');
+  header.write('00000000001\0', 345, 'latin1');
+  header.write('00000000001\0', 357, 'latin1');
+  header.fill(' ', 148, 156);
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148);
+  return header;
+}
+
 function padToBlock(data: Buffer): Buffer {
   const padding = (512 - (data.length % 512)) % 512;
   return Buffer.concat([data, Buffer.alloc(padding)]);
@@ -435,6 +447,15 @@ describe('archive_read on tar and tar.gz archives', () => {
     expect(result.text).toMatch(/64 MB|limit/);
   }, 60_000);
 
+  it('refuses a tar.gz file past its container limit before it reads the file', async () => {
+    // The file is sparse: only its size is set. The size gate refuses it, so its bytes are never read.
+    const huge = writeArchive('huge.tar.gz', Buffer.alloc(0));
+    truncateSync(huge, 80 * 1024 * 1024);
+    const result = await readTool({ path: huge });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/too large/);
+  });
+
   it('refuses a tar entry whose name climbs out with ..', async () => {
     const evil = writeArchive('traversal.tar', buildTar([{ name: '../escape.txt', data: 'x' }]));
     const result = await readTool({ path: evil });
@@ -516,6 +537,20 @@ describe('archive_read on tar and tar.gz archives', () => {
     const result = await readTool({ path: tar, entry: longName });
     expect(result.isError).toBe(false);
     expect(result.text).toContain('gnu long name content');
+  });
+
+  it('lists and reads an entry in GNU format, whose bytes 345-376 are atime and ctime, not a prefix', async () => {
+    const data = Buffer.from('gnu format\n');
+    const tar = writeArchive(
+      'gnu-format.tar',
+      Buffer.concat([gnuTarHeader('notes/gnu.txt', data.length), padToBlock(data), Buffer.alloc(1024)]),
+    );
+    const listing = await readTool({ path: tar });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).not.toContain('00000000001');
+    const result = await readTool({ path: tar, entry: 'notes/gnu.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('gnu format');
   });
 
   it('reads an entry whose size comes from a pax header, and the entry after it', async () => {
