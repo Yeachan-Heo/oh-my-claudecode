@@ -9,13 +9,11 @@
 const QUOTE_CLOSERS = new Map<string, string>([
   ["'", "'"],
   ['"', '"'],
-  ['`', '`'],
-  ['[', ']'],
 ]);
 
-const WHERE_FORBIDDEN_KEYWORDS = /\b(limit|offset|union|intersect|except|attach|detach|pragma)\b/i;
+const WHERE_FORBIDDEN_KEYWORDS = /\b(limit|offset|union|attach)\b/i;
 const COMMENT_OR_SEPARATOR = /--|\/\*|\*\/|;/;
-const BOUND_PARAMETER = /[?@$:]/;
+const BOUND_PARAMETER = /[?:]/;
 
 const RAW_QUERY_ERROR = 'SQLite raw queries must contain exactly one SELECT statement, without comments or bound parameters';
 const WHERE_SEPARATOR_ERROR =

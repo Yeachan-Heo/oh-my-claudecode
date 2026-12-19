@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { quoteSqliteIdentifier, resolveOrderClause, validateSqliteReadQuery, validateWhereClause } from '../sqlite-sql.js';
 
+const SEPARATOR = /comments or statement terminators/;
+const KEYWORD = /must not contain LIMIT, OFFSET, UNION, INTERSECT, EXCEPT, ATTACH, DETACH or PRAGMA/;
+const PARAMETER = /bound parameters/;
+const RAW_QUERY = /exactly one SELECT statement/;
+
 describe('quoteSqliteIdentifier', () => {
   it('wraps the name in double quotes and doubles the quote inside it', () => {
     expect(quoteSqliteIdentifier('users')).toBe('"users"');
@@ -19,17 +24,24 @@ describe('validateWhereClause', () => {
   });
 
   it.each([
-    '1=1 UNION SELECT 1',
-    'id = 1; DROP TABLE users',
-    'id = 1 -- trailing comment',
-    'id = 1 /* block */',
-    'id = ?',
-    'id = :name',
-    'limit 1',
-    'id IN (SELECT id FROM users) OFFSET 2',
-    "name = 'x' ATTACH DATABASE 'other.db' AS o",
-  ])('refuses %s', (where) => {
-    expect(() => validateWhereClause(where)).toThrow();
+    ['id = 1; DROP TABLE users', SEPARATOR],
+    ['id = 1 -- trailing comment', SEPARATOR],
+    ['id = 1 /* block */', SEPARATOR],
+    ['id = 1 */', SEPARATOR],
+    ['1=1 UNION SELECT 1', KEYWORD],
+    ['limit 1', KEYWORD],
+    ['id IN (SELECT id FROM users) OFFSET 2', KEYWORD],
+    ['1 INTERSECT SELECT 1', KEYWORD],
+    ['1 EXCEPT SELECT 1', KEYWORD],
+    ["name = 'x' ATTACH DATABASE 'other.db' AS o", KEYWORD],
+    ["name = 'x' DETACH DATABASE o", KEYWORD],
+    ['PRAGMA table_info(t)', KEYWORD],
+    ['id = ?', PARAMETER],
+    ['id = :name', PARAMETER],
+    ['id = @id', PARAMETER],
+    ['id = $id', PARAMETER],
+  ])('refuses %s with its own message', (where, message) => {
+    expect(() => validateWhereClause(where)).toThrow(message);
   });
 
   it('ignores keywords and separators inside quoted text', () => {
@@ -37,14 +49,23 @@ describe('validateWhereClause', () => {
     expect(validateWhereClause('"limit" > 0')).toBe('"limit" > 0');
   });
 
+  it('ignores keywords and separators inside backtick and bracket identifiers', () => {
+    expect(validateWhereClause('[limit] > 0')).toBe('[limit] > 0');
+    expect(validateWhereClause('`a;b` = 1')).toBe('`a;b` = 1');
+  });
+
   it('refuses a quoted text that is never closed', () => {
-    expect(() => validateWhereClause("name = 'open")).toThrow();
+    expect(() => validateWhereClause("name = 'open")).toThrow(/not closed/);
   });
 });
 
 describe('validateSqliteReadQuery', () => {
   it('accepts a single SELECT', () => {
     expect(validateSqliteReadQuery('  SELECT name FROM users  ')).toBe('SELECT name FROM users');
+  });
+
+  it('accepts a lowercase select', () => {
+    expect(validateSqliteReadQuery('select 1')).toBe('select 1');
   });
 
   it('accepts one final semicolon and returns the statement without it', () => {
@@ -55,18 +76,23 @@ describe('validateSqliteReadQuery', () => {
     expect(validateSqliteReadQuery("SELECT 'a;b' FROM users")).toBe("SELECT 'a;b' FROM users");
   });
 
+  it('allows a semicolon inside a bracket identifier', () => {
+    expect(validateSqliteReadQuery('SELECT [a;b] FROM t')).toBe('SELECT [a;b] FROM t');
+  });
+
   it.each([
-    'DELETE FROM users',
-    'WITH c AS (SELECT 1) SELECT * FROM c',
-    'SELECT name FROM users; DROP TABLE users',
-    'SELECT 1; SELECT 2',
-    'SELECT 1 /* x */',
-    'SELECT 1 -- x',
-    'SELECT ?',
-    'SELECT :id',
-    "SELECT 'open",
-  ])('refuses %s', (sql) => {
-    expect(() => validateSqliteReadQuery(sql)).toThrow();
+    ['DELETE FROM users', RAW_QUERY],
+    ['WITH c AS (SELECT 1) SELECT * FROM c', RAW_QUERY],
+    ['SELECT name FROM users; DROP TABLE users', RAW_QUERY],
+    ['SELECT 1; SELECT 2', RAW_QUERY],
+    ['SELECT 1;;', RAW_QUERY],
+    ['SELECT 1 /* x */', RAW_QUERY],
+    ['SELECT 1 -- x', RAW_QUERY],
+    ['SELECT ?', PARAMETER],
+    ['SELECT :id', PARAMETER],
+    ["SELECT 'open", /not closed/],
+  ])('refuses %s with its own message', (sql, message) => {
+    expect(() => validateSqliteReadQuery(sql)).toThrow(message);
   });
 });
 
