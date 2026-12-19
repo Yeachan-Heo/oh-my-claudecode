@@ -35,6 +35,8 @@ export const TOOL_CATEGORIES = {
   REPORT_METRIC: 'report-metric',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
