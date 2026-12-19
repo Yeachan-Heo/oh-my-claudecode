@@ -84,13 +84,37 @@ describe('smithery registry search', () => {
     expect(withoutKey.every((value) => value === null)).toBe(true);
   });
 
-  it('aborts each request after 15 seconds through an abort signal', async () => {
+  it('aborts the request with the 15 second AbortSignal.timeout and reports it as a request failure', async () => {
+    const controller = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    vi.stubGlobal('fetch', vi.fn((_input: string | URL, init?: RequestInit) => new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      const fail = () => reject(new Error('The operation was aborted'));
+      if (signal?.aborted) fail();
+      else signal?.addEventListener('abort', fail);
+    })));
+
+    const pending = searchSmitheryRegistry('demo').catch((caught: unknown) => caught);
+    controller.abort();
+    const error = await pending;
+
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(error).toBeInstanceOf(SmitheryRegistryError);
+    expect((error as Error).message).toMatch(/^Smithery search request failed: /);
+    timeoutSpy.mockRestore();
+  });
+
+  it('never asks for a page larger than the 100 Smithery allows, even at the highest limit', async () => {
     const fetchMock = stubRegistry();
 
-    await searchSmitheryRegistry('demo');
+    await searchSmitheryRegistry('demo', { limit: 100 });
 
-    const [, init] = fetchMock.mock.calls[0] as [unknown, RequestInit];
-    expect(init.signal).toBeInstanceOf(AbortSignal);
+    const pageSizes = fetchMock.mock.calls
+      .map(([input]) => new URL(String(input)))
+      .filter((url) => url.pathname === '/servers')
+      .map((url) => Number(url.searchParams.get('pageSize')));
+    expect(pageSizes.length).toBeGreaterThan(0);
+    expect(pageSizes.every((size) => size <= 100)).toBe(true);
   });
 
   it('rejects a response body larger than 2 MB', async () => {

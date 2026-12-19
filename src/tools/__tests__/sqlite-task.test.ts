@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { isEngineAvailable, runSqliteOperation, SQLITE_ENGINES, type SqliteEngine } from '../worker/sqlite-task.js';
+import { isEngineAvailable, openSqliteDatabase, runSqliteOperation, SQLITE_ENGINES, type SqliteEngine } from '../worker/sqlite-task.js';
 
 // node:sqlite is skipped where Node has no built-in SQLite. better-sqlite3 is a dependency: it must load, so it never skips.
 const engineTest = (engine: SqliteEngine) => (engine === 'node:sqlite' && !isEngineAvailable(engine) ? it.skip : it);
@@ -58,10 +58,23 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
     expect(result).toEqual({ kind: 'query', columns: ['id'], rows: [['1'], ['2']], truncated: true });
   });
 
-  run('refuses a write even when the query check is skipped, and the table keeps its rows', () => {
+  run('the SQL validator refuses a DELETE through runSqliteOperation, and the table keeps its rows', () => {
     expect(() =>
       runSqliteOperation({ op: 'query', path: usersDb, sql: 'DELETE FROM users', maxRows: 10 }, engines),
     ).toThrow();
+    const after = runSqliteOperation({ op: 'list', path: usersDb }, engines);
+    expect(after).toEqual({ kind: 'list', tables: [{ name: 'users', rowCount: 3 }] });
+  });
+
+  run('the connection itself is read-only: DELETE and INSERT through it throw, and query_only reads back as 1', () => {
+    const db = openSqliteDatabase(usersDb, engines);
+    try {
+      expect(() => db.exec('DELETE FROM users')).toThrow();
+      expect(() => db.exec("INSERT INTO users (name) VALUES ('dee')")).toThrow();
+      expect(Number(db.prepare('PRAGMA query_only').get()?.query_only)).toBe(1);
+    } finally {
+      db.close();
+    }
     const after = runSqliteOperation({ op: 'list', path: usersDb }, engines);
     expect(after).toEqual({ kind: 'list', tables: [{ name: 'users', rowCount: 3 }] });
   });

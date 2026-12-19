@@ -52,6 +52,8 @@ interface ZipSpec {
   localName?: string;
   /** Written in the local header instead of the real CRC. */
   localCrc?: number;
+  /** Written in the local header instead of the real uncompressed size. */
+  localSize?: number;
   /** Sizes go into a ZIP64 extra field of the central record; the 32-bit fields hold 0xFFFFFFFF. */
   zip64Sizes?: boolean;
 }
@@ -77,7 +79,7 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     local.writeUInt16LE(method, 8);
     local.writeUInt32LE(spec.localCrc ?? crc, 14);
     local.writeUInt32LE(stored.length, 18);
-    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt32LE(spec.localSize ?? raw.length, 22);
     local.writeUInt16LE(localName.length, 26);
     locals.push(local, localName, stored);
 
@@ -416,6 +418,29 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
     const result = await readTool({ path: renamed, entry: 'x.txt' });
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses a zip entry whose central size is over the per-entry limit', async () => {
+    const claimed = writeArchive('claimed-over-limit.zip', buildZip([{ name: 'x.txt', data: 'x', centralSize: 17 * 1024 * 1024 }]));
+    const result = await readTool({ path: claimed, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
+  });
+
+  it('stops a deflated zip entry that expands past the per-entry limit when both headers claim a small size', async () => {
+    const bomb = writeArchive('deflate-bomb.zip', buildZip([
+      { name: 'x.txt', data: '\0'.repeat(17 * 1024 * 1024), method: 8, centralSize: 1024, localSize: 1024 },
+    ]));
+    const result = await readTool({ path: bomb, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
+  }, 60_000);
+
+  it('refuses a tar regular entry whose size header is over the per-entry limit', async () => {
+    const big = writeArchive('header-over-limit.tar', buildTar([{ name: 'big.bin', size: 17 * 1024 * 1024 }]));
+    const result = await readTool({ path: big });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
   });
 
   it('refuses an entry whose local CRC differs from the central directory', async () => {

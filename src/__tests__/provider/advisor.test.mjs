@@ -365,6 +365,19 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
 
+  it('(verify-path) a Windows path: containment and the forbidden components use both separators, so a worktree file is not refused', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const pathApi = require('node:path').win32;
+    const check1 = (raw) => verifyPath(raw, 'C:\\proj', { realpathFn: (p) => p, env: {}, pathApi });
+    const inside = check1('C:\\proj\\src\\a.txt');
+    check(inside.real === 'C:\\proj\\src\\a.txt', js(inside));
+    check(check1('D:\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('D:\\other\\a.txt')));
+    check(check1('C:\\proj\\..\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('C:\\proj\\..\\other\\a.txt')));
+    check(check1('C:\\proj\\.git\\config').refusal?.includes('component'), js(check1('C:\\proj\\.git\\config')));
+    check(check1('C:\\proj\\sub\\.omc\\state.json').refusal?.includes('component'), js(check1('C:\\proj\\sub\\.omc\\state.json')));
+    check(check1('C:\\proj\\.env').refusal, js(check1('C:\\proj\\.env')));
+  });
+
   // ===== Journal of explicit advice and cost (OMC_PROVIDER_ADVISOR_JOURNAL=1; off by default) =====
   const journalOn = (extra = {}) => ({ OMC_TEAM_WORKER: 'job-0002', OMC_PROVIDER_ADVISOR_JOURNAL: '1', ...extra });
   it('(J1) off (no OMC_PROVIDER_ADVISOR_JOURNAL): the old behaviour: argv stays the question in full (the --event flag does not exist with the journal off, so nothing is taken off), the old row shape, no protocol fields', () => {

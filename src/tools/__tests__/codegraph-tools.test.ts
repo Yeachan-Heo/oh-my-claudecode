@@ -83,9 +83,12 @@ describe('codegraph tool registration', () => {
 });
 
 describe('codegraph input checks run before the CLI', () => {
-  it('refuses search with a limit above 100', async () => {
+  it('refuses search with a limit above 100 and never calls the CLI', async () => {
+    const argvFile = fakeCli();
     const result = await run({ op: 'search', target: 'x', limit: 500 });
     expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Invalid input');
+    expect(calledWith(argvFile)).toBeUndefined();
   });
 
   it('refuses impact without a target', async () => {
@@ -94,14 +97,19 @@ describe('codegraph input checks run before the CLI', () => {
     expect(result.content[0].text).toContain('target');
   });
 
-  it('refuses an operation outside the list', async () => {
+  it('refuses an operation outside the list and never calls the CLI', async () => {
+    const argvFile = fakeCli();
     const result = await run({ op: 'delete', target: 'x' });
     expect(result.isError).toBe(true);
+    expect(calledWith(argvFile)).toBeUndefined();
   });
 
-  it('refuses a target that starts with a dash, so it cannot be read as a CLI option', async () => {
+  it('refuses a target that starts with a dash, so it cannot be read as a CLI option, and never calls the CLI', async () => {
+    const argvFile = fakeCli();
     const result = await run({ op: 'callers', target: '--path=/etc' });
     expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('cannot start with "-"');
+    expect(calledWith(argvFile)).toBeUndefined();
   });
 
   it('refuses a relative OMC_CODEGRAPH_BIN', async () => {

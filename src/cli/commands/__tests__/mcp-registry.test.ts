@@ -216,24 +216,36 @@ describe('omc mcp add', () => {
     expect(existsSync(registryPath())).toBe(false);
   });
 
-  it('puts a supplied input into the --config JSON and never prints its value', async () => {
+  it('puts a supplied input into the registry entry args and never prints its value', async () => {
     const code = await runMcpAdd('@acme/mailer', {
-      scope: 'project',
       yes: true,
       input: ['apiKey=sekret-value-123', 'timeoutSec=30'],
     });
 
     expect(code).toBe(0);
-    const [call] = claudeCalls();
-    expect(call?.[5]).toBe(JSON.stringify({
-      command: 'npx',
-      args: ['-y', '@smithery/cli', 'run', '@acme/mailer', '--config', '{"apiKey":"sekret-value-123","timeoutSec":30}'],
-    }));
+    expect(claudeCalls()).toEqual([]);
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({
+      'acme-mailer': {
+        command: 'npx',
+        args: ['-y', '@smithery/cli', 'run', '@acme/mailer', '--config', '{"apiKey":"sekret-value-123","timeoutSec":30}'],
+      },
+    });
+    expect(printed()).not.toContain('sekret-value-123');
+  });
+
+  it('refuses a sensitive input with --scope project before anything is printed or written', async () => {
+    const code = await runMcpAdd('@acme/mailer', { scope: 'project', yes: true, input: ['apiKey=sekret-value-123'] });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('cannot be used with --scope project'));
+    expect(claudeCalls()).toEqual([]);
+    expect(existsSync(registryPath())).toBe(false);
+    expect(logSpy).not.toHaveBeenCalled();
     expect(printed()).not.toContain('sekret-value-123');
   });
 
   it('does not print a sensitive input value on the consent prompt either', async () => {
-    const code = await runMcpAdd('@acme/mailer', { scope: 'project', input: ['apiKey=sekret-value-123'] }, {
+    const code = await runMcpAdd('@acme/mailer', { input: ['apiKey=sekret-value-123'] }, {
       confirm: async () => true,
     });
 
@@ -273,6 +285,31 @@ describe('omc mcp add', () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('disableRemoteMcp'));
     expect(existsSync(registryPath())).toBe(false);
     expect(claudeCalls()).toEqual([]);
+  });
+
+  it('refuses to add when the OMC registry file is malformed and leaves the file byte-identical', async () => {
+    const broken = '{"existing": {"command": "npx",}';
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), broken);
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('is not valid JSON'));
+    expect(readFileSync(registryPath(), 'utf8')).toBe(broken);
+    expect(existsSync(claudeConfigPath())).toBe(false);
+    expect(claudeCalls()).toEqual([]);
+  });
+
+  it('keeps an existing registry entry that the sync would not normalize', async () => {
+    const handWritten = { 'hand-written': { description: 'no command or url' } };
+    mkdirSync(join(root, 'omc'), { recursive: true });
+    writeFileSync(registryPath(), JSON.stringify(handWritten));
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ ...handWritten, 'acme-plain': plainConfig });
   });
 
   it('passes the host error message through unchanged', async () => {
