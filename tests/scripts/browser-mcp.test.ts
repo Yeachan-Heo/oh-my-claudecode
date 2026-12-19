@@ -8,7 +8,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -27,7 +27,13 @@ import {
   resolveExecutable,
   resolveNpx,
 } from '../../scripts/lib/browser-profiles.mjs';
-import { acquireBrowser, resolveAttachEndpoint, startTimeOf } from '../../scripts/lib/browser-session.mjs';
+import {
+  acquireBrowser,
+  clearStaleLock,
+  releaseBrowser,
+  resolveAttachEndpoint,
+  startTimeOf,
+} from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -338,6 +344,12 @@ describe('endpoint shapes and redaction', () => {
     expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chromium'));
   });
 
+  it('finds the Chrome app of macOS, which is never on PATH', () => {
+    const chromeApp = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: (path: string) => path === chromeApp })).toBe(chromeApp);
+    expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: () => false })).toBeNull();
+  });
+
   it('rejects a profile with an unknown mode', async () => {
     await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { mode: 'remote' } } } }))).rejects.toThrow(/mode/);
   });
@@ -414,6 +426,76 @@ describe('launcher run, enable, disable, doctor', () => {
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
     expect(existsSync(join(sb.root, 'npx-h1.json'))).toBe(true);
   }, 60_000);
+
+  it('run and doctor load a profile from a plugin copy with no node_modules, from a user config with comments and trailing commas', () => {
+    const sb = makeSandbox({ chrome: true });
+    const copy = join(sb.root, 'plugin');
+    cpSync(join(REPO, 'scripts'), join(copy, 'scripts'), { recursive: true });
+    mkdirSync(join(sb.home, '.config', 'claude-omc'), { recursive: true });
+    writeFileSync(
+      join(sb.home, '.config', 'claude-omc', 'config.jsonc'),
+      '// profiles of this machine\n{\n  "browser": {\n    "profiles": {\n      "work": { "headless": true, },\n    },\n  },\n}\n',
+    );
+    const doctor = spawnSync(process.execPath, [join(copy, 'scripts', 'browser-mcp.mjs'), 'doctor', '--profile', 'work'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb),
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(doctor.status, `${doctor.stdout}${doctor.stderr}`).toBe(0);
+    expect(doctor.stdout).toContain('ok profile');
+    const run = spawnSync(process.execPath, [join(copy, 'scripts', 'browser-mcp.mjs'), 'run', '--profile', 'work'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { FAKE_NPX_ID: 'w1' }),
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(run.status, `${run.stdout}${run.stderr}`).toBe(0);
+    expect(existsSync(join(sb.root, 'npx-w1.json'))).toBe(true);
+  }, 60_000);
+
+  it('doctor names CHROME_PATH when it is set to a file that is not executable', () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.root, 'absent-chrome') });
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain('CHROME_PATH is set but is not an executable file');
+    expect(`${result.stdout}${result.stderr}`).not.toContain('CHROME_PATH unset');
+  });
+
+  it('doctor warns about a SingletonLock symlink whose target is gone', () => {
+    const sb = makeSandbox({ chrome: true });
+    const dataDir = join(sb.home, '.omc', 'browser', 'omc');
+    mkdirSync(dataDir, { recursive: true });
+    symlinkSync('someuser-99999', join(dataDir, 'SingletonLock'));
+    const result = launcher(sb, ['doctor']);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(/warn profile/);
+    expect(result.stdout).not.toMatch(/ok profile/);
+  });
+
+  it('doctor does not warn about the lock of the managed Chrome that the state file records as running', () => {
+    const sb = makeSandbox({ chrome: true });
+    const chrome = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      const dataDir = join(sb.home, '.omc', 'browser', 'omc');
+      mkdirSync(dataDir, { recursive: true });
+      writeFileSync(join(dataDir, 'SingletonLock'), 'own-chrome');
+      mkdirSync(browserStateDir(sb), { recursive: true });
+      writeFileSync(join(browserStateDir(sb), 'omc.json'), JSON.stringify({
+        chromePid: chrome.pid,
+        chromeStart: startTimeOf(chrome.pid as number),
+        port: 18850,
+        webSocketDebuggerUrl: 'ws://127.0.0.1:18850/devtools/browser/fake',
+        startedAt: new Date().toISOString(),
+      }));
+      const result = launcher(sb, ['doctor']);
+      expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+      expect(result.stdout).toMatch(/ok profile/);
+      expect(result.stdout).not.toMatch(/warn profile/);
+    } finally {
+      chrome.kill();
+    }
+  });
 
   it('run exits 1 before any browser starts when npx is not on PATH', () => {
     const sb = makeSandbox({ chrome: true });
@@ -809,6 +891,37 @@ describe('dialog guard', () => {
     expect(clock.timers).toHaveLength(0);
     await guard.close();
   });
+
+  it('gives up on an attach that the browser never answers, and closes the socket', async () => {
+    // Opens, then ignores every message, as a proxy that drops browser-level methods does.
+    let closed = false;
+    class SilentSocket {
+      static CLOSED = 3;
+      readyState = 1;
+      private listeners = new Map<string, Array<() => void>>();
+      constructor() {
+        setTimeout(() => this.emit('open'), 0);
+      }
+      addEventListener(type: string, listener: () => void): void {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+      }
+      on(type: string, listener: () => void): void {
+        this.addEventListener(type, listener);
+      }
+      send(): void {}
+      close(): void {
+        closed = true;
+        this.readyState = 3;
+      }
+      private emit(type: string): void {
+        for (const listener of this.listeners.get(type) ?? []) listener();
+      }
+    }
+    await expect(
+      startDialogGuard({ wsUrl: 'ws://127.0.0.1:1/devtools/browser/silent', WebSocketImpl: SilentSocket, attachTimeoutMs: 100 }),
+    ).rejects.toThrow(/did not attach/);
+    expect(closed).toBe(true);
+  });
 });
 
 function textOf(result: unknown): string {
@@ -858,25 +971,67 @@ describe('browser launcher repo and install rules', () => {
     const add = calls.find((call) => call[1] === 'add');
     expect(add?.slice(0, 7)).toEqual(['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node']);
     expect(add?.[8]).toBe('run');
+    // Node.js 22 has a global WebSocket, so the guard needs no package there; below 22 it needs ws and enable says so.
+    const notice = `${result.stdout}${result.stderr}`;
+    if (typeof globalThis.WebSocket === 'function') expect(notice).not.toContain('is not installed here');
+    else expect(notice).toContain('npm package ws is not installed here');
   }, 60_000);
+
+  it('enable prints no package notice when the launcher runs from a checkout where ws resolves', () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['enable']);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(`${result.stdout}${result.stderr}`).not.toContain('is not installed here');
+  });
 
   it('the dialog guard imports without packages and names the missing ws package when it starts', () => {
     const imported = runWithoutPackages('browser-dialog-guard.mjs', '');
     expect(imported.status, `${imported.stdout}${imported.stderr}`).toBe(0);
     const result = runWithoutPackages(
       'browser-dialog-guard.mjs',
-      'await m.startDialogGuard({ wsUrl: "ws://127.0.0.1:1/devtools/browser/x" });',
+      'Object.defineProperty(globalThis, "WebSocket", { value: undefined, configurable: true });\nawait m.startDialogGuard({ wsUrl: "ws://127.0.0.1:1/devtools/browser/x" });',
     );
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "ws"');
   }, 60_000);
 
-  it('the profile loader imports without packages and names the missing jsonc-parser package when it reads a config', () => {
+  it('reads a browser profile without any npm package', () => {
     const imported = runWithoutPackages('browser-profiles.mjs', '');
     expect(imported.status, `${imported.stdout}${imported.stderr}`).toBe(0);
-    const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{ \\"browser\\": {} }");');
-    expect(result.status).not.toBe(0);
-    expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "jsonc-parser"');
+    const result = runWithoutPackages(
+      'browser-profiles.mjs',
+      'const profiles = await m.loadBrowserProfiles(JSON.stringify({ browser: { profiles: { work: { headless: false } } } }));\nif (profiles.get("work")?.headless !== false) throw new Error("profile not read");',
+    );
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+  }, 60_000);
+
+  it.runIf(typeof globalThis.WebSocket === 'function')('the dialog guard attaches through the global WebSocket of Node.js 22 from a copy with no node_modules', async () => {
+    const server = createHttpServer();
+    const wss = new WebSocketServer({ server, path: '/devtools/browser/global' });
+    wss.on('connection', (socket) => {
+      socket.on('message', (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.method === 'Target.setAutoAttach') socket.send(JSON.stringify({ id: message.id, result: {} }));
+      });
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    const wsUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/browser/global`;
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-plugin-'));
+    cpSync(join(REPO, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+    const url = pathToFileURL(join(root, 'lib', 'browser-dialog-guard.mjs')).href;
+    const code = `const m = await import(${JSON.stringify(url)});\nconst guard = await m.startDialogGuard({ wsUrl: ${JSON.stringify(wsUrl)} });\nconsole.log('attached');\nawait guard.close();`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: root, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
+    let output = '';
+    child.stdout.on('data', (chunk) => (output += chunk));
+    child.stderr.on('data', (chunk) => (output += chunk));
+    try {
+      const status = await new Promise<number | null>((resolveExit) => child.on('exit', (exitCode) => resolveExit(exitCode)));
+      expect(status, output).toBe(0);
+      expect(output).toContain('attached');
+    } finally {
+      wss.close();
+      await closeServer(server);
+    }
   }, 60_000);
 
   it('reads an OMC config that does not mention browser without jsonc-parser', () => {
@@ -969,6 +1124,124 @@ setInterval(() => {}, 1000);
       process.env.HOME = savedHome;
     }
   }, 60_000);
+
+  function attachProfile(name: string) {
+    return {
+      name,
+      mode: 'attach',
+      headless: true,
+      dialogPolicy: 'must_respond',
+      allowedOrigins: [],
+      cdpUrl: 'ws://127.0.0.1:9/devtools/browser/x',
+    };
+  }
+
+  it('takes over a profile lock whose owner pid is alive under another start time', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const lockDir = join(sb.home, '.omc', 'browser', '.state', 'bystander.lock');
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, 'owner'), `${bystander.pid} not-its-start-time`);
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const acquired = await acquireBrowser({
+        profile: attachProfile('bystander'),
+        ownerPid: process.pid,
+        env: sandboxEnv(sb),
+        lockTimeoutMs: 5_000,
+      });
+      expect(acquired.wsEndpoint).toBe('ws://127.0.0.1:9/devtools/browser/x');
+    } finally {
+      process.env.HOME = savedHome;
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('does not take a profile lock from a live owner with the same start time, and fails at its timeout', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const lockDir = join(sb.home, '.omc', 'browser', '.state', 'held.lock');
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, 'owner'), `${process.pid} ${startTimeOf(process.pid) ?? ''}`);
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile: attachProfile('held'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 300 }),
+      ).rejects.toThrow(/browser profile lock is held/);
+      expect(existsSync(lockDir)).toBe(true);
+    } finally {
+      process.env.HOME = savedHome;
+    }
+  }, 60_000);
+
+  it('starts a managed profile named ports without waiting on its own profile lock', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const profile = managedProfile('ports');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const acquired = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 });
+      expect(acquired.wsEndpoint).toMatch(/\/devtools\/browser\/fake$/);
+      await releaseBrowser({ profile, ownerPid: process.pid });
+    } finally {
+      process.env.HOME = savedHome;
+    }
+  }, 60_000);
+
+  it('stops an unresponsive recorded Chrome that no live lease uses, and replaces it', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const victim = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const stateDir = join(sb.home, '.omc', 'browser', '.state');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'quiet3.json'), JSON.stringify({
+      chromePid: victim.pid,
+      chromeStart: startTimeOf(victim.pid as number),
+      port: 1,
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/x',
+      startedAt: new Date().toISOString(),
+    }));
+    const profile = managedProfile('quiet3');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const acquired = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(acquired.wsEndpoint).toMatch(/\/devtools\/browser\/fake$/);
+      expect(isAlive(victim.pid as number)).toBe(false);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+      await releaseBrowser({ profile, ownerPid: process.pid });
+    } finally {
+      process.env.HOME = savedHome;
+      victim.kill();
+    }
+  }, 60_000);
+
+  it('clearStaleLock puts back a lock that another waiter created after the stale judgement', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-lock-'));
+    const lockPath = join(root, 'x.lock');
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, 'owner'), '222 fresh');
+    clearStaleLock(lockPath, '111 old');
+    expect(readFileSync(join(lockPath, 'owner'), 'utf8')).toBe('222 fresh');
+    expect(readdirSync(root)).toEqual(['x.lock']);
+  });
+
+  it('clearStaleLock keeps a fresh lock that has no owner file yet', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-lock-'));
+    const lockPath = join(root, 'y.lock');
+    mkdirSync(lockPath);
+    clearStaleLock(lockPath, '');
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('clearStaleLock removes a stale lock whose owner is the one it judged', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-lock-'));
+    const lockPath = join(root, 'z.lock');
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, 'owner'), '111 old');
+    clearStaleLock(lockPath, '111 old');
+    expect(existsSync(lockPath)).toBe(false);
+  });
 });
 
 describe('browser skill', () => {
@@ -978,10 +1251,16 @@ describe('browser skill', () => {
     expect(skill).not.toMatch(/`scripts\/browser-mcp\.mjs/);
     expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs"');
   });
+
+  it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).not.toMatch(/Install `ws`/);
+    expect(skill).toMatch(/Node\.js 22/);
+  });
 });
 
 describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)', () => {
-  it('snapshots a data: page and keeps a second session on its own tab', async () => {
+  it('two sessions of one profile share one Chrome and its tab, as the skill says', async () => {
     const sb = makeSandbox({ chrome: false });
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '',
@@ -996,21 +1275,28 @@ describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)
     };
 
     const first = await connect();
+    let chromePid = 0;
     try {
       await first.callTool({ name: 'browser_navigate', arguments: { url: 'data:text/html,<p>omc-live-one</p>' } });
       expect(textOf(await first.callTool({ name: 'browser_snapshot', arguments: {} }))).toContain('omc-live-one');
+      chromePid = stateFile(sb).chromePid;
 
       const second = await connect();
       try {
         await second.callTool({ name: 'browser_navigate', arguments: { url: 'data:text/html,<p>omc-live-two</p>' } });
-        const secondSnapshot = textOf(await second.callTool({ name: 'browser_snapshot', arguments: {} }));
-        expect(secondSnapshot).toContain('omc-live-two');
-        expect(secondSnapshot).not.toContain('omc-live-one');
+        expect(textOf(await second.callTool({ name: 'browser_snapshot', arguments: {} }))).toContain('omc-live-two');
+        // Both sessions reached the one Chrome that the first session started.
+        expect(stateFile(sb).chromePid).toBe(chromePid);
+        // The tab is shared (SKILL.md, Safety), so the first session now sees the page the second one opened.
+        expect(textOf(await first.callTool({ name: 'browser_snapshot', arguments: {} }))).toContain('omc-live-two');
       } finally {
         await second.close();
       }
+      expect(isAlive(chromePid)).toBe(true);
     } finally {
       await first.close();
     }
+    // The last session's exit stops the Chrome it shared.
+    await waitFor(() => !isAlive(chromePid));
   }, 180_000);
 });

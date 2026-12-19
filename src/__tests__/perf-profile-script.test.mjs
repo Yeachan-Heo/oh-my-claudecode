@@ -153,6 +153,62 @@ describe('summarizeProfile: V8 CPU profile', () => {
   });
 });
 
+describe('summarizeProfile: bounds and refused shapes', () => {
+  it('refuses a V8 node that is its own ancestor', () => {
+    const cyclic = {
+      nodes: [{ id: 1, callFrame: { functionName: 'loop', url: '', lineNumber: -1 }, children: [1] }],
+      startTime: 0,
+      endTime: 1000,
+      samples: [1],
+      timeDeltas: [1000],
+    };
+    expect(() => summarizeProfile(cyclic, { top: 15 })).toThrow(/cyclic or overdeep/);
+  });
+
+  it('refuses a speedscope stack deeper than 1024 frames', () => {
+    const deep = speedscopeSampled({ samples: [Array(1025).fill(0)], weights: [1], endValue: 1 });
+    expect(() => summarizeProfile(deep, { top: 15 })).toThrow(/profile stack exceeds 1024 frames/);
+  });
+
+  it('refuses a V8 profile whose samples exceed the work limit before it walks them', () => {
+    const huge = {
+      nodes: [{ id: 1, callFrame: { functionName: 'f', url: '', lineNumber: -1 }, children: [] }],
+      startTime: 0,
+      endTime: 1e12,
+      samples: Array(2_000_000).fill(1),
+      timeDeltas: Array(2_000_000).fill(1),
+    };
+    expect(() => summarizeProfile(huge, { top: 15 })).toThrow(/work limit exceeded/);
+  });
+
+  it('refuses an evented close event that does not match the open frame as unbalanced', () => {
+    const unbalanced = {
+      $schema: SPEEDSCOPE_SCHEMA,
+      shared: { frames: [{ name: 'a' }] },
+      profiles: [{ type: 'evented', name: 'x', unit: 'milliseconds', startValue: 0, endValue: 10, events: [{ type: 'C', at: 5, frame: 0 }] }],
+    };
+    expect(() => summarizeProfile(unbalanced, { top: 15 })).toThrow(/unbalanced/);
+  });
+
+  it('refuses a speedscope file with more frames than 100000', () => {
+    const many = { ...speedscopeSampled(), shared: { frames: Array.from({ length: 100_001 }, () => ({ name: 'f' })) } };
+    expect(() => summarizeProfile(many, { top: 15 })).toThrow(/requires 1\.\.100000 frames/);
+  });
+
+  it('refuses more than 256 speedscope profiles in one file', () => {
+    const many = { ...speedscopeSampled(), profiles: Array.from({ length: 257 }, () => speedscopeSampled().profiles[0]) };
+    expect(() => summarizeProfile(many, { top: 15 })).toThrow(/independent profiles/);
+  });
+
+  it('inspect refuses a .heapprofile, which has head and samples but no nodes, as an unsupported profile', () => {
+    const heap = { head: { callFrame: { functionName: '(root)' }, children: [] }, samples: [{ nodeId: 1, size: 8, ordinal: 1 }] };
+    const result = runCli(['inspect', '--profile-json', writeInput(JSON.stringify(heap))]);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/unsupported profile/);
+  });
+});
+
 describe('planRecipe', () => {
   it('plans a node CPU profile without executing it', () => {
     const plan = planRecipe({
