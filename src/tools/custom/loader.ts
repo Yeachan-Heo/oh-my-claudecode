@@ -12,6 +12,7 @@ import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
+import { resolveOmcPath, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
@@ -39,14 +40,16 @@ export interface CustomToolsSource {
 
 /**
  * The directories read for custom tools: the global OMC tools directory, the directories named in
- * OMC_CUSTOM_TOOLS_PATHS (separated like PATH), and the project's .omc/tools only when OMC_TRUST_PROJECT_TOOLS=1.
+ * OMC_CUSTOM_TOOLS_PATHS (separated like PATH), and the project's tools directory only when OMC_TRUST_PROJECT_TOOLS=1.
+ * The project directory is the OMC state directory of the worktree that holds cwd (resolveOmcPath), so it follows
+ * OMC_STATE_DIR and a multi-repo workspace marker the way the other OMC state does.
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
   const dirs = [getGlobalOmcConfigPath('tools')];
   for (const entry of (env.OMC_CUSTOM_TOOLS_PATHS ?? '').split(delimiter)) {
     if (entry.trim()) dirs.push(resolve(cwd, entry.trim()));
   }
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(cwd, '.omc', 'tools'));
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(resolveOmcPath('tools', resolveToWorktreeRoot(cwd)));
   return dirs;
 }
 
@@ -143,15 +146,18 @@ async function loadModuleFile(file: string, source: CustomToolsSource, taken: Se
     warn: (message: string) => source.log(`${file}: ${message}`),
   };
   // A variable specifier stays a runtime import when the server is bundled to CJS: the bundler cannot resolve it.
+  // The import and the factory run under the call limit, so a module that never settles cannot hold the load.
   const specifier = `${pathToFileURL(file).href}?v=${source.version}`;
-  const mod = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
+  const mod = (await withCallLimit(file, async () => import(/* @vite-ignore */ specifier))) as Record<string, unknown>;
   if (typeof mod.default !== 'function') throw new Error('the module has no default export function');
-  const made = await (mod.default as (api: unknown) => unknown)({
-    cwd: source.cwd,
-    exec: (program: string, args: readonly string[] = []) => execProgram(source.cwd, program, args),
-    logger,
-    z,
-  });
+  const made = await withCallLimit(file, async () =>
+    (mod.default as (api: unknown) => unknown)({
+      cwd: source.cwd,
+      exec: (program: string, args: readonly string[] = []) => execProgram(source.cwd, program, args),
+      logger,
+      z,
+    }),
+  );
   const tools: ToolDef[] = [];
   for (const raw of Array.isArray(made) ? made : [made]) {
     const checked = checkModuleSpec(raw, taken, source.reserved);
@@ -192,7 +198,15 @@ export async function loadCustomTools(source: CustomToolsSource): Promise<ToolDe
   const tools: ToolDef[] = [];
   for (const dir of customToolDirs(source.env, source.cwd)) {
     if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir).sort()) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch (error) {
+      // A path that is a file, or a directory that cannot be read, costs its own entries only.
+      source.log(`${dir}: cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    for (const entry of entries) {
       const file = join(dir, entry);
       try {
         if (entry.endsWith('.mjs')) tools.push(...(await loadModuleFile(file, source, taken)));

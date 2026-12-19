@@ -32,6 +32,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
+- [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -1089,7 +1090,7 @@ Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
 
 #### `document_read`
 
-Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Each sheet of a workbook is a table under its name, and each slide is a section with its text and its notes. The text is capped at 32 KB.
+Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6`, under its style id in `word/styles.xml`, so `berschrift1` or `Nagwek1` work too) becomes `#` to `######`; a style with an outline level is read from its level. Tables become Markdown tables. A tab or a line break becomes a space, and the Choice of an `AlternateContent` block is read without its Fallback. Each sheet of a workbook is a table under its name, and each slide is a section with its text and its notes. In a workbook a styled cell with no value takes no column; a value far to the right widens its table, and a table whose header is over 64 KB is not shown. A table over 64 KB ends with a count of the rows not shown. The text is capped at 32 KB.
 
 ```
 document_read(path="reports/q4.docx")
@@ -1177,7 +1178,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `image` | `generate_image` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
-| `custom` | the tools of the [custom tool directories](#custom-tools) |
+| `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 
 ### Binary analysis (`binary`)
@@ -1252,7 +1253,8 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `binary` | all `binary_*` tools |
-| `custom` | the tools of the custom tool directories |
+| `custom` | the tools of the custom tool directories (standalone server only) |
+| `document` | `document_read` (opt-in group) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
@@ -1260,11 +1262,11 @@ The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
 
 ## Custom Tools
 
-A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group, and they are read when the server starts. The directories are:
+A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group. They are read after the host has initialized the session, and the server then sends `notifications/tools/list_changed`, so a slow or broken file does not delay the built-in tools. The directories are:
 
 - the global tools directory, `tools/` under the OMC config root (`~/.omc/tools`, or `OMC_HOME/tools`);
 - each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
-- `.omc/tools/` of the project, only when `OMC_TRUST_PROJECT_TOOLS=1`.
+- `tools/` in the project's OMC state directory (`.omc/tools/` of the git worktree, or under `OMC_STATE_DIR`), only when `OMC_TRUST_PROJECT_TOOLS=1`.
 
 A module file (`.mjs`) default-exports a factory `(api) => tool | tool[]`. `api` is `{ cwd, exec, logger, z }`. A tool is `{ name, description, schema, annotations?, handler }`:
 
@@ -1288,8 +1290,12 @@ A command file (`.json`) describes a tool that runs a shell command:
 
 A result is capped at 64 KB and framed as untrusted output. A call that runs past 60 s returns an error. A file that does not load, and a tool that fails a check, is skipped; the reason is written to stderr as `rejected: <reason>`.
 
-The in-process server (`omcToolsServer`) does not load custom tools; only the standalone server does.
+The in-process server (`omcToolsServer`) and the exported `allCustomTools` aggregate do not carry the custom group: only the standalone server configures the custom tool directories.
+
+A directory that cannot be read (for example a file named in `OMC_CUSTOM_TOOLS_PATHS`) is logged and skipped. A module whose import or factory does not finish within 60 s is logged and skipped.
 
 #### `custom_tools_reload`
 
 Loads the custom tools again from their directories. Added, changed and removed files take effect at once, and the standalone server sends `notifications/tools/list_changed` to the host. Its capability is announced only while the `custom` group is enabled.
+
+The reload runs every module file again as code in the server process, and every command file runs its command. It is marked `destructiveHint: true`, so a host that approves tools by their hints asks before the reload runs.

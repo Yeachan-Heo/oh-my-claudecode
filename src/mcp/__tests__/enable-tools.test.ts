@@ -76,8 +76,8 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // The telegram_send_file entry measures 626 bytes: its description, its two fields and its annotation. The tool file is
-  // unchanged since the layer-0 base, where this budget was 600 and did not match the entry.
+  // The telegram_send_file entry: 626 bytes, the figure recorded with the group. The tool file is unchanged since the r3 base,
+  // where the budget was 600.
   telegram: 626,
   codegraph: 900,
   hindsight: 1200,

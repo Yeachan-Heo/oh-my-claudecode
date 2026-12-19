@@ -304,7 +304,8 @@ describe('document_read on docx files: styles, tabs, breaks and alternate conten
   it('reads the Choice of an AlternateContent block once, and not its Fallback', async () => {
     const boxed = '<w:p><mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t>Boxed text</w:t></w:r></mc:Choice>'
       + '<mc:Fallback><w:r><w:t>Boxed text</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>';
-    const path = writeFile('boxed.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(boxed) }]));
+    const document = `${XML_HEAD}<w:document ${W_NS} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>${boxed}</w:body></w:document>`;
+    const path = writeFile('boxed.docx', buildZip([{ name: 'word/document.xml', data: document }]));
     const result = await readTool(path);
     expect(result.text.split('Boxed text').length - 1).toBe(1);
   });
@@ -312,7 +313,7 @@ describe('document_read on docx files: styles, tabs, breaks and alternate conten
 
 describe('document_read on pptx files: breaks and alternate content', () => {
   it('writes a soft line break as a space, and reads an AlternateContent text box once', async () => {
-    const slide = `${XML_HEAD}<p:sld ${P_NS} ${A_NS}><p:cSld><p:spTree>`
+    const slide = `${XML_HEAD}<p:sld ${P_NS} ${A_NS} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree>`
       + '<p:sp><p:txBody><a:p><a:r><a:t>Line one</a:t></a:r><a:br/><a:r><a:t>Line two</a:t></a:r></a:p></p:txBody></p:sp>'
       + '<mc:AlternateContent><mc:Choice Requires="a14"><p:sp><p:txBody><a:p><a:r><a:t>Text box</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>'
       + '<mc:Fallback><p:sp><p:txBody><a:p><a:r><a:t>Text box</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent>'
@@ -360,14 +361,27 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     expect(result.text).toContain('| x |\n| --- |\n| 2 |');
   });
 
-  it('builds a table only up to the size the tool shows, when a value is far to the right', async () => {
-    const rows = ['<row r="1"><c r="XFD1"><v>1</v></c></row>'];
-    for (let n = 2; n <= 2000; n++) rows.push(`<row r="${n}"><c r="A${n}"><v>${n}</v></c></row>`);
-    const path = writeFile('wide.xlsx', buildZip(sheetWorkbook(rows.join(''), '')));
+  it('counts the rows of a table that is over 64 KB, and the text is cut to 32 KB', async () => {
+    const long = 'x'.repeat(100);
+    const rows: string[] = [];
+    for (let n = 1; n <= 2000; n++) rows.push(`<row r="${n}"><c r="A${n}" t="s"><v>0</v></c></row>`);
+    const path = writeFile('long.xlsx', buildZip(sheetWorkbook(rows.join(''), `<si><t>${long}</t></si>`)));
     const result = await readTool(path);
     expect(result.isError).toBe(false);
+    expect(result.text).toContain('more rows not shown');
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
     expect(result.text).toContain('bytes cut');
+  });
+
+  it('does not write a table whose header is over 64 KB, because a value sits far to the right', async () => {
+    const path = writeFile(
+      'far.xlsx',
+      buildZip(sheetWorkbook('<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>1</v></c></row>', '')),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('a table of 16384 columns is not shown');
+    expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
   });
 });
 

@@ -14,6 +14,13 @@ const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 const MAX_XML_DEPTH = 256;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
+/** The Markdown of one table is built up to this many bytes. The tool keeps 32 KB of the whole text, so no more is ever shown. */
+const MAX_TABLE_BYTES = 64 * 1024;
+/** The English id that Word and LibreOffice give the built-in heading styles, used when styles.xml is not there. */
+const ENGLISH_HEADING_ID = /^Heading([1-6])$/;
+
+/** The cells of a table row by 0-based column. A column without a cell is empty. */
+type Row = Map<number, string>;
 
 export type OoxmlKind = 'docx' | 'xlsx' | 'pptx';
 
@@ -68,37 +75,69 @@ async function readDocx(load: PartLoader): Promise<string> {
   const doc = await requirePart(load, 'word/document.xml', 'docx');
   const body = descendants(doc, 'body')[0];
   if (!body) throw new Error('Not a docx file: word/document.xml has no body');
+  const headings = headingLevels(await load('word/styles.xml'));
   const blocks: string[] = [];
-  docxBlocks(body, blocks);
+  docxBlocks(body, headings, blocks);
   return blocks.filter((block) => block !== '').join('\n\n');
 }
 
 /** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
-function docxBlocks(container: XmlElement, out: string[]): void {
+function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: string[]): void {
   for (const child of elements(container)) {
-    if (child.name === 'p') out.push(paragraphMarkdown(child));
+    if (child.name === 'p') out.push(paragraphMarkdown(child, headings));
     else if (child.name === 'tbl') out.push(tableMarkdown(child));
-    else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, out);
+    else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, headings, out);
   }
 }
 
-function paragraphMarkdown(p: XmlElement): string {
+function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>): string {
   const text = textOf(p, 't').trim();
   if (text === '') return '';
   const style = descendants(p, 'pStyle')[0]?.attrs.get('w:val') ?? '';
-  const heading = /^Heading([1-6])$/.exec(style);
-  return heading ? `${'#'.repeat(Number(heading[1]))} ${text}` : text;
+  const english = ENGLISH_HEADING_ID.exec(style);
+  const level = headings.get(style) ?? (english ? Number(english[1]) : outlineLevelOf(p));
+  return level ? `${'#'.repeat(level)} ${text}` : text;
+}
+
+/**
+ * The heading level of each paragraph style, by style id. Word keeps the English name of a built-in style (`heading 1`) in
+ * every language, so the name finds the level of a German `berschrift1` or a Polish `Nagwek1`. Other styles use their outline
+ * level. A style that is neither is left out.
+ */
+function headingLevels(styles: XmlElement | undefined): Map<string, number> {
+  const levels = new Map<string, number>();
+  if (!styles) return levels;
+  for (const style of descendants(styles, 'style')) {
+    const id = style.attrs.get('w:styleId');
+    if (style.attrs.get('w:type') !== 'paragraph' || !id) continue;
+    const name = elements(style, 'name')[0]?.attrs.get('w:val') ?? '';
+    const named = /^heading ([1-6])$/i.exec(name);
+    const level = named ? Number(named[1]) : outlineLevelOf(style);
+    if (level) levels.set(id, level);
+  }
+  return levels;
+}
+
+/** The heading level (1 to 6) of the w:outlineLvl under `el`: outline level 0 is level 1. Outline levels 6 to 8 are not headings. */
+function outlineLevelOf(el: XmlElement): number | undefined {
+  const value = descendants(el, 'outlineLvl')[0]?.attrs.get('w:val');
+  return value !== undefined && /^[0-5]$/.test(value) ? Number(value) + 1 : undefined;
 }
 
 function tableMarkdown(tbl: XmlElement): string {
-  const rows = elements(tbl, 'tr').map((tr) =>
-    elements(tr, 'tc').map((tc) =>
-      descendants(tc, 'p')
-        .map((p) => textOf(p, 't').trim())
-        .filter((text) => text !== '')
-        .join(' '),
-    ),
-  );
+  const rows = elements(tbl, 'tr').map((tr): Row => {
+    const cells: Row = new Map();
+    elements(tr, 'tc').forEach((tc, column) => {
+      cells.set(
+        column,
+        descendants(tc, 'p')
+          .map((p) => textOf(p, 't').trim())
+          .filter((text) => text !== '')
+          .join(' '),
+      );
+    });
+    return cells;
+  });
   return markdownTable(rows);
 }
 
@@ -123,18 +162,23 @@ async function readXlsx(load: PartLoader): Promise<string> {
   return sections.join('\n\n');
 }
 
-/** The rows of a worksheet that hold a value. Cells are placed by their reference, and gaps are empty cells. */
-function sheetRows(sheet: XmlElement, strings: string[]): string[][] {
-  const rows: string[][] = [];
+/**
+ * The rows of a worksheet that hold a value. Cells are placed by their reference. Only the cells with text are kept, so a
+ * styled cell with no value takes no column. A value far to the right still sets the width of its table (see markdownTable).
+ */
+function sheetRows(sheet: XmlElement, strings: string[]): Row[] {
+  const rows: Row[] = [];
   for (const row of descendants(sheet, 'row')) {
-    const cells: string[] = [];
+    const cells: Row = new Map();
+    let next = 0;
     for (const cell of elements(row, 'c')) {
       const ref = cell.attrs.get('r');
-      const column = ref === undefined ? cells.length : columnIndex(ref);
-      cells[column] = cellText(cell, strings);
+      const column = ref === undefined ? next : columnIndex(ref);
+      const text = cellText(cell, strings);
+      if (text !== '') cells.set(column, text);
+      next = column + 1;
     }
-    const filled = Array.from({ length: cells.length }, (_, index) => cells[index] ?? '');
-    if (filled.some((text) => text !== '')) rows.push(filled);
+    if (cells.size > 0) rows.push(cells);
   }
   return rows;
 }
@@ -256,15 +300,32 @@ function resolvePart(source: string, target: string): string {
 // Markdown
 // ---------------------------------------------------------------------------
 
-/** A Markdown table. The first row is the header, and every row is padded to the widest one. */
-function markdownTable(rows: string[][]): string {
-  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
+/**
+ * A Markdown table. The first row is the header, and every row is padded to the widest one. The table is built up to
+ * MAX_TABLE_BYTES, and the rows after that are counted, not written. A table whose header alone is over the cap (a value far
+ * to the right makes the table that wide) is not written: a note gives its width instead.
+ */
+function markdownTable(rows: Row[]): string {
+  let width = 0;
+  for (const row of rows) for (const column of row.keys()) width = Math.max(width, column + 1);
   if (width === 0) return '';
-  const line = (cells: string[]): string =>
-    `| ${Array.from({ length: width }, (_, index) => escapeCell(cells[index] ?? '')).join(' | ')} |`;
-  const [header, ...body] = rows;
+  const line = (row: Row): string =>
+    `| ${Array.from({ length: width }, (_, index) => escapeCell(row.get(index) ?? '')).join(' | ')} |`;
+  const header = line(rows[0]);
   const divider = `| ${Array.from({ length: width }, () => '---').join(' | ')} |`;
-  return [line(header), divider, ...body.map(line)].join('\n');
+  if (header.length + divider.length > MAX_TABLE_BYTES) return `(a table of ${width} columns is not shown: its header is over 64 KB)`;
+  const lines = [header, divider];
+  let size = header.length + divider.length;
+  let shown = 1;
+  while (shown < rows.length && size <= MAX_TABLE_BYTES) {
+    const text = line(rows[shown]);
+    lines.push(text);
+    size += text.length + 1;
+    shown += 1;
+  }
+  const table = lines.join('\n');
+  const omitted = rows.length - shown;
+  return omitted > 0 ? `${table}\n\n(${omitted} more rows not shown)` : table;
 }
 
 function escapeCell(text: string): string {
@@ -357,11 +418,20 @@ function elements(el: XmlElement, name?: string): XmlElement[] {
   return found;
 }
 
+/**
+ * An mc:Fallback whose parent also holds an mc:Choice. The Choice has the same content in a newer form, so the content is
+ * read from the Choice only.
+ */
+function isFallbackOfChoice(parent: XmlElement, child: XmlElement): boolean {
+  return child.name === 'Fallback' && elements(parent, 'Choice').length > 0;
+}
+
 /** Every element named `name` under `el`, in document order. */
 function descendants(el: XmlElement, name: string): XmlElement[] {
   const found: XmlElement[] = [];
   const visit = (node: XmlElement): void => {
     for (const child of elements(node)) {
+      if (isFallbackOfChoice(node, child)) continue;
       if (child.name === name) found.push(child);
       visit(child);
     }
@@ -375,16 +445,22 @@ function plainText(el: XmlElement): string {
   return el.children.map((child) => (typeof child === 'string' ? child : plainText(child))).join('');
 }
 
+/** The run and paragraph children that stand for a space: a tab (w:tab) and a line break (w:br, a:br). */
+const SPACE_NAMES: ReadonlySet<string> = new Set(['tab', 'br']);
+/** The parents of a tab or a break that are text: a run (w:r) and a paragraph (a:p). A tab stop in w:pPr is not text. */
+const SPACE_PARENTS: ReadonlySet<string> = new Set(['r', 'p']);
+
 /**
- * The character data of the elements named `textName` under `el`, in order. The elements named in `skip` are left
- * out with everything under them.
+ * The character data of the elements named `textName` under `el`, in order. A tab or a break in a run is a space. The
+ * elements named in `skip` are left out with everything under them, and so is an mc:Fallback next to an mc:Choice.
  */
 function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
   let text = '';
   for (const child of el.children) {
     if (typeof child === 'string') continue;
     if (child.name === textName) text += plainText(child);
-    else if (!skip.has(child.name)) text += textOf(child, textName, skip);
+    else if (SPACE_NAMES.has(child.name) && SPACE_PARENTS.has(el.name)) text += ' ';
+    else if (!skip.has(child.name) && !isFallbackOfChoice(el, child)) text += textOf(child, textName, skip);
   }
   return text;
 }

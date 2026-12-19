@@ -40,7 +40,7 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool as unknown as GenericToolDefinition] : []),
   // Opt-in, as the task-list tool above: the agent-result tool is part of this aggregate only when OMC_AGENT_RESULT=1 is set when the module loads.
   ...(process.env.OMC_AGENT_RESULT === '1' ? [agentResultTool as unknown as GenericToolDefinition] : []),
-  // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
+  // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named. The custom group is standalone-only (buildCustomTools).
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
 ];
 

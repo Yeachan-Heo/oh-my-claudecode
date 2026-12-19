@@ -947,11 +947,11 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 
 ### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)
 
-Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose name contains `cua` (for example `mcp__qwen-cua-driver__type_text`). Without it, each hook answers as before. The switch is off by default.
+Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose server name contains `cua` (for example `mcp__qwen-cua-driver__type_text`; a tool such as `mcp__ops__evacuate_nodes` is not matched). Without it, each hook answers as before. The switch is off by default. The matcher is `^mcp__(?:(?!__).)*cua`, the same rule the scripts apply.
 
-- `computer-guard.mjs` (PreToolUse, matcher `mcp__.*cua.*`) denies `launch_app` of a terminal or a password manager (by the `name`, `launch_path` or `bundle_id` field) and `type_text` whose text holds a credential by its form (the `maskHighConfidenceSecrets` profile). The reason never repeats the text.
-- `computer-observe.mjs` (PostToolUse, through `composeToolOutput`): the text block of a snapshot that holds an element tree (`[N]` rows) is cut to 12000 bytes. The rows that carry the `focused` field are kept, and a line says how many rows were cut. Image blocks (screenshots) are not changed. The replacement follows the MCP rule of the masking above.
-- `post-tool-use-failure.mjs` (PostToolUseFailure): after a `window_not_found` error the guidance says the window was not found; after a `permission_denied` error (also the accessibility and screen recording forms) it says permission was denied.
+- `computer-guard.mjs` (PreToolUse, a trusted Worker in `run.cjs`) denies `launch_app` of a terminal or a password manager (by the `name`, `launch_path` or `bundle_id` field, matched against the display name, path or bundle id) and a text-entry tool (`type_text`, `paste`, `set_value`) whose text holds a credential by its form (the `maskHighConfidenceSecrets` profile). The reason never repeats the text. It is a best-effort advisory guard, not a boundary: the terminal and password-manager lists are not exhaustive, and key chords (`press_key`, `hotkey`) are not checked.
+- `computer-observe.mjs` (PostToolUse, through `composeToolOutput`): the text block of a snapshot that holds an element tree (`[N]` rows) is cut to 12000 bytes. The rows that carry the bare word `focused` (the driver's focus field) are kept, and a line says how many rows were cut and that `get_window_state` with `query` or `max_elements` reads the rest. Image blocks (screenshots) are not changed. The replacement follows the MCP rule of the masking above.
+- `post-tool-use-failure.mjs` (PostToolUseFailure): after a window-not-found error (`window_target_not_found`, `window_id_not_found`, `px_window_not_found`, or the stale-window text "is stale or no longer running") the guidance says the window was not found; after a `permission_denied` error (also its `accessibility_`, `screen_recording_` and `tcc_` forms) it says permission was denied.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

@@ -1,7 +1,9 @@
 /**
  * Shape of the computer-use observations (opt-in OMC_COMPUTER=1). A snapshot of the qwen-cua-driver MCP server is a text block:
- * a header line, then the accessibility tree with one `[N]` element line per row. A row that carries the `focused` field is
- * kept. The tree is cut to TREE_BUDGET_BYTES; the image blocks (screenshots) are not touched. The replacement goes through
+ * a header line, then the accessibility tree with one `[N]` element line per row, for example `  - [3] Button "Save" focused`.
+ * The driver writes the bare word `focused` into the row body of the focused element (platform-macos ax/projection.rs,
+ * format_app_body); a word inside a quoted label or value is not the field. A focused row is kept when the tree is cut. The
+ * tree is cut to TREE_BUDGET_BYTES; the image blocks (screenshots) are not touched. The replacement goes through
  * composeToolOutput (post-tool-verifier.mjs), the one PostToolUse composer.
  */
 
@@ -38,7 +40,7 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   if (bytes(text) <= budget) return text;
   const lines = text.split('\n');
   const focused = lines.flatMap((line, index) => (isFocusedRow(line) ? [index] : []));
-  const marker = (omitted) => `[tree trimmed: ${omitted} lines omitted]`;
+  const marker = (omitted) => `[tree trimmed: ${omitted} lines omitted; call get_window_state again with query or max_elements to read them]`;
   // Room for the marker (its longest form) and for every focused row, so the rows that must stay always fit.
   const reserve = bytes(marker(lines.length))
     + focused.reduce((sum, index) => sum + bytes(lines[index]) + 1, 0);
@@ -62,9 +64,12 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
 }
 
 // The driver's error codes for a missing window and for a permission that is not granted.
+// The failure texts of the qwen-cua-driver fork (packages/cua-driver: window_target.rs, server.rs, recovery_hint.rs): the
+// structured codes window_target_not_found, window_id_not_found and px_window_not_found, and permission_denied with its
+// accessibility, screen recording and tcc forms. Upstream trycua/cua also says "... is stale or no longer running".
 const FAILURE_NOTES = [
-  [/window_not_found/, 'Computer use: the window was not found. List the windows again before acting.'],
-  [/permission_denied/, 'Computer use: permission was denied. Grant the accessibility or screen recording permission, or the permission mode the driver needs, then retry.'],
+  [/\b(?:px_)?window(?:_id|_target)?_not_found\b|no longer running/i, 'Computer use: the window was not found. List the windows again before acting.'],
+  [/permission[ _]denied/i, 'Computer use: permission was denied. Grant the accessibility or screen recording permission, or the permission mode the driver needs, then retry.'],
 ];
 
 /**

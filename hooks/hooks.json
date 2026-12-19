@@ -101,7 +101,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*cua.*",
+        "matcher": "^mcp__(?:(?!__).)*cua",
         "hooks": [
           {
             "type": "command",
