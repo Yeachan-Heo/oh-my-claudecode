@@ -76,7 +76,7 @@ export async function runWakeDetector(
   const childEnv = { ...engineEnv(env), OMC_VOICE_WAKE_TRIGGERS: JSON.stringify(triggers) };
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(cmd, args, { env: childEnv, stdio: ["ignore", "pipe", "inherit"] });
+    const child = spawn(cmd, args, { env: childEnv, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
     const lines = createInterface({ input: child.stdout });
     // Turns run one after another; each one ends in onTurnError or in success, so the chain never rejects.
     let chain: Promise<void> = Promise.resolve();
