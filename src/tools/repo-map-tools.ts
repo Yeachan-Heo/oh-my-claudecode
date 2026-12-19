@@ -189,6 +189,8 @@ async function scanFolder(
       continue;
     }
 
+    // Yield between parses so the MCP server answers its other requests during a first pass.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     let symbols: FileSymbols | null;
     try {
       symbols = await extractSymbols(abs);
