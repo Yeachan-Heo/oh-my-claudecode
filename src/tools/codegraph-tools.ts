@@ -153,6 +153,21 @@ function listOf(data: Record<string, unknown>, key: string): CodeRef[] {
   return list as CodeRef[];
 }
 
+/**
+ * The warning for the files the CLI lists under changedOnDisk: they changed after the last index, so their lines may be off
+ * and new callers may be missing. Empty when the answer lists none.
+ */
+function staleNote(data: Record<string, unknown>): string {
+  const changed = data.changedOnDisk;
+  if (!Array.isArray(changed) || changed.length === 0) return '';
+  const files = changed.map((entry) => {
+    if (typeof entry === 'string') return entry;
+    const ref = entry as CodeRef | null;
+    return String(ref?.filePath ?? ref?.file ?? JSON.stringify(entry));
+  });
+  return `These files changed after the last index, so lines may be off and new callers may be missing: ${files.join(', ')}. Run codegraph sync before trusting these lines.`;
+}
+
 /** Renders the CLI output of one operation as the text the model reads. Throws when the output does not have its shape. */
 function render(op: Operation, target: string, stdout: string, limit: number | undefined): string {
   if (op === 'explore') return stdout.trim() || `No exploration results for "${target}".`;
@@ -183,8 +198,10 @@ function render(op: Operation, target: string, stdout: string, limit: number | u
   if (op === 'callers' || op === 'callees') {
     const symbol = String(data.symbol ?? target);
     const list = listOf(data, op);
+    const stale = staleNote(data);
     if (list.length === 0) {
-      return op === 'callers' ? `No callers found for "${symbol}".` : `"${symbol}" has no recorded callees.`;
+      const none = op === 'callers' ? `No callers found for "${symbol}".` : `"${symbol}" has no recorded callees.`;
+      return [none, stale].filter(Boolean).join('\n');
     }
     const heading = op === 'callers' ? 'caller(s) of' : 'callee(s) of';
     // The CLI reports the full count and whether its limit cut the list; the count must not hide the cut.
@@ -199,13 +216,14 @@ function render(op: Operation, target: string, stdout: string, limit: number | u
           ? ' The list is cut at the limit; pass a larger limit (max 100) to see more.'
           : ' The list is cut at the maximum limit (100); narrow the target or use impact.';
     }
-    return [`${count} ${heading} "${symbol}":${note}`, ...list.map(refLine)].join('\n');
+    return [`${count} ${heading} "${symbol}":${note}`, stale, ...list.map(refLine)].filter(Boolean).join('\n');
   }
   if (op === 'impact') {
     const cut = data.truncated === true ? ' The result is truncated at the CLI safety budget, so these counts are partial.' : '';
     const header = `Impact of changing "${String(data.symbol ?? target)}" (depth ${String(data.depth)}): ${String(data.nodeCount)} node(s), ${String(data.edgeCount)} edge(s) affected.${cut}`;
     const affected = Array.isArray(data.affected) ? (data.affected as CodeRef[]) : [];
-    return affected.length === 0 ? header : [header, 'Affected:', ...affected.map(refLine)].join('\n');
+    const top = [header, staleNote(data)].filter(Boolean);
+    return affected.length === 0 ? top.join('\n') : [...top, 'Affected:', ...affected.map(refLine)].join('\n');
   }
   // status
   if (!data.initialized) return `CodeGraph is not initialized for ${String(data.projectPath)}. Run \`codegraph init\`.`;
