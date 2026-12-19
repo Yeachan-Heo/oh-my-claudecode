@@ -965,7 +965,54 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+
+### Binary analysis (`binary`)
+
+The `binary` group analyzes a file with Ghidra. It needs a Ghidra install (`GHIDRA_INSTALL_DIR`), a JDK 17 or later and `pyghidra` for `python3`; `omc doctor binary` checks the three. `binary_open` analyzes a file and makes it the current binary; the other tools work on it. The Ghidra project files are kept in the OMC state directory (`state/binary`). `binary_edit` renames a function, comments an address or retypes a function return type. `binary_script` runs Python in Ghidra, and the read-only role guard refuses both writing tools.
+
+#### `binary_open`
+
+Analyze a binary with Ghidra and make it the current binary.
+
+```
+binary_open(path="firmware.bin")
+```
+
+The project id is made from the file name, the path and the content of the binary. Opening the same unchanged file again reuses its project. Opening a rebuilt file at the same path starts a new project, which Ghidra analyzes again, and removes the project files of the old content. Ghidra never answers from the analysis of a file that has changed.
+
+#### `binary_list`
+
+List the functions, strings, imports or xrefs of the current binary.
+
+```
+binary_list(kind="functions")
+```
+
+#### `binary_get`
+
+Show the decompiled code (`view="decompile"`, the default) or the disassembly (`view="disasm"`) of one function.
+
+```
+binary_get(name="main", view="decompile")
+```
+
+#### `binary_edit`
+
+Rename a function, comment an address, or retype a function return type. Give exactly one of `rename`, `comment` or `retype`.
+
+```
+binary_edit(name="FUN_00101000", rename="parse_header")
+```
+
+#### `binary_script`
+
+Run Python in the Ghidra worker on the current binary. The script can change the project.
+
+```
+binary_script(code="print(currentProgram.getName())")
+```
 
 ## Disabling Tool Groups
 
@@ -992,6 +1039,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `agent-result` | `agent_result` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `binary` | all `binary_*` tools |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
