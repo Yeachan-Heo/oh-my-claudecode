@@ -20,7 +20,7 @@
 // (OMC_PROVIDER_ADVISOR_MODEL: opus|sonnet|fable) lives in the advisor script and the profile module; no second
 // definition here.
 const { createHash } = require('node:crypto');
-const { readFileSync, realpathSync, statSync } = require('node:fs');
+const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const { basename, isAbsolute, join, relative } = require('node:path');
 const { guardConfig } = require('../provider-bash-guard.cjs');
@@ -375,7 +375,12 @@ function buildInput({ env, question, planSection, context, token }) {
   let untrackedBytes = 0;
   let untrackedCount = 0;
   for (const name of untracked) {
-    const real = join(base, name);
+    // The same verification as the named files (credential pattern, realpath under the worktree, .git/.claude/.omc, key names);
+    // a symbolic link in the worktree is not embedded, its target is never read.
+    const w = verifyPath(name, base, { env });
+    if (w.refusal) { skippedUntracked.push(`${name} (${w.refusal})`); continue; }
+    if (lstatSync(join(base, name), { throwIfNoEntry: false })?.isSymbolicLink()) { skippedUntracked.push(`${name} (symbolic link)`); continue; }
+    const real = w.real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) { skippedUntracked.push(`${name} (inaccessible at read time)`); continue; }
