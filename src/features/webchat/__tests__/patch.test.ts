@@ -1,0 +1,105 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applyWebchatBlocks, parseWebchatBlocks } from '../patch.js';
+
+const FENCE = '```';
+
+let root: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'webchat-patch-'));
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('parseWebchatBlocks', () => {
+  it('reads a full-file block: the path line, then a fenced block with the whole content', () => {
+    const blocks = parseWebchatBlocks(`src/a.ts\n${FENCE}ts\nexport const a = 1;\n${FENCE}\n`);
+
+    expect(blocks).toEqual([{ kind: 'file', path: 'src/a.ts', content: 'export const a = 1;\n' }]);
+  });
+
+  it('reads SEARCH/REPLACE sections inside a fence and bare, several per file', () => {
+    const text = [
+      'a.txt',
+      FENCE,
+      '<<<<<<< SEARCH',
+      'one',
+      '=======',
+      'ONE',
+      '>>>>>>> REPLACE',
+      '<<<<<<< SEARCH',
+      'two',
+      'more',
+      '=======',
+      'TWO',
+      '>>>>>>> REPLACE',
+      FENCE,
+      '',
+      'b.txt',
+      '<<<<<<< SEARCH',
+      'x',
+      '=======',
+      '>>>>>>> REPLACE',
+      '',
+    ].join('\n');
+
+    expect(parseWebchatBlocks(text)).toEqual([
+      {
+        kind: 'edit',
+        path: 'a.txt',
+        edits: [
+          { search: 'one\n', replace: 'ONE\n' },
+          { search: 'two\nmore\n', replace: 'TWO\n' },
+        ],
+      },
+      { kind: 'edit', path: 'b.txt', edits: [{ search: 'x\n', replace: '' }] },
+    ]);
+  });
+
+  it('ignores prose and fences that have no path line directly before them', () => {
+    const text = `Here is the change:\n${FENCE}\nconst x = 1;\n${FENCE}\n`;
+
+    expect(parseWebchatBlocks(text)).toEqual([]);
+  });
+
+  it('refuses a fence that is never closed, so a cut-off reply changes nothing', () => {
+    expect(() => parseWebchatBlocks(`a.txt\n${FENCE}\nlines\n`)).toThrow(/not closed/);
+  });
+
+  it('refuses a SEARCH section without the REPLACE marker', () => {
+    expect(() => parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\none\n=======\nONE\n')).toThrow(/REPLACE/);
+  });
+});
+
+describe('applyWebchatBlocks', () => {
+  it('refuses a SEARCH that occurs twice and writes nothing', () => {
+    writeFileSync(join(root, 'a.txt'), 'dup\ndup\n');
+    const blocks = parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\ndup\n=======\nDUP\n>>>>>>> REPLACE\n');
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/exactly once/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('dup\ndup\n');
+  });
+
+  it('refuses an edit of a file that does not exist', () => {
+    const blocks = parseWebchatBlocks('missing.txt\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE\n');
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/does not exist/);
+    expect(existsSync(join(root, 'missing.txt'))).toBe(false);
+  });
+
+  it('applies the sections of one file in order, each against the text left by the previous one', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\nbeta\n');
+    const blocks = parseWebchatBlocks(
+      'a.txt\n<<<<<<< SEARCH\nalpha\n=======\nfirst\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nfirst\n=======\nsecond\n>>>>>>> REPLACE\n',
+    );
+
+    applyWebchatBlocks(root, blocks, { dryRun: false });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('second\nbeta\n');
+  });
+});
