@@ -148,6 +148,7 @@ Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions 
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
+With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`.
 
 ### Denial counter
 
@@ -219,6 +220,7 @@ Fires after a tool use completes.
 | `post-tool-rules-injector.mjs` | Injects matching project rules and the README.md and AGENTS.md files from the file's directory up to the working directory, for Read, Write, Edit, and MultiEdit (both parts together within 9000 characters; a rule or context file that does not fit is named in a notice, not injected, and is injected by a later call that has room) | 3s |
 
 Injects additional guidance based on Read, Write, Edit, and Bash results. For example, after reading a file it may hint "consider using parallel reads."
+With `OMC_HASHLINE=1` a Read result starts with `[PATH#TAG]`, a tag line that the `edit_file` tool checks against the file's unseen lines (`scripts/lib/hashline-state.mjs`); the tag line comes before the rules and directory context.
 These exact canonical shipped scripts use the trusted Worker path without changing their manifest timeout budgets. The verifier retains statistics for the current session and the 99 most recently updated historical sessions so per-tool writes stay bounded. With `OMC_SHELL_CHECKS=1`, `post-tool-verifier.mjs` also records known shell error classes of Bash and PowerShell results (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)). Disable all four with `DISABLE_OMC=1` (or `DISABLE_OMC=true`) or `OMC_SKIP_HOOKS=post-tool-use`; `project-memory-posttool` also accepts its script-specific token.
 
 #### Task List (`scripts/lib/jev-task-list.mjs`)
