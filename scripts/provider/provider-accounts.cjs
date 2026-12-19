@@ -8,30 +8,39 @@
 // a separate terminal. There, add prints one command that reads the token without echo into a 0600 file and then adds the
 // account, so the token never passes through an argument or the output.
 // Selector: the session of CLAUDE_CODE_SESSION_ID inside a session, --session <id> in a terminal. A session takes no --session.
+// enable does not change a running session: it writes nothing and prints the command that resumes the session through the launcher with the copy.
+// disable removes the account keys and the guard hook from the copy; whether a running session re-reads the copy is not verified, and the command says so.
+// The copy holds the client token, so only a copy under the accounts settings directory is accepted; its path is printed (the resume command names it),
+// its content never is.
 'use strict';
-const { existsSync } = require('node:fs');
-const { dirname } = require('node:path');
+const { existsSync, readFileSync, realpathSync } = require('node:fs');
+const { basename, dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { EXIT } = require('./lib/vocab.cjs');
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
-const { AccountsError } = accounts;
+const { AccountsError, withAccountsLock } = accounts;
 const edit = require('./lib/accounts-edit.cjs');
+const settingsLib = require('./lib/settings.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
 
+
+
 const NAME = 'provider-accounts';
 const USAGE = [
   'usage: provider-accounts.cjs <command> [options]',
-  '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins)',
+  '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins, the global pin and the last failures of each account)',
   '  pin <id> [--session <id> | --global] [--strict]   pin a session, or every session without a pin (--global, terminal only)',
   '  auto [--session <id> | --global]     remove the pin of a session, or the global pin',
   '  reset <id>                            clear the benches of an account',
   '  next [--session <id>]                 print the account a session would get; change nothing',
   '  add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]   terminal only',
   '  remove <id>                           terminal only',
+  '  enable --settings <file> [--session <id>]   the settings copy of a running session (session: the terminal)',
+  '  disable --settings <file>             remove the account keys from the settings copy',
   'options: --profile <name> (or OMC_PROVIDER_PROFILE); --labels is for a terminal only',
 ].join('\n');
 
@@ -45,6 +54,8 @@ const OPTIONS = {
   next: ['profile', 'session'],
   add: ['profile', 'type', 'label', 'priority'],
   remove: ['profile'],
+  enable: ['profile', 'settings', 'session'],
+  disable: ['profile', 'settings'],
 };
 const TAKES_ID = ['pin', 'reset', 'add', 'remove'];
 
@@ -81,7 +92,7 @@ function listing(command, flags, profile, env, inSession) {
     return row;
   });
   if (flags.json) {
-    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin } : { accounts: rows })}\n`);
+    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin, failures: status.failures } : { accounts: rows })}\n`);
     return EXIT.OK;
   }
   const columns = [
@@ -98,6 +109,8 @@ function listing(command, flags, profile, env, inSession) {
     const pins = status.pins.map((pin) => ({ session: pin.session, account: pin.account, mode: mode(pin) }));
     out(pins.length === 0 ? 'pins: none\n' : `pins:\n${table(pins, [{ key: 'session', title: 'SESSION' }, { key: 'account', title: 'ACCOUNT' }, { key: 'mode', title: 'MODE' }])}`);
     out(status.globalPin ? `global pin: ${status.globalPin.account} (${mode(status.globalPin)})\n` : 'global pin: none\n');
+    const failures = status.failures.map((f) => ({ account: f.account, time: f.t, error: f.error, session: f.session }));
+    out(failures.length === 0 ? 'failures: none\n' : `failures:\n${table(failures, [{ key: 'account', title: 'ACCOUNT' }, { key: 'time', title: 'TIME' }, { key: 'error', title: 'ERROR' }, { key: 'session', title: 'SESSION' }])}\n`);
   }
   return EXIT.OK;
 }
@@ -141,6 +154,42 @@ function storeCommand(profile, id, flags, tokenFile) {
   ].join('\n') + '\n';
 }
 
+// The settings copy named by --settings: it must sit in the settings directory of the accounts state, never anywhere else.
+function settingsCopyOf(profile, env, file) {
+  const copy = resolve(file);
+  // Both sides are compared by their real paths (a symlinked state directory names the same place); a missing directory compares as written.
+  const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  if (real(dirname(copy)) !== real(join(statePath(profile, env, 'accounts'), 'settings'))) throw new UsageError('--settings must name a settings copy under the accounts state directory');
+  return copy;
+}
+
+// The settings copy as a JSON object; a missing file is a usage error.
+function readCopy(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new UsageError('the --settings file does not exist');
+    throw error;
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new UsageError('the --settings file is not plain JSON');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new UsageError('the --settings file is not a JSON object');
+  return data;
+}
+
+// Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
+function removeAccountKeys(profile, env, file) {
+  return withAccountsLock(statePath(profile, env, 'accounts'), () => {
+    settingsLib.writeSettingsCopy(file, settingsLib.removeAccountsSession(readCopy(file)));
+    return true;
+  });
+}
+
 function run(argv, env) {
   let parsed;
   try {
@@ -158,6 +207,7 @@ function run(argv, env) {
         type: { type: 'string' },
         label: { type: 'string' },
         priority: { type: 'string' },
+        settings: { type: 'string' },
       },
     });
   } catch (error) {
@@ -242,6 +292,26 @@ function run(argv, env) {
       edit.removeAccount(profile, env, { id });
       out(`removed ${id}\n`);
       return EXIT.OK;
+    case 'enable':
+    case 'disable': {
+      if (flags.settings === undefined) throw new UsageError(`${command} needs --settings <file>`);
+      const file = settingsCopyOf(profile, env, flags.settings);
+      if (command === 'disable') {
+        removeAccountKeys(profile, env, file);
+        out('the settings copy no longer routes through the gateway. Whether a running session re-reads its settings file is not verified, so it may keep the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
+        return EXIT.OK;
+      }
+      const session = selector();
+      if (session === null) throw new UsageError('enable needs --session <id> in a terminal');
+      readCopy(file); // a missing copy is a usage error here, not a resume command that fails after the session ends
+      const launcher = join(__dirname, 'provider-accounts-launch.cjs');
+      // A named copy is given to the resume, so the resumed session keeps the user's settings. A session copy (session-<pid>.json) belongs to the start that wrote it
+      // and is removed when that start ends: the resumed session gets its own copy, so the command names none.
+      const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session)];
+      if (!settingsLib.SESSION_COPY_NAME.test(basename(file))) resume.push('--settings', quote(file));
+      out(`the running session keeps its settings; resume it through the launcher:\n${resume.join(' ')}\n`);
+      return EXIT.OK;
+    }
     default:
       throw new UsageError(USAGE);
   }
