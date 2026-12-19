@@ -72,12 +72,14 @@ import {
 import { pollXMentions } from "./x-poll.js";
 import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
 import {
+  chatAdapter,
   isAdapterActivated,
   platformAdapter,
   platformAdapters,
   type InboundHandler,
   type PromptOutcome,
 } from "./platforms/registry.js";
+import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./group-persona.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -668,6 +670,12 @@ async function handleAdapterMessage(
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
+  // The group persona answers the messages that are not replies and have no tmux route, for adapters that can
+  // send to a chat. A route of such an adapter gives way to it while OMC_CHANNEL_GROUP_PERSONA=1.
+  const persona = chatAdapter(message.platform);
+  if ((decision.action === "none" || decision.action === "route") && persona && groupPersonaEnabled()) {
+    return handleChatMessage(message, personaOptionsFor(persona, DEFAULT_STATE_DIR));
+  }
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);

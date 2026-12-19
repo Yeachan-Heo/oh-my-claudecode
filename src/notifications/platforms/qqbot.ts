@@ -102,6 +102,7 @@ export function qqBotInbound(frame: GatewayFrame): InboundMessage | null {
       sender: member,
       messageId,
       text,
+      group: true,
     };
   }
   return null;
@@ -201,6 +202,38 @@ export async function runQqBotInbound(options: QqBotInboundOptions): Promise<voi
   }
 }
 
+/** The messages endpoint of a chat id, `c2c:<openid>` or `group:<openid>`; null for any other id. */
+export function qqMessagesPath(chat: string): string | null {
+  const separator = chat.indexOf(":");
+  if (separator < 0) return null;
+  const kind = chat.slice(0, separator);
+  const id = chat.slice(separator + 1);
+  if (id === "" || (kind !== "c2c" && kind !== "group")) return null;
+  return kind === "c2c" ? `/v2/users/${encodeURIComponent(id)}/messages` : `/v2/groups/${encodeURIComponent(id)}/messages`;
+}
+
+/** POSTs one JSON body to an API path with the bot's access token. Errors are reported in the result. */
+export async function postQqJson(
+  settings: QqBotSettings & { appId: string; clientSecret: string },
+  path: string,
+  body: unknown,
+  fetchImpl: typeof fetch,
+): Promise<NotificationResult> {
+  try {
+    const accessToken = await new QqBotToken(settings, fetchImpl).get();
+    const response = await fetchImpl(`${settings.apiBase}${path}`, {
+      method: "POST",
+      headers: { Authorization: `QQBot ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) return { platform: "qqbot", success: false, error: `QQ Bot send failed: HTTP ${response.status}` };
+  } catch (error) {
+    return { platform: "qqbot", success: false, error: `QQ Bot send failed: ${String(error)}` };
+  }
+  return { platform: "qqbot", success: true };
+}
+
 /** Sends the notification to the home conversation through the v2 messages endpoint. */
 export async function sendQqBot(
   payload: NotificationPayload,
@@ -215,31 +248,33 @@ export async function sendQqBot(
       error: "OMC_QQBOT_APP_ID, OMC_QQBOT_CLIENT_SECRET and OMC_QQBOT_HOME_CHANNEL must be set",
     };
   }
-  const separator = settings.homeChannel.indexOf(":");
-  const kind = settings.homeChannel.slice(0, separator);
-  const id = settings.homeChannel.slice(separator + 1);
-  if (separator < 0 || id === "" || (kind !== "c2c" && kind !== "group")) {
+  const path = qqMessagesPath(settings.homeChannel);
+  if (path === null) {
     return { platform: "qqbot", success: false, error: "OMC_QQBOT_HOME_CHANNEL must be c2c:<openid> or group:<openid>" };
   }
-  const path = kind === "c2c" ? `/v2/users/${encodeURIComponent(id)}/messages` : `/v2/groups/${encodeURIComponent(id)}/messages`;
-  try {
-    const accessToken = await new QqBotToken({ appId: settings.appId, clientSecret: settings.clientSecret, tokenUrl: settings.tokenUrl }, fetchImpl).get();
-    const response = await fetchImpl(`${settings.apiBase}${path}`, {
-      method: "POST",
-      headers: { Authorization: `QQBot ${accessToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: payload.message, msg_type: 0 }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) return { platform: "qqbot", success: false, error: `QQ Bot send failed: HTTP ${response.status}` };
-  } catch (error) {
-    return { platform: "qqbot", success: false, error: `QQ Bot send failed: ${String(error)}` };
+  return postQqJson({ ...settings, appId: settings.appId, clientSecret: settings.clientSecret }, path, { content: payload.message, msg_type: 0 }, fetchImpl);
+}
+
+/** Sends text to a conversation by its chat id (`c2c:<openid>` or `group:<openid>`). */
+export async function sendQqBotChat(
+  chat: string,
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<NotificationResult> {
+  const settings = qqBotSettings(env);
+  if (!settings.appId || !settings.clientSecret) {
+    return { platform: "qqbot", success: false, error: "OMC_QQBOT_APP_ID and OMC_QQBOT_CLIENT_SECRET must be set" };
   }
-  return { platform: "qqbot", success: true };
+  const path = qqMessagesPath(chat);
+  if (path === null) return { platform: "qqbot", success: false, error: "chat must be c2c:<openid> or group:<openid>" };
+  return postQqJson({ ...settings, appId: settings.appId, clientSecret: settings.clientSecret }, path, { content: text, msg_type: 0 }, fetchImpl);
 }
 
 export const qqBotAdapter: PlatformAdapter = {
   id: "qqbot",
   send: (payload) => sendQqBot(payload),
+  sendToChat: (chat, text) => sendQqBotChat(chat, text),
   async startInbound(onMessage, signal, log) {
     const settings = qqBotSettings();
     if (!settings.appId || !settings.clientSecret) {

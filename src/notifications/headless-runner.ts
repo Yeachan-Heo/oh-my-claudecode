@@ -27,6 +27,8 @@ export interface HeadlessRunOptions {
   claudeCommand: string;
   /** Tools the run may use without asking. Widened only by configuration. */
   allowedTools?: readonly string[];
+  /** Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. */
+  appendSystemPrompt?: string;
 }
 
 export type HeadlessRunResult =
@@ -65,7 +67,8 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     writeSessions(options.sessionsFile, sessions);
   }
 
-  const args = ["--print", "--permission-prompts", "none", "--allowedTools", tools.join(","), ...sessionArgs, options.prompt];
+  const systemArgs = options.appendSystemPrompt ? ["--append-system-prompt", options.appendSystemPrompt] : [];
+  const args = ["--print", "--permission-prompts", "none", "--allowedTools", tools.join(","), ...sessionArgs, ...systemArgs, options.prompt];
   return new Promise((resolve) => {
     execFile(
       options.claudeCommand,

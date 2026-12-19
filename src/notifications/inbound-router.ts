@@ -24,6 +24,8 @@ export interface InboundMessage {
   text: string;
   /** The message replies to a message the bot sent; in a conversation this counts as a mention */
   replyToBot?: boolean;
+  /** The message comes from a group conversation, not a private one; the group persona prefixes the sender name */
+  group?: boolean;
 }
 
 /** A message matched to the route that covers it. */
