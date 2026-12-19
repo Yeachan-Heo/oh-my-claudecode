@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 import { stalledWaiters, stalledWaitersNotice } from '../../scripts/lib/stalled-waiters.mjs';
 
 const SESSION = 'sess-1';
