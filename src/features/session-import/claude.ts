@@ -4,6 +4,7 @@
  * - the claude.ts data export (`conversations.json`), an array of conversations or a single one.
  */
 import { extractTranscriptTexts } from '../session-history-search/index.js';
+import { stripAnsi } from '../../utils/string-width.js';
 import { ConversationBuilder, isRecord } from './builder.js';
 import { redactImportedText } from './redact.js';
 import { SessionImportError, type ParsedImport } from './types.js';
@@ -132,14 +133,14 @@ function listedText(value: string): string {
 }
 
 /**
- * The conversations of an export as lines for an error message: the first 20, then a count of the rest. The name is
- * masked like every other imported string. The id is not masked: the masking would turn a UUID into `***`, and the id is
- * what `--conversation` takes.
+ * The conversations of an export as lines for an error message: the first 20, then a count of the rest. Escape sequences
+ * are removed before the name is masked: a sequence glued to a secret (`\x1b[31msk-...`) would hide its start from the
+ * masking rules. The id is not masked: the masking would turn a UUID into `***`, and the id is what `--conversation` takes.
  */
 function conversationList(conversations: Record<string, unknown>[]): string {
   const shown = conversations.slice(0, LISTED_CONVERSATIONS_MAX).map((conversation) => {
     const count = Array.isArray(conversation.chat_messages) ? conversation.chat_messages.length : 0;
-    const name = typeof conversation.name === 'string' ? redactImportedText(conversation.name).value : 'untitled';
+    const name = typeof conversation.name === 'string' ? redactImportedText(stripAnsi(conversation.name)).value : 'untitled';
     const id = listedText(String(conversation.uuid ?? '(no id)'));
     return `  ${id} (${listedText(name)}, ${count} messages)`;
   });

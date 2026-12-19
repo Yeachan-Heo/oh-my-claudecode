@@ -163,7 +163,8 @@ describe('session start points to a queued import', () => {
   it('removes a marker whose pointer cannot be built, instead of keeping it for ever', () => {
     // Nested directories keep each path component under 255 bytes; the imports path alone is over the 300-byte pointer limit.
     const longState = join(root, 'x'.repeat(100), 'y'.repeat(100), 'z'.repeat(100));
-    const longImports = join(longState, 'imports');
+    process.env.OMC_STATE_DIR = longState;
+    const longImports = resolveOmcPath('imports', project);
     mkdirSync(longImports, { recursive: true });
     writeFileSync(join(longImports, DOCUMENT), DOCUMENT_BODY);
     writeFileSync(join(longImports, 'pending.json'), markerFor());
