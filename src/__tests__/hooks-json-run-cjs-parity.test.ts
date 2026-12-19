@@ -68,7 +68,7 @@ const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
   // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
   'accounts-journal': (home) =>
-    write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: '2026-12-16T10:00:00.000Z', session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
+    write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: new Date(Date.now() - 86_400_000).toISOString(), session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
   // A fresh update-check cache keeps session-start from querying the npm registry,
   // whose answer within its 2 s timeout would otherwise decide what the cache holds.
   'update-cache': (home) =>

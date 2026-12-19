@@ -105,6 +105,7 @@ describe("SessionStart hooks: provider detection from the session model", () => 
       ["a gateway on localhost", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "41007", ANTHROPIC_BASE_URL: "http://localhost:41007" }, true],
       ["a gateway over https", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "41007", ANTHROPIC_BASE_URL: "https://127.0.0.1:41007" }, true],
       ["a port marker that is not a number", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "x41007", ANTHROPIC_BASE_URL: "http://127.0.0.1:41007" }, true],
+      ["a marked gateway on the HTTP default port 80", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "80", ANTHROPIC_BASE_URL: "http://127.0.0.1:80" }, false],
     ])("%s", (_label, env, announces) => {
       const text = context(entrypoint, { ANTHROPIC_MODEL: "claude-sonnet-4-6", ...env });
       if (announces) expect(text).toContain("[MODEL ROUTING OVERRIDE");

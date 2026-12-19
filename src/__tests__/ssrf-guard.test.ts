@@ -152,6 +152,12 @@ describe('SSRF Guard', () => {
         expect(validateAnthropicBaseUrl('http://127.0.0.1', { allowLoopbackPort: PORT }).allowed).toBe(false);
       });
 
+      it('accepts the HTTP default port 80 whether or not the URL writes it', () => {
+        expect(validateAnthropicBaseUrl('http://127.0.0.1:80', { allowLoopbackPort: 80 })).toEqual({ allowed: true });
+        expect(validateAnthropicBaseUrl('http://127.0.0.1', { allowLoopbackPort: 80 })).toEqual({ allowed: true });
+        expect(validateAnthropicBaseUrl('https://127.0.0.1', { allowLoopbackPort: 80 }).allowed).toBe(false);
+      });
+
       it('denies https on the loopback address', () => {
         expect(validateAnthropicBaseUrl(`https://127.0.0.1:${PORT}`, { allowLoopbackPort: PORT }).allowed).toBe(false);
       });

@@ -34,6 +34,8 @@ const VARIANTS: [string, Record<string, string>, boolean][] = [
   ['a gateway on localhost', { ...GATEWAY, ANTHROPIC_BASE_URL: 'http://localhost:41007' }, true],
   ['a gateway over https', { ...GATEWAY, ANTHROPIC_BASE_URL: 'https://127.0.0.1:41007' }, true],
   ['a port marker that is not a number', { ...GATEWAY, OMC_ALLOW_LOOPBACK_PROXY_PORT: 'x41007' }, true],
+  ['a marked gateway on the HTTP default port 80', { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: '80', ANTHROPIC_BASE_URL: 'http://127.0.0.1:80' }, false],
+  ['a marked gateway on port 80 without the port in the URL', { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: '80', ANTHROPIC_BASE_URL: 'http://127.0.0.1' }, false],
 ];
 
 describe('account-pool gateway rule in the hook copies', () => {

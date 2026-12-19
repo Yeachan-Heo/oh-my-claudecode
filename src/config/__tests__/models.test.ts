@@ -748,6 +748,16 @@ describe('OMC_ACCOUNT_POOL gateway detection', () => {
     expect(guardLines()).toHaveLength(0);
   });
 
+  it('the gateway on port 80 is not a non-Claude provider, with or without the port in the base URL', () => {
+    process.env.OMC_ACCOUNT_POOL = 'anthropic';
+    process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT = '80';
+    process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:80';
+    expect(isNonClaudeProvider()).toBe(false);
+    process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1';
+    expect(isNonClaudeProvider()).toBe(false);
+    expect(guardLines()).toHaveLength(0);
+  });
+
   it('without the marker the same gateway is a non-Claude provider', () => {
     expect(isNonClaudeProvider()).toBe(true);
     expect(shouldAutoForceInherit()).toBe(true);
