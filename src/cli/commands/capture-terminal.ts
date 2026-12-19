@@ -264,7 +264,20 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     } else {
       return usageError('give --pane or --from-file');
     }
-    writeEvidence(out, options.mask === false ? capture : { ...capture, plain: maskSecrets(capture.plain), ansi: maskSecrets(capture.ansi) });
+    if (options.mask === false) {
+      writeEvidence(out, capture);
+    } else {
+      // An escape sequence inside a secret splits it for the masking patterns, so colour is kept only when masking leaves the
+      // plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain text, with no colour.
+      const plain = maskSecrets(capture.plain);
+      const colourSafe = plain === capture.plain;
+      writeEvidence(out, {
+        ...capture,
+        plain,
+        ansi: colourSafe ? maskSecrets(capture.ansi) : plain,
+        ansiPreserved: capture.ansiPreserved && colourSafe,
+      });
+    }
   } catch (error) {
     console.error(`capture-terminal: ${error instanceof Error ? error.message : String(error)}`);
     return 1;

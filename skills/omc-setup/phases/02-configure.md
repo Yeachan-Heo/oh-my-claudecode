@@ -195,7 +195,7 @@ On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at t
 
 Use AskUserQuestion, once:
 
-**Question:** "Show a one-time request at the start of a session to star oh-my-claudecode on GitHub? It is shown once per install and you can change it later with `omc config-star-reminder on|off`."
+**Question:** "Show a one-time request at the start of a session to star oh-my-claudecode on GitHub? It is shown once per install, from a later session start after a background check finds the repository unstarred (this needs a logged-in `gh`). You can change it later with `omc config-star-reminder on|off`."
 
 **Options:**
 1. **No (default)** - Show nothing.

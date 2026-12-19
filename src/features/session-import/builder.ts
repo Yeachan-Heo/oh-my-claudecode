@@ -19,6 +19,9 @@ export function boundEvidence(text: string): string {
   return singleLine.length <= MAX_EVIDENCE_LINE_CHARS ? singleLine : `${singleLine.slice(0, MAX_EVIDENCE_LINE_CHARS - 1)}…`;
 }
 
+/** The stored text of a quarantined record. The sha256 and the byte length still identify the record in full. */
+const MAX_QUARANTINE_LINE_CHARS = 2048;
+
 export class ConversationBuilder {
   readonly messages: ImportedMessage[] = [];
   readonly quarantine: QuarantineRecord[] = [];
@@ -82,7 +85,7 @@ export class ConversationBuilder {
         reason,
         byteLength: Buffer.byteLength(line, 'utf8'),
         sha256: createHash('sha256').update(line, 'utf8').digest('hex'),
-        line: this.redact(line),
+        line: this.redact(line).slice(0, MAX_QUARANTINE_LINE_CHARS),
       });
     }
   }

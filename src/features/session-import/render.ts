@@ -59,16 +59,16 @@ export function renderImportDocument(conversation: ImportedConversation): { text
   ];
   if (conversation.cwd) header.push(`Original workspace: ${conversation.cwd}`, '');
 
-  const kept = conversation.messages.slice(0, MAX_MESSAGES);
+  // A continuation needs the latest turns, so the earliest messages are the ones left out.
+  const omitted = Math.max(0, conversation.messages.length - MAX_MESSAGES);
+  const kept = conversation.messages.slice(omitted);
   const messageCut = kept.some((message) => isOverMessageLimit(message.text));
   const parts = kept.map(renderMessage).filter((part): part is string => part !== undefined);
-  let omittedNote = '';
-  if (conversation.messages.length > MAX_MESSAGES) {
-    const omitted = conversation.messages.length - MAX_MESSAGES;
-    omittedNote = `[… ${omitted} later message${omitted === 1 ? '' : 's'} omitted: the import keeps the first ${MAX_MESSAGES} messages …]\n`;
-  }
+  const omittedNote = omitted > 0
+    ? `[… ${omitted} earlier message${omitted === 1 ? '' : 's'} omitted: the import keeps the last ${MAX_MESSAGES} messages …]\n`
+    : '';
   const body = boundDocumentBody(parts.join('\n'));
   const footer = ['</imported-session>', ''];
-  const text = [...header, body.text, omittedNote, ...footer].join('\n');
+  const text = [...header, omittedNote, body.text, ...footer].join('\n');
   return { text, truncated: body.truncated || omittedNote !== '' || messageCut };
 }
