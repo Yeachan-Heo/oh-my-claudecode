@@ -106,7 +106,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { dirname, join, resolve } = require('node:path');
 const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
 const { executorEnv, isForeignProvider } = require('./lib/env.cjs');
-const { mask } = require('./lib/redact.cjs');
+const { mask, maskSpecific } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { SLOT_MAX_AGE_MS, namesAnotherLife, pauseInForce, startIdentities } = require('./lib/slots.cjs');
@@ -955,9 +955,18 @@ function humanOutput(out, z, verdict) {
 }
 
 // The report of a result is kept in the task file next to the verdict (result_saved, never inside the verdict): the opportunistic sweep that follows the first
-// result removes the OMC task with its result, and a repeated result prints the report from here. Masked like the other stored text, capped at SAVED_REPORT_CHARS.
+// result removes the OMC task with its result, and a repeated result prints the report from here. Masked with the credential patterns (maskSpecific: a commit
+// SHA or an identifier stays readable), capped at SAVED_REPORT_CHARS code points; a cut report is marked (result_saved_truncated).
 const SAVED_REPORT_CHARS = 262144;
-const savedReport = (text) => (typeof text === 'string' ? mask(text).slice(0, SAVED_REPORT_CHARS) : null);
+const savedReport = (text) => {
+  if (typeof text !== 'string') return { result_saved: null };
+  const masked = maskSpecific(text);
+  if (masked.length <= SAVED_REPORT_CHARS) return { result_saved: masked };
+  // Array.from counts code points: the cut never splits a surrogate pair.
+  const chars = Array.from(masked);
+  if (chars.length <= SAVED_REPORT_CHARS) return { result_saved: masked };
+  return { result_saved: chars.slice(0, SAVED_REPORT_CHARS).join(''), result_saved_truncated: true };
+};
 
 // Printing of the saved verdict (the saved one wins: a second result call after a parallel one does not evaluate again).
 // result_raw comes from the OMC task while it exists, else from the report kept in the task file; header from the task journal; killed after the verdict wins in the output.
@@ -965,7 +974,9 @@ function printSavedVerdict(z, id, e) {
   if (!z) { console.log(JSON.stringify({ id, team: null, status: STATUSES.UNKNOWN, errors: ['the task file vanished'] })); process.exit(EXIT.OK); }
   const { task } = readOmcTask(z, e);
   const header = taskHeader(id, e);
-  const out = { id, team: z.team, ...z.verdict, result_raw: (task && task.result) ?? z.result_saved ?? null };
+  const live = (task && task.result) ?? null;
+  const out = { id, team: z.team, ...z.verdict, result_raw: live ?? z.result_saved ?? null };
+  if (live === null && z.result_saved_truncated) out.result_saved_truncated = true;
   humanOutput(out, z, z.verdict);
   if (header) out.header = header;
   console.log(JSON.stringify(out));
@@ -1064,7 +1075,7 @@ function resultCommand(rest) {
   const evaluated = { ...out };
   delete evaluated.result_raw;
   // The write only when a parallel result call has not written a verdict earlier; when overtaken, the saved one is printed (not this one).
-  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString(), result_saved: savedReport(out.result_raw) })) : null;
+  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString(), ...savedReport(out.result_raw) })) : null;
   if (written === null && !inProgress) printSavedVerdict(readTask(id, env), id, env);
   if (written !== null) humanOutput(out, written, evaluated); // a kill or reject after the evaluation wins in the output (a fresh object from under the lock), see humanOutput
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
