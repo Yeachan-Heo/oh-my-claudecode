@@ -167,6 +167,15 @@ find . -name "AGENTS.md" -type f
 grep -r "\*\*Parent context:\*\*" --include="AGENTS.md" .
 ```
 
+### Step 6: Secret Scanner Hint
+
+Run the hint command of the omc-doctor script, which ships with the plugin. It prints a recommendation only when the repository shows no trace of a secret scanner (pre-commit config, git hooks or baseline file); otherwise it prints nothing. Show the printed text to the user as it is. Install nothing.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" secret-scan-hint
+```
+
 ## Smart Delegation
 
 | Task | Agent |

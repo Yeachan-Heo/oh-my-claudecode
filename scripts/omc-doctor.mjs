@@ -16,6 +16,8 @@
 //   cache-outdated     moves the unprotected cached versions to plugins/backups after an update (never deletes)
 //   cache-stale        the same cleanup for a stale cache with several versions
 //   guide <section>    prints one section of omc-doctor-guide.md, the details the skill leaves out
+//   secret-scan-hint [dir]  prints the recommendation to add a secret scanner when the repository of dir (the working directory by
+//                      default) shows no trace of one; prints nothing otherwise and with OMC_SECRET_HINT=0
 //
 // Everything is plain Node (no shell), so it runs the same on Windows and POSIX. The sections below hold the code
 // the commands share: each of them exists once, here.
@@ -26,6 +28,8 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+
+import { checkSecretScanner } from './lib/secret-scanner-check.mjs';
 
 // == config dir ==
 // CLAUDE_CONFIG_DIR expanded like getClaudeConfigDir() in scripts/lib/config-dir.mjs: surrounding spaces are
@@ -1774,6 +1778,21 @@ const containedFs = () => {
   }
 };
 
+// == secret scanner hint ==
+// The recommendation that deepinit (Step 6) and the doctor (Step 9) print when a repository shows no trace of a secret scanner
+// (scripts/lib/secret-scanner-check.mjs). The text says that no trace was found, not that no scanner exists: a scanner under a name the
+// check does not know would otherwise be advised against. It installs nothing and exits 0 in every case.
+const secretScanHint = () => {
+  if (process.env.OMC_SECRET_HINT === '0') return;
+  const result = checkSecretScanner(path.resolve(process.argv[3] || '.'));
+  if (!result.repo || result.present) return;
+  process.stdout.write(
+    'No trace of a secret scanner found in this repository (pre-commit config, git hooks or .secrets.baseline). Consider adding one before ' +
+      'committing: detect-secrets (https://github.com/Yelp/detect-secrets) or gitleaks (https://github.com/gitleaks/gitleaks). ' +
+      'Set OMC_SECRET_HINT=0 to hide this.\n',
+  );
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -1785,6 +1804,7 @@ const COMMANDS = {
   'cache-stale': () => cacheRepair('stale'),
   'contained-fs': containedFs,
   guide,
+  'secret-scan-hint': secretScanHint,
 };
 const name = process.argv[2];
 if (Object.hasOwn(COMMANDS, name)) {
