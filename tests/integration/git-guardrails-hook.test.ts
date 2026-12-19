@@ -726,6 +726,20 @@ describe('git-guardrails hook', () => {
     ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r git r', 'git alias to inspect'],
     ['git -c alias.r r', 'git alias to inspect'],
     ['GIT_CONFIG_PARAMETERS=bogus git r', 'git alias to inspect'],
+    // An alias defined twice, a chain that does not end, and a value git does not split: each is refused, not read as one of its values.
+    ['git -c alias.r=\'log\' -c alias.r=\'reset --hard\' r', 'git alias to inspect'],
+    ['git -c alias.a=b -c alias.b=a a', 'git alias to inspect'],
+    ['git -c alias.r=\'reset "--hard\' r', 'git alias to inspect'],
+    ['git -c alias.r= r', 'git alias to inspect'],
+    ['git --config-env=alias.$N=ZV r', 'git alias to inspect'],
+    // A text that writes the config a git command reads: an alias or an include written by git config, an include set by -c, or a config file or
+    // home that the text sets. The alias is not in the command line, so the subcommand is refused as an unknown alias.
+    ['git config alias.nuke \'reset --hard\' && git nuke', 'git alias to inspect'],
+    ['git config --add alias.nuke \'reset --hard\'; git nuke', 'git alias to inspect'],
+    ['git -c include.path=/tmp/a.cfg nuke', 'git alias to inspect'],
+    ['GIT_CONFIG_GLOBAL=/tmp/a.cfg git nuke', 'git alias to inspect'],
+    ['HOME=/tmp/h git nuke', 'git alias to inspect'],
+    ['export XDG_CONFIG_HOME=/tmp/x; git nuke', 'git alias to inspect'],
     // GIT_CONFIG_PARAMETERS is git's own list of the -c settings: single-quoted key=value entries.
     ['GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git r', 'git reset --hard'],
     ['export GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'"; git r', 'git reset --hard'],
@@ -758,6 +772,17 @@ describe('git-guardrails hook', () => {
     'git -c "alias.$N=reset --hard" status',
     'git -c color.ui status',
     'GIT_CONFIG_PARAMETERS=bogus git status',
+    // A destructive builtin runs in place of an alias of its name, so an unreadable setting before it does not refuse it: each builtin is read.
+    'git -c "alias.$N=x" push --dry-run',
+    'git -c "alias.$N=x" reset --soft HEAD~1',
+    'git -c "alias.$N=x" clean -n',
+    'git -c "alias.$N=x" branch -d x',
+    'git -c "alias.$N=x" checkout -b x',
+    'git -c "alias.$N=x" restore ./file',
+    // A config write of an alias or an include, and a home that a builtin runs under, are not refused for a builtin subcommand.
+    'git config alias.r \'reset --hard\' && git status',
+    'git -c include.path=/tmp/a.cfg status',
+    'HOME=/tmp/h git status',
     'GIT_CONFIG_PARAMETERS="\'user.name=x\'" git commit',
     'GIT_CONFIG_PARAMETERS="\'alias.l=log --oneline\'" git l',
     'GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git status',
