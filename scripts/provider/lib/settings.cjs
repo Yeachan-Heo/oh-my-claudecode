@@ -171,8 +171,9 @@ function addProvider(settings, opts) {
 }
 
 // The env keys of an account session: the launcher writes them, the disable of a settings copy removes them. ANTHROPIC_CUSTOM_HEADERS is handled
-// by its own rule (the token header is one newline-separated line of the header block, the user's lines stay).
-const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
+// by its own rule (the token header is one newline-separated line of the header block, the user's lines stay). OMC_ACCOUNTS_USER_BASE_URL is the user's
+// ANTHROPIC_BASE_URL that the gateway address replaced: disable writes it back (see removeAccountsSession).
+const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_USER_BASE_URL'];
 const TOKEN_HEADER = 'x-omc-accounts-token:';
 // The header lines of an env value without the account token line.
 const userHeaderLines = (value) => (typeof value === 'string' ? value.split('\n').filter((line) => line.trim() !== '' && !line.trim().startsWith(TOKEN_HEADER)) : []);
@@ -184,24 +185,40 @@ const isGuardEntry = (entry) => Array.isArray(entry?.hooks) && entry.hooks.some(
 // A background start (--bg) without --settings writes `background-<pid>.json` instead: a named copy that is kept, so it is not a session copy here.
 const SESSION_COPY_NAME = /^session-(\d+)\.json$/;
 
-// Adds an account session to a settings object: the env block gets exactly seven keys (the gateway address, the client token as a header, the pool
-// marker and its port, the accounts directory, the profile name that the notice hook restarts the gateway with, the guard configuration) and the guard hook. No model mapping, provider marker, shim
+// The env block of a settings object, or an empty object when it has none.
+const envOf = (settings) => (settings?.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {});
+
+// True when the settings hold a user ANTHROPIC_BASE_URL that an account session replaces. The address of an account copy (its pool marker is set) is not
+// a user value, and an address equal to the gateway address is not one either.
+function replacesUserBaseUrl(settings, baseUrl) {
+  const env = envOf(settings);
+  return typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL !== '' && env.ANTHROPIC_BASE_URL !== baseUrl && env.OMC_ACCOUNT_POOL !== 'anthropic';
+}
+
+// Adds an account session to a settings object: the env block gets the seven keys (the gateway address, the client token as a header, the pool
+// marker and its port, the accounts directory, the profile name that the notice hook restarts the gateway with, the guard configuration) and the guard hook,
+// plus OMC_ACCOUNTS_USER_BASE_URL when the user had a different ANTHROPIC_BASE_URL (the value is kept for disable). No model mapping, provider marker, shim
 // PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function. The guard hook is added once:
 // an earlier guard entry of the same command is replaced, so a copy that is written again keeps one.
 function addAccountsSession(settings, opts) {
   const { profile, baseUrl, port, token, accountsDir, proxyDir, guardPath } = opts;
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const before = envOf(next);
+  // The user's address: the one this start replaces, or else the one an earlier account session of this copy kept (its own gateway address is not a user value).
+  const userBaseUrl = replacesUserBaseUrl(next, baseUrl) ? before.ANTHROPIC_BASE_URL : (before.OMC_ACCOUNT_POOL === 'anthropic' ? before.OMC_ACCOUNTS_USER_BASE_URL : undefined);
   next.env = {
-    ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    ...before,
     // The gateway address replaces the user's ANTHROPIC_BASE_URL (the session must reach the gateway); the user's header lines stay in front of the token line.
     ANTHROPIC_BASE_URL: baseUrl,
-    ANTHROPIC_CUSTOM_HEADERS: [...userHeaderLines(next.env?.ANTHROPIC_CUSTOM_HEADERS), `${TOKEN_HEADER} ${token}`].join('\n'),
+    ANTHROPIC_CUSTOM_HEADERS: [...userHeaderLines(before.ANTHROPIC_CUSTOM_HEADERS), `${TOKEN_HEADER} ${token}`].join('\n'),
     OMC_ACCOUNT_POOL: 'anthropic',
     OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
     OMC_ACCOUNTS_STATE_DIR: accountsDir,
     OMC_ACCOUNTS_PROFILE: profile.name,
     OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true }),
   };
+  if (typeof userBaseUrl === 'string' && userBaseUrl !== '') next.env.OMC_ACCOUNTS_USER_BASE_URL = userBaseUrl;
+  else delete next.env.OMC_ACCOUNTS_USER_BASE_URL;
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   const command = guardCommand(guardPath);
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
@@ -223,12 +240,15 @@ function writeSettingsCopy(file, data) {
   }
 }
 
-// The inverse of addAccountsSession: the seven account keys and the guard hook are removed; the rest of the object stays. A hook list left empty is dropped.
+// The inverse of addAccountsSession: the account keys and the guard hook are removed; the rest of the object stays. The user's ANTHROPIC_BASE_URL goes back
+// when the copy kept one, and no ANTHROPIC_BASE_URL is left when the user had none. A hook list left empty is dropped.
 function removeAccountsSession(settings) {
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
   if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) {
     const kept = userHeaderLines(next.env.ANTHROPIC_CUSTOM_HEADERS);
+    const userBaseUrl = next.env.OMC_ACCOUNTS_USER_BASE_URL;
     for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];
+    if (typeof userBaseUrl === 'string' && userBaseUrl !== '') next.env.ANTHROPIC_BASE_URL = userBaseUrl;
     if (kept.length > 0) next.env.ANTHROPIC_CUSTOM_HEADERS = kept.join('\n');
   }
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : null;
@@ -703,6 +723,7 @@ module.exports = {
   guardCommand,
   addProvider,
   addAccountsSession,
+  replacesUserBaseUrl,
   writeSettingsCopy,
   SESSION_COPY_NAME,
   removeAccountsSession,
