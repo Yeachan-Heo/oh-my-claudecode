@@ -13,6 +13,7 @@ import { homedir } from 'os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import { PORT_PLACEHOLDER, type ConnectMode } from './dap-client.js';
+import { getProjectOmcDir } from '../../lib/worktree-paths.js';
 
 export interface AdapterSpec {
   command: string;
@@ -169,7 +170,7 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
   const adapters: Record<string, AdapterSpec> = { ...BUILTIN_ADAPTERS };
   const warnings: string[] = [];
 
-  if (existsSync(join(projectRoot, '.omc', 'dap.json'))) {
+  if (existsSync(join(getProjectOmcDir(projectRoot), 'dap.json'))) {
     warnings.push(
       '.omc/dap.json in the project is ignored: a project cannot set how a debug adapter runs; define adapters in the user dap.json',
     );
