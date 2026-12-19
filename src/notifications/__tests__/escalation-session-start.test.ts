@@ -2,9 +2,9 @@
  * SessionStart view of open escalations.
  *
  * Runs scripts/session-start.mjs as Claude Code does. The plugin dist is not
- * needed for the view: it reads the state file. The re-escalation child needs
- * dist/notifications/escalation.js, so the re-escalation tests point
- * CLAUDE_PLUGIN_ROOT at a stub dist.
+ * needed for the view: it reads the state file. The re-escalation child imports
+ * dist/notifications/index.js, so the re-escalation tests point CLAUDE_PLUGIN_ROOT
+ * at a stub dist.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -42,13 +42,13 @@ function writeEscalations(escalations: Array<Record<string, unknown>>): void {
   writeFileSync(join(stateDir, "escalations.json"), JSON.stringify({ escalations }));
 }
 
-// A stub dist: the child imports dist/notifications/escalation.js and calls reescalateStale(file).
+// A stub dist: the child imports dist/notifications/index.js and calls reescalateStale(file).
 // It writes the file argument to the marker named by OMC_TEST_REESCALATE_MARKER.
 function writeStubDist(): void {
   mkdirSync(join(pluginRoot, "dist", "notifications"), { recursive: true });
   writeFileSync(join(pluginRoot, "package.json"), JSON.stringify({ type: "module" }));
   writeFileSync(
-    join(pluginRoot, "dist", "notifications", "escalation.js"),
+    join(pluginRoot, "dist", "notifications", "index.js"),
     [
       'import { writeFileSync } from "node:fs";',
       "export async function reescalateStale(file) {",
