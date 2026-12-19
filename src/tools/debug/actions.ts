@@ -13,6 +13,7 @@ import {
   loadAdapterConfig,
   resolveAdapter,
   resolveAdapterForProgram,
+  selectAttachAdapter,
   type AdapterConfig,
   type ResolvedAdapter,
 } from './adapters.js';
@@ -48,8 +49,18 @@ export async function runDebugAction(args: DebugArgs): Promise<string> {
   switch (args.action) {
     case 'launch':
       return launch(args);
+    case 'attach':
+      return attach(args);
     case 'continue':
       return runUntilStop(args, 'continue');
+    case 'step_over':
+      return runUntilStop(args, 'next');
+    case 'step_in':
+      return runUntilStop(args, 'stepIn');
+    case 'step_out':
+      return runUntilStop(args, 'stepOut');
+    case 'pause':
+      return runUntilStop(args, 'pause');
     case 'terminate':
       return terminate();
     case 'sessions':
@@ -446,4 +457,35 @@ async function removeBreakpoint(args: DebugArgs): Promise<string> {
     return `Function breakpoints: ${session.functionBreakpoints.map((bp) => bp.name).join(', ') || 'none'}`;
   }
   throw new Error('remove_breakpoint requires file+line or function');
+}
+
+const LOOPBACK = '127.0.0.1';
+
+/** Attaches to a process (pid) or to a port of a running adapter target (port). */
+async function attach(args: DebugArgs): Promise<string> {
+  assertNoLiveSession();
+  if (args.pid === undefined && args.port === undefined) throw new Error('attach requires pid or port');
+  const cwd = resolve(args.cwd ?? process.cwd());
+  const config = loadDebugConfig();
+  const adapter =
+    args.adapter !== undefined && args.adapter.trim() !== ''
+      ? resolveAdapter(args.adapter, cwd, config)
+      : selectAttachAdapter({ pid: args.pid, port: args.port, host: LOOPBACK }, cwd, config);
+  const target = adapter.attachArguments({ pid: args.pid, port: args.port, host: LOOPBACK });
+  const session = await DebugSession.open(spawnSpec(adapter, cwd));
+  session.mode = 'attached';
+  setActiveSession(session);
+  try {
+    await handshake(
+      session,
+      adapter.skipAttachRequest ? undefined : 'attach',
+      { ...adapter.attachDefaults, ...target },
+      timeoutMs(args),
+    );
+  } catch (error) {
+    endSession(session);
+    throw error;
+  }
+  const what = args.pid !== undefined ? `pid ${args.pid}` : `port ${args.port}`;
+  return `Debug session ${session.id} attached with adapter ${adapter.name}: ${what}`;
 }

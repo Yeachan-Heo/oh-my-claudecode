@@ -29,7 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.EDIT]: 'edit: edit_file edits project files by hashline tags or find blocks.',
-  [TOOL_CATEGORIES.DEBUG]: 'debug: debug drives one DAP debugger session (launch, breakpoints, inspection).',
+  [TOOL_CATEGORIES.DEBUG]: 'debug: debug drives one DAP debugger session (launch, breakpoints, stepping, inspection).',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 

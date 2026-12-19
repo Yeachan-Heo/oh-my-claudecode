@@ -906,9 +906,9 @@ The opt-in write guards judge every path that a call names in its sections (`OMC
 
 ## Debug
 
-Drives one Debug Adapter Protocol (DAP) session: a program is launched, run to breakpoints, and inspected. The tool is an opt-in group ([Enabling Tool Groups](#enabling-tool-groups)). Program output, variable values and evaluation results are returned as untrusted data, capped at 16 KB per result.
+Drives one Debug Adapter Protocol (DAP) session: a program is launched or attached, run to breakpoints, stepped, and inspected. The tool is an opt-in group ([Enabling Tool Groups](#enabling-tool-groups)). Program output, variable values and evaluation results are returned as untrusted data, capped at 16 KB per result.
 
-One session is live at a time. A session that stays idle for 10 minutes is closed, and the MCP server closes it when it stops. Each action has a `timeout` in seconds (5 to 300, default 30); `continue` returns `timedOut: true` when the program does not stop within it.
+One session is live at a time. A session that stays idle for 10 minutes is closed, and the MCP server closes it when it stops. Each action has a `timeout` in seconds (5 to 300, default 30); `continue`, the step actions and `pause` return `timedOut: true` when the program does not stop within it.
 
 ### Tools
 
@@ -916,8 +916,8 @@ One session is live at a time. A session that stays idle for 10 minutes is close
 
 One tool with an `action` field:
 
-- Session: `launch` (`program`, `args`, `cwd`, `adapter`), `sessions`, `terminate`.
-- Run control: `continue`.
+- Session: `launch` (`program`, `args`, `cwd`, `adapter`), `attach` (`pid` or `port`, `adapter`), `sessions`, `terminate`. `terminate` ends a launched program with its session; for an attached session it detaches and leaves the process running.
+- Run control: `continue`, `step_over`, `step_in`, `step_out`, `pause`.
 - Breakpoints: `set_breakpoint` and `remove_breakpoint` (`file` with `line`, or `function`, with `condition`).
 - Inspection: `threads`, `stack_trace`, `scopes` (`frame_id`), `variables` (`variable_ref` or `scope_id`), `evaluate` (`expression`).
 - Other: `output` (the program output kept for the session).
@@ -931,6 +931,8 @@ Code navigation and diagnostics for the same code are the LSP tools, which are n
 Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `rdbg`. Each needs its program on `PATH`; a missing one is an error with the install hint.
 
 JavaScript and TypeScript have no built-in adapter. A `.js` or `.ts` program matches none, and a `js-debug` adapter defined in the user `dap.json` is not verified: the client does not answer the `startDebugging` request that such an adapter sends to open the debugged program's session, so breakpoints do not bind. Debugging Node code is not part of this tool yet.
+
+An attach by pid passes the pid as `processId` to `debugpy` and `dlv`, and as `pid` to the other built-in adapters. An attach by port to `debugpy` passes `connect: {host, port}`; the other adapters get `host` and `port` at the top level.
 
 Adapters are defined in `dap.json` in the OMC home directory (`OMC_HOME`, or the XDG config directory). The file has the form `{ "adapters": { "<name>": { "command": "...", "args": [], "connectMode": "stdio", "fileTypes": [".py"], "rootMarkers": [], "launchDefaults": {}, "attachDefaults": {}, "acceptsDirectoryProgram": false, "skipAttachRequest": false } } }`. The fields are optional except `command` for a new adapter. `connectMode` is `stdio` (default), `tcp` (the adapter listens on a loopback port that replaces `${port}` in `args`), or `socket` (the adapter listens on a unix socket path that replaces `${socket}`).
 

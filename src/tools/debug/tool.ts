@@ -9,7 +9,12 @@ import { errorText, runDebugAction } from './actions.js';
 
 export const DEBUG_ACTIONS = [
   'launch',
+  'attach',
   'continue',
+  'step_over',
+  'step_in',
+  'step_out',
+  'pause',
   'terminate',
   'sessions',
   'set_breakpoint',
@@ -25,6 +30,8 @@ export const DEBUG_ACTIONS = [
 export const debugShape = {
   action: z.enum(DEBUG_ACTIONS).describe('Operation to run'),
   program: z.string().optional().describe('Program to launch, relative to cwd'),
+  pid: z.number().int().optional().describe('Process id to attach to'),
+  port: z.number().int().optional().describe('Port of a debug target to attach to'),
   args: z.array(z.string()).optional().describe('Program arguments'),
   cwd: z.string().optional().describe('Working directory; default is the server cwd'),
   adapter: z.string().optional().describe('Adapter name from dap.json'),

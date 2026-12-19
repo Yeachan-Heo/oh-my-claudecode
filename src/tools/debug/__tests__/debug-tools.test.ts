@@ -9,6 +9,7 @@ import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { debugTool } from '../tool.js';
 import { shutdownDebugSessions } from '../session.js';
+import { loadAdapterConfig } from '../adapters.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { FAKE_ADAPTER } from './fake-dap-adapter.js';
 
@@ -180,6 +181,19 @@ describe('debug tool session state and modes', () => {
     await call({ action: 'terminate' });
   }, 30_000);
 
+  it('terminate leaves an attached process running, and ends a launched program', async () => {
+    const attached = await call({ action: 'attach', pid: 4242, adapter: 'fake' });
+    expect(attached.isError).toBeFalsy();
+    await call({ action: 'terminate' });
+    const detached = sentCommands('disconnect');
+    expect(detached[detached.length - 1]).toEqual({ terminateDebuggee: false });
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    await call({ action: 'terminate' });
+    const ended = sentCommands('disconnect');
+    expect(ended[ended.length - 1]).toEqual({ terminateDebuggee: true });
+  }, 30_000);
+
   it('frames an adapter error as untrusted text: control codes are stripped and the text is capped', async () => {
     const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     expect(launched.isError).toBeFalsy();
@@ -252,6 +266,21 @@ describe('debug tool registration', () => {
 });
 
 describe('debug tool run control and breakpoints', () => {
+  it.each([
+    ['step_over', 'next'],
+    ['step_in', 'stepIn'],
+    ['step_out', 'stepOut'],
+    ['pause', 'pause'],
+  ])('%s sends %s for the stopped thread and reports the stop', async (action, command) => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    const stepped = await call({ action, timeout: 10 });
+    expect(stepped.isError).toBeFalsy();
+    expect(text(stepped)).toContain('state: stopped');
+    expect(sentCommands(command).at(-1)).toEqual({ threadId: 1 });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
   it('sends function breakpoints by name, and sends the list again without the removed one', async () => {
     await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     const set = await call({ action: 'set_breakpoint', function: 'main' });
@@ -277,4 +306,41 @@ describe('debug tool run control and breakpoints', () => {
     expect(text(launched)).toContain('with adapter fake-lang');
     await call({ action: 'terminate' });
   }, 30_000);
+});
+
+describe('debug tool attach', () => {
+  it('attaches to a pid with the pid argument and the attach defaults of the adapter', async () => {
+    const attached = await call({ action: 'attach', pid: 4242, adapter: 'fake' });
+    expect(attached.isError).toBeFalsy();
+    expect(sentCommands('attach').at(-1)).toEqual({ pid: 4242 });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('attaches to a port with the host and the port as top-level arguments for a generic adapter', async () => {
+    const attached = await call({ action: 'attach', port: 5678, adapter: 'fake' });
+    expect(attached.isError).toBeFalsy();
+    expect(sentCommands('attach').at(-1)).toEqual({ port: 5678, host: '127.0.0.1' });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('sends no attach request for an adapter that skips it, and still completes the handshake', async () => {
+    const before = sentCommands('attach').length;
+    const attached = await call({ action: 'attach', pid: 4242, adapter: 'fake-skip' });
+    expect(attached.isError).toBeFalsy();
+    expect(sentCommands('attach')).toHaveLength(before);
+    expect(sentCommands('configurationDone').length).toBeGreaterThan(0);
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('gives each built-in adapter the attach arguments its DAP adapter reads', () => {
+    const { adapters } = loadAdapterConfig(project, emptyHome);
+    const target = { pid: 1234, host: '127.0.0.1' };
+    expect(adapters.gdb.attachArguments(target)).toEqual({ pid: 1234 });
+    expect(adapters['lldb-dap'].attachArguments(target)).toEqual({ pid: 1234 });
+    expect(adapters.debugpy.attachArguments(target)).toEqual({ processId: 1234 });
+    expect(adapters.dlv.attachArguments(target)).toEqual({ processId: 1234 });
+    expect(adapters.debugpy.attachArguments({ port: 5678, host: '127.0.0.1' })).toEqual({
+      connect: { host: '127.0.0.1', port: 5678 },
+    });
+  });
 });
