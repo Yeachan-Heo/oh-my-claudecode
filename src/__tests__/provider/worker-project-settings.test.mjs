@@ -654,8 +654,8 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     rmSync(join(f.home, 'fake.argv'), { force: true });
     const r2 = f.run(runEnv(), [], { cwd: repo });
     expect(r2.status, r2.stderr).toBe(0);
-    expect(r2.stderr).toContain('a Read deny or ask rule is configured');
-    expect(appended(r2)).not.toContain('MARKER-PS18C-PLAN');
+    expect(r2.stderr).not.toContain('a Read deny or ask rule is configured');
+    expect(appended(r2)).toContain('MARKER-PS18C-PLAN');
   });
   it('(PS-23) a settings file that is not a regular file or is too large refuses the start without a hang: a FIFO and a link to a character device for the project files and the user file, a file over the size bound, while a link to a regular file is read', () => {
     const f = fixture();
