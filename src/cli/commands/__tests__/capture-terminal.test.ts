@@ -28,6 +28,33 @@ describe('sgrToHtml', () => {
   it('escapes < and & in the text', () => {
     expect(sgrToHtml('a < b & c')).toBe('a &lt; b &amp; c');
   });
+
+  it('restores the default foreground with 39 and the default background with 49', () => {
+    expect(sgrToHtml('\x1b[31;42mx\x1b[39my\x1b[49mz')).toBe(
+      '<span style="color:#cd0000;background-color:#00cd00">x</span><span style="background-color:#00cd00">y</span>z',
+    );
+  });
+
+  it('reads a 256-colour foreground group and keeps the parameters after it', () => {
+    expect(sgrToHtml('\x1b[38;5;196mred\x1b[0m')).toBe('<span style="color:rgb(255,0,0)">red</span>');
+    expect(sgrToHtml('\x1b[38;5;1;1mx\x1b[0m')).toBe('<span style="color:#cd0000;font-weight:bold">x</span>');
+  });
+
+  it('reads a truecolour foreground whose channel values are not SGR codes', () => {
+    expect(sgrToHtml('\x1b[38;2;0;1;30mx\x1b[0m')).toBe('<span style="color:rgb(0,1,30)">x</span>');
+  });
+
+  it('renders the background of 16-colour, 256-colour and truecolour sequences', () => {
+    expect(sgrToHtml('\x1b[42mx\x1b[0m')).toBe('<span style="background-color:#00cd00">x</span>');
+    expect(sgrToHtml('\x1b[48;5;21mx\x1b[0m')).toBe('<span style="background-color:rgb(0,0,255)">x</span>');
+    expect(sgrToHtml('\x1b[48;2;10;20;30mx\x1b[0m')).toBe('<span style="background-color:rgb(10,20,30)">x</span>');
+  });
+
+  it('swaps foreground and background for reverse video and ends it with 27', () => {
+    expect(sgrToHtml('\x1b[31;7mx\x1b[27my')).toBe(
+      '<span style="color:#ffffff;background-color:#cd0000">x</span><span style="color:#cd0000">y</span>',
+    );
+  });
 });
 
 describe('captureTerminalCommand --from-file', () => {

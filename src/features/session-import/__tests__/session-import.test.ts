@@ -21,6 +21,21 @@ function codexRollout(): string {
   return `${records.map((record) => JSON.stringify(record)).join('\n')}\n`;
 }
 
+const rolloutLines = (records: unknown[]): string => `${records.map((record) => JSON.stringify(record)).join('\n')}\n`;
+
+const SESSION_META = { type: 'session_meta', payload: { id: 'rollout-2', cwd: '/work/app', title: 'Mirror check' } };
+const AGENTS_PREAMBLE = '# AGENTS.md instructions for /work/app\n\nAlways run the tests.';
+const ENVIRONMENT_PREAMBLE = '<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>';
+
+/** A turn as a response item. */
+const responseMessage = (role: 'user' | 'assistant', text: string) => ({
+  type: 'response_item',
+  payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
+});
+
+/** The same turn as an event_msg mirror, which some Codex versions write next to the response item. */
+const mirror = (type: 'user_message' | 'agent_message', message: string) => ({ type: 'event_msg', payload: { type, message } });
+
 describe('session import: detection', () => {
   it('detects a Codex rollout from its session_meta record and a Claude Code transcript from its message envelope', () => {
     expect(detectSessionFormat(codexRollout(), undefined)).toEqual({ provider: 'codex', format: 'codex-rollout-jsonl' });
@@ -81,6 +96,59 @@ describe('session import: Codex rollout', () => {
     expect(provenance.sourceSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(result.documentPath).toContain(String(provenance.sourceSha256).slice(0, 8));
     expect(JSON.stringify(provenance)).not.toContain(root);
+  });
+
+  it('imports each turn of a dual-write rollout once, from the event messages, and no preamble', () => {
+    const source = join(root, 'dual.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', AGENTS_PREAMBLE),
+        responseMessage('user', ENVIRONMENT_PREAMBLE),
+        responseMessage('user', 'Fix the flaky test'),
+        mirror('user_message', 'Fix the flaky test'),
+        responseMessage('assistant', 'Fixed the timer.'),
+        mirror('agent_message', 'Fixed the timer.'),
+        responseMessage('user', 'Thanks'),
+        mirror('user_message', 'Thanks'),
+        responseMessage('assistant', 'You are welcome.'),
+        mirror('agent_message', 'You are welcome.'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4 });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['Fix the flaky test', 'Fixed the timer.', 'Thanks', 'You are welcome.']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+    expect(document).not.toContain('AGENTS.md instructions');
+    expect(document).not.toContain('environment_context');
+  });
+
+  it('reads the response items of a rollout with no event messages and skips its preambles', () => {
+    const source = join(root, 'response-only.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', AGENTS_PREAMBLE),
+        responseMessage('user', ENVIRONMENT_PREAMBLE),
+        responseMessage('user', 'Fix the flaky test'),
+        responseMessage('assistant', 'Fixed the timer.'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2 });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('Fix the flaky test');
+    expect(document).toContain('Fixed the timer.');
+    expect(document).not.toContain('AGENTS.md instructions');
+    expect(document).not.toContain('environment_context');
   });
 });
 
