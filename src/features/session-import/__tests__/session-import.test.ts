@@ -150,6 +150,31 @@ describe('session import: Codex rollout', () => {
     expect(document).not.toContain('AGENTS.md instructions');
     expect(document).not.toContain('environment_context');
   });
+
+  it('attaches the tool evidence of a turn to its assistant message, not to the user message before it', () => {
+    const source = join(root, 'evidence.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'fix build'),
+        { type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['git', 'log', '-1'] }) } },
+        { type: 'response_item', payload: { type: 'function_call_output', output: 'abc123 last commit' } },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2 });
+    const [beforeAssistant, assistant] = readFileSync(result.documentPath, 'utf8').split('### Assistant');
+    expect(beforeAssistant).toContain('fix build');
+    expect(beforeAssistant).not.toContain('Tool/file evidence');
+    expect(assistant).toContain('done');
+    expect(assistant).toContain('Tool/file evidence:');
+    expect(assistant).toContain('$ shell git log -1');
+    expect(assistant).toContain('→ abc123 last commit');
+  });
 });
 
 describe('session import: Claude', () => {
@@ -256,6 +281,25 @@ describe('session import: Claude', () => {
     expect(document).toContain('hello b');
     expect(document).not.toContain('hello a');
   });
+
+  it('keeps two same-titled conversations of one export in two documents, each with its own text', () => {
+    const source = join(root, 'same-title.json');
+    writeFileSync(
+      source,
+      JSON.stringify([
+        { uuid: 'conv-x', name: 'New chat', created_at: '2026-01-01T00:00:00Z', chat_messages: [{ sender: 'human', text: 'first chat text' }] },
+        { uuid: 'conv-y', name: 'New chat', created_at: '2026-01-02T00:00:00Z', chat_messages: [{ sender: 'human', text: 'second chat text' }] },
+      ]),
+    );
+
+    const first = importSessionFile(source, { importsDir, conversationId: 'conv-x' });
+    const second = importSessionFile(source, { importsDir, conversationId: 'conv-y' });
+
+    expect(second.documentPath).not.toBe(first.documentPath);
+    expect(readFileSync(first.documentPath, 'utf8')).toContain('first chat text');
+    expect(readFileSync(first.documentPath, 'utf8')).not.toContain('second chat text');
+    expect(readFileSync(second.documentPath, 'utf8')).toContain('second chat text');
+  });
 });
 
 describe('session import: limits and errors', () => {
@@ -314,6 +358,24 @@ describe('session import: limits and errors', () => {
     expect(kept).toBeLessThanOrEqual(16000);
     expect(kept).toBeGreaterThan(15000);
     expect(document).toContain('message cut at 16000 characters');
+  });
+
+  it('reports a message cut at 16000 characters as truncated, in the result and in provenance', () => {
+    const source = join(root, 'cut-flag.jsonl');
+    writeFileSync(source, codexEvents(['z'.repeat(20000)]));
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.truncated).toBe(true);
+    const provenance = JSON.parse(readFileSync(result.provenancePath, 'utf8')) as Record<string, unknown>;
+    expect(provenance.truncated).toBe(true);
+  });
+
+  it('does not report a message of exactly 16000 characters as truncated', () => {
+    const source = join(root, 'exact-limit.jsonl');
+    writeFileSync(source, codexEvents(['z'.repeat(16000)]));
+
+    expect(importSessionFile(source, { importsDir }).truncated).toBe(false);
   });
 
   it('keeps a head of 20000 characters, a note, and a tail of 100000 characters of a body above 120000 characters', () => {
