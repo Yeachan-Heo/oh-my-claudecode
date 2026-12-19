@@ -52,4 +52,21 @@ describe('session discovery', () => {
 
     expect(found.map((entry) => entry.sessionId).sort()).toEqual(['s1', 's2']);
   });
+
+  it('lists only top-level .jsonl transcripts of the project, not subagent logs or stray files', () => {
+    const projectDir = join(root, 'claude', 'projects', encodeProjectPath(project));
+    mkdirSync(join(projectDir, 's1', 'subagents'), { recursive: true });
+    mkdirSync(join(projectDir, 's2'), { recursive: true });
+    const turn = '{"type":"user","message":{"role":"user","content":"a"}}\n';
+    writeFileSync(join(projectDir, 's1.jsonl'), turn);
+    writeFileSync(join(projectDir, 's1', 'subagents', 'agent-1.jsonl'), turn);
+    writeFileSync(join(projectDir, 's2', 'nested.jsonl'), turn);
+    writeFileSync(join(projectDir, 'agent-7.jsonl'), turn);
+    writeFileSync(join(projectDir, 'stray.json'), turn);
+
+    const found = discoverClaudeSessions(project);
+
+    expect(found.map((entry) => entry.sessionId)).toEqual(['s1']);
+    expect(found[0].path).toBe(join(projectDir, 's1.jsonl'));
+  });
 });
