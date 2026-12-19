@@ -84,6 +84,7 @@ import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1432,6 +1433,9 @@ planCmd
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
   });
+
+// Named Claude Code sessions driven from the shell (omc term run, init, info).
+registerTermCommand(program);
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
