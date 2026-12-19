@@ -13,6 +13,7 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COMMANDS_DIR = join(REPO_ROOT, 'commands');
 const AGENTS_DIR = join(REPO_ROOT, 'agents');
+const KEYWORD_DETECTOR = join(REPO_ROOT, 'scripts', 'keyword-detector.mjs');
 const SHIM_DESCRIPTION_BUDGET = 240;
 // Always-on listing ratchets: the sums may shrink but must not grow.
 // Skills without disable-model-invocation plus commands, each entry counted as
@@ -56,6 +57,15 @@ function listingEntryLength(name: string, description: unknown): number {
   return `oh-my-claudecode:${name}`.length + text.length;
 }
 
+// DEBUG_LISTING=1 prints the name and description length of every listed entry.
+function logListingEntry(kind: 'skill' | 'command', name: string, description: unknown): number {
+  const text = typeof description === 'string' ? description : '';
+  if (process.env.DEBUG_LISTING === '1') {
+    console.log(`DEBUG_LISTING ${kind} ${name} name=${`oh-my-claudecode:${name}`.length} description=${text.length}`);
+  }
+  return listingEntryLength(name, description);
+}
+
 describe('shipped skill frontmatter', () => {
   it('parses every shipped SKILL.md frontmatter with a real YAML parser', () => {
     const skills = shippedSkillNames();
@@ -83,6 +93,18 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
+  it('never routes a manual-only skill through the keyword detector', () => {
+    // The detector names its skill targets as quoted literals. A skill with
+    // disable-model-invocation cannot be called through the Skill tool, so a
+    // detector target must stay model-invoked.
+    const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8');
+    for (const skillName of shippedSkillNames()) {
+      if (parseShippedSkillFrontmatter(skillName)['disable-model-invocation'] !== true) continue;
+      const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
+      expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
+    }
+  });
+
   it('keeps diagram positive and skip criteria intact within the shim budget', () => {
     const description = parseShippedSkillFrontmatter('diagram').description;
     expect(typeof description).toBe('string');
@@ -99,11 +121,11 @@ describe('shipped skill frontmatter', () => {
       const metadata = parseShippedSkillFrontmatter(skillName);
       if (metadata['disable-model-invocation'] === true) continue;
       const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
-      skillAndCommandChars += listingEntryLength(registeredName, metadata.description);
+      skillAndCommandChars += logListingEntry('skill', registeredName, metadata.description);
     }
     for (const file of markdownFiles(COMMANDS_DIR)) {
       const metadata = parseMarkdownFrontmatter(join(COMMANDS_DIR, file));
-      skillAndCommandChars += listingEntryLength(file.slice(0, -'.md'.length), metadata.description);
+      skillAndCommandChars += logListingEntry('command', file.slice(0, -'.md'.length), metadata.description);
     }
     expect(skillAndCommandChars, 'skill and command listing characters').toBeLessThanOrEqual(ALWAYS_ON_SKILL_AND_COMMAND_CHARS);
 
