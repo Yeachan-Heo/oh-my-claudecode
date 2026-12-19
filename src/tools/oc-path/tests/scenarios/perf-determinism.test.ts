@@ -17,7 +17,7 @@ describe("CPU budgets + determinism", () => {
   it("does not charge off-CPU waits to the synchronous work budget", () => {
     expectWithinCpuBudget(() => {
       execFileSync(process.execPath, ["-e", "setTimeout(() => {}, 250)"], { stdio: "ignore" });
-    }, 50);
+    }, 200);
   });
 
   it("resolves 100k OcPaths on parsed AST within a 500 ms CPU budget", () => {

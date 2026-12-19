@@ -290,3 +290,147 @@ describe("when conditions at run time", () => {
     expect(second.calls).toEqual(["c", "term"]);
   });
 });
+
+/**
+ * a -> b -> term, with b routing to term on "pass" and to alt on "fail", and
+ * alt -> term. `b` carries the given when fields.
+ */
+function routedWhenChain(b: BFields): GraphDescriptorInput {
+  return {
+    descriptor_version: 1,
+    run_id: "run-when-routed-runner",
+    revision_id: "rev-when-routed-runner",
+    goal: "when runner routed chain",
+    nodes: [
+      executableNode("a", "command"),
+      { ...executableNode("b", "command"), ...b },
+      executableNode("alt", "command"),
+      executableNode("term", "command"),
+    ],
+    edges: [
+      { id: "e-a-b", kind: "fixed", from: "a", to: "b" },
+      { id: "e-b-term", kind: "conditional", from: "b", to: "term", route: "pass" },
+      { id: "e-b-alt", kind: "conditional", from: "b", to: "alt", route: "fail" },
+      { id: "e-alt-term", kind: "fixed", from: "alt", to: "term" },
+    ],
+    entry_node_ids: ["a"],
+    concurrency_limit: 1,
+    terminal_verification_node_id: "term",
+  };
+}
+
+describe("when conditions on a node with conditional edges", () => {
+  it.each([
+    ["pass", ["a", "term"]],
+    ["fail", ["a", "alt", "term"]],
+  ])("a skipped node takes skip_route %s and the run follows it", async (route, calls) => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(
+      routedWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE, skip_route: route }),
+    );
+    const executor = new ScriptedExecutor(okOutput);
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: noApprovals,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(calls);
+    const records = await new FileJournal(runsRoot, sealed.run_id).readAll();
+    const skipped = records.find((record) => record.transition.node_id === "b");
+    expect(skipped?.transition).toMatchObject({
+      outcome: "succeeded",
+      output_summary: "skipped: when=0",
+      route,
+      evidence_refs: [],
+    });
+  });
+
+  it("takes skip_route with OMC_GRAPH_OUTPUT_ROUTE=on without changing the route", async () => {
+    const saved = process.env.OMC_GRAPH_OUTPUT_ROUTE;
+    process.env.OMC_GRAPH_OUTPUT_ROUTE = "on";
+    try {
+      const runsRoot = makeRunsRoot();
+      const sealed = sealGraphDescriptor(
+        routedWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE, skip_route: "pass" }),
+      );
+      const executor = new ScriptedExecutor(okOutput);
+
+      const result = await runGraph(sealed, {
+        runsRoot,
+        executors: [executor],
+        prompter: noApprovals,
+      });
+
+      expect(result.terminal).toBe("succeeded");
+      expect(executor.calls).toEqual(["a", "term"]);
+      const records = await new FileJournal(runsRoot, sealed.run_id).readAll();
+      const skipped = records.find((record) => record.transition.node_id === "b");
+      expect(skipped?.transition).toMatchObject({ route: "pass" });
+    } finally {
+      if (saved === undefined) delete process.env.OMC_GRAPH_OUTPUT_ROUTE;
+      else process.env.OMC_GRAPH_OUTPUT_ROUTE = saved;
+    }
+  });
+
+  it("skips with skip_route when OMC_GRAPH_WHEN is unset after the descriptor was sealed", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(
+      routedWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE, skip_route: "pass" }),
+    );
+    delete process.env[SWITCH];
+    const executor = new ScriptedExecutor(okOutput);
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: noApprovals,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["a", "term"]);
+  });
+
+  it("does not run a skipped routed node again on resume, and follows its recorded route", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(
+      routedWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE, skip_route: "fail" }),
+    );
+
+    // Run 1 stops right after the skipped node `b` commits with route "fail".
+    const interrupted = new AbortController();
+    const first = new ScriptedExecutor(okOutput);
+    await expect(
+      runGraph(sealed, {
+        runsRoot,
+        executors: [first],
+        prompter: noApprovals,
+        signal: interrupted.signal,
+        reporter: {
+          onEvent: (event) => {
+            if (event.type === "node_result" && event.node_id === "b") {
+              interrupted.abort();
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow(/aborted/);
+    rmSync(join(runsRoot, sealed.run_id, "owner.lock"), { force: true });
+
+    // Run 2 resumes without the switch: `b` is replayed from the journal, not run,
+    // and the replayed route "fail" leads to `alt`.
+    delete process.env[SWITCH];
+    const second = new ScriptedExecutor(okOutput);
+    const resumed = await runGraph(sealed, {
+      runsRoot,
+      executors: [second],
+      prompter: noApprovals,
+    });
+
+    expect(resumed.terminal).toBe("succeeded");
+    expect(first.calls).toEqual(["a"]);
+    expect(second.calls).toEqual(["alt", "term"]);
+  });
+});

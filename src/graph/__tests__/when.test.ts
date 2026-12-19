@@ -7,7 +7,12 @@ import { readFileSync } from "fs";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { sealGraphDescriptor } from "../descriptor.js";
+import {
+  isGraphDescriptor,
+  parseSealedGraphDescriptor,
+  sealGraphDescriptor,
+  verifyDescriptorHash,
+} from "../descriptor.js";
 import { evaluateWhen, parseWhenExpression } from "../when.js";
 import type { ProductLookup } from "../when.js";
 import type { GraphCommandNode, GraphDescriptorInput } from "../types.js";
@@ -197,6 +202,23 @@ describe("when conditions in sealed descriptors", () => {
     expect(() =>
       sealGraphDescriptor(chainWith({ when: "products.a.hasEvidence == 0" })),
     ).toThrow(/OMC_GRAPH_WHEN=1/);
+  });
+
+  it("reads a sealed descriptor with when conditions with the switch unset", () => {
+    setSwitch("1");
+    const persisted = JSON.parse(
+      JSON.stringify(sealGraphDescriptor(chainWith({ when: "products.a.hasEvidence == 0" }))),
+    );
+    setSwitch(undefined);
+    expect(() => parseSealedGraphDescriptor(persisted)).not.toThrow();
+    expect(verifyDescriptorHash(persisted)).toBe(true);
+  });
+
+  it("still checks when references structurally with the switch unset", () => {
+    setSwitch(undefined);
+    expect(
+      isGraphDescriptor(chainWith({ when: "products.zzz.hasEvidence == 0" })),
+    ).toBe(false);
   });
 
   it("seals a descriptor without when conditions with the switch unset", () => {

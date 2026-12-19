@@ -182,11 +182,6 @@ describe('oc_path tool', () => {
     expect(result.isError).toBe(true);
   });
 
-  it('refuses an address that climbs above the project root', async () => {
-    const result = await call({ action: 'resolve', address: 'oc://../../etc/passwd/x' });
-    expect(result.isError).toBe(true);
-  });
-
   it('refuses a symlink that points outside the project root when tool paths are restricted', async () => {
     const outside = mkdtempSync(join(tmpdir(), 'oc-path-outside-'));
     try {

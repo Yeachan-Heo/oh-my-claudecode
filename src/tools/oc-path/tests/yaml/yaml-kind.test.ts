@@ -69,6 +69,16 @@ describe("YAML", () => {
     expect(setYamlOcPath(parseYaml(raw), path(address), value).raw).toContain(expected);
   });
 
+  it("edits a scalar in place: indentation, sequence style and comments outside the value are kept", () => {
+    const raw = "service:\n    name: old # keep\n    ports:\n    - 80\n    - 443\n";
+    expect(set(raw, "service/name", "new").raw).toBe(
+      "service:\n    name: new # keep\n    ports:\n    - 80\n    - 443\n",
+    );
+    expect(set(raw, "service/ports/$last", "8443").raw).toBe(
+      "service:\n    name: old # keep\n    ports:\n    - 80\n    - 8443\n",
+    );
+  });
+
   it.each(["x.yaml", "x.yml"])("infers YAML for %s", (file) => {
     expect(inferKind(file)).toBe("yaml");
   });
