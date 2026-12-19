@@ -58,7 +58,7 @@ export async function modelTddRefusal({ rel, data, state, env = process.env }) {
     ].join('\n');
     const run = await runClaudeChild({
       binary: env.OMC_TDD_GUARD_CLAUDE_BIN || 'claude',
-      args: ['--system-prompt', SYSTEM_PROMPT],
+      role: SYSTEM_PROMPT,
       prompt,
       timeoutMs: MODEL_TIMEOUT_MS,
       env,
