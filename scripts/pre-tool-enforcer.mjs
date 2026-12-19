@@ -3410,6 +3410,25 @@ function claudeMemoryDirectories() {
   }
 }
 
+// acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
+// mode, and for an agent type whose definition disallows both Write and Edit, so such an agent cannot write through ACP.
+const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
+
+function agentDisallowedTools(subagentType) {
+  const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
+  if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
+  const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
+  if (!agentFile) return [];
+  try {
+    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? '';
+    const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
+    return line.split(',').map((name) => name.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 function planPhaseWriteRoots(stateDir, cwd) {
   return [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
     .map((root) => walkKernelPath(root, cwd))
@@ -3457,6 +3476,28 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
       },
     };
   } catch { return null; }
+}
+
+function evaluateAcpRunGuard(toolName, data, stateDir) {
+  if (!ACP_RUN_TOOL_RE.test(toolName ?? '')) return null;
+  let reason = null;
+  if (data?.permission_mode === 'plan') {
+    reason = 'plan mode';
+  } else {
+    const disallowed = agentDisallowedTools(data?.agent_type ?? data?.agentType);
+    if (disallowed.includes('Write') && disallowed.includes('Edit')) {
+      reason = `agent type "${data.agent_type ?? data.agentType}" disallows Write and Edit`;
+    }
+  }
+  if (!reason) return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: denialReasonWithCounter('acp-run', `[ACP RUN] acp_run is not allowed here (${reason}); an ACP run works with the agent's own permissions.`, data, stateDir),
+    },
+  };
 }
 
 async function main() {
@@ -3552,6 +3593,13 @@ async function main() {
     const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
     if (yieldVerdict) {
       emitPreToolUseOutput(yieldVerdict, data);
+      return;
+    }
+
+    // acp_run: refused in plan mode and for agent types that may not write (see evaluateAcpRunGuard).
+    const acpRunDeny = evaluateAcpRunGuard(toolName, data, stateDir);
+    if (acpRunDeny) {
+      emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
 
