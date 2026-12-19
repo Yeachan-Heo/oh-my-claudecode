@@ -58,7 +58,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The codebase is getting harder to change | `architecture-survey` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
-| A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` |
+| A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
@@ -79,8 +79,8 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
 | A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
 | A reply was too dense | `bro` |
-| An API needs review against its rules | `api-design`; types, boundaries and state: `architect` |
-| User-facing strings need a clarity review | `string-review` |
+| An API needs review against its rules | `api-design` — run `/oh-my-claudecode:api-design` manually; types, boundaries and state: `architect` |
+| User-facing strings need a clarity review | `string-review` — run `/oh-my-claudecode:string-review` manually |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |

@@ -36,7 +36,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/rubric-score.mjs" --run-dir <run-dir> --prof
 
 Exit 0 means scored. Exit 1 is an unexpected failure, such as an unwritable run directory. Exit 2 is invalid input: unknown profile, `--scores` is not a JSON array, a score is not null or a number from 0 to 4, or the array does not have exactly one entry per criterion. Exit 2 writes no baseline; fix the `--scores` array and run the command again. Exit 4 (`rubric changed after baseline`) means the profile or its criteria differ from the frozen run. Stop and report it. Do not edit the rubric to make the run pass.
 
-**3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. It changes only what the lowest-scored criterion needs, starting with any criterion below 3. The copy is the only thing it edits.
+**3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. It changes only what the lowest-scored non-null criterion needs, starting with any criterion below 3. A null criterion is never edited: it is unverified, and no copy can fix it. The copy is the only thing it edits.
 
 **4. Re-score.** Spawn a fresh critic again with the same profile, the same `anchors.md` path and the criterion names in order, score the copy, and run the script with the same `--run-dir`. Then go back to step 3 unless a stop rule fires.
 
@@ -45,8 +45,9 @@ Exit 0 means scored. Exit 1 is an unexpected failure, such as an unwritable run 
 The first rule that matches ends the loop:
 
 1. verdict `pass`;
-2. `--max-rounds` reached (default 5);
-3. the aggregate did not rise in two consecutive rounds.
+2. verdict `unverified` and no scored criterion is below 3: the only open items are null criteria, which no copy can fix; stop and report them;
+3. `--max-rounds` reached (default 5);
+4. the aggregate did not rise in two consecutive rounds.
 
 The script's verdict: `fail` when any scored criterion is below 3; `unverified` when any criterion is `null`; `pass` only when every criterion is at least 3 and the aggregate is at least 95. A `null` never gives `pass`.
 
@@ -57,6 +58,6 @@ Write `report.md` and summarise it in the reply:
 - a table per round: each criterion's score, the aggregate, the failing criteria;
 - the final verdict and the round that produced it, with the path to that round's copy;
 - every `unverified` criterion by name, with what would be needed to check it;
-- whether the loop ended on `pass`, the round limit or the no-gain rule.
+- whether the loop ended on `pass`, on `unverified` with nothing left to fix, on the round limit or on the no-gain rule.
 
 Applying the best copy over the original is the user's decision. Do not apply it here.
