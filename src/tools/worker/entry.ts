@@ -5,7 +5,7 @@
  * (runInChildProcess) it reads the request as JSON from stdin and writes the reply as JSON to stdout, then exits.
  * Tasks are internal: no tool handler exposes them by name.
  */
-import { isMainThread, parentPort, workerData } from 'worker_threads';
+import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
 
@@ -31,12 +31,30 @@ const TASKS: Record<string, Task> = {
 
 type Reply = { ok: true; value: unknown } | { ok: false; error: string };
 
-async function readRequest(): Promise<{ task: string; payload: unknown }> {
-  if (!isMainThread) return workerData as { task: string; payload: unknown };
+interface Request {
+  task: string;
+  payload: unknown;
+  /** Child process only: the time limit of the run, in ms. */
+  deadlineMs?: number;
+}
+
+async function readRequest(): Promise<Request> {
+  if (!isMainThread) return workerData as Request;
   let text = '';
   process.stdin.setEncoding('utf8');
   for await (const chunk of process.stdin) text += chunk;
-  return JSON.parse(text) as { task: string; payload: unknown };
+  return JSON.parse(text) as Request;
+}
+
+/**
+ * A watchdog on its own thread ends this process at the deadline. The main thread cannot do it: it may be stuck in a
+ * synchronous native call, which blocks its timers. A separate thread still runs, and SIGKILL reaches the process.
+ */
+function startWatchdog(deadlineMs: number): void {
+  const grace = 1000;
+  new Worker(`setTimeout(() => process.kill(process.pid, 'SIGKILL'), ${Math.floor(deadlineMs) + grace});`, {
+    eval: true,
+  });
 }
 
 /** A child process exits after its reply is written, so the parent sees the end of the run at once. */
@@ -47,7 +65,8 @@ function reply(message: Reply): void {
 
 // A task may return a promise: the reply waits until it settles.
 readRequest()
-  .then(({ task, payload }) => {
+  .then(({ task, payload, deadlineMs }) => {
+    if (isMainThread && typeof deadlineMs === 'number' && deadlineMs > 0) startWatchdog(deadlineMs);
     if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
       throw new Error(`Unknown tool task: ${task}`);
     }

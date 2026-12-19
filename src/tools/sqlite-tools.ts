@@ -4,7 +4,7 @@
  * the result for the model.
  */
 
-import { closeSync, openSync, readSync } from 'fs';
+import { closeSync, openSync, readSync, statSync } from 'fs';
 import { z } from 'zod';
 import { runInChildProcess } from './run-in-worker.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
@@ -96,6 +96,8 @@ function planOperation(input: SqliteReadInput): OperationPlan {
 
 /** A SQLite file starts with its fixed 16-byte header. Anything else is refused before the engine opens it. */
 function assertSqliteHeader(file: string): void {
+  // Checked before open: opening a FIFO or another special file blocks the MCP server thread until a writer appears.
+  if (!statSync(file).isFile()) throw new Error(`${file} is not a regular file`);
   const fd = openSync(file, 'r');
   try {
     const head = Buffer.alloc(SQLITE_HEADER.length);

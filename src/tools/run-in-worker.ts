@@ -73,6 +73,11 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
     let timedOut = false;
     let overflow = false;
     let settled = false;
+    // A child still running when this process exits (the MCP server closes) is killed, so it cannot outlive its parent.
+    const killOnExit = (): void => {
+      child.kill('SIGKILL');
+    };
+    process.once('exit', killOnExit);
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
@@ -87,14 +92,17 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
     });
     // The child may exit before it reads its request; that is reported by its exit, not by this write.
     child.stdin.on('error', () => undefined);
-    child.stdin.end(JSON.stringify({ task, payload }));
+    // deadlineMs lets the child end itself when this process cannot kill it (see the watchdog in worker/entry.ts).
+    child.stdin.end(JSON.stringify({ task, payload, deadlineMs: timeoutMs }));
     child.once('error', (error) => {
+      process.off('exit', killOnExit);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       reject(error);
     });
     child.once('close', (code) => {
+      process.off('exit', killOnExit);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
