@@ -1412,6 +1412,22 @@ program
     const lines = renderMissionBoard(state, config);
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
 });
+program
+    .command('tasks [words...]')
+    .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+    .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
+    .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
+    .option('--json', 'Print the lists as JSON')
+    .action(async (words, options) => {
+    const { tasksCommand } = await import('./commands/tasks.js');
+    const result = await tasksCommand(words, {
+        session: options.session,
+        agent: options.agent,
+        json: options.json ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+});
 /**
  * Team command - CLI API for team worker lifecycle operations
  * Exposes OMC's `omc team api` interface.

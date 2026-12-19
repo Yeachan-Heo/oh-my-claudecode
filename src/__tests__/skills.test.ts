@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (85 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (91 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 87 entries: 85 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(87);
+      // 93 entries: 91 canonical skills (88 + co-change + blue-green-deploy + pr-program) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(93);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -124,6 +124,7 @@ describe('Builtin Skills', () => {
       // Surface after the 5.0.0 retirement, including debug/remember/verify
       // which were ungated in 5.0.0.
       const expectedSkills = [
+        'accounts',
         'agent-doc-discipline',
         'ai-slop-cleaner',
         'architect',
@@ -136,9 +137,11 @@ describe('Builtin Skills', () => {
         'babysit',
         'benchmark-checklist',
         'blast-radius',
+        'blue-green-deploy',
         'bro',
         'cancel',
         'cancel-ralph',
+        'co-change',
         'configure-notifications',
         'correct',
         'create-formal-verification-skill',
@@ -155,6 +158,7 @@ describe('Builtin Skills', () => {
         'fix-merge-conflicts',
         'get-pr-comments',
         'graph',
+        'handoff',
         'harbor',
         'hillclimb',
         'how',
@@ -177,6 +181,7 @@ describe('Builtin Skills', () => {
         'omc-review',
         'omc-setup',
         'pr',
+        'pr-program',
         'personal-mode',
         'principles',
         'project-session-manager',
@@ -199,6 +204,7 @@ describe('Builtin Skills', () => {
         'show-me-your-work',
         'skill',
         'skillify',
+        'task-list',
         'tdd',
         'teach',
         'team',
@@ -956,7 +962,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(85);
+      expect(names).toHaveLength(91); // 88 + co-change + blue-green-deploy + pr-program
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -998,7 +1004,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(87);
+      expect(names).toHaveLength(93); // 91 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

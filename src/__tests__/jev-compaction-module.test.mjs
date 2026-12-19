@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
-import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
+import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, sentInputJson, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
 import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -691,6 +691,28 @@ describe('jev-compaction module: active compaction', () => {
     const body = JSON.stringify(run.calls.fetch.map((c) => c.body));
     expect(body).not.toMatch(/ENVLINE/);
     expect(body).toContain('PLAIN-USER-LINE');
+  });
+
+  it('names a relative secret path at the start of a string or after a space, as a Read path or a Bash command', () => {
+    for (const line of ['.aws/credentials', '.config/gh/hosts.yml', '.ssh/deploy_key', 'cat .aws/credentials', 'cat .config/gh/hosts.yml', 'cat .ssh/deploy_key']) {
+      expect(omitSecretLines(`ok\n${line}`, [])).toBe('ok\n[line omitted: secret path]');
+    }
+    expect(sentInputJson({ file_path: '.config/gh/hosts.yml' }, [], 1000)).toBe('{"file_path":"[line omitted: secret path]"}');
+  });
+
+  it('masks a quoted -u or --user value of a Bash command as sent: the value is read before the quotes are escaped', () => {
+    for (const command of ['curl -u "alice:shortsecret" https://host', 'curl --user "alice:shortsecret" https://host']) {
+      const sent = maskSecrets(sentInputJson({ command }, [], 1000));
+      expect(sent).toContain('alice:***');
+      expect(sent).not.toContain('shortsecret');
+    }
+  });
+
+  it('cuts a long input string to the characters the caller keeps before it is masked, so a 2 MB command is sent at a bounded size', () => {
+    const sent = sentInputJson({ command: `curl -u "alice:shortsecret" https://host ${'x '.repeat(1_000_000)}` }, [], 21_200);
+    expect(sent.length).toBeLessThan(60_000);
+    expect(sent).toContain('alice:***');
+    expect(sent).not.toContain('shortsecret');
   });
 
   it('recognizes a renamed copy of a secret file (a prefix or a copy suffix), never a public key or a code identifier', async () => {
@@ -2948,8 +2970,8 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-binding.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-binding.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -2993,6 +3015,10 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS', '999000', (c) => c.blockRetryMaxMs, 999000, 21600000],
     ['OMC_JEV_COMPACT_FULL_INPUT', 'active', (c) => c.fullInput, true, false],
     ['OMC_JEV_COMPACT_JEV_STAGES', 'active', (c) => c.jevStages, true, false],
+    ['OMC_JEV_COMPACT_CHECKPOINT', 'active', (c) => c.checkpoint, 'active', 'off'],
+    ['OMC_JEV_COMPACT_CHECKPOINT_MODEL', 'haiku', (c) => c.checkpointModel, 'haiku', 'sonnet'],
+    ['OMC_JEV_COMPACT_CHECKPOINT_MS', '5000', (c) => c.checkpointMs, 5000, 120000],
+    ['OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS', '9000', (c) => c.checkpointInputChars, 9000, 400000],
     ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
     ['OMC_JEV_COMPACT_REGRET', 'shadow', (c) => c.regret, 'shadow', 'off'],
     ['OMC_JEV_COMPACT_ARCHIVE', 'active', (c) => c.archive, 'active', 'off'],
@@ -3005,6 +3031,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION', 'on', (c) => c.ownerTailCrossSession, 'on', 'fallback'],
     ['OMC_JEV_COMPACT_OWNER_TAIL_AGENTS', 'active', (c) => c.ownerTailAgents, true, false],
     ['OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW', 'keep', (c) => c.ownerTailOverflow, 'keep', 'revert'],
+    ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
   const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];

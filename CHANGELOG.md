@@ -1,3 +1,183 @@
+# oh-my-claudecode v5.20.0: block a subagent's, refuse questions during
+
+## Release Notes
+
+Release with **2 new features** across **2 merged PRs**.
+
+### Highlights
+
+- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
+- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
+
+### New Features
+
+- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
+- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
+
+### Stats
+
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.19.0: bind reviewer verdicts, account command for, the task list
+
+## Release Notes
+
+Release with **6 new features** across **6 merged PRs**.
+
+### Highlights
+
+- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate** (#5632)
+- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove** (#5640)
+- **feat(task-list): the task list tool answers with the list as it stands** (#5643)
+- **feat(task-list): remind a Stop with open tasks behind OMC_TASK_LIST_STOP** (#5650)
+- **feat(task-list): native start notice names the host task tool; SessionStart records the session model** (#5628)
+
+### New Features
+
+- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate** (#5632)
+- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove** (#5640)
+- **feat(task-list): the task list tool answers with the list as it stands** (#5643)
+- **feat(task-list): remind a Stop with open tasks behind OMC_TASK_LIST_STOP** (#5650)
+- **feat(task-list): native start notice names the host task tool; SessionStart records the session model** (#5628)
+- **feat(hooks): add role Bash guard with read-only and verify profiles** (#5619)
+
+### Stats
+
+- **6 PRs merged** | **6 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.18.0: omc tasks starts,, list the workspace, gateway account pool
+
+## Release Notes
+
+Release with **7 new features** across **7 merged PRs**.
+
+### Highlights
+
+- **feat(task-list): omc tasks starts, removes, exports and imports the main list** (#5629)
+- **feat(session-start): list the workspace layout in the start context behind a switch** (#5626)
+- **feat(provider): gateway account pool behind accountPool.enabled** (#5637)
+- **feat(handoff): inject a requested handoff file once after clear** (#5631)
+- **feat(subagent-tracker): save the full subagent report and add the agent_result tool** (#5630)
+
+### New Features
+
+- **feat(task-list): omc tasks starts, removes, exports and imports the main list** (#5629)
+- **feat(session-start): list the workspace layout in the start context behind a switch** (#5626)
+- **feat(provider): gateway account pool behind accountPool.enabled** (#5637)
+- **feat(handoff): inject a requested handoff file once after clear** (#5631)
+- **feat(subagent-tracker): save the full subagent report and add the agent_result tool** (#5630)
+- **feat(session-start): remind of the project plan on startup and clear (opt-in)** (#5625)
+- **feat: opt-in guard against writes to generated files** (#5607)
+
+### Stats
+
+- **7 PRs merged** | **7 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.17.0: accounts list in, checkpoint before a, mask credential patterns
+
+## Release Notes
+
+Release with **4 new features** across **4 merged PRs**.
+
+### Highlights
+
+- **feat(provider): accounts list in the profile with strict entry validation** (#5634)
+- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT** (#5647)
+- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT** (#5616)
+- **feat(hooks): block main-session writes outside plan roots while planning** (#5606)
+
+### New Features
+
+- **feat(provider): accounts list in the profile with strict entry validation** (#5634)
+- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT** (#5647)
+- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT** (#5616)
+- **feat(hooks): block main-session writes outside plan roots while planning** (#5606)
+
+### Stats
+
+- **4 PRs merged** | **4 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.16.0: add OMC_ENABLE_TOOLS opt-in, snapshot dirty worktrees, start the first
+
+## Release Notes
+
+Release with **11 new features**, **2 other changes** across **13 merged PRs**.
+
+### Highlights
+
+- **feat: add OMC_ENABLE_TOOLS opt-in tool groups and shared tool helpers** (#5605)
+- **feat(guardrails): snapshot dirty worktrees before destructive git and removals** (#5622)
+- **feat(task-list): start the first pending task when no task is in progress** (#5642)
+- **feat(provider): classify account responses for the gate** (#5636)
+- **feat(provider): account pool core with sticky selection and soft pin** (#5635)
+
+### New Features
+
+- **feat: add OMC_ENABLE_TOOLS opt-in tool groups and shared tool helpers** (#5605)
+- **feat(guardrails): snapshot dirty worktrees before destructive git and removals** (#5622)
+- **feat(task-list): start the first pending task when no task is in progress** (#5642)
+- **feat(provider): classify account responses for the gate** (#5636)
+- **feat(provider): account pool core with sticky selection and soft pin** (#5635)
+- **feat(model-overlay): add the opt-in model behavior overlay** (#5627)
+- **feat(jev): add OMC_JEV_DIAG diagnostic log for resolver requests** (#5646)
+- **feat(tools): group search and LSP output by directory and file behind OMC_GROUPED_OUTPUT** (#5615)
+- **feat(cli): add omc tasks to show the agent task lists** (#5652)
+- **feat(provider): record retry and rate-limit headers of proxy answers** (#5633)
+- **feat(persistent-mode): opt-in Stop background-wait release and context output** (#5593)
+
+### Other Changes
+
+- **Gate SubagentStop on a VERDICT field behind OMC_VERDICT_GATE** (#5611)
+- **Take graph node route from ROUTE/SCORE output behind OMC_GRAPH_OUTPUT_ROUTE** (#5610)
+
+### Stats
+
+- **13 PRs merged** | **11 new features** | **0 bug fixes** | **0 security/hardening improvements** | **2 other changes**
+
+# oh-my-claudecode v5.15.0: checkpoint stage replaces, read the agent
+
+## Release Notes
+
+Release with **2 new features**, **1 other change** across **3 merged PRs**.
+
+### Highlights
+
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
+
+### New Features
+
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
+
+### Other Changes
+
+- **Read team task claim lease length from OMC_TEAM_TASK_LEASE_MS** (#5609)
+
+### Stats
+
+- **3 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **1 other change**
+
+# oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
+
+## Release Notes
+
+Release with **2 new features** across **2 merged PRs**.
+
+### Highlights
+
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+
+### New Features
+
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+
+### Stats
+
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.13.0: run advisor roles
 
 ## Release Notes
