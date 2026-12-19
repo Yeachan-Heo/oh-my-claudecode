@@ -27,7 +27,7 @@ import { answerJevRequest, DEFAULT_MAX_CHARS, JEV_PATH, JevOnnxConfigError, MAX_
 import { JEV_POINTS, JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 import { serializeQuestions } from '../../scripts/jev-resolve.mjs';
 import { BATCH, blockQuestion, scoreQuestion } from '../../hooks/jev-compaction.mjs';
-import { jevOnnxDownloadCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
+import { jevOnnxDownloadCommand, jevOnnxModelsCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { formatProbe, parseExamples, runProbe } from '../../scripts/lib/jev-onnx/probe.mjs';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
 
@@ -670,6 +670,26 @@ describe('the classifier and the serve command', () => {
     expect(json.answers.size.truncated).toBe(true);
     process.emit('SIGINT');
     expect(await running).toBe(0);
+  });
+
+  it('prints the model root that models and serve read, so a root of another repository is visible', async () => {
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+    expect(jevOnnxModelsCommand({ omcRoot: root, io })).toBe(0);
+    expect(lines).toContain(`onnx root: ${onnxRootOf(root)}`);
+
+    const failing = { warm: async () => { throw new Error('no model'); } };
+    const code = await jevOnnxServeCommand({
+      host: '127.0.0.1',
+      port: 0,
+      models: [],
+      omcRoot: root,
+      env: { OMC_JEV_ONNX: '1' },
+      io,
+      makeClassifier: () => failing as unknown as ReturnType<typeof createClassifier>,
+    });
+    expect(code).toBe(1);
+    expect(lines).toContain(`onnx root: ${onnxRootOf(root)}`);
   });
 });
 
