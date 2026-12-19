@@ -56,6 +56,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { registerVoiceCommand } from './commands/voice.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
@@ -218,6 +219,8 @@ Requirements:
   .action(async () => {
     await interopCommand();
   });
+
+registerVoiceCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)

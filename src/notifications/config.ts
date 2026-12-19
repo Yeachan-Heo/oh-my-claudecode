@@ -940,6 +940,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
     routes,
     x: parseXReplyConfig(replyRaw?.x),
   };

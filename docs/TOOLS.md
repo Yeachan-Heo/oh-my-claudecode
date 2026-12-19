@@ -906,7 +906,27 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 
 #### `telegram_send_file`
 
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Files over 50 MiB are refused. The bot token never appears in the result.
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` sends it as a photo, a video or a voice note instead:
+
+| `kind` | Sent with | Bytes it accepts |
+|--------|-----------|------------------|
+| `file` (default) | `sendDocument` | any |
+| `auto` | `sendPhoto` for a PNG or JPEG, else `sendDocument` | any |
+| `image` | `sendPhoto` | PNG or JPEG |
+| `video` | `sendVideo` | MP4 |
+| `voice` | `sendVoice` | Ogg |
+
+The bytes are checked against the kind before anything is sent; a mismatch is refused without a request. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Files over 50 MiB are refused. The bot token never appears in the result.
+
+---
+
+## Session Resources
+
+With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
+
+The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out, secrets are redacted, and the text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
+
+---
 
 ## Disabling Tool Groups
 

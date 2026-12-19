@@ -34,7 +34,7 @@ const STRUCTURE_MARKER = /<(?=\/(?:notepad-context|session-restore|project-memor
 
 const ENVELOPE_END = '[end of untrusted data]';
 const ENVELOPE_END_ESCAPED = '[end of untrusted data, escaped]';
-const ENVELOPE_SOURCES = new Set(['process-output', 'transcript-text', 'file-content', 'mail']);
+const ENVELOPE_SOURCES = new Set(['process-output', 'transcript-text', 'file-content', 'mail', 'channel-message']);
 
 // null and undefined become the empty string; everything else goes through String(). An object whose conversion to
 // text throws (for example Object.create(null)) yields the empty string.

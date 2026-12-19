@@ -20,7 +20,9 @@ import { childEnv } from "../utils/windows-search.js";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
   unlinkSync,
   chmodSync,
@@ -28,7 +30,8 @@ import {
   appendFileSync,
   renameSync,
 } from "fs";
-import { join } from "path";
+import { tmpdir } from "os";
+import { dirname, join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
@@ -96,8 +99,36 @@ import {
   type ContactSighting,
 } from "./observed-contacts.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
+import { transcribe } from "../voice/stt.js";
+import {
+  locationFromTelegram,
+  locationPart,
+  type TelegramLocationParts,
+} from "./inbound-location.js";
+import {
+  ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
+  attachmentPlaceholder,
+  messageText,
+  channelMediaEnabled,
+  discordInboundFiles,
+  mediaLimitBytes,
+  renderInboundParts,
+  slackInboundFiles,
+  type DiscordAttachment,
+  type InboundFile,
+  type SlackFile,
+} from "./inbound-media.js";
+import {
+  downloadTelegramFile,
+  runFfmpeg,
+  VOICE_MAX_BYTES,
+  VOICE_MAX_SECONDS,
+} from "./telegram-voice.js";
 
-import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { NotificationConfig, ReplyConfig, XReplyConfig } from "./types.js";
+import { defaultChannelHttp } from "./channel-transports.js";
+import { runChannelAction } from "./channel-actions.js";
+import { PhaseReactor, followTurnPhases, pointerProgressPath, reactionEmoji, type ReactionPlatform } from "./phase-reactions.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -189,6 +220,8 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** ISO time of the last Telegram voice message delivered to a session; enables voice replies for 10 minutes. */
+  voiceOriginAt?: string;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
   startupFailures?: StartupFailure[];
 }
@@ -333,6 +366,11 @@ function readDaemonState(): ReplyListenerState | null {
  */
 function writeDaemonState(state: ReplyListenerState): void {
   writeSecureFile(STATE_FILE_PATH, JSON.stringify(state, null, 2));
+}
+
+/** When the last Telegram voice message reached a session (ISO time), or null. */
+export function getVoiceOriginAt(): string | null {
+  return readDaemonState()?.voiceOriginAt ?? null;
 }
 
 /**
@@ -1441,6 +1479,7 @@ async function pollDiscord(
       author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
+      attachments?: DiscordAttachment[];
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1552,10 +1591,14 @@ async function pollDiscord(
       state.discordLastMessageId = msg.id;
       writeDaemonState(state);
 
+      const withFiles = channelMediaEnabled() && (msg.attachments?.length ?? 0) > 0;
+      const text = withFiles ? await discordMessageText(config, mapping, msg) : msg.content;
+      if (withFiles && text === "") continue;
+
       if (channelOpsEnabled()) {
         enqueueInjection({
           paneId: mapping.tmuxPaneId,
-          text: msg.content,
+          text,
           platform: "discord",
           mapping,
           messageRef: msg.id,
@@ -1564,9 +1607,10 @@ async function pollDiscord(
       }
 
       // Inject reply
+      const injectedAt = Date.now();
       const success = await injectReply(
         mapping.tmuxPaneId,
-        msg.content,
+        text,
         "discord",
         config,
         mapping,
@@ -1574,6 +1618,7 @@ async function pollDiscord(
       if (success) {
         state.messagesInjected++;
         await acknowledgeDiscordInjection(config, msg);
+        followPhaseReactions(config, "discord-bot", msg.id, mapping, injectedAt);
       } else {
         state.errors++;
       }
@@ -1650,6 +1695,7 @@ export async function pollTelegram(
       req.end();
     });
 
+    const handledAlbums = new Set<string>();
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
@@ -1657,6 +1703,19 @@ export async function pollTelegram(
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
+      }
+
+      // An album is one update per photo, all with one media_group_id. The first update of the album handles it all.
+      const albumId: string | undefined = channelMediaEnabled() ? msg.media_group_id : undefined;
+      if (albumId !== undefined) {
+        if (handledAlbums.has(albumId)) {
+          if ((state.telegramLastUpdateId ?? 0) < update.update_id) {
+            state.telegramLastUpdateId = update.update_id;
+            writeDaemonState(state);
+          }
+          continue;
+        }
+        handledAlbums.add(albumId);
       }
 
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
@@ -1757,8 +1816,27 @@ export async function pollTelegram(
         continue;
       }
 
+      if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg) || locationFromTelegram(msg) !== null)) {
+        const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
+        await handleTelegramMedia(config, state, rateLimiter, mapping, members);
+        continue;
+      }
+
       const text = msg.text || "";
       if (!text) {
+        const media = msg.voice ?? msg.audio;
+        if (media && process.env.OMC_VOICE_TELEGRAM === "1") {
+          await handleTelegramVoice(
+            config,
+            state,
+            rateLimiter,
+            mapping,
+            update.update_id,
+            msg.message_id,
+            media,
+          );
+          continue;
+        }
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1791,6 +1869,7 @@ export async function pollTelegram(
       }
 
       // Inject reply
+      const injectedAt = Date.now();
       const success = await injectReply(
         mapping.tmuxPaneId,
         text,
@@ -1801,6 +1880,7 @@ export async function pollTelegram(
       if (success) {
         state.messagesInjected++;
         await acknowledgeTelegramInjection(config, msg.message_id);
+        followPhaseReactions(config, "telegram", String(msg.message_id), mapping, injectedAt);
       } else {
         state.errors++;
       }
@@ -1815,6 +1895,306 @@ export async function pollTelegram(
     if (message === "HTTP 401" || message === "HTTP 403") {
       noteStartupFailure(state, "telegram", message);
     }
+  }
+}
+
+/** A file of a Telegram message: a photo size or a document, as the Bot API describes it. */
+interface TelegramFileRef {
+  file_id: string;
+  file_unique_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/**
+ * Shows the phase of the turn that an injected message started, as a reaction on that message (OMC_CHANNEL_MEDIA=1).
+ * `injectedAt` (ms, taken before the injection) keeps only the progress rows of this turn. The follow ends with the turn.
+ * The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM=progress). A failed reaction is logged;
+ * the reply is not affected.
+ */
+function followPhaseReactions(
+  config: ReplyListenerDaemonConfig,
+  platform: ReactionPlatform,
+  messageRef: string,
+  mapping: SessionMapping,
+  injectedAt: number,
+): void {
+  if (!channelMediaEnabled()) return;
+  const progressPath = pointerProgressPath(mapping.sessionId);
+  const chat = reactionChat(config, platform);
+  if (progressPath === null || chat === null) return;
+  const reactor = new PhaseReactor(
+    async (phase) => {
+      await runChannelAction(
+        { action: "react", channel: platform, target: chat.target, messageId: messageRef, emoji: reactionEmoji(platform, phase) },
+        { config: chat.config, http: defaultChannelHttp },
+      );
+    },
+    (error) => log(`WARN: ${platform} phase reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  );
+  followTurnPhases({ progressPath, since: injectedAt, setPhase: (phase) => reactor.setPhase(phase) });
+}
+
+/** The chat of a platform with the token the reaction needs, or null when the platform has no configured chat. */
+function reactionChat(
+  config: ReplyListenerDaemonConfig,
+  platform: ReactionPlatform,
+): { target: string; config: NotificationConfig } | null {
+  if (platform === "telegram") {
+    if (!config.telegramBotToken || !config.telegramChatId) return null;
+    return {
+      target: config.telegramChatId,
+      config: { enabled: true, telegram: { enabled: true, botToken: config.telegramBotToken, chatId: config.telegramChatId } },
+    };
+  }
+  if (platform === "discord-bot") {
+    if (!config.discordBotToken || !config.discordChannelId) return null;
+    return {
+      target: config.discordChannelId,
+      config: {
+        enabled: true,
+        "discord-bot": { enabled: true, botToken: config.discordBotToken, channelId: config.discordChannelId },
+      },
+    };
+  }
+  if (!config.slackBotToken || !config.slackChannelId) return null;
+  return {
+    target: config.slackChannelId,
+    config: {
+      enabled: true,
+      "slack-bot": { enabled: true, botToken: config.slackBotToken, channelId: config.slackChannelId },
+    },
+  };
+}
+
+/** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
+async function transcribeChannelAudio(audioPath: string): Promise<string> {
+  const wavPath = join(dirname(audioPath), "audio.wav");
+  await runFfmpeg(["-i", audioPath, "-ar", "16000", "-ac", "1", wavPath]);
+  return (await transcribe(wavPath)).text;
+}
+
+/**
+ * The text of a Discord message with its attachments: the content, then one part per saved file. Its files go to the
+ * inbox of the session's project under the message id.
+ */
+export async function discordMessageText(
+  config: ReplyListenerDaemonConfig,
+  mapping: SessionMapping,
+  message: { id: string; content: string; attachments?: DiscordAttachment[] },
+): Promise<string> {
+  if (!mapping.projectPath) {
+    log(`Discord files of message ${message.id} dropped: the session has no project path`);
+    return attachmentPlaceholder(message.content, message.attachments?.length ?? 0);
+  }
+  const files = discordInboundFiles(message.attachments ?? []);
+  const parts = await renderInboundParts(files, {
+    inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    transcribe: transcribeChannelAudio,
+  });
+  return messageText(message.content, files.length, parts);
+}
+
+/**
+ * The text of a Slack message with its files: the text, then one part per saved file. Files go to the inbox of the
+ * session's project under the message timestamp. Without a project path the text is injected alone.
+ */
+export async function slackMessageText(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  mapping: SessionMapping | undefined,
+  event: { ts: string; text: string; files?: SlackFile[] },
+): Promise<string> {
+  if (!mapping?.projectPath) {
+    log(`Slack files of message ${event.ts} dropped: the session has no project path`);
+    return attachmentPlaceholder(event.text, event.files?.length ?? 0);
+  }
+  const files = slackInboundFiles(event.files ?? [], botToken);
+  const parts = await renderInboundParts(files, {
+    inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    transcribe: transcribeChannelAudio,
+  });
+  return messageText(event.text, files.length, parts);
+}
+
+/** The parts of a Telegram message this module reads. */
+interface TelegramMessageParts extends TelegramLocationParts {
+  message_id: number;
+  text?: string;
+  caption?: string;
+  media_group_id?: string;
+  photo?: TelegramFileRef[];
+  document?: TelegramFileRef;
+}
+
+/** True when the message carries a photo or a document. */
+function telegramHasFiles(message: TelegramMessageParts): boolean {
+  return (message.photo?.length ?? 0) > 0 || message.document !== undefined;
+}
+
+/** The largest photo size and the document of a message as inbound files. Photos are JPEG. */
+function telegramFiles(message: TelegramMessageParts, botToken: string): InboundFile[] {
+  const files: InboundFile[] = [];
+  const sizes = message.photo ?? [];
+  const photo = sizes[sizes.length - 1];
+  if (photo) {
+    files.push({
+      name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
+      size: photo.file_size,
+      download: (dest, maxBytes) =>
+        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+    });
+  }
+  const document = message.document;
+  if (document) {
+    files.push({
+      name: document.file_name ?? document.file_unique_id ?? document.file_id,
+      mime: document.mime_type,
+      size: document.file_size,
+      download: (dest, maxBytes) =>
+        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+    });
+  }
+  return files;
+}
+
+/**
+ * Injects one Telegram message (or an album) with its caption, its files and its location. The files are saved in the
+ * project inbox: "<caption> [attachment: <path>] ... [location] <lat>,<lon>". The offset is persisted before the first
+ * download (AT-MOST-ONCE). Files without a project path are not saved, and that is logged.
+ */
+async function handleTelegramMedia(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  mapping: SessionMapping,
+  updates: Array<{ update_id: number; message: TelegramMessageParts }>,
+): Promise<void> {
+  const lastUpdateId = Math.max(...updates.map((update) => update.update_id));
+  const messageId = updates[0].message.message_id;
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Telegram media of message ${messageId}`);
+    state.telegramLastUpdateId = lastUpdateId;
+    writeDaemonState(state);
+    state.errors++;
+    return;
+  }
+
+  // AT-MOST-ONCE: persist offset BEFORE the download
+  state.telegramLastUpdateId = lastUpdateId;
+  writeDaemonState(state);
+
+  const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
+  const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
+  let parts: string[] = [];
+  if (files.length > 0) {
+    if (!mapping.projectPath) {
+      log(`Telegram files of message ${messageId} dropped: the session has no project path`);
+    } else {
+      parts = await renderInboundParts(files, {
+        inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+        maxBytes: mediaLimitBytes(config.mediaMaxMb),
+        transcribe: transcribeChannelAudio,
+      });
+    }
+  }
+  const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
+  if (location) parts.push(await locationPart(location));
+  const text = messageText(caption, files.length, parts);
+  if (text === "") return;
+
+  if (channelOpsEnabled()) {
+    enqueueInjection({ paneId: mapping.tmuxPaneId, text, platform: "telegram", mapping, messageRef: String(messageId) });
+    return;
+  }
+  const injectedAt = Date.now();
+  const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
+  if (success) {
+    state.messagesInjected++;
+    writeDaemonState(state);
+    await acknowledgeTelegramInjection(config, messageId);
+    followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt);
+  } else {
+    state.errors++;
+    writeDaemonState(state);
+  }
+}
+
+/** Telegram voice note or audio file as the Bot API describes it. */
+interface TelegramVoiceMedia {
+  file_id: string;
+  duration?: number;
+  file_size?: number;
+}
+
+/**
+ * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
+ * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. The transcription
+ * runs inside the poll loop, so its 60 s limit bounds how long the loop waits.
+ */
+async function handleTelegramVoice(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  mapping: SessionMapping,
+  updateId: number,
+  messageId: number,
+  media: TelegramVoiceMedia,
+): Promise<void> {
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Telegram voice message ${messageId}`);
+    state.telegramLastUpdateId = updateId;
+    writeDaemonState(state);
+    state.errors++;
+    return;
+  }
+
+  // AT-MOST-ONCE: persist offset BEFORE the download
+  state.telegramLastUpdateId = updateId;
+  writeDaemonState(state);
+
+  const label = `Voice message ${messageId}`;
+  if ((media.duration ?? 0) > VOICE_MAX_SECONDS) {
+    log(`${label} dropped: longer than ${VOICE_MAX_SECONDS} seconds`);
+    return;
+  }
+  if ((media.file_size ?? 0) > VOICE_MAX_BYTES) {
+    log(`${label} dropped: larger than 20 MB`);
+    return;
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "omc-voice-telegram-"));
+  try {
+    const oggPath = join(workDir, "voice.oga");
+    const wavPath = join(workDir, "voice.wav");
+    await downloadTelegramFile(config.telegramBotToken ?? "", media.file_id, oggPath);
+    await runFfmpeg(["-i", oggPath, "-ar", "16000", "-ac", "1", wavPath]);
+    const transcript = await transcribe(wavPath);
+    if (transcript.text === "") {
+      log(`${label} produced no text; nothing injected`);
+      return;
+    }
+    const success = await injectReply(
+      mapping.tmuxPaneId,
+      `[voice] ${transcript.text}`,
+      "telegram",
+      config,
+      mapping,
+    );
+    if (success) {
+      state.messagesInjected++;
+      state.voiceOriginAt = new Date().toISOString();
+      writeDaemonState(state);
+    } else {
+      state.errors++;
+    }
+  } catch (error) {
+    log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 }
 
@@ -1980,10 +2360,14 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
+            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : event.text;
+            if (withFiles && text === "") return;
+
             if (channelOpsEnabled()) {
               enqueueInjection({
                 paneId: targetPaneId,
-                text: event.text,
+                text,
                 platform: "slack",
                 mapping: targetMapping,
                 messageRef: event.ts,
@@ -1992,9 +2376,10 @@ async function pollLoop(): Promise<void> {
             }
 
             // Inject reply
+            const injectedAt = Date.now();
             const success = await injectReply(
               targetPaneId,
-              event.text,
+              text,
               "slack",
               config,
               targetMapping,
@@ -2003,6 +2388,7 @@ async function pollLoop(): Promise<void> {
               state.messagesInjected++;
               writeDaemonState(state);
               await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
+              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt);
             } else {
               state.errors++;
               writeDaemonState(state);
