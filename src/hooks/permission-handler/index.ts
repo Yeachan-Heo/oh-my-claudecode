@@ -3,6 +3,7 @@ import * as path from 'path';
 import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
+import { isInsideReferenceClone } from '../../../scripts/lib/references.mjs';
 
 export interface PermissionRequestInput {
   session_id: string;
@@ -549,10 +550,31 @@ export function isActiveModeRunning(directory: string): boolean {
 /**
  * Process permission request and decide whether to auto-allow
  */
+const REFERENCE_READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
+
+// Read, Grep and Glob inside a repository reference clone (OMC_REFERENCES=1) are allowed. The host only sends this
+// request when it would ask, and its deny rules still win; writes are never granted here.
+function referenceReadDecision(toolName: string, input: PermissionRequestInput): HookOutput {
+  const target = toolName === 'Read' ? input.tool_input.file_path : input.tool_input.path;
+  if (typeof target === 'string' && isInsideReferenceClone(target, input.cwd)) {
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: { behavior: 'allow' },
+      },
+    };
+  }
+  return { continue: true };
+}
+
 export function processPermissionRequest(input: PermissionRequestInput): HookOutput {
   // Only process Bash tool for command auto-approval
   // Normalize tool name - handle both proxy_ prefixed and unprefixed versions
   const toolName = input.tool_name.replace(/^proxy_/, '');
+  if (REFERENCE_READ_TOOLS.has(toolName)) {
+    return referenceReadDecision(toolName, input);
+  }
   if (toolName !== 'Bash') {
     return { continue: true };
   }
