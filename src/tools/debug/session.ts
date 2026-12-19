@@ -60,6 +60,8 @@ export class DebugSession {
   functionBreakpoints: NamedBreakpoint[] = [];
   instructionBreakpoints: InstructionBreakpoint[] = [];
   dataBreakpoints: DataBreakpoint[] = [];
+  /** The access types each data id listed in data_breakpoint_info, checked by set_data_breakpoint. */
+  readonly dataAccessTypes = new Map<string, string[]>();
   private outputChunks: string[] = [];
   private outputBytes = 0;
   private disposing: Promise<void> | null = null;

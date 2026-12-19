@@ -916,9 +916,9 @@ One tool with an `action` field:
 
 - Session: `launch` (`program`, `args`, `cwd`, `adapter`), `attach` (`pid` or `port`, `adapter`), `sessions`, `terminate`. `terminate` ends a launched program with its session; for an attached session it detaches and leaves the process running.
 - Run control: `continue`, `step_over`, `step_in`, `step_out`, `pause`.
-- Breakpoints: `set_breakpoint` and `remove_breakpoint` (`file` with `line`, or `function`, with `condition`); `set_instruction_breakpoint` and `remove_instruction_breakpoint` (`memory_reference`); `data_breakpoint_info` (`name`), `set_data_breakpoint` and `remove_data_breakpoint` (`data_id`).
+- Breakpoints: `set_breakpoint` and `remove_breakpoint` (`file` with `line`, or `function`, with `condition`); `set_instruction_breakpoint` and `remove_instruction_breakpoint` (`memory_reference`); `data_breakpoint_info` (`name`), `set_data_breakpoint` and `remove_data_breakpoint` (`data_id`). A data breakpoint stops on writes only: `set_data_breakpoint` is refused for a data id whose `data_breakpoint_info` lists access types without `write`.
 - Inspection: `threads`, `stack_trace`, `scopes` (`frame_id`), `variables` (`variable_ref` or `scope_id`), `evaluate` (`expression`), `disassemble` (`instruction_count`, `memory_reference`), `read_memory` and `write_memory` (`memory_reference`, `count`, or base64 `data`), `modules`, `loaded_sources`.
-- Other: `output` (the program output kept for the session), `custom_request` (`command`, `arguments` as JSON).
+- Other: `output` (the program output kept for the session), `custom_request` (`command`, `arguments` as JSON), which refuses the requests the other actions send (`launch`, `attach`, `continue`, the step and pause requests, `disconnect`, `configurationDone` and the set-breakpoint requests), so the session state stays in step with the adapter.
 
 A `launch` without `adapter` picks an adapter by the file extension of `program`, preferring the one whose root marker (`go.mod`, `Cargo.toml`, `pyproject.toml`, `package.json`, and others) lies above the program. An action the adapter does not support returns an error that names the capability (for example `supportsReadMemoryRequest`).
 

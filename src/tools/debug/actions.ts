@@ -534,6 +534,7 @@ async function dataBreakpointInfo(args: DebugArgs): Promise<string> {
   if (!body?.dataId) {
     return adapterText(body?.description ?? 'The adapter gave no data id for this name.', 'data_breakpoint_info');
   }
+  session.dataAccessTypes.set(body.dataId, body.accessTypes ?? []);
   const access = (body.accessTypes ?? []).join(', ');
   return adapterText(`dataId: ${body.dataId}\n${body.description ?? ''}\naccessTypes: ${access}`, 'data_breakpoint_info');
 }
@@ -557,6 +558,10 @@ async function setDataBreakpoint(args: DebugArgs): Promise<string> {
   const session = requireSession();
   requireCapability(session, 'supportsDataBreakpoints', 'data breakpoints');
   const dataId = requireText(args.data_id, 'data_id is required for set_data_breakpoint');
+  const listed = session.dataAccessTypes.get(dataId);
+  if (listed !== undefined && listed.length > 0 && !listed.includes('write')) {
+    throw new Error(`data breakpoint ${dataId} cannot stop on writes: the adapter lists ${listed.join(', ')}`);
+  }
   session.dataBreakpoints = session.dataBreakpoints
     .filter((bp) => bp.dataId !== dataId)
     .concat([{ dataId, accessType: 'write', ...(args.condition !== undefined ? { condition: args.condition } : {}) }]);
@@ -653,10 +658,31 @@ async function loadedSources(args: DebugArgs): Promise<string> {
   return adapterText(lines.join('\n') || 'No sources.', 'loaded_sources');
 }
 
-/** Any DAP request by name. The result is the response body as JSON. */
+/** The requests that a debug action sends with its own session bookkeeping. custom_request does not send them. */
+const ACTION_OWNED_REQUESTS = new Set([
+  'launch',
+  'attach',
+  'configurationDone',
+  'disconnect',
+  'terminate',
+  'continue',
+  'next',
+  'stepIn',
+  'stepOut',
+  'pause',
+  'setBreakpoints',
+  'setFunctionBreakpoints',
+  'setInstructionBreakpoints',
+  'setDataBreakpoints',
+]);
+
+/** Any DAP request by name that a debug action does not send itself. The result is the response body as JSON. */
 async function customRequest(args: DebugArgs): Promise<string> {
   const session = requireSession();
   const command = requireText(args.command, 'command is required for custom_request');
+  if (ACTION_OWNED_REQUESTS.has(command)) {
+    throw new Error(`${command} is sent by its own debug action; custom_request does not send it`);
+  }
   let requestArgs: unknown;
   if (args.arguments !== undefined) {
     try {
