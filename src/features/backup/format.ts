@@ -102,12 +102,17 @@ export function parseBackup(text: string): ParsedBackup {
     const entry = parseObject(line, `record ${records + 1}`);
 
     if (entry.kind === 'seal') {
+      if (index !== lines.length - 1) throw new BackupFormatError('seal is not the last line');
+      if (open !== null) throw new BackupFormatError(`file ${open.path} is missing parts`);
+      if (entry.records !== records) throw new BackupFormatError('seal record count mismatch');
+      if (entry.chain_sha256 !== prev) throw new BackupFormatError('seal chain mismatch');
       return { header, files, archiveSha256: prev };
     }
 
     records++;
     const number = records;
     if (entry.kind !== 'file') throw new BackupFormatError(`record ${number} has an unknown kind`);
+    if (entry.prev !== prev) throw new BackupFormatError(`record ${number} prev mismatch`);
     const data = typeof entry.data_b64 === 'string' ? Buffer.from(entry.data_b64, 'base64') : null;
     if (data === null || entry.size !== data.length || entry.sha256 !== sha256Hex(data)) {
       throw new BackupFormatError(`record ${number} hash mismatch`);
@@ -115,6 +120,9 @@ export function parseBackup(text: string): ParsedBackup {
     const path = entry.path;
     if (typeof path !== 'string' || !isSafeArchivePath(path)) throw new BackupFormatError(`record ${number} has an unsafe path`);
     const mode = entry.mode;
+    if (typeof mode !== 'number' || !Number.isInteger(mode) || mode < 0 || mode > 0o777) {
+      throw new BackupFormatError(`record ${number} has a bad mode`);
+    }
     const part = entry.part ?? 0;
     const parts = entry.parts ?? 1;
     if (typeof part !== 'number' || typeof parts !== 'number' || !Number.isInteger(part) || !Number.isInteger(parts) ||
@@ -123,7 +131,11 @@ export function parseBackup(text: string): ParsedBackup {
     }
 
     if (open === null) {
+      if (part !== 0) throw new BackupFormatError(`record ${number} part order`);
+      if (done.has(path)) throw new BackupFormatError(`record ${number} repeats path ${path}`);
       open = { path, mode, parts, next: 0, chunks: [] };
+    } else if (part !== open.next || path !== open.path || parts !== open.parts) {
+      throw new BackupFormatError(`record ${number} part order`);
     }
     open.chunks.push(data);
     open.next++;

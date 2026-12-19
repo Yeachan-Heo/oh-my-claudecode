@@ -9,6 +9,7 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getConfigPaths } from '../../config/loader.js';
 import {
+  CONFIG_PREFIX,
   checkRestoreDestination,
   collectBackupFiles,
   diffDigests,
@@ -51,14 +52,26 @@ export function resolveBackupLocations(scope: BackupScope = {}): BackupLocations
   };
 }
 
-/** `omc backup export --out <file>`: writes a new archive (mode 0600); an existing file is not overwritten. */
+/**
+ * `omc backup export --out <file>`: writes a new archive (mode 0600); an existing file is not overwritten.
+ * It fails, and writes nothing, when the state root holds no state file: a missing root must not
+ * produce an archive that holds only the configuration.
+ */
 export async function backupExportCommand(options: BackupExportOptions): Promise<number> {
   try {
     const env = options.env ?? process.env;
-    const files = collectBackupFiles(resolveBackupLocations(options), {
+    const locations = resolveBackupLocations(options);
+    const files = collectBackupFiles(locations, {
       includeLogs: options.includeLogs ?? false,
       includeSecrets: options.includeSecrets ?? false,
     });
+    const stateFiles = files.filter((file) => !file.path.startsWith(CONFIG_PREFIX)).length;
+    if (stateFiles === 0) {
+      throw new Error(
+        `no state files under ${locations.omcRoot}; nothing to back up from this state root. ` +
+          'If the state lives in a centralized directory, set OMC_STATE_DIR in the environment of this command',
+      );
+    }
     const encoded = encodeBackup(
       {
         createdAt: new Date().toISOString(),
@@ -68,6 +81,8 @@ export async function backupExportCommand(options: BackupExportOptions): Promise
       files,
     );
     writeFileSync(resolve(options.out), encoded.text, { flag: 'wx', mode: 0o600 });
+    console.log(`state_root ${locations.omcRoot}`);
+    console.log(`state_files ${stateFiles}`);
     console.log(`archive_sha256 ${encoded.archiveSha256}`);
     console.log(`records ${encoded.records}`);
     console.log(`secrets ${options.includeSecrets ? 'included' : 'masked'}`);
