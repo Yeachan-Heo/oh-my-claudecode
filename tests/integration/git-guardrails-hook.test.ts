@@ -514,6 +514,13 @@ describe('git-guardrails hook', () => {
     ["mksh -oc pipefail 'git push -f'", 'git push'],
     ["bash -eo pipefail -c 'git push -f'", 'git push'],
     ["bash -co pipefail 'git push -f'", 'git push'],
+    // The options after -c end with --, or are read as options: the script is the first word that is no option. bash, dash, sh and ksh take it.
+    ["bash -c -- 'git push -f'", 'git push'],
+    ["sh -c -- 'git reset --hard'", 'git reset --hard'],
+    ["bash -c -e 'git push -f'", 'git push'],
+    ["bash -c -x 'git push -f'", 'git push'],
+    ["bash -c -o pipefail 'git push -f'", 'git push'],
+    ["ksh -c -- 'git push -f'", 'git push'],
     // csh and tcsh: -D takes the rest of its word, and the -c after it is read.
     ["tcsh -DFOO -c 'git push -f'", 'git push'],
     ["csh -Dfoo -c 'git push -f'", 'git push'],
@@ -724,6 +731,9 @@ describe('git-guardrails hook', () => {
     "fish -C'echo ok'",
     "fish -d 1 -c 'echo ok'",
     "bash -cl 'echo ok'",
+    // The options after -c end with --, or are read as options: the script after them is echo ok.
+    "bash -c -- 'echo ok'",
+    "bash -c -e 'echo ok'",
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",
