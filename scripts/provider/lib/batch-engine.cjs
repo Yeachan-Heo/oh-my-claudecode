@@ -14,7 +14,8 @@
 //   after the submission keeps the paid answer in the record, so retry delivers it without a second request.
 
 const { randomBytes } = require('node:crypto');
-const { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const fs = require('node:fs');
+const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = fs;
 const { join, resolve } = require('node:path');
 const { EXIT } = require('./vocab.cjs');
 const plan = require('./batch-plan.cjs');
@@ -161,6 +162,22 @@ function refuseBlocked(blocked) {
   }
 }
 
+// Targets that an open task still owns: a pending or held item writes its target later, so a second run of the same plan would
+// pay for the same files again. Refused before any request. `clean` drops the record and with it the claim.
+function refuseOwned(ctx, assembled) {
+  const owned = new Map();
+  for (const id of ledger.listTaskIds(ctx.store)) {
+    const task = ledger.readRecord(ledger.taskDir(ctx.store, id));
+    for (const item of task.items) {
+      if (item.status === 'pending' || item.status === 'held') owned.set(item.target, task.id);
+    }
+  }
+  const clash = assembled.filter((item) => owned.has(item.target)).map((item) => `${item.target} (task ${owned.get(item.target)})`);
+  if (clash.length > 0) {
+    throw new BatchError(EXIT.CONFIG, `targets still owned by an open task: ${clash.join(', ')}; collect or clean that task first`);
+  }
+}
+
 async function run(ctx, { planFile, expect, dryRun }) {
   const realRoot = realpathSync(ctx.root);
   const planDef = plan.validatePlan(readPlanFile(ctx.root, planFile));
@@ -185,6 +202,7 @@ async function run(ctx, { planFile, expect, dryRun }) {
   if (dryRun) return [...preview, 'nothing was sent'];
   if (expect === undefined) throw new BatchError(EXIT.CONFIG, 'run needs --expect <digest> from run --dry-run; nothing was sent');
   if (expect !== digest) throw new BatchError(EXIT.CONFIG, 'the plan, a source or the settings changed since the preview; nothing was sent');
+  refuseOwned(ctx, assembled);
 
   const apiKey = apiKeyOf(ctx);
   ledger.ensurePrivateDir(ctx.store);
@@ -266,7 +284,7 @@ function writeTarget(realRoot, rel, text) {
   try {
     writeFileSync(tmp, text, { flag: 'wx', mode: 0o644 });
     try {
-      linkSync(tmp, file);
+      fs.linkSync(tmp, file);
     } catch (error) {
       if (!NO_LINK_CODES.includes(error.code)) throw error;
       // No hard links here: an exclusive create keeps the no-overwrite rule. A write that fails midway removes its partial
@@ -412,7 +430,8 @@ async function collectOnce(ctx, dir) {
       return { settled: false, lines };
     }
     if (!status.resultsUrl) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
-    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, resultsUrl: status.resultsUrl });
+    // results_url in the answer only proves that the batch has results; the wire builds the URL from the batch id.
+    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId });
     applyResults(task, attempt, rows, lines);
     attempt.state = 'collected';
     ledger.writeRecord(dir, task);
@@ -512,6 +531,11 @@ function clean(ctx, taskId, { force }) {
     if (!force && last.state !== 'collected' && last.state !== 'rejected') {
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: attempt ${last.n} is ${last.state}; a batch may still be open; use --force to delete the record anyway`);
     }
+    // A held item keeps its paid answer in the record, the only copy of that output: it goes only with --force.
+    const stored = task.items.filter((item) => item.status === 'held' && typeof item.heldText === 'string').length;
+    if (!force && stored > 0) {
+      throw new BatchError(EXIT.CONFIG, `task ${task.id}: ${stored} held item(s) hold a paid answer; run retry first or use --force`);
+    }
     ledger.rmTask(dir);
     return [`task ${task.id}: record deleted; no batch was cancelled`];
   });
@@ -523,4 +547,5 @@ async function check(ctx) {
   return [`ok: ${ctx.wire.name} at ${ctx.baseUrl} accepted the key; nothing was billed`];
 }
 
-module.exports = { run, collect, retry, cancel, listTasks, clean, check, BatchError };
+// writeTarget is exported for the unit test of the write without hard links; the CLI uses the functions above.
+module.exports = { run, collect, retry, cancel, listTasks, clean, check, writeTarget, BatchError };

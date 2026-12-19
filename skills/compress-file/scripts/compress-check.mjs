@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
-import { getProjectOmcDir } from '../../../scripts/lib/state-root.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 hardenWindowsExeSearch();
 
@@ -24,7 +24,10 @@ const TAG = /<\/?([A-Za-z][\w-]*)[^<>\n]*>/g;
 const NUMBER = /\d+(?:\.\d+)?/g;
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
 const UPPERCASE_MODALS = ['MUST', 'NEVER', 'SHOULD', 'MAY'];
-const LOWERCASE_NEGATIONS = ['not', 'no'];
+// Negations the rewrite must keep. "do not", "don't" and "cannot" are one class, so a rewrite between them is not a violation.
+// Each other word is counted case-insensitively as a whole word.
+const NEGATION_CONTRACTIONS = /\b\w+n't\b|\bdo not\b|\bcannot\b|\bcan not\b/gi;
+const NEGATION_WORDS = ['not', 'no', 'never', 'without', 'unless', 'except'];
 
 function randomNonce() {
   return randomBytes(4).toString('hex');
@@ -32,6 +35,14 @@ function randomNonce() {
 
 function countWord(text, word, flags) {
   return (text.match(new RegExp(`\\b${word}\\b`, `g${flags}`)) ?? []).length;
+}
+
+function negationCounts(text) {
+  const counts = new Map();
+  counts.set("n't", (text.match(NEGATION_CONTRACTIONS) ?? []).length);
+  const rest = text.replace(NEGATION_CONTRACTIONS, ' ');
+  for (const word of NEGATION_WORDS) counts.set(word, countWord(rest, word, 'i'));
+  return counts;
 }
 
 function countNumbers(text) {
@@ -139,9 +150,9 @@ export function check(original, compressed) {
     const after = countWord(compressed, word, '');
     if (after < before) violations.push(`modal count dropped: ${word} (${before} -> ${after})`);
   }
-  for (const word of LOWERCASE_NEGATIONS) {
-    const before = countWord(original, word, 'i');
-    const after = countWord(compressed, word, 'i');
+  const compressedNegations = negationCounts(compressed);
+  for (const [word, before] of negationCounts(original)) {
+    const after = compressedNegations.get(word);
     if (after < before) violations.push(`modal count dropped: ${word} (${before} -> ${after})`);
   }
 
@@ -188,7 +199,7 @@ function printSaving(result) {
   for (const warning of result.warnings) console.log(`warning: ${warning}`);
 }
 
-function main(argv) {
+async function main(argv) {
   const [command, ...args] = argv;
 
   if (command === 'wrap' && args.length === 1) {
@@ -217,7 +228,8 @@ function main(argv) {
       return result.violations.length > 0 ? 1 : 0;
     }
 
-    const backupDir = join(getProjectOmcDir(process.cwd()), 'compress-backup');
+    // The backup goes to the project's OMC state root, like every other skill's state (OMC_STATE_DIR and the git root apply).
+    const backupDir = join(await resolveOmcStateRoot(process.cwd()), 'compress-backup');
     const result = applyCompression(originalPath, compressedPath, backupDir);
     if (!result.ok) {
       for (const violation of result.violations) console.log(`violation: ${violation}`);
@@ -235,5 +247,5 @@ function main(argv) {
 
 // realpath: argv keeps the path the script was started by (a symlink may be on it), while import.meta.url is the real file.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = main(process.argv.slice(2));
+  process.exitCode = await main(process.argv.slice(2));
 }

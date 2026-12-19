@@ -42,7 +42,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `show-me-your-work` skill | idea | pstack show-me-your-work | TSV decision trail with formula-cell guard |
 | `technical-writing` skill | idea | pstack technical-writing | layered prose standard for shipping surfaces |
 | `typescript-best-practices` skill | idea | pstack typescript-best-practices | TS syntax grounding for type-system discipline |
-| `compress-file` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT) `packages/coding-agent/src/compress/prompts/system.md` and `request.md` | compression rules carried into `reference.md` (system.md); the nonce-tagged inert-data wrap of `compress-check.mjs` (system.md and request.md); the structural checks in `compress-check.mjs` (fences, placeholders, tags, numbers, modals) are OMC's own |
+| `compress-file` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT; copyright Mario Zechner, Can Bölük and Stencil Labs, Inc.; notice in `skills/compress-file/reference.md`) `packages/coding-agent/src/compress/prompts/system.md` and `request.md` | compression rules carried into `reference.md` (system.md); the nonce-tagged inert-data wrap of `compress-check.mjs` (system.md and request.md); the structural checks in `compress-check.mjs` (fences, placeholders, tags, numbers, modals) are OMC's own |
 | `teach` skill | idea | pstack teach | how+why composition with a landing check |
 | `bro` skill | idea | pstack bro | plain-language restatement keeping every fact |
 | `sharpen` skill | idea | pstack sharpen | task aiming: consumer, done-check, non-goals, expert lens |

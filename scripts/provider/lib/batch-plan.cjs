@@ -46,6 +46,31 @@ function relativePath(value, what, { target = false } = {}) {
   return parts.filter((part) => part !== '').join('/');
 }
 
+// Targets that would collide on disk. One target inside another (a file and a directory of the same path) cannot both be
+// written, and names that differ only in case are one file on a case-folding file system (darwin, win32). Both are refused
+// before the paid submission, since neither exists yet when the preview runs.
+function checkTargetPaths(targets) {
+  const folded = process.platform === 'win32' || process.platform === 'darwin' ? (target) => target.toLowerCase() : (target) => target;
+  const byKey = new Map();
+  for (const target of targets) {
+    const key = folded(target);
+    const seen = byKey.get(key);
+    if (seen !== undefined && seen !== target) {
+      throw new BatchError(EXIT.CONFIG, `plan.items target ${target} differs from ${seen} only in case; this file system does not tell them apart`);
+    }
+    byKey.set(key, target);
+  }
+  for (const target of targets) {
+    const parts = folded(target).split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const parent = byKey.get(parts.slice(0, i).join('/'));
+      if (parent !== undefined) {
+        throw new BatchError(EXIT.CONFIG, `plan.items targets ${parent} and ${target} are one inside the other: a file and a directory cannot share a path`);
+      }
+    }
+  }
+}
+
 // Validates the plan document and returns the normalized plan. Throws BatchError (exit 2).
 function validatePlan(raw) {
   if (!isPlain(raw)) throw new BatchError(EXIT.CONFIG, 'the plan must be a JSON object');
@@ -86,6 +111,7 @@ function validatePlan(raw) {
     return { id: item.id, source: relativePath(item.source, `${what}.source`), target };
   });
 
+  checkTargetPaths(items.map((item) => item.target));
   return {
     model: raw.model,
     maxOutputTokens: raw.maxOutputTokens,

@@ -677,7 +677,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
   it('every request carries the key named by batch.apiKeyEnv and the pinned anthropic-version; the key is never printed or stored', async () => {
     const dir = join(tmp.dir, 'key-env');
     mkdirSync(dir, { recursive: true });
-    const { file } = writeProfile(dir, { batch: { baseUrl: state.origin, wireApi: 'anthropic-batches', apiKeyEnv: 'OMC_TEST_BATCH_KEY' } });
+    const { file } = writeProfile(dir, { stateDir: join(tmp.dir, 'state'), batch: { baseUrl: state.origin, wireApi: 'anthropic-batches', apiKeyEnv: 'OMC_TEST_BATCH_KEY' } });
     const keyed = { ...env, OMC_PROVIDER_PROFILES_FILE: file, OMC_TEST_BATCH_KEY: 'sk-ant-api03-custom-key' };
     const name = writePlan('plan-key.json', plan([{ id: 'k', source: 'a.md', target: 'key/k.md' }]));
     const dry = await run(['run', name, '--dry-run'], { cwd: project, env: keyed });
@@ -716,7 +716,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
   it('collect refuses a task whose profile now names another batch.baseUrl, and sends nothing', async () => {
     const dir = join(tmp.dir, 'pin-url');
     mkdirSync(dir, { recursive: true });
-    const { file } = writeProfile(dir, { batch: { baseUrl: 'http://127.0.0.1:1', wireApi: 'anthropic-batches' } });
+    // The same state directory as the task: only the endpoint differs, so the pin is the only reason to refuse.
+    const { file } = writeProfile(dir, { stateDir: join(tmp.dir, 'state'), batch: { baseUrl: 'http://127.0.0.1:1', wireApi: 'anthropic-batches' } });
     const before = state.hits.length;
     const out = await run(['collect', ctx.taskA], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: file } });
     expect(out.status).toBe(2);
