@@ -26,7 +26,7 @@ const archiveInput = z.object(archiveShape);
 export const archiveReadTool: ToolDefinition<typeof archiveShape> = {
   name: 'archive_read',
   description:
-    'Lists and reads a zip archive without unpacking it to disk. Without entry it lists the root; a directory lists its children; a file returns its text. Long output is paged: use the offset it names.',
+    'Lists and reads a zip, tar or tar.gz archive without unpacking it to disk. Without entry it lists the root; a directory lists its children; a file returns its text. Long output is paged: use the offset it names.',
   annotations: { readOnlyHint: true },
   schema: archiveShape,
   handler: async (rawArgs) => {
