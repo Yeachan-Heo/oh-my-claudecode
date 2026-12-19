@@ -7,7 +7,12 @@ import { delimiter, join } from 'path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { classifyHostInfo, writeSshHostInfo, type SshHostInfo } from '../../lib/ssh-host-info.js';
+import {
+  classifyHostInfo,
+  classifyPowerShellProbe,
+  writeSshHostInfo,
+  type SshHostInfo,
+} from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { sshTools } from '../ssh-tools.js';
 
@@ -135,7 +140,7 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
   });
 
   it('kills the process at the timeout and returns isError', async () => {
-    installFakeSsh('for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) exit 0 ;; *) exec sleep 5 ;; esac');
+    installFakeSsh('for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) exit 0 ;; *omc-ps*) exit 1 ;; *) exec sleep 5 ;; esac');
     const started = Date.now();
     const result = await sshExec.handler({ host: 'prod', command: 'uptime', timeout: 1 });
     expect(result.isError).toBe(true);
@@ -229,6 +234,23 @@ describe('classifyHostInfo', () => {
     expect(classifyHostInfo('linux-gnu|/bin/bash|5.2')).toBeUndefined();
     expect(classifyHostInfo('')).toBeUndefined();
   });
+
+  it('returns undefined for a marked line with no OS and no shell, as PowerShell 7 prints for the POSIX probe', () => {
+    expect(classifyHostInfo('OMC_HOSTINFO|||\n')).toBeUndefined();
+  });
+});
+
+describe('classifyPowerShellProbe', () => {
+  it('reads the major version after the marker as a Windows PowerShell host', () => {
+    expect(classifyPowerShellProbe('omc-ps:5\n')).toEqual({ os: 'windows', shell: 'powershell' });
+    expect(classifyPowerShellProbe('Welcome to the host\nomc-ps:7\n')).toEqual({ os: 'windows', shell: 'powershell' });
+  });
+
+  it('returns undefined without the marker or without a version', () => {
+    expect(classifyPowerShellProbe('')).toBeUndefined();
+    expect(classifyPowerShellProbe('Write-Output : The term is not recognized\n')).toBeUndefined();
+    expect(classifyPowerShellProbe('omc-ps:\n')).toBeUndefined();
+  });
 });
 
 describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
@@ -280,6 +302,42 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     );
     await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(hostInfoFiles()).toHaveLength(0);
+  });
+
+  /**
+   * A fake PowerShell host. The POSIX probe gets `posixAnswer`; the PowerShell probe and every command get their own answer.
+   */
+  function installPowerShellSsh(posixAnswer: string): void {
+    installFakeSsh(
+      `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) ${posixAnswer} ;; *omc-ps*) printf 'omc-ps:5\\n' ;; *) printf 'hello\\n' ;; esac`,
+    );
+  }
+
+  it.each([
+    ['exits non-zero, as Windows PowerShell 5.1 does when it cannot parse the POSIX probe', 'exit 1'],
+    ['prints the marker with empty fields, as PowerShell 7 does when it expands no POSIX variable', "printf 'OMC_HOSTINFO|||\\n'"],
+  ])('stores powershell when the POSIX probe %s and only the PowerShell probe answers', async (_, posixAnswer) => {
+    installPowerShellSsh(posixAnswer);
+    await sshExec.handler({ host: 'prod', command: 'dir' });
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/powershell']);
+    expect(hostInfoFiles()).toHaveLength(1);
+  });
+
+  it('sets the working directory with Set-Location once the PowerShell probe stored the host', async () => {
+    installPowerShellSsh('exit 1');
+    await sshExec.handler({ host: 'prod', command: 'dir' });
+    installFakeSsh('exit 0');
+    await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir'; dir");
+  });
+
+  it('does not send the PowerShell probe to a POSIX host that answers the first probe', async () => {
+    installFakeSsh(
+      `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf 'OMC_HOSTINFO|linux-gnu|/bin/bash|5.2\\n' ;; *omc-ps*) : > "$FAKE_SSH_LOG.ps" ;; *) printf 'hello\\n' ;; esac`,
+    );
+    await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
+    expect(existsSync(`${log}.ps`)).toBe(false);
   });
 
   it('keeps the command result when the probe fails, and stores nothing', async () => {
