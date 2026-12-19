@@ -48,14 +48,33 @@ describe('session-start.mjs detached update-cache refresh', () => {
     );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     hangingServer?.close();
     hangingServer = null;
     fakeRegistry?.close();
     fakeRegistry = null;
-    // The detached child may still hold files briefly; retry the cleanup.
-    rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
+    // The detached child may still write under tempDir briefly. rmSync's
+    // maxRetries only retries the final rmdir after one recursive pass, so an
+    // entry recreated during that pass keeps the directory non-empty for every
+    // retry. Re-run the full removal until the child exits, without masking a
+    // persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM')
+          || Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+  }, 20_000);
 
   function baseEnv(registryBase: string): NodeJS.ProcessEnv {
     return {

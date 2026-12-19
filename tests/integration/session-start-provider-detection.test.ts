@@ -63,9 +63,29 @@ describe("SessionStart hooks: provider detection from the session model", () => 
     mkdirSync(join(project, ".git"), { recursive: true });
   });
 
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
-  });
+  afterEach(async () => {
+    // A detached lifecycle child may still write under dir briefly. rmSync's
+    // maxRetries only retries the final rmdir after one recursive pass, so an
+    // entry recreated during that pass keeps the directory non-empty for every
+    // retry. Re-run the full removal until the child exits, without masking a
+    // persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code !== "ENOTEMPTY" && code !== "EBUSY" && code !== "EPERM") ||
+          Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+  }, 20_000);
 
   function context(entrypoint: string, env: Record<string, string>) {
     const result = spawnSync(process.execPath, [entrypoint], {
