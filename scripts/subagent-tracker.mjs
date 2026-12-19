@@ -101,14 +101,14 @@ async function main() {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
       verdictBlock = decideVerdictGate(data);
     }
-    const { processSubagentStart, processSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
+    const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
     if (action === 'start') {
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
       try {
-        result = await processSubagentStop(data);
+        result = await handleSubagentStop(data);
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
         if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
