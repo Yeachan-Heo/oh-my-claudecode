@@ -21,10 +21,13 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// The detached semantic index build stops at this deadline. The files it finished are kept, so the next session goes on.
+const SEMANTIC_INDEX_BUILD_DEADLINE_MS = 15 * 60 * 1000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1813,6 +1816,8 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
+    startSemanticIndexBuild(directory, { script: __filename });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2403,6 +2408,13 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     ? Math.min(requestedWaitMs, POST_TOOL_FAILURE_DEFERRED_WAIT_MS)
     : POST_TOOL_FAILURE_DEFERRED_WAIT_MS;
   purgeLegacyToolFailureState(omcRoot, waitMs)
+    .catch(() => {})
+    .finally(() => process.exit(0));
+} else if (process.argv[2] === SEMANTIC_INDEX_BUILD_FLAG) {
+  const deadline = setTimeout(() => process.exit(0), SEMANTIC_INDEX_BUILD_DEADLINE_MS);
+  deadline.unref();
+  import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index', 'background.js')).href)
+    .then(({ runBackgroundBuild }) => runBackgroundBuild(process.argv[3]))
     .catch(() => {})
     .finally(() => process.exit(0));
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
