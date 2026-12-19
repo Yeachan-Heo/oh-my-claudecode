@@ -136,7 +136,8 @@ export function unseenChanges(changes, cursor) {
 export function sessionAccount(state, session, now) {
   const entry = hasOwn(state?.sessions, session) ? state.sessions[session] : null;
   const account = entry && typeof entry.account === 'string' ? entry.account : null;
-  const pin = entry && isPlain(entry.pin) ? entry.pin : null;
+  // The pin that applies is the session's own, else the global pin of the pool: the gateway applies the same order (entry?.pin ?? state.globalPin).
+  const pin = entry && isPlain(entry.pin) ? entry.pin : isPlain(state?.globalPin) ? state.globalPin : null;
   const mode = pin === null ? 'auto' : pin.strict === true ? 'hard' : 'soft';
   const bench = account !== null && isPlain(state?.bench?.accounts) && hasOwn(state.bench.accounts, account)
     ? state.bench.accounts[account]
