@@ -1,0 +1,70 @@
+---
+name: blocked-page-recovery
+description: Recover a page that a fetch blocks (403, 429, paywall, bot wall) from archive copies. Cites snapshots with their date.
+disable-model-invocation: true
+---
+
+<!-- Adapted from hermes-agent skills/web/blocked-page-recovery/SKILL.md (MIT, Nous Research). -->
+
+# Blocked-Page Recovery
+
+Use this when a page will not fetch: 403 or 429, a Cloudflare "Just a moment..." page, a paywall, or a bot-detection interstitial. Do not give up and do not retry the same URL. Third-party services often hold a copy of the page. Work down the ladder, cheapest first.
+
+## The ladder
+
+```
+1. Wayback Machine  - archive.org "available" API (snapshot + timestamp)
+2. archive.today    - domain rotation: archive.ph, .md, .li, .is
+3. Jina Reader      - only if JINA_API_KEY is set (live server-side render)
+4. API-first pivot  - a feed or sitemap of the same host (see the script's "feeds")
+5. Real browser     - the browser tool, the last and most expensive resort
+```
+
+Run steps 1 to 3 in one shot:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json
+```
+
+The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked; the JSON then lists `tried` and `next`. The JSON also lists `feeds`, the candidate RSS, Atom and sitemap addresses for step 4.
+
+## Privacy
+
+The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Ask the user before you run the script, and do not run it without their agreement.
+
+The script refuses, with exit 2 and no request, a URL that carries credentials, a query string or a fragment (tokens and signatures live there), a private or local host (including names such as `printer.local`, `wiki.internal` or `nas.lan`, and the 100.64.0.0/10 range), or a host without a dot. Do not work around a refusal with `--allow-private` unless the user agrees that this URL may go to those services.
+
+The body it prints is cut at 100000 characters; the `--json` output carries `truncated` and the feeds before the body.
+
+## Provenance discipline
+
+Every recovered copy carries a provenance. Keep it when you cite:
+
+| Route | Provenance | How to cite |
+|-------|-----------|-------------|
+| Wayback, archive.today | `snapshot` | Cite WITH the snapshot date, for example "as archived 2026-08-01". Never present a snapshot as the live page. |
+| Jina Reader | `live` | A server-side re-render of the live page. Cite it normally. |
+
+If the user needs current data (prices, availability, breaking news), a snapshot is context, not an answer. Say so and state its age.
+
+## Fake successes
+
+Some routes return HTTP 200 with a plausible body that is not the page. The script rejects these; reject them by hand too:
+
+- Google Cache is gone. `webcache.googleusercontent.com` returns a Google Search interstitial with a JavaScript redirect. Never use it.
+- AMP caches (`*.cdn.ampproject.org`) often return a short `<title>Redirecting</title>` meta-refresh stub that points back at the blocked URL. Treating it as a success starts a fetch loop.
+- Rate-limit bodies: an archive.today 429 page can be several KB of HTML. Check the content (the title and the expected words), not only the size.
+
+The script rejects a body that is below a per-route byte floor, that is a meta-refresh or JavaScript redirect to the original host, that has an interstitial title ("Just a moment", "Redirecting", "Google Search", "Attention Required") or that reports rate limiting.
+
+## API-first pivot
+
+Bot walls guard the HTML far more than the data behind it. After two or three blocked attempts on one site, stop working on the HTML and look for:
+
+- `/api/...`, `/graphql`, or a `.json` variant of the page URL
+- an RSS or Atom feed (`/feed`, `/rss`, or a `<link rel="alternate">` in a copy you recovered)
+- a sitemap (`/sitemap.xml`) that names canonical URLs which may not be gated
+
+## Proxy relays: do not use them
+
+Generic web proxy relays see the traffic in clear text. Never send cookies or Authorization headers through one, and do not use one for anything the user will rely on, because its provenance cannot be checked. Prefer archives, which at least date their copies.

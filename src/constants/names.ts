@@ -32,6 +32,8 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
 } as const;

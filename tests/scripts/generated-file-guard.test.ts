@@ -99,6 +99,17 @@ describe('generated-file guard through the production hook entry', () => {
     expect(run.reason).toContain('Cannot modify auto-generated file');
   });
 
+  it('denies a text_edit through its path field, and an apply_patch that updates a generated file', () => {
+    const edit = runHook({ tool_name: 'mcp__t__text_edit', tool_input: { path: 'api.pb.go', old_string: 'a', new_string: 'b' } }, ON);
+    expect(edit.denied, `text_edit: ${edit.detail}`).toBe(true);
+    const patch = runHook(
+      { tool_name: 'mcp__t__apply_patch', tool_input: { input: '*** Begin Patch\n*** Update File: api.pb.go\n@@\n-a\n+b\n*** End Patch' } },
+      ON,
+    );
+    expect(patch.denied, `apply_patch: ${patch.detail}`).toBe(true);
+    expect(patch.reason).toContain('Cannot modify auto-generated file');
+  });
+
   it('allows a Write to a path that does not exist', () => {
     const run = runHook(WRITE('fresh.ts'), ON);
     expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
