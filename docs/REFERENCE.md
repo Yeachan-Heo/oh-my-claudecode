@@ -754,6 +754,33 @@ omc graph run ./my-graph.json --approval-mode remote --checkpoint
 - `omc graph status <run_id> [--runs-root DIR]` prints the derived state of one run as JSON and changes nothing. `--runs-root` defaults to `.omc/graph-runs` relative to the current directory, the same location `omc graph run` writes to; the JSON output reports that default as the relative path `.omc/graph-runs` in `runs_root`. Exit codes: 0 succeeded, 1 failed, 2 missing or usage error, 3 in progress, 4 unreadable. Run ids are 1 to 128 characters.
 - `omc graph gc [--runs-root DIR] [--retention-days N] [--current <run_id>]` removes expired final runs. It is a dry run unless `OMC_GRAPH_GC=1` is set; see the Graph Run Switches in `docs/HOOKS.md`. Exit codes: 0 ok, 1 a removal or repair failed, 2 usage or configuration error.
 
+### Human-ask questions (`OMC_GRAPH_WAITS=1`)
+
+A `human-ask` graph node waits for a person's answer without blocking its sibling branches. The question is sent as a `human-ask` notification, which is not an approval: a reply to it is not recorded as a decision.
+
+```bash
+omc graph approvals answer <runId> <activationId> --input answer.json   # the first answer stands
+omc graph artifacts <runId> --to ./out                                 # list or copy the published files
+omc graph run ./my-graph.json --suspend-when-blocked                   # exit 22 while only questions wait
+```
+
+- `answer.json` holds one value per field of the node; an unknown or missing field, or a value of the wrong type, is refused and the question stays open.
+- A filepath field is recorded with its digest. A field listed in `publish` is copied into the run directory, so it outlives the working tree.
+- Switch: `OMC_GRAPH_WAITS=1`. See the switch table in `docs/HOOKS.md`.
+
+### Scripted cron jobs (`OMC_CRON=1`) and plan inventory (`OMC_PLANS=1`)
+
+```bash
+OMC_CRON=1 omc cron add --name disk --cron "*/5 * * * *" --script .omc/cron-scripts/disk.sh --platform telegram
+OMC_CRON=1 omc cron list
+OMC_CRON=1 omc cron remove disk
+```
+
+- A job runs a `.sh` or `.py` script from `.omc/cron-scripts/` on the host schedule (crontab on Unix, a scheduled task on Windows, where only `*/N * * * *` and `M H * * *` are accepted). No model takes part.
+- The script's stdout goes to the notification platforms named with `--platform` (telegram, discord, slack, webhook), or is kept in `.omc/cron/<name>.last.txt` with `--deliver local`. Empty output and a final `{"wakeAgent": false}` line are silent. `add` refuses `deliver notify` without a platform.
+- The crontab line carries a project id, so the same job name can exist in two projects. Removing a job removes only its own line.
+- `OMC_PLANS=1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders.
+
 ### Non-interactive automation and CI/CD
 
 Use OMC's terminal and library surfaces in non-interactive environments:

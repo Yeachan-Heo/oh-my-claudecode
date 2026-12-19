@@ -3307,7 +3307,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       const file = join(hooks, '2');
       const r = start({ [key]: file });
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, key).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
+      expect(slashes(r.stderr), key).toContain(`"${key}" (${slashes(file)}) and "program of another hook" (${slashes(file)}) are the same file`);
       expect(readText(file), `${key}: the file is intact`).toBe(text);
     }
     // a number that is the program of its command, on a PATH of the command whose directory holds no file of the guard yet: the file of the guard would be shadowed there
