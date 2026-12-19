@@ -1165,6 +1165,8 @@ export interface HookInput {
   toolOutput?: unknown;
   /** Working directory */
   directory?: string;
+  /** agent_id of the subagent that made this tool call; absent in the main thread */
+  agent_id?: string;
 }
 
 /**
@@ -2723,6 +2725,7 @@ function processPreToolUse(input: HookInput): HookOutput {
         toolInput.subagent_type,
         directory,
         input.sessionId,
+        input.agent_id,
       );
     }
   }
@@ -2748,6 +2751,7 @@ function processPreToolUse(input: HookInput): HookOutput {
         "bash",
         directory,
         input.sessionId,
+        input.agent_id,
       );
     }
   }
@@ -3259,6 +3263,7 @@ async function processHookImpl(
           success: normalizedStop.success as boolean | undefined,
           stop_hook_active: normalizedStop.stop_hook_active as boolean | undefined,
           last_assistant_message: normalizedStop.last_assistant_message as string | undefined,
+          background_tasks: normalizedStop.background_tasks as SubagentStopInput["background_tasks"],
         };
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
