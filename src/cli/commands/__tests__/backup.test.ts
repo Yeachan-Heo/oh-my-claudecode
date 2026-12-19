@@ -311,6 +311,17 @@ describe('omc backup', () => {
       expect(errored.join('\n')).toMatch(/active state root/);
     });
 
+    it('refuses a destination that reaches the active state root through a symlink, writing nothing', async () => {
+      const file = await archiveFile();
+      const alias = join(root, 'alias');
+      symlinkSync(omcRoot, alias);
+      const destination = join(alias, 'sub');
+
+      expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(1);
+      expect(existsSync(join(omcRoot, 'sub'))).toBe(false);
+      expect(errored.join('\n')).toMatch(/active state root/);
+    });
+
     it('refuses an archive that names a restore bookkeeping file, writing nothing', async () => {
       const text = encodeBackup(
         { createdAt: '2026-12-18T00:00:00.000Z', omcVersion: '0.0.0', projectId: 'p' },
