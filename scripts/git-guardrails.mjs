@@ -34,7 +34,7 @@ import {
   preserveModeFromEnv,
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
-import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
   push: 'git push',
@@ -85,9 +85,6 @@ const SHELL_OPTIONS = new Map([
   ['ash', BOTH_FORMS_SHELL_OPTIONS], ['ksh', BOTH_FORMS_SHELL_OPTIONS], ['mksh', BOTH_FORMS_SHELL_OPTIONS], ['zsh', BOTH_FORMS_SHELL_OPTIONS],
   ['yash', BOTH_FORMS_SHELL_OPTIONS], ['csh', CSH_SHELL_OPTIONS], ['tcsh', CSH_SHELL_OPTIONS], ['fish', FISH_SHELL_OPTIONS],
 ]);
-// The option of a long list that a word names: the whole name, or a prefix of it with at least one character after the dashes (getopt_long reads an
-// unambiguous prefix as the option it abbreviates).
-const longOption = (list, name) => list.find((v) => v === name || (name.length >= 3 && v.startsWith(name)));
 // The command name of a word, as commandStart reads it: the last part of a path, in lower case.
 const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 // A word that holds git as a word of its own: git, git.exe, a path that ends in one of them, or git between characters that are not word characters
