@@ -581,6 +581,10 @@ While the session's ultragoal state is active (the same state the `/goal` guard 
 |----------|---------|-------------|
 | `OMC_ULTRAGOAL_ASK_GUARD` | (unset) | `1` enables the guard and the recorded-blocker mark. Any other value leaves it off. |
 
+#### Tool Error Class in the Session Trace (`scripts/lib/tool-error-class.mjs`)
+
+Set `OMC_TOOL_ERROR_TRACE=1` and `post-tool-use-failure.mjs` writes one `tool_error` event to the session replay file for each failed tool call, interrupts included. The event carries `tool`, `error_class` (`interrupted`, `user_rejected`, `permission_denied`, `timeout`, `not_found`, `invalid_input`, `exit_nonzero`, `mcp_error`, `other`), `error_excerpt` (the error text with secrets masked, one line, at most 200 characters) and, for a Bash or PowerShell error that a shell-checks class recognizes (`shell-checks.mjs`), `shell_class`. `trace_timeline` takes `filter: "errors"`, and `trace_summary` adds a Tool Errors section with the counts per class and per tool. Without the variable the hook writes nothing and the trace is unchanged.
+
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 
 Opt-in steering for repeated tool failures in `post-tool-use-failure.mjs`. Set `OMC_JEV_FAILURE_SERIES=1` to enable. Without the variable the hook keeps its bare tool-name retry counter, its texts and its state format unchanged.
