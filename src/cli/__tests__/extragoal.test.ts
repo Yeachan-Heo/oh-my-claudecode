@@ -327,7 +327,8 @@ describe('omc extragoal review', () => {
   }, REVIEW_TIMEOUT_MS);
 
   it('keeps the rounds of two repositories under one .omc-workspace marker apart', () => {
-    const workspace = mkdtempSync(join(tmpdir(), 'omc-extragoal-ws-'));
+    // The marker is honoured only outside the temp directory (a sensitive root), so the workspace lives in the repository tree.
+    const workspace = mkdtempSync(join(REPO_ROOT, 'omc-extragoal-ws-'));
     const scratch = mkdtempSync(join(tmpdir(), 'omc-extragoal-bin-'));
     try {
       writeFileSync(join(workspace, '.omc-workspace'), '', 'utf8');
