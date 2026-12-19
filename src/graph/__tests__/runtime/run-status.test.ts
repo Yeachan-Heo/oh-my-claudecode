@@ -249,10 +249,17 @@ describe.runIf(process.platform !== "win32")("omc graph status", () => {
     try {
       const sealed = sealGraphDescriptor({
         ...chainDescriptor("st-when", NODE_OK),
-        nodes: [commandNode("a", NODE_OK), { ...commandNode("b", NODE_OK), when: "products.a.hasEvidence == 1" }],
-        edges: [{ id: "e-a-b", kind: "fixed" as const, from: "a", to: "b" }],
+        nodes: [
+          commandNode("a", NODE_OK),
+          { ...commandNode("b", NODE_OK), when: "products.a.hasEvidence == 1" },
+          commandNode("term", NODE_OK),
+        ],
+        edges: [
+          { id: "e-a-b", kind: "fixed" as const, from: "a", to: "b" },
+          { id: "e-b-term", kind: "fixed" as const, from: "b", to: "term" },
+        ],
         entry_node_ids: ["a"],
-        terminal_verification_node_id: "b",
+        terminal_verification_node_id: "term",
       });
       await runGraph(sealed, {
         runsRoot: runs,

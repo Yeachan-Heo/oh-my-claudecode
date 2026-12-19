@@ -108,11 +108,15 @@ describe("omc graph gc: switch, configuration and retention", () => {
             nodes: [
               { id: "a", kind: "command", title: "a", timeout_ms: 60_000, max_attempts: 1, effect_policy: { policy: "side_effect_free" }, command: 'node -e "process.exit(0)"' },
               { id: "b", kind: "command", title: "b", timeout_ms: 60_000, max_attempts: 1, effect_policy: { policy: "side_effect_free" }, command: 'node -e "process.exit(0)"', when: "products.a.hasEvidence == 1" },
+              { id: "term", kind: "command", title: "term", timeout_ms: 60_000, max_attempts: 1, effect_policy: { policy: "side_effect_free" }, command: 'node -e "process.exit(0)"' },
             ],
-            edges: [{ id: "e-a-b", kind: "fixed", from: "a", to: "b" }],
+            edges: [
+              { id: "e-a-b", kind: "fixed", from: "a", to: "b" },
+              { id: "e-b-term", kind: "fixed", from: "b", to: "term" },
+            ],
             entry_node_ids: ["a"],
             concurrency_limit: 1,
-            terminal_verification_node_id: "b",
+            terminal_verification_node_id: "term",
           }),
           { runsRoot: root, executors: [new CommandNodeExecutor()], prompter: { prompt: async () => "approved" } },
         );
