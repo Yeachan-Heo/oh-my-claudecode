@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 // The Anthropic wire, tested on its own against a loopback server that streams the results file slowly.
 const require = createRequire(import.meta.url);
@@ -18,7 +19,7 @@ async function serveSteps(steps) {
     res.writeHead(200, { 'content-type': 'application/x-jsonl' });
     (async () => {
       for (const step of steps) {
-        await new Promise((done) => setTimeout(done, step.wait));
+        await sleep(step.wait);
         if (res.destroyed) return;
         res.write(step.text);
       }
