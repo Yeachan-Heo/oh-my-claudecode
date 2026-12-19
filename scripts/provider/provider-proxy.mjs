@@ -351,11 +351,6 @@ function resolveStateDir(parsed, env, profile) {
   throw new OptionError('no state directory: use --profile, --state-dir or OMC_PROVIDER_PROXY_DIR');
 }
 
-function keySourcesOf(profile) {
-  const key = accountsOf(profile)[0].key;
-  return { command: key.command ?? null, file: key.file ?? null, env: key.env ?? null };
-}
-
 // Upstream and key of every profile that a mixture-of-agents reference names. Read only with OMC_MOA=1.
 function resolveMoaTargets(profile, env) {
   const targets = new Map();
@@ -370,7 +365,7 @@ function resolveMoaTargets(profile, env) {
         if (error instanceof ProfileError) throw new OptionError(error.message);
         throw error;
       }
-      const key = obtainKey(keySourcesOf(other), env);
+      const key = obtainKey(keySourcesOf(accountsOf(other)[0].key), env);
       if (key.error) throw new OptionError(`moa reference profile "${slot.profile}": ${key.error}`);
       targets.set(slot.profile, { upstream: parseUpstream(other.baseUrl), key: key.key });
     }
