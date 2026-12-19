@@ -1,0 +1,393 @@
+/**
+ * The sync of the main list of one session with the Azure DevOps work items of the configured projects. Push sends the tasks of the
+ * list to the service; a task that is not linked is created, a linked one is moved to its state when the state differs. Pull brings
+ * the work items of a WIQL query into the list; a change on both sides is a conflict that the preference decides.
+ */
+import {
+  ITEMS_MAX,
+  MAIN,
+  readList,
+  recordListCall,
+  updateRejection,
+  type TaskListItem,
+} from '../../../scripts/lib/jev-task-list.mjs';
+import { AdoClient, AdoError } from './client.js';
+import { type AdoConnection, type LocalStatus, type StateMap, type Resolved } from './config.js';
+import { contentKey, linksPath, readLinks, writeLinks, type LinkFile } from './links.js';
+
+export interface SyncResult {
+  code: number;
+  stdout: string;
+}
+
+const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+const PATH_VALUE = /^[A-Za-z0-9 ._\\/-]+$/;
+const STATE_VALUE = /^[A-Za-z0-9 _]+$/;
+
+export interface PushOptions {
+  dryRun: boolean;
+}
+
+export type Preference = 'newer' | 'local' | 'ado';
+
+export interface PullFilters {
+  areaPath?: string;
+  iterationPath?: string;
+  types: string[];
+  states: string[];
+}
+
+export interface PullOptions {
+  dryRun: boolean;
+  prefer: Preference;
+  filters: PullFilters;
+}
+
+/** The local status that a state of the service stands for: the state_map entries first (case-insensitive), then the Agile names. */
+export function statusOfState(state: string, map: StateMap): LocalStatus {
+  const wanted = state.trim().toLowerCase();
+  for (const status of ['pending', 'in_progress', 'completed'] as const) {
+    if (map[status].toLowerCase() === wanted) return status;
+  }
+  if (wanted === 'active') return 'in_progress';
+  if (wanted === 'closed' || wanted === 'resolved') return 'completed';
+  return 'pending';
+}
+
+const errorText = (error: unknown): string => (error instanceof AdoError || error instanceof Error ? error.message : String(error));
+
+/**
+ * Sends the main list of the session. A task with no link is created in the initial state (the pending state of the map); when that is
+ * not its state, it is moved there. A linked task is moved when the state the service had at the last sync does not stand for its status.
+ * Each write is one request, never retried; a link is saved as soon as its work item exists, so a later failure cannot create it twice.
+ */
+export async function pushList(
+  connection: AdoConnection,
+  project: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  options: PushOptions,
+): Promise<SyncResult> {
+  const items: TaskListItem[] = readList(sessionId, MAIN, env)?.items ?? [];
+  const path = linksPath(sessionId, env);
+  const read = readLinks(path);
+  if (!read.ok) return { code: 1, stdout: read.reason };
+  const file: LinkFile = read.value;
+  const client = new AdoClient(connection);
+  const initial = connection.stateMap.pending;
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  let created = 0;
+  let updated = 0;
+  let unchanged = 0;
+  let failed = 0;
+
+  for (const item of items) {
+    // host tasks (with an id) and abandoned tasks are not sent
+    if (item.id !== undefined || item.status === 'abandoned') continue;
+    const key = contentKey(item.content);
+    if (seen.has(key)) {
+      lines.push(`skipped "${item.content}": the same text is another task of the list`);
+      continue;
+    }
+    seen.add(key);
+    const target = connection.stateMap[item.status];
+    const link = file.links[key];
+    try {
+      if (!link) {
+        if (options.dryRun) {
+          lines.push(`would create "${item.content}" in state ${target}`);
+          continue;
+        }
+        const work = await client.createTask(project, item.content);
+        file.links[key] = { id: work.id, rev: work.rev, status: item.status, state: initial };
+        writeLinks(path, file);
+        if (target !== initial) {
+          const moved = await client.setState(project, work.id, target);
+          file.links[key] = { id: work.id, rev: moved.rev, status: item.status, state: target };
+          writeLinks(path, file);
+        }
+        lines.push(`created #${work.id} "${item.content}" in state ${target}`);
+        created += 1;
+        continue;
+      }
+      if (statusOfState(link.state, connection.stateMap) === item.status) {
+        unchanged += 1;
+        continue;
+      }
+      if (options.dryRun) {
+        lines.push(`would update #${link.id} "${item.content}" to state ${target}`);
+        continue;
+      }
+      const moved = await client.setState(project, link.id, target);
+      file.links[key] = { id: link.id, rev: moved.rev, status: item.status, state: target };
+      writeLinks(path, file);
+      lines.push(`updated #${link.id} "${item.content}" to state ${target}`);
+      updated += 1;
+    } catch (error) {
+      failed += 1;
+      lines.push(`error "${item.content}": ${errorText(error)}`);
+    }
+  }
+
+  const summary = options.dryRun
+    ? `Dry run: ${lines.filter((line) => line.startsWith('would')).length} writes planned, nothing sent`
+    : `Pushed: ${created} created, ${updated} updated, ${unchanged} unchanged, ${failed} failed`;
+  return { code: failed > 0 ? 1 : 0, stdout: [...lines, summary].join('\n') };
+}
+
+const escapeWiql = (value: string): string => value.replace(/\\/g, '\\\\').replace(/'/g, "''");
+const quoteList = (values: string[]): string => values.map((value) => `'${escapeWiql(value)}'`).join(', ');
+
+/** The WIQL query of a pull: the projects, the filters, and from `since` (a UTC day) on when it is given. */
+export function buildWiql(projects: string[], since: string | null, filters: PullFilters): string {
+  const clauses = [
+    projects.length === 1 ? `[System.TeamProject] = '${escapeWiql(projects[0])}'` : `[System.TeamProject] IN (${quoteList(projects)})`,
+    '[System.IsDeleted] = false',
+  ];
+  if (since !== null) clauses.push(`[System.ChangedDate] >= '${since}'`);
+  if (filters.areaPath !== undefined) clauses.push(`[System.AreaPath] UNDER '${escapeWiql(filters.areaPath)}'`);
+  if (filters.iterationPath !== undefined) clauses.push(`[System.IterationPath] UNDER '${escapeWiql(filters.iterationPath)}'`);
+  if (filters.types.length > 0) clauses.push(`[System.WorkItemType] IN (${quoteList(filters.types)})`);
+  if (filters.states.length > 0) clauses.push(`[System.State] IN (${quoteList(filters.states)})`);
+  return `SELECT [System.Id] FROM WorkItems WHERE ${clauses.join(' AND ')} ORDER BY [System.ChangedDate] ASC`;
+}
+
+/** The filter flags as the query takes them; a value with a character outside the allowed set is a reason to refuse. */
+export function parseFilters(flags: {
+  areaPath?: string;
+  iterationPath?: string;
+  types?: string;
+  states?: string;
+}): Resolved<PullFilters> {
+  const list = (value: string | undefined): string[] => (value ?? '').split(',').map((part) => part.trim()).filter((part) => part !== '');
+  const types = list(flags.types);
+  const states = list(flags.states);
+  const paths = [flags.areaPath, flags.iterationPath].filter((value): value is string => value !== undefined);
+  for (const value of [...paths, ...types]) {
+    if (!PATH_VALUE.test(value)) return { ok: false, reason: `invalid filter value: ${value}` };
+  }
+  for (const value of states) {
+    if (!STATE_VALUE.test(value)) return { ok: false, reason: `invalid state filter: ${value}` };
+  }
+  return { ok: true, value: { areaPath: flags.areaPath, iterationPath: flags.iterationPath, types, states } };
+}
+
+/**
+ * Brings the work items of the query into the main list. A new work item becomes a task of the list and is linked. A linked task that
+ * changed only on the service takes the status of its state; one that changed only here waits for the next push. A change on both sides
+ * is a conflict: with `prefer` 'ado' the service wins, with 'local' this list wins, with 'newer' the later change wins (the list's time
+ * of its last call against the service's ChangedDate). A linked task whose text the list no longer has is not brought back.
+ * The list is saved in one call of the user, so the agent is told of the change once.
+ */
+export async function pullList(
+  connection: AdoConnection,
+  projects: string[],
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  options: PullOptions,
+): Promise<SyncResult> {
+  const record = readList(sessionId, MAIN, env);
+  const items: TaskListItem[] = record?.items ?? [];
+  if (items.some((item) => item.id !== undefined)) {
+    return { code: 1, stdout: 'Not applied: the main list holds host tasks (with an id), and a pull would replace the list' };
+  }
+  const path = linksPath(sessionId, env);
+  const read = readLinks(path);
+  if (!read.ok) return { code: 1, stdout: read.reason };
+  const file: LinkFile = read.value;
+  const lastDay = file.last_sync === undefined ? NaN : Date.parse(file.last_sync);
+  const since = Number.isNaN(lastDay) ? null : new Date(lastDay).toISOString().slice(0, 10);
+
+  const client = new AdoClient(connection);
+  const project = projects[0];
+  const ids = await client.wiql(project, buildWiql(projects, since, options.filters));
+  const works = await client.workItems(project, ids);
+
+  const next: TaskListItem[] = items.map((item) => ({ ...item }));
+  const indexByKey = new Map<string, number>();
+  next.forEach((item, index) => {
+    const key = contentKey(item.content);
+    if (!indexByKey.has(key)) indexByKey.set(key, index);
+  });
+  const keyById = new Map<number, string>();
+  for (const [key, link] of Object.entries(file.links)) keyById.set(link.id, key);
+
+  const verb = (done: string, planned: string): string => (options.dryRun ? planned : done);
+  const localUpdated = record?.updated ?? '';
+  const lines: string[] = [];
+  let added = 0;
+  let updated = 0;
+  let conflicts = 0;
+
+  for (const work of works) {
+    const status = statusOfState(work.state, connection.stateMap);
+    const key = keyById.get(work.id);
+    if (key === undefined) {
+      if (work.title === '') {
+        lines.push(`skipped #${work.id}: no title`);
+        continue;
+      }
+      const textKey = contentKey(work.title);
+      if (file.links[textKey] !== undefined) {
+        lines.push(`skipped #${work.id}: "${work.title}" is linked to another work item`);
+        continue;
+      }
+      const at = indexByKey.get(textKey);
+      if (at !== undefined) {
+        next[at].status = status;
+        file.links[textKey] = { id: work.id, rev: work.rev, status, state: work.state };
+        lines.push(`${verb('linked', 'would link')} #${work.id} "${work.title}" to the task of the same text, as ${status}`);
+        updated += 1;
+      } else {
+        next.push({ content: work.title, status });
+        indexByKey.set(textKey, next.length - 1);
+        file.links[textKey] = { id: work.id, rev: work.rev, status, state: work.state };
+        lines.push(`${verb('added', 'would add')} #${work.id} "${work.title}" as ${status}`);
+        added += 1;
+      }
+      continue;
+    }
+    const at = indexByKey.get(key);
+    if (at === undefined) continue;
+    const link = file.links[key];
+    const local = next[at];
+    const adoChanged = work.rev !== link.rev;
+    const localChanged = local.status !== link.status;
+    if (!adoChanged) continue; // unchanged, or changed only here: the next push sends the local status
+    if (!localChanged || local.status === status) {
+      if (local.status !== status) {
+        local.status = status;
+        lines.push(`${verb('updated', 'would update')} #${work.id} "${work.title}" to ${status}`);
+        updated += 1;
+      }
+      file.links[key] = { id: work.id, rev: work.rev, status, state: work.state };
+      continue;
+    }
+    conflicts += 1;
+    const adoWins = options.prefer === 'ado' || (options.prefer === 'newer' && Date.parse(work.changed) > Date.parse(localUpdated));
+    if (adoWins) {
+      local.status = status;
+      file.links[key] = { id: work.id, rev: work.rev, status, state: work.state };
+      lines.push(`conflict #${work.id} "${work.title}": took the service state ${work.state}`);
+    } else {
+      file.links[key] = { id: work.id, rev: work.rev, status: local.status, state: work.state };
+      lines.push(`conflict #${work.id} "${work.title}": kept the local status ${local.status}`);
+    }
+  }
+
+  if (JSON.stringify(next) !== JSON.stringify(items)) {
+    if (next.length > ITEMS_MAX) return { code: 1, stdout: `Not applied: the list would have ${next.length} tasks (at most ${ITEMS_MAX})` };
+    const reason = updateRejection(items, { items: next });
+    if (reason !== null) return { code: 1, stdout: `Not applied: ${reason}` };
+    if (!options.dryRun && !recordListCall({ session_id: sessionId, tool_name: LIST_TOOL, tool_input: { items: next }, edited_by: 'user' }, env)) {
+      return { code: 1, stdout: 'Not applied: the list could not be saved' };
+    }
+  }
+  if (!options.dryRun) {
+    file.last_sync = new Date().toISOString();
+    writeLinks(path, file);
+  }
+  const summary = `${options.dryRun ? 'Dry run: ' : ''}Pulled: ${works.length} work items, ${added} added, ${updated} updated, ${conflicts} conflicts`;
+  return { code: 0, stdout: [...lines, summary].join('\n') };
+}
+
+/**
+ * One sync's turn of the reconciliation scan: every linked work item is read. A deleted one (404) drops its link and its task becomes
+ * abandoned; one the token cannot read (403) is reported and kept. The scan runs when `force` is set or when the syncs since the last
+ * scan reach the interval (the counter is kept in the link file). A dry run neither counts nor scans.
+ */
+export async function reconcileLinks(
+  connection: AdoConnection,
+  project: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  options: { dryRun: boolean; force: boolean },
+): Promise<SyncResult> {
+  if (options.dryRun) return { code: 0, stdout: '' };
+  const path = linksPath(sessionId, env);
+  const read = readLinks(path);
+  if (!read.ok) return { code: 1, stdout: read.reason };
+  const file: LinkFile = read.value;
+  const count = file.syncs_since_reconcile + 1;
+  if (!options.force && count < connection.reconcileInterval) {
+    file.syncs_since_reconcile = count;
+    writeLinks(path, file);
+    return { code: 0, stdout: '' };
+  }
+
+  const client = new AdoClient(connection);
+  const lines: string[] = [];
+  const gone = new Set<string>();
+  let scanned = 0;
+  let unreadable = 0;
+  let failed = 0;
+  for (const [key, link] of Object.entries(file.links)) {
+    try {
+      await client.workItem(project, link.id);
+      scanned += 1;
+    } catch (error) {
+      if (error instanceof AdoError && error.status === 404) {
+        delete file.links[key];
+        gone.add(key);
+        lines.push(`deleted #${link.id}: the service has no such work item, so its task is abandoned`);
+      } else if (error instanceof AdoError && error.status === 403) {
+        unreadable += 1;
+        lines.push(`unreadable #${link.id}: the service refused to return it`);
+      } else {
+        failed += 1;
+        lines.push(`error #${link.id}: ${errorText(error)}`);
+      }
+    }
+  }
+  file.syncs_since_reconcile = 0;
+
+  if (gone.size > 0) {
+    const items: TaskListItem[] = readList(sessionId, MAIN, env)?.items ?? [];
+    const next: TaskListItem[] = items.map((item) => (gone.has(contentKey(item.content)) ? { ...item, status: 'abandoned' as const } : { ...item }));
+    const reason = updateRejection(items, { items: next });
+    if (reason !== null) return { code: 1, stdout: `Not applied: ${reason}` };
+    // the list is saved before the links: a link dropped while its task is still open would create that work item a second time
+    if (!recordListCall({ session_id: sessionId, tool_name: LIST_TOOL, tool_input: { items: next }, edited_by: 'user' }, env)) {
+      return { code: 1, stdout: 'Not applied: the list could not be saved' };
+    }
+  }
+  writeLinks(path, file);
+  const summary = `Reconciled ${scanned} linked work items: ${gone.size} deleted, ${unreadable} unreadable`;
+  return { code: failed > 0 ? 1 : 0, stdout: [...lines, summary].join('\n') };
+}
+
+export interface SyncOptions extends PullOptions {
+  pushOnly: boolean;
+  pullOnly: boolean;
+  reconcile: boolean;
+}
+
+/**
+ * `omc tasks ado sync`: pull, then the reconciliation turn, then push. A pull that is refused stops the sync, so no push runs on a list
+ * the pull could not save. With --pull-only or --push-only one side runs.
+ */
+export async function syncMain(
+  connection: AdoConnection,
+  projects: string[],
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  options: SyncOptions,
+): Promise<SyncResult> {
+  const parts: string[] = [];
+  let code = 0;
+  if (!options.pushOnly) {
+    const pulled = await pullList(connection, projects, sessionId, env, options);
+    parts.push(pulled.stdout);
+    if (pulled.code !== 0) return { code: pulled.code, stdout: parts.join('\n') };
+  }
+  const reconciled = await reconcileLinks(connection, projects[0], sessionId, env, { dryRun: options.dryRun, force: options.reconcile });
+  if (reconciled.stdout !== '') parts.push(reconciled.stdout);
+  if (reconciled.code !== 0) return { code: reconciled.code, stdout: parts.join('\n') };
+  if (!options.pullOnly) {
+    const pushed = await pushList(connection, projects[0], sessionId, env, { dryRun: options.dryRun });
+    parts.push(pushed.stdout);
+    code = pushed.code;
+  }
+  return { code, stdout: parts.join('\n') };
+}

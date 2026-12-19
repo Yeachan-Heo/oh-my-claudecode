@@ -257,6 +257,7 @@ Retention keeps a record while one of two floors protects it: the newest `OMC_TA
 
 `omc tasks events tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof]` prints the records after a checkpoint, `export [file]` writes all of them, and `serve [--port N]` serves them on 127.0.0.1 (port 0 picks a free one). A checkpoint below the oldest retained record is refused with `events_journal_truncated` on stderr and exit code 2, which names the window; a pruned journal is never handed over as if it were whole. With the switch off the `events` subcommands exit 1 with `events_journal_disabled`.
 
+With `OMC_TASK_ADO=1` (and `OMC_TASK_LIST=1`) the main list of a session syncs with Azure DevOps work items: `omc tasks ado status|projects` show the connection, `omc tasks ado push|pull|sync` send and bring the tasks (`--dry-run`, `--pull-only`, `--push-only`, `--reconcile`, `--prefer-ado|--prefer-local|--prefer-newer`, and the `--area-path`, `--iteration-path`, `--types`, `--states` filters of the pull). The connection comes from `AZURE_DEVOPS_URL` or `AZURE_DEVOPS_ORG`, `AZURE_DEVOPS_PROJECT` or `AZURE_DEVOPS_PROJECTS`, and the token from `AZURE_DEVOPS_PAT` or the `pat` key of `~/.omc/ado.json` (mode 0600). A reconciliation scan runs every `reconcile_interval` syncs (default 10) and abandons the tasks of deleted work items. The links to the work items are kept in `<state>/task-list/ado/<session>/main.links.json`; the token is never written there.
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
 

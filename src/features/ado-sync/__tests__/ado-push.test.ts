@@ -1,0 +1,264 @@
+/**
+ * `omc tasks ado push` (03.2) and the retry rules of the client. The service is a fake on the loopback interface; each case checks which
+ * requests reached it. Nothing reaches a real endpoint.
+ */
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import * as L from '../../../../scripts/lib/jev-task-list.mjs';
+import { tasksCommand } from '../../../cli/commands/tasks.js';
+import { AdoClient, AdoError } from '../client.js';
+import type { AdoFlags } from '../command.js';
+import { type FakeAdo, type FakeRequest, type FakeResponse, startFakeAdo } from './fake-ado.js';
+
+const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+const PAT = 'pat-push-test-9876543210';
+const PROJECT = 'Alpha';
+
+let TMP: string;
+let counter = 0;
+let HOME: string;
+let CWD: string;
+let LOGS: string;
+let server: FakeAdo;
+let nextId: number;
+
+type Item = { content: string; status: string };
+type Override = (request: FakeRequest) => FakeResponse | undefined;
+
+function processEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    OMC_TASK_ADO: '1',
+    OMC_TASK_LIST: '1',
+    OMC_TASK_LIST_LOG_DIR: LOGS,
+    HOME,
+    AZURE_DEVOPS_URL: server.url,
+    AZURE_DEVOPS_PAT: PAT,
+    AZURE_DEVOPS_PROJECT: PROJECT,
+    ...extra,
+  };
+}
+
+const session = () => `push-${process.pid}-${++counter}`;
+
+/** Replaces the main list of the session with these items, as the task list tool does. */
+function saveList(sid: string, items: Item[]) {
+  return L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { items }, edited_by: 'user' }, processEnv());
+}
+
+function push(sid: string, flags: AdoFlags = {}) {
+  return tasksCommand(['ado', 'push'], { session: sid, cwd: CWD, processEnv: processEnv(), ado: flags });
+}
+
+/** A service that creates work items with ids from 100 and accepts every update; the overrides answer first when they return something. */
+function serviceRoute(overrides: { post?: Override; patch?: Override } = {}): (request: FakeRequest) => FakeResponse | undefined {
+  return (request) => {
+    if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/workitems/$Task`) {
+      const override = overrides.post?.(request);
+      if (override) return override;
+      const id = nextId;
+      nextId += 1;
+      return { status: 200, json: { id, rev: 1, fields: {} } };
+    }
+    if (request.method === 'PATCH' && request.path.startsWith(`/${PROJECT}/_apis/wit/workitems/`)) {
+      const override = overrides.patch?.(request);
+      if (override) return override;
+      return { status: 200, json: { id: Number(request.path.split('/').pop()), rev: 2, fields: {} } };
+    }
+    return undefined;
+  };
+}
+
+const writes = (requests: FakeRequest[]) => requests.filter((request) => request.method !== 'GET');
+const linksFile = (sid: string) => join(LOGS, 'ado', sid, 'main.links.json');
+
+beforeAll(() => {
+  TMP = mkdtempSync(join(tmpdir(), 'omc-ado-push-'));
+});
+
+afterAll(() => {
+  rmSync(TMP, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  const dir = join(TMP, `case-${++counter}`);
+  HOME = join(dir, 'home');
+  CWD = join(dir, 'project');
+  LOGS = join(dir, 'logs');
+  mkdirSync(HOME, { recursive: true });
+  mkdirSync(CWD, { recursive: true });
+  nextId = 100;
+  server = await startFakeAdo(serviceRoute());
+});
+
+afterEach(async () => {
+  await server.close();
+});
+
+describe('omc tasks ado push', () => {
+  it('creates a Task per item and moves the items that are not new to their state', async () => {
+    const sid = session();
+    saveList(sid, [
+      { content: 'Alpha', status: 'pending' },
+      { content: 'Beta', status: 'in_progress' },
+      { content: 'Gamma', status: 'completed' },
+    ]);
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(0);
+    const sent = writes(server.requests);
+    expect(sent.filter((request) => request.method === 'POST')).toHaveLength(3);
+    expect(sent.filter((request) => request.method === 'PATCH').map((request) => request.body)).toEqual([
+      [{ op: 'add', path: '/fields/System.State', value: 'Active' }],
+      [{ op: 'add', path: '/fields/System.State', value: 'Closed' }],
+    ]);
+    expect(sent[0].body).toEqual([{ op: 'add', path: '/fields/System.Title', value: 'Alpha' }]);
+    expect(sent[0].headers['content-type']).toBe('application/json-patch+json');
+    expect(sent[0].path).toBe(`/${PROJECT}/_apis/wit/workitems/$Task`);
+  });
+
+  it('sends nothing on a second run when nothing changed', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'in_progress' }]);
+    await push(sid);
+    const before = server.requests.length;
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(0);
+    expect(writes(server.requests.slice(before))).toHaveLength(0);
+  });
+
+  it('sends one update when one item becomes completed', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }]);
+    await push(sid);
+    const before = server.requests.length;
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'completed' }]);
+
+    await push(sid);
+
+    const sent = writes(server.requests.slice(before));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].method).toBe('PATCH');
+    expect(sent[0].body).toEqual([{ op: 'add', path: '/fields/System.State', value: 'Closed' }]);
+  });
+
+  it('sends no write with --dry-run and says what it would do', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const result = await push(sid, { dryRun: true });
+
+    expect(result.code).toBe(0);
+    expect(writes(server.requests)).toHaveLength(0);
+    expect(result.stdout).toContain('Alpha');
+    expect(result.stdout).toContain('Active');
+  });
+
+  it('makes one attempt at a create that the service answers with 503, and reports it', async () => {
+    await server.close();
+    server = await startFakeAdo(serviceRoute({ post: () => ({ status: 503, json: { message: 'busy' } }) }));
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('503');
+    expect(result.stdout).toContain('Alpha');
+    expect(server.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+  });
+
+  it('does not send abandoned tasks, nor host tasks, and never writes the token into the list or the link file', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Dropped', status: 'abandoned' }, { content: 'Alpha', status: 'in_progress' }]);
+    L.recordListCall({
+      session_id: sid,
+      tool_name: 'TaskCreate',
+      tool_input: { subject: 'Host task' },
+      tool_response: { task: { id: '7' } },
+    }, processEnv());
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(0);
+    expect(writes(server.requests).filter((request) => request.method === 'POST').map((request) => request.body)).toEqual([
+      [{ op: 'add', path: '/fields/System.Title', value: 'Alpha' }],
+    ]);
+    expect(readFileSync(join(LOGS, 'lists', sid, 'main.json'), 'utf8')).not.toContain(PAT);
+    expect(readFileSync(linksFile(sid), 'utf8')).not.toContain(PAT);
+  });
+
+  it('uses the state names of ado.state_map from the token file', async () => {
+    const dir = join(HOME, '.omc');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'ado.json');
+    writeFileSync(file, JSON.stringify({ pat: PAT, state_map: { in_progress: 'Committed' } }));
+    chmodSync(file, 0o600);
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const result = await tasksCommand(['ado', 'push'], {
+      session: sid,
+      cwd: CWD,
+      processEnv: processEnv({ AZURE_DEVOPS_PAT: '' }),
+    });
+
+    expect(result.code).toBe(0);
+    expect(writes(server.requests).at(-1)?.body).toEqual([{ op: 'add', path: '/fields/System.State', value: 'Committed' }]);
+  });
+
+  it('needs a session', async () => {
+    const result = await tasksCommand(['ado', 'push'], { cwd: CWD, processEnv: processEnv() });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('--session');
+  });
+});
+
+describe('Azure DevOps client retries', () => {
+  const connection = () => ({
+    baseUrl: server.url,
+    pat: PAT,
+    stateMap: { pending: 'New', in_progress: 'Active', completed: 'Closed' },
+    reconcileInterval: 10,
+  });
+
+  it('retries a GET that the service answers with 429, after the Retry-After it names', async () => {
+    await server.close();
+    let calls = 0;
+    server = await startFakeAdo(() => {
+      calls += 1;
+      return calls === 1
+        ? { status: 429, json: { message: 'slow down' }, headers: { 'retry-after': '0' } }
+        : { status: 200, json: { count: 1, value: [{ name: 'Alpha' }] } };
+    });
+
+    const names = await new AdoClient(connection()).projects();
+
+    expect(names).toEqual(['Alpha']);
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it('retries a GET at most three times and then fails with the status', async () => {
+    await server.close();
+    server = await startFakeAdo(() => ({ status: 500, json: {}, headers: { 'retry-after': '0' } }));
+
+    const attempt = new AdoClient(connection()).projects();
+
+    await expect(attempt).rejects.toBeInstanceOf(AdoError);
+    await expect(attempt).rejects.toThrow('500');
+    expect(server.requests).toHaveLength(4);
+  });
+
+  it('never retries a 404', async () => {
+    await server.close();
+    server = await startFakeAdo(() => ({ status: 404, json: {} }));
+
+    await expect(new AdoClient(connection()).projects()).rejects.toThrow('404');
+    expect(server.requests).toHaveLength(1);
+  });
+});
