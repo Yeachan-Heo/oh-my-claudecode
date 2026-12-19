@@ -494,5 +494,42 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       await stub.stop();
     }
   });
+
+  it('(21) a claude that cannot be executed (its interpreter is missing): the spawn error ends with 127 after the copy was written, and no copy stays, with --bg or without', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const broken = join(f.dir, 'broken-claude');
+      writeFileSync(broken, '#!/nonexistent/interpreter\n', { mode: 0o755 });
+      chmodSync(broken, 0o755);
+      for (const args of [['--bg', 'prompt'], ['prompt']]) {
+        const r = f.run(args, { OMC_PROVIDER_CLAUDE_BIN: broken });
+        expect(r.status).toBe(127);
+        expect(r.called).toBe(false);
+        expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+      }
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(22) a --settings flag with no file, and a --settings file that is not a JSON object: exit 2, claude not called, no copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const noValue = f.run(['--bg', '--settings']);
+      expect(noValue.status).toBe(2);
+      const notObject = join(f.dir, 'array-settings.json');
+      writeFileSync(notObject, '[1,2]', { mode: 0o600 });
+      const array = f.run(['--bg', '--settings', notObject, 'prompt']);
+      expect(array.status).toBe(2);
+      expect(array.stderr).toMatch(/is not a JSON object/);
+      expect(array.called).toBe(false);
+      const copies = join(f.accountsDir, 'settings');
+      expect(existsSync(copies) ? readdirSync(copies) : []).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
+  });
 });
 

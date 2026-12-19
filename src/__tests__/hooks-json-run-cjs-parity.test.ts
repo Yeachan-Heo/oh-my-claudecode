@@ -34,6 +34,8 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // Substrings the run's stdout must hold (a scenario whose output must not be empty).
+  expectOut?: string[];
 }
 interface Outcome {
   status: number | null;
@@ -132,12 +134,14 @@ const SCENARIOS: Scenario[] = [
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
-  { id: 'an-stop', script: 'accounts-notice.mjs', payload: stop('Done.') },
-  { id: 'an-prompt', script: 'accounts-notice.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
-  { id: 'an-failure', script: 'accounts-notice.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
+  { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
+  { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
+  { id: 'an-failure', script: 'accounts-notice.mjs', args: ['failure'], payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
   // Inside an account session (OMC_ACCOUNTS_STATE_DIR under the sandbox home) the same hooks print the change of the session: run.cjs and direct execution must agree on the text.
-  { id: 'an-stop-change', script: 'accounts-notice.mjs', seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: stop('Done.') },
-  { id: 'an-prompt-change', script: 'accounts-notice.mjs', seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
+  { id: 'an-stop-change', script: 'accounts-notice.mjs', args: ['stop'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: stop('Done.'), expectOut: ['account changed from a to b'] },
+  { id: 'an-prompt-change', script: 'accounts-notice.mjs', args: ['prompt'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' }, expectOut: ['account changed from a to b'] },
+  // StopFailure answers with the terminal sequences (OSC 777, BEL) as JSON, so ESC and BEL appear in the stdout text as the escapes \\u001b and \\u0007.
+  { id: 'an-failure-session', script: 'accounts-notice.mjs', args: ['failure'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'StopFailure', session_id: SESSION_ID, error: 'rate_limit' }, expectOut: ['\\u001b]777;', '\\u0007'] },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.
@@ -350,6 +354,7 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
+    for (const text of scenario.expectOut ?? []) expect(run.stdout).toContain(text);
     expect(run).toEqual(outcome(scenario, 'direct'));
   }, 60_000);
 

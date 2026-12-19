@@ -183,6 +183,20 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(again.hooks.PreToolUse.filter((entry) => JSON.stringify(entry).includes('provider-bash-guard.cjs'))).toHaveLength(1);
   });
 
+  it('an account copy keeps the header lines of the user; the token header is one line of the block, and disable removes only that line', () => {
+    const dir = join(tmp.dir, 'headers');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    const userHeaders = 'anthropic-beta: x';
+    const once = settings.addAccountsSession({ env: { ANTHROPIC_CUSTOM_HEADERS: userHeaders } }, opts);
+    expect(once.env.ANTHROPIC_CUSTOM_HEADERS).toBe(`${userHeaders}\nx-omc-accounts-token: fixture-token`);
+    const again = settings.addAccountsSession(once, opts);
+    expect(again.env.ANTHROPIC_CUSTOM_HEADERS).toBe(once.env.ANTHROPIC_CUSTOM_HEADERS);
+    expect(settings.removeAccountsSession(again).env.ANTHROPIC_CUSTOM_HEADERS).toBe(userHeaders);
+    expect(settings.removeAccountsSession(settings.addAccountsSession({}, opts)).env).toEqual({});
+  });
+
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [
       ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
