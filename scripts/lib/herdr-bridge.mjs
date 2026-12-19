@@ -272,6 +272,8 @@ async function deliver(env, { method, params, cliArgs }, timeoutMs) {
 }
 
 const WORKFLOW_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
+// SessionEnd reasons after which a new session continues in the same pane (Claude Code ends the session and starts one).
+const SUCCESSOR_REASONS = new Set(['clear', 'resume']);
 
 function stateFileActive(path) {
   try {
@@ -305,17 +307,36 @@ function workflowActive(stateRoot, sessionId) {
   return WORKFLOW_MODES.some((mode) => modeActive(stateRoot, sessionId, mode));
 }
 
-function authorityPath(stateRoot) {
-  return join(stateRoot, 'adapters', 'herdr', 'authority.json');
+function authorityDir(stateRoot) {
+  return join(stateRoot, 'adapters', 'herdr', 'authority');
 }
 
-/** The authority record, or null when none is recorded or it cannot be read. */
-export function readAuthority(stateRoot) {
+/**
+ * The authority record of one pane. One file per pane: sessions in different panes of one state root never rewrite each other's record.
+ */
+export function herdrAuthorityPath(stateRoot, paneId) {
+  return join(authorityDir(stateRoot), `${String(paneId).replace(/[^A-Za-z0-9._-]+/g, '-')}.json`);
+}
+
+/** The authority records under a state root (one per pane), each with its file path. Unreadable files are left out. */
+function authorityFiles(stateRoot) {
+  const dirPath = authorityDir(stateRoot);
+  let names;
   try {
-    return JSON.parse(readFileSync(authorityPath(stateRoot), 'utf8'));
+    names = readdirSync(dirPath).filter((name) => name.endsWith('.json')).sort();
   } catch {
-    return null;
+    return [];
   }
+  return names.flatMap((name) => {
+    const path = join(dirPath, name);
+    const record = readJson(path);
+    return record && typeof record === 'object' ? [{ path, record }] : [];
+  });
+}
+
+/** The authority records of a state root, one per pane. */
+export function readAuthorities(stateRoot) {
+  return authorityFiles(stateRoot).map((file) => file.record);
 }
 
 /**
@@ -332,7 +353,8 @@ function sessionOwnerPid(env) {
  */
 function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
   const nowMs = Date.now();
-  const existing = readAuthority(stateRoot);
+  const path = herdrAuthorityPath(stateRoot, paneId);
+  const existing = readJson(path);
   // Every report would otherwise fsync the record again for an update of updated_at alone. Rewrite it when the owner changes or it is stale.
   const unchanged = existing !== null
     && existing.pane_id === paneId
@@ -340,9 +362,9 @@ function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
     && existing.owner_pid === ownerPid
     && Date.parse(existing.updated_at) > nowMs - AUTHORITY_REFRESH_MS;
   if (unchanged) return;
-  mkdirSync(dirname(authorityPath(stateRoot)), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true });
   const now = new Date(nowMs).toISOString();
-  atomicWriteFileSync(authorityPath(stateRoot), `${JSON.stringify({
+  atomicWriteFileSync(path, `${JSON.stringify({
     pane_id: paneId,
     source: HERDR_BRIDGE_SOURCE,
     owner_pid: ownerPid,
@@ -352,8 +374,11 @@ function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
   }, null, 2)}\n`);
 }
 
-function clearAuthority(stateRoot) {
-  rmSync(authorityPath(stateRoot), { force: true });
+/** Remove the pane's record when this session wrote it. A session never removes the record of another session. */
+function clearAuthority(stateRoot, paneId, sessionId) {
+  const path = herdrAuthorityPath(stateRoot, paneId);
+  const record = readJson(path);
+  if (record && record.session_id === sessionId) rmSync(path, { force: true });
 }
 
 function ownerAlive(pid) {
@@ -367,12 +392,15 @@ function ownerAlive(pid) {
   }
 }
 
-/** Clear an authority record whose owner process is gone (a crash left it behind). */
+/** Clear every authority record whose owner process is gone (a crash left it behind). True when one was cleared. */
 export function reconcileStaleAuthority(stateRoot) {
-  const record = readAuthority(stateRoot);
-  if (!record || ownerAlive(record.owner_pid)) return false;
-  clearAuthority(stateRoot);
-  return true;
+  let cleared = false;
+  for (const { path, record } of authorityFiles(stateRoot)) {
+    if (ownerAlive(record.owner_pid)) continue;
+    rmSync(path, { force: true });
+    cleared = true;
+  }
+  return cleared;
 }
 
 /** WorkerStatus.state (src/team/types.ts) in the rollup vocabulary. A draining worker still does work. */
@@ -501,15 +529,17 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
     if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
     const seqLock = options.seqLock ?? STANDALONE_SEQ_LOCK;
-    if (event === 'SessionEnd' && !workflowActive(stateRoot, sessionId)) {
-      // Whole-session shutdown with no workflow left: hand the pane back to Herdr.
+    // A /clear or /resume ends this session and a new one follows in the same pane, so a running workflow keeps the pane.
+    // Any other end of the session hands the pane back to Herdr, whatever the workflow state.
+    const successorFollows = event === 'SessionEnd' && SUCCESSOR_REASONS.has(payload.reason) && workflowActive(stateRoot, sessionId);
+    if (event === 'SessionEnd' && !successorFollows) {
       const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
       const released = await deliver(env, {
         method: 'pane.release_agent',
         params: { pane_id: paneId, source: HERDR_BRIDGE_SOURCE, seq },
         cliArgs: releaseArgs({ paneId, seq }),
       }, options.timeoutMs ?? CLI_TIMEOUT_MS);
-      if (released.ok) clearAuthority(stateRoot);
+      if (released.ok) clearAuthority(stateRoot, paneId, sessionId);
       return { attempted: true, ok: released.ok, skipped: false, reason: released.detail, seq, released: released.ok };
     }
     const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId, env);

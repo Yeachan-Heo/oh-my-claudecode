@@ -85,6 +85,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+| A source query needs routing, evidence cards or an ops brief | `connectors` — manual only, needs `OMC_CONNECTORS=1` |
 
 ## Rules
 

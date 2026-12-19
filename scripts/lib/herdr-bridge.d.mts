@@ -21,4 +21,8 @@ export interface HerdrAuthorityRecord {
   updated_at: string;
 }
 
-export function readAuthority(stateRoot: string): HerdrAuthorityRecord | null;
+/** The authority file of one pane under a state root. */
+export function herdrAuthorityPath(stateRoot: string, paneId: string): string;
+
+/** The authority records of a state root, one per pane. */
+export function readAuthorities(stateRoot: string): HerdrAuthorityRecord[];

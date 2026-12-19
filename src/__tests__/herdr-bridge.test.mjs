@@ -555,7 +555,8 @@ function hookEnv({ switchOn = true, extraEnv = {} } = {}) {
   };
   if (!switchOn) delete env.OMC_HERDR_BRIDGE;
   // A variable the test passes in extraEnv is its own choice and stays; the rest of the developer's environment is removed.
-  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS']) {
+  const inheritedJev = Object.keys(env).filter((key) => key.startsWith('OMC_JEV') || key === 'TYPESAFE_API_KEY');
+  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS', ...inheritedJev]) {
     if (!Object.hasOwn(extraEnv, key)) delete env[key];
   }
   return env;

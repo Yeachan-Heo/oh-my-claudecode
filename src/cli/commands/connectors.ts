@@ -126,8 +126,8 @@ export async function githubPublicProbe(options: {
 }
 
 /**
- * The cursor of a reply monitor: the newest creation time it has reported (a review: its submission time), and the keys of the items it
- * reported at that second. Null before the first run. GitHub times have one-second resolution, so a reply created in the cursor second
+ * The cursor of a reply monitor: the newest visible time it has reported (see ReplyItem.at), and the keys of the items it reported at
+ * that second. Null before the first run. GitHub times have one-second resolution, so a reply created in the cursor second
  * after the last listing is still due; the keys keep the items already reported from coming back.
  */
 interface ReplyCursor {
@@ -154,9 +154,9 @@ function readCursor(file: string): ReplyCursor | null {
 }
 
 /**
- * The items created after the cursor: issue comments, and for a pull request also review comments and reviews, as one stream in
- * creation order. The cursor wins over --since; --since only starts the first run. The cursor moves to the newest reported item
- * and is saved after every run.
+ * The replies after the cursor: issue comments, and for a pull request also reviews and review comments, as one stream in the order
+ * of their visible time (see ReplyItem.at). The saved cursor wins over --since, except that a later --since replaces it. The cursor
+ * moves to the newest reported item and is saved after every run.
  */
 export async function githubReplyMonitor(options: {
   issueUrl: string;
@@ -176,11 +176,16 @@ export async function githubReplyMonitor(options: {
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
-  const since = saved?.since ?? options.since ?? null;
+  if (options.since !== undefined && Number.isNaN(Date.parse(options.since))) {
+    return fail('--since must be an ISO time, for example 2026-12-01T00:00:00Z');
+  }
+  // An explicit --since later than the saved cursor replaces it. An earlier one never moves the cursor back, so nothing repeats.
+  const explicit = options.since;
+  const since = explicit !== undefined && (saved === null || Date.parse(explicit) > Date.parse(saved.since)) ? explicit : (saved?.since ?? null);
   if (since === null) return fail('no cursor yet: pass --since <ISO time> on the first run');
-  if (Number.isNaN(Date.parse(since))) return fail('--since must be an ISO time, for example 2026-12-01T00:00:00Z');
   const start = since;
-  const seenAtStart = saved?.seenAtSince ?? [];
+  // The keys of the saved cursor second apply only while the cursor is the saved one.
+  const seenAtStart = saved !== null && start === saved.since ? saved.seenAtSince : [];
   try {
     const newComments = await repliesSince(ref, start, env, new Set(seenAtStart));
     const cursor = newComments.reduce((latest, item) => (Date.parse(item.at) > Date.parse(latest) ? item.at : latest), start);
@@ -383,7 +388,7 @@ export function connectorsCommand(): Command {
     .action(async (options: { url: string; json?: boolean }) => print(await githubPublicProbe(options)));
   cmd
     .command('github-reply-monitor')
-    .description('List issue comments updated since the saved cursor (gh api GET; the cursor moves after each run)')
+    .description('List replies since the saved cursor: issue comments and, for a pull request, its reviews and review comments (gh api GET; the cursor moves after each run)')
     .requiredOption('--issue-url <url>', 'https://github.com/<owner>/<repo>/issues/<n> or /pull/<n>')
     .option('--since <iso>', 'Start time for the first run, ISO 8601')
     .option('--json', 'Output as JSON')

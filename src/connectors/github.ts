@@ -100,7 +100,10 @@ export async function issueMetadata(ref: IssueRef, env: NodeJS.ProcessEnv): Prom
   };
 }
 
-/** One item of a reply stream. `at` is its creation time (a review: its submission time). Bodies are not kept. */
+/**
+ * One item of a reply stream. `at` is when the item became visible: its creation time, or for a review and for a review comment the
+ * submission time of its review. Bodies are not kept.
+ */
 export interface ReplyItem {
   kind: 'issue_comment' | 'review_comment' | 'review';
   id: number;
@@ -133,7 +136,10 @@ async function listPages(
     }
     if (body.length < LIST_PAGE_SIZE) return rows;
   }
-  throw new GhError(`gh api list has more than ${LIST_MAX_PAGES * LIST_PAGE_SIZE} items; the reply monitor stops rather than skip some`, false);
+  throw new GhError(
+    `gh api list has more than ${LIST_MAX_PAGES * LIST_PAGE_SIZE} items; the reply monitor stops rather than skip some. A later --since skips older issue comments; review comments and reviews are read whole.`,
+    false,
+  );
 }
 
 function readComment(kind: 'issue_comment' | 'review_comment'): (item: Record<string, unknown>) => ReplyItem {
@@ -155,15 +161,29 @@ function readReview(item: Record<string, unknown>): ReplyItem | null {
   return { kind: 'review', id: item.id, url: item.html_url, author: loginOf(item), at: item.submitted_at };
 }
 
+/**
+ * A review comment becomes visible with its review, so it is timed by the review's submission time. A comment whose review is not
+ * submitted (pending, or not among the reviews) is left out. A comment without a review is timed by its creation.
+ */
+function readReviewComment(submittedAt: ReadonlyMap<number, string>): (item: Record<string, unknown>) => ReplyItem | null {
+  const read = readComment('review_comment');
+  return (item) => {
+    const row = read(item);
+    if (typeof item.pull_request_review_id !== 'number') return row;
+    const at = submittedAt.get(item.pull_request_review_id);
+    return at === undefined ? null : { ...row, at };
+  };
+}
+
 /** The key of one reply item: its kind and id. */
 export function replyKey(item: Pick<ReplyItem, 'kind' | 'id'>): string {
   return `${item.kind}:${item.id}`;
 }
 
 /**
- * The reply stream after `since`: the issue comments and, for a pull request, its review comments and reviews. Items created after
- * `since` are returned, and so are items created in the same second as `since` unless their key is in `seenAtSince` (the items the
- * last run already reported at that second). Each item is returned once, ordered by creation time. Only GET calls are made.
+ * The reply stream after `since`: the issue comments and, for a pull request, its reviews and review comments. An item whose visible
+ * time (see ReplyItem) is after `since` is returned, and so is one at the same second as `since` unless its key is in `seenAtSince` (the
+ * items the last run already reported at that second). Each item is returned once, ordered by its visible time. Only GET calls are made.
  */
 export async function repliesSince(
   ref: IssueRef,
@@ -172,13 +192,16 @@ export async function repliesSince(
   seenAtSince: ReadonlySet<string> = new Set(),
 ): Promise<ReplyItem[]> {
   const repo = `repos/${ref.owner}/${ref.repo}`;
-  // The since filter of the comment lists is on the update time, a superset of the creation time, so no new item is missed.
+  // The since filter of the issue comment list is on the update time, a superset of the creation time, so no new comment is missed.
   const timed = `since=${encodeURIComponent(since)}&per_page=${LIST_PAGE_SIZE}`;
   const rows = await listPages((page) => `${repo}/issues/${ref.number}/comments?${timed}&page=${page}`, env, readComment('issue_comment'));
   if (ref.kind === 'pull') {
-    rows.push(...(await listPages((page) => `${repo}/pulls/${ref.number}/comments?${timed}&page=${page}`, env, readComment('review_comment'))));
-    // The reviews list has no since filter, so it is read whole and filtered by submission time below.
-    rows.push(...(await listPages((page) => `${repo}/pulls/${ref.number}/reviews?per_page=${LIST_PAGE_SIZE}&page=${page}`, env, readReview)));
+    // Reviews and review comments are read whole: a review comment's time is its review's submission, and the update time that the
+    // since filter follows need not move when a pending review is submitted.
+    const reviews = await listPages((page) => `${repo}/pulls/${ref.number}/reviews?per_page=${LIST_PAGE_SIZE}&page=${page}`, env, readReview);
+    const submittedAt = new Map(reviews.map((row): [number, string] => [row.id, row.at]));
+    rows.push(...reviews);
+    rows.push(...(await listPages((page) => `${repo}/pulls/${ref.number}/comments?per_page=${LIST_PAGE_SIZE}&page=${page}`, env, readReviewComment(submittedAt))));
   }
   const start = Date.parse(since);
   const seen = new Set<string>();

@@ -170,13 +170,25 @@ function shouldSkipPersistentModeHook() {
   );
 }
 
+// The Stop state for the Herdr bridge: working when this output blocks the stop, idle otherwise. Sent once: from main's finally on a
+// normal exit, and from forceSafeExit, because process.exit there skips finally. Without a payload (stdin did not arrive) it reports idle.
+// Declared before the safety timer can fire: the top-level awaits below let a timer run while the module is still loading.
+let herdrStopInput = null;
+let stopBlocking = false;
+let herdrStopReported = false;
+async function reportHerdrStop() {
+  if (herdrStopReported || process.env.OMC_HERDR_BRIDGE !== '1') return;
+  herdrStopReported = true;
+  await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('Stop', { ...herdrStopInput, blocking: stopBlocking }), () => {});
+}
+
 function forceSafeExit(message) {
   try {
     if (message) process.stderr.write(message + "\n");
   } catch {
     // Ignore stderr failures; the JSON decision is what matters.
   }
-  writeSafeContinue(() => process.exit(0));
+  reportHerdrStop().finally(() => writeSafeContinue(() => process.exit(0)));
 }
 
 
@@ -1920,9 +1932,6 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
-// The Herdr bridge reports the Stop state after main ends: working when this output blocks the stop, idle otherwise.
-let herdrStopInput = null;
-let stopBlocking = false;
 function emit(output) {
   stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
@@ -2000,11 +2009,7 @@ async function taskListStopReminder(data, sessionId) {
 async function main() {
   try {
     contextText = await loadContextText();
-    if (shouldSkipPersistentModeHook()) {
-      writeSafeContinue();
-      return;
-    }
-
+    // The payload is read before the skip check: a skipped hook still reports its Stop state to the Herdr bridge.
     const input = await readStdin();
     let data = {};
     try {
@@ -2013,8 +2018,12 @@ async function main() {
       writeSafeContinue();
       return;
     }
-    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     herdrStopInput = data;
+    if (shouldSkipPersistentModeHook()) {
+      writeSafeContinue();
+      return;
+    }
+    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
     // continuation re-enters here carrying the reviewer's verdict, and that
@@ -2811,7 +2820,5 @@ async function main() {
 
 main().finally(async () => {
   clearTimeout(safetyTimeout);
-  if (herdrStopInput && process.env.OMC_HERDR_BRIDGE === '1') {
-    await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('Stop', { ...herdrStopInput, blocking: stopBlocking }), () => {});
-  }
+  await reportHerdrStop();
 });

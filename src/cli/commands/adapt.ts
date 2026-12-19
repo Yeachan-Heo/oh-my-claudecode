@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import {
   herdrInPane,
   herdrSeqPath,
-  readAuthority,
+  readAuthorities,
   resolveTrustedHerdrBin,
 } from '../../../scripts/lib/herdr-bridge.mjs';
 import { loadOpenClawConfigFile } from '../../openclaw/config.js';
@@ -45,7 +45,7 @@ const CAPABILITIES: Record<AdaptTarget, Capability[]> = {
     { name: 'report-agent', owner: 'shared-contract', note: 'pane.report_agent on the socket, pane report-agent on the CLI' },
     { name: 'release-agent', owner: 'shared-contract', note: 'pane.release_agent on the socket, pane release-agent on the CLI' },
     { name: 'seq-store', owner: 'omc-owned', note: 'adapters/herdr/seq/omc-runtime.json under the OMC state root' },
-    { name: 'authority-record', owner: 'omc-owned', note: 'adapters/herdr/authority.json; cleared when its owner is gone' },
+    { name: 'authority-record', owner: 'omc-owned', note: 'adapters/herdr/authority/<pane>.json, one per pane; cleared when its owner is gone' },
     { name: 'team-rollup', owner: 'omc-owned', note: 'team workers rolled up into one pane state' },
   ],
   openclaw: [
@@ -82,7 +82,7 @@ function herdrReport(env: NodeJS.ProcessEnv, stateRoot: string): Record<string, 
       binTrusted: resolveTrustedHerdrBin(binPath) !== null,
     },
     seq,
-    authority: readAuthority(stateRoot),
+    authority: readAuthorities(stateRoot),
     capabilities: CAPABILITIES.herdr,
   };
 }
