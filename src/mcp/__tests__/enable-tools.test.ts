@@ -144,7 +144,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     );
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
-      expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);
+      expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
     }
   });
 
@@ -163,6 +163,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  });
+});
+
+describe('hindsight group', () => {
+  it('registers its three tools only when the group is enabled', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
+    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 

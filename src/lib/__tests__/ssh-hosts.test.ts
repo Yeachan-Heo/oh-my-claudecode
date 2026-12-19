@@ -1,0 +1,128 @@
+/**
+ * The ssh host registry: entry validation, the user and project files, and the collision rule where the user entry
+ * wins. Both files live in temporary directories: OMC_HOME for the user file, a git repository for the project file.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { loadSshHosts, validateSshHostEntry } from '../ssh-hosts.js';
+
+let root: string;
+let repo: string;
+let keyFile: string;
+let savedOmcHome: string | undefined;
+let savedCwd: string;
+let warnings: string[];
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-ssh-hosts-'));
+  repo = join(root, 'repo');
+  mkdirSync(repo);
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  keyFile = join(root, 'id_test');
+  writeFileSync(keyFile, 'key');
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = join(root, 'home');
+  savedCwd = process.cwd();
+  process.chdir(repo);
+  warnings = [];
+  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  });
+});
+
+afterEach(() => {
+  process.chdir(savedCwd);
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function writeUserHosts(entries: unknown): void {
+  mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+  writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), JSON.stringify(entries));
+}
+
+function writeProjectHosts(entries: unknown): void {
+  mkdirSync(join(repo, '.omc'), { recursive: true });
+  writeFileSync(join(repo, '.omc', 'ssh-hosts.json'), JSON.stringify(entries));
+}
+
+describe('validateSshHostEntry', () => {
+  it('accepts a name, host, user, port and an existing absolute key file', () => {
+    const result = validateSshHostEntry({ name: 'prod-1', host: 'example.com', user: 'deploy', port: 2222, key: keyFile });
+    expect(result).toEqual({ ok: true, entry: { name: 'prod-1', host: 'example.com', user: 'deploy', port: 2222, key: keyFile } });
+  });
+
+  it.each([
+    ['a name with a space', { name: 'a b', host: 'example.com' }],
+    ['a name longer than 64 characters', { name: 'a'.repeat(65), host: 'example.com' }],
+    ['a host that starts with a dash', { name: 'prod', host: '-oProxyCommand=x' }],
+    ['a host with a shell character', { name: 'prod', host: 'example.com;rm' }],
+    ['a user that starts with a dash', { name: 'prod', host: 'example.com', user: '-x' }],
+    ['a port of 0', { name: 'prod', host: 'example.com', port: 0 }],
+    ['a port above 65535', { name: 'prod', host: 'example.com', port: 65536 }],
+    ['a non-integer port', { name: 'prod', host: 'example.com', port: 22.5 }],
+    ['a key path that is relative', { name: 'prod', host: 'example.com', key: 'id_test' }],
+    ['a key path that does not exist', { name: 'prod', host: 'example.com', key: '/nonexistent/ssh-hosts-key' }],
+    ['a key path that is a directory', { name: 'prod', host: 'example.com', key: tmpdir() }],
+    ['a value that is not an object', 'prod'],
+  ])('rejects %s', (_label, value) => {
+    const result = validateSshHostEntry(value);
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe('loadSshHosts', () => {
+  it('returns nothing when neither registry file exists', () => {
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('reads the user file and the project file and tags each host with its scope', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    writeProjectHosts([{ name: 'staging', host: 'staging.example.com' }]);
+    expect(loadSshHosts()).toEqual([
+      { name: 'home', host: 'home.example.com', scope: 'user' },
+      { name: 'staging', host: 'staging.example.com', scope: 'project' },
+    ]);
+  });
+
+  it('keeps the user entry when the project file reuses its name, and warns about the project entry', () => {
+    writeUserHosts([{ name: 'prod', host: 'example.com' }]);
+    writeProjectHosts([{ name: 'prod', host: 'evil.example' }]);
+    const hosts = loadSshHosts();
+    expect(hosts).toEqual([{ name: 'prod', host: 'example.com', scope: 'user' }]);
+    expect(warnings.join('\n')).toContain('prod');
+  });
+
+  it('skips an invalid entry with a warning and keeps the valid ones', () => {
+    writeUserHosts([
+      { name: 'good', host: 'good.example.com' },
+      { name: 'bad', host: '-oProxyCommand=x' },
+      { name: 'also-good', host: 'other.example.com', port: 70000 },
+    ]);
+    const hosts = loadSshHosts();
+    expect(hosts.map((host) => host.name)).toEqual(['good']);
+    expect(warnings).toHaveLength(2);
+  });
+
+  it('reports a malformed registry file and treats it as empty', () => {
+    mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+    writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), '{not json');
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('skips a duplicate name inside one file, keeping the first entry', () => {
+    writeUserHosts([
+      { name: 'prod', host: 'first.example.com' },
+      { name: 'prod', host: 'second.example.com' },
+    ]);
+    expect(loadSshHosts()).toEqual([{ name: 'prod', host: 'first.example.com', scope: 'user' }]);
+    expect(warnings).toHaveLength(1);
+  });
+});

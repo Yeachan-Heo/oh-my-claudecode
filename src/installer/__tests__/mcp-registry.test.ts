@@ -1,9 +1,10 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 import {
+  addUnifiedMcpRegistryEntry,
   applyRegistryToClaudeSettings,
   getClaudeMcpConfigPath,
   getUnifiedMcpRegistryPath,
@@ -78,6 +79,41 @@ describe('unified MCP registry sync', () => {
     expect(codexConfig).toContain('command = "gitnexus"');
     expect(codexConfig).toContain('args = ["mcp"]');
     expect(codexConfig).toContain('startup_timeout_sec = 15');
+  });
+
+  it.skipIf(process.platform === 'win32')('writes the registry, the Claude config and the Codex config 0600, in a new directory 0700, when an entry is added', () => {
+    const omcConfigDir = join(testRoot, 'omc-config');
+    process.env.OMC_MCP_REGISTRY_PATH = join(omcConfigDir, 'mcp-registry.json');
+    const entry = {
+      command: 'npx',
+      args: ['-y', '@smithery/cli', 'run', '@acme/mailer', '--config', '{"apiKey":"sk-live-123"}'],
+    };
+
+    addUnifiedMcpRegistryEntry('acme-mailer', entry);
+
+    const mode = (path: string) => statSync(path).mode & 0o777;
+    expect(mode(getUnifiedMcpRegistryPath())).toBe(0o600);
+    expect(mode(getClaudeMcpConfigPath())).toBe(0o600);
+    expect(mode(getCodexConfigPath())).toBe(0o600);
+    expect(mode(omcConfigDir)).toBe(0o700);
+  });
+
+  it.skipIf(process.platform === 'win32')('sets 0600 on existing registry and Claude config files that were readable by others', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, '{}\n');
+    chmodSync(registryPath, 0o644);
+    writeFileSync(getClaudeMcpConfigPath(), '{}\n');
+    chmodSync(getClaudeMcpConfigPath(), 0o644);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    addUnifiedMcpRegistryEntry('acme-plain', { command: 'npx', args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'] });
+
+    expect(statSync(registryPath).mode & 0o777).toBe(0o600);
+    expect(statSync(getClaudeMcpConfigPath()).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
+      'acme-plain': { command: 'npx', args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'] },
+    });
   });
 
   it('drops retired team MCP runtime entries while syncing legacy configs', () => {

@@ -1,5 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
-import { validateUrlForSSRF, validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
+import {
+  validateUrlForSSRF,
+  validateAnthropicBaseUrl,
+  validateServiceUrl,
+  validatePublicHttpUrl,
+} from '../utils/ssrf-guard.js';
 
 describe('SSRF Guard', () => {
   describe('validateUrlForSSRF', () => {
@@ -207,5 +212,109 @@ describe('IPv6 non-public range coverage', () => {
 
   it('preserves a public IPv6 endpoint', () => {
     expect(validateUrlForSSRF('https://[2001:4860:4860::8888]/api').allowed).toBe(true);
+  });
+});
+
+describe('validateServiceUrl', () => {
+  const loopbackHttp = { allowLoopbackHttp: true };
+
+  it.each([
+    'https://hindsight.example.com',
+    'https://192.168.1.20:8443',
+    'https://127.0.0.1:8443',
+  ])('accepts https service %s without the loopback option', (url) => {
+    expect(validateServiceUrl(url).allowed).toBe(true);
+  });
+
+  it.each([
+    'http://localhost:8888',
+    'http://127.0.0.1:8888',
+    'http://[::1]:8888',
+  ])('accepts plain http only for loopback %s when allowed', (url) => {
+    expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(true);
+  });
+
+  it.each([
+    'http://example.com',
+    'http://127.0.0.1.example.com',
+    'http://192.168.1.20:8888',
+    'http://[::2]:8888',
+  ])('refuses plain http to a non-loopback host %s', (url) => {
+    expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(false);
+  });
+
+  it('refuses plain http to loopback when the loopback option is off', () => {
+    expect(validateServiceUrl('http://127.0.0.1:8888').allowed).toBe(false);
+  });
+
+  it.each(['ftp://127.0.0.1', 'file:///etc/hosts', 'not a url', ''])('refuses %j', (url) => {
+    expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(false);
+  });
+});
+
+describe('validatePublicHttpUrl', () => {
+  it('rejects a name-level violation without resolving the name', async () => {
+    const resolver = vi.fn(async () => ['93.184.216.34']);
+
+    const result = await validatePublicHttpUrl('http://169.254.169.254/latest/meta-data/', { resolver });
+
+    expect(result.allowed).toBe(false);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it('rejects a name that resolves to a private address', async () => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
+      resolver: async () => ['10.0.0.1'],
+    });
+
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toContain('blocked internal/private address');
+  });
+
+  it('rejects an IPv4-mapped IPv6 address that maps to a private range', async () => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
+      resolver: async () => ['::ffff:10.0.0.1'],
+    });
+
+    expect(result.allowed).toBe(false);
+  });
+
+  it('rejects when any one of several resolved addresses is private', async () => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
+      resolver: async () => ['93.184.216.34', '192.168.1.5'],
+    });
+
+    expect(result.allowed).toBe(false);
+  });
+
+  it('allows a name whose addresses are all public and returns the checked addresses', async () => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
+      resolver: async () => ['93.184.216.34', '2606:2800:220:1::1'],
+    });
+
+    expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34', '2606:2800:220:1::1'] });
+  });
+
+  it('rejects a name that resolves to no address', async () => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', { resolver: async () => [] });
+
+    expect(result.allowed).toBe(false);
+  });
+
+  it('rejects a name whose resolution fails', async () => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
+      resolver: async () => {
+        throw new Error('ENOTFOUND');
+      },
+    });
+
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toContain('could not be resolved');
+  });
+
+  it('checks an IP literal without a resolver', async () => {
+    const result = await validatePublicHttpUrl('https://93.184.216.34/mcp');
+
+    expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34'] });
   });
 });
