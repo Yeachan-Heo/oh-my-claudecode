@@ -1,9 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
+import { lookup } from 'node:dns/promises';
 import {
   validateUrlForSSRF,
   validateAnthropicBaseUrl,
   validatePublicHttpUrl,
 } from '../utils/ssrf-guard.js';
+
+vi.mock('node:dns/promises', () => ({ lookup: vi.fn() }));
 
 describe('SSRF Guard', () => {
   describe('validateUrlForSSRF', () => {
@@ -274,9 +277,59 @@ describe('validatePublicHttpUrl', () => {
     expect(result.reason).toContain('could not be resolved');
   });
 
+  it.each([
+    '100.100.100.200',
+    '192.0.0.5',
+    '192.0.2.7',
+    '198.18.0.1',
+    '198.51.100.9',
+    '203.0.113.9',
+    '240.0.0.1',
+    '255.255.255.255',
+    '127.0.0.1',
+    '::1',
+    'fd00::1',
+    'fe80::1',
+    '64:ff9b::7f00:1',
+    '2002:c000:201::1',
+    '2001:db8::1',
+    '100::1',
+    '::7f00:1',
+    '::ffff:7f00:1',
+  ])('rejects a name that resolves to the non-public address %s', async (address) => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', { resolver: async () => [address] });
+
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toContain('blocked internal/private address');
+  });
+
   it('checks an IP literal without a resolver', async () => {
     const result = await validatePublicHttpUrl('https://93.184.216.34/mcp');
 
+    expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34'] });
+  });
+
+  it('does not resolve an IP literal, even when a resolver is given', async () => {
+    const resolver = vi.fn(async () => ['93.184.216.34']);
+
+    const result = await validatePublicHttpUrl('https://93.184.216.34/mcp', { resolver });
+
+    expect(resolver).not.toHaveBeenCalled();
+    expect(result.allowed).toBe(true);
+  });
+
+  it('takes a bracketed public IPv6 literal without the brackets', async () => {
+    const result = await validatePublicHttpUrl('https://[2606:2800:220:1::1]/mcp');
+
+    expect(result).toEqual({ allowed: true, addresses: ['2606:2800:220:1::1'] });
+  });
+
+  it('resolves a name with the default resolver, all addresses and verbatim, and checks them', async () => {
+    vi.mocked(lookup).mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
+
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp');
+
+    expect(lookup).toHaveBeenCalledWith('mcp.example.com', { all: true, verbatim: true });
     expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34'] });
   });
 });
