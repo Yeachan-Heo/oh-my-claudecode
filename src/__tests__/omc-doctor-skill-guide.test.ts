@@ -246,6 +246,12 @@ describe.skipIf(!posix)('omc-doctor: the secret scanner hint runs only with OMC_
     }
   });
 
+  test('the skill reads the switch before it prints the guide section, and a silent run is not a skipped step', () => {
+    expect(heading('Step 9: Check for a Secret Scanner')).toContain('printenv OMC_SECRET_HINT');
+    expect(heading('Step 9: Check for a Secret Scanner')).toContain('print no guide section');
+    expect(read('skills/deepinit/SKILL.md')).toContain('ends at its first line, without a hint and without a node call');
+  });
+
   test('with the switch unset or 0, each block exits 0, prints nothing and makes no node call', () => {
     for (const [label, block] of hintBlocks) {
       for (const value of [undefined, '0']) {
