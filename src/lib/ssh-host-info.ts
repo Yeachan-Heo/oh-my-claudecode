@@ -34,23 +34,39 @@ export const HOST_INFO_MARKER = 'OMC_HOSTINFO|';
 export const HOST_INFO_PROBE_COMMAND =
   `echo "${HOST_INFO_MARKER}$OSTYPE|$SHELL|$BASH_VERSION" 2>/dev/null || echo "${HOST_INFO_MARKER}%OS%|%COMSPEC%|"`;
 
+/** Every PowerShell probe line starts with this marker, followed by the major version of PowerShell. */
+export const POWERSHELL_PROBE_MARKER = 'omc-ps:';
+
+/**
+ * The second probe, run only when the POSIX probe gives no answer: a PowerShell host runs it, and it fails to parse the
+ * POSIX probe (Windows PowerShell 5.1) or expands no POSIX variable (PowerShell 7).
+ */
+export const POWERSHELL_PROBE_COMMAND = `Write-Output "${POWERSHELL_PROBE_MARKER}$($PSVersionTable.PSVersion.Major)"`;
+
 const OS_VALUES: readonly string[] = ['windows', 'macos', 'linux', 'unknown'];
 const SHELL_VALUES: readonly string[] = ['bash', 'zsh', 'powershell', 'cmd', 'sh', 'unknown'];
 
-/**
- * Classifies the marked line of the probe output. Returns undefined when no line carries the marker. Unexpanded POSIX
- * variables mean a Windows host.
- */
-export function classifyHostInfo(output: string): SshHostInfo | undefined {
+/** The rest of the first line of the output that starts with the marker, or undefined when no line does. */
+function markedLine(output: string, marker: string): string | undefined {
   const marked = output
     .split('\n')
     .map((candidate) => candidate.trim())
-    .find((candidate) => candidate.startsWith(HOST_INFO_MARKER));
-  if (marked === undefined) return undefined;
-  const line = marked.slice(HOST_INFO_MARKER.length);
+    .find((candidate) => candidate.startsWith(marker));
+  return marked === undefined ? undefined : marked.slice(marker.length);
+}
+
+/**
+ * Classifies the marked line of the probe output. Returns undefined when no line carries the marker, and when the line has
+ * neither an OS nor a shell (a PowerShell 7 host expands no POSIX variable and prints only separators). Unexpanded POSIX
+ * variables mean a Windows host.
+ */
+export function classifyHostInfo(output: string): SshHostInfo | undefined {
+  const line = markedLine(output, HOST_INFO_MARKER);
+  if (line === undefined) return undefined;
   const [osPart = '', shellPart = ''] = line.split('|');
   const os = osPart.trim().toLowerCase();
   const shell = shellPart.trim().toLowerCase();
+  if (os === '' && shell === '') return undefined;
   const cmdEcho = line.includes('%OS%') || line.includes('%COMSPEC%');
   const unexpandedPosix = /\$(OSTYPE|SHELL|BASH_VERSION)/.test(line);
   const windows =
@@ -73,6 +89,16 @@ export function classifyHostInfo(output: string): SshHostInfo | undefined {
   else if (basename(shell.replace(/\\/g, '/')) === 'sh') shellKind = 'sh';
 
   return { os: osKind, shell: shellKind };
+}
+
+/**
+ * Classifies the output of the PowerShell probe: the major version after the marker. A PowerShell host is taken as Windows,
+ * which is where ssh_exec quotes the working directory for PowerShell.
+ */
+export function classifyPowerShellProbe(output: string): SshHostInfo | undefined {
+  const version = markedLine(output, POWERSHELL_PROBE_MARKER);
+  if (version === undefined || !/^\d+$/.test(version)) return undefined;
+  return { os: 'windows', shell: 'powershell' };
 }
 
 /** The state file of one host. The identity is the registry name, the address, the user and the port. */

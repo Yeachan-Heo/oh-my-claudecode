@@ -8,7 +8,9 @@ import { z } from 'zod';
 import { loadSshHosts, notifySshHostsChanged, sshTargetArgs, type SshHostEntry } from '../lib/ssh-hosts.js';
 import {
   classifyHostInfo,
+  classifyPowerShellProbe,
   HOST_INFO_PROBE_COMMAND,
+  POWERSHELL_PROBE_COMMAND,
   readSshHostInfo,
   writeSshHostInfo,
 } from '../lib/ssh-host-info.js';
@@ -149,7 +151,12 @@ async function sshExecHandler(args: unknown): Promise<ToolResult> {
   if (readSshHostInfo(host) === undefined) {
     const probe = await runSsh([...sshTargetArgs(host), HOST_INFO_PROBE_COMMAND], PROBE_TIMEOUT_MS);
     if (probe.exitCode === SSH_CONNECT_FAILED) return toolError(connectFailureMessage(name, probe.stderr));
-    const info = probe.exitCode === 0 ? classifyHostInfo(probe.stdout) : undefined;
+    let info = probe.exitCode === 0 ? classifyHostInfo(probe.stdout) : undefined;
+    if (info === undefined) {
+      // No answer to the POSIX probe: a PowerShell host runs this one instead.
+      const powerShell = await runSsh([...sshTargetArgs(host), POWERSHELL_PROBE_COMMAND], PROBE_TIMEOUT_MS);
+      info = powerShell.exitCode === 0 ? classifyPowerShellProbe(powerShell.stdout) : undefined;
+    }
     if (info !== undefined) {
       writeSshHostInfo(host, info);
       notifySshHostsChanged();
