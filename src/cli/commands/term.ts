@@ -16,6 +16,7 @@ import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HISTORY_LINES = 20;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DOTS = 5;
@@ -130,12 +131,21 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
   const file = join(termDir(), 'sessions.json');
   const sessions = readSessions(file);
   const known = Object.prototype.hasOwnProperty.call(sessions, name) ? sessions[name] : undefined;
+  if (known && (typeof known.id !== 'string' || !UUID_PATTERN.test(known.id) || typeof known.cwd !== 'string')) {
+    throw new Error(`${file} has an invalid entry for "${name}"; remove that entry to start a new conversation`);
+  }
+  if (known && !existsSync(known.cwd)) {
+    throw new Error(
+      `session "${name}" was started in ${known.cwd}, which no longer exists; remove its entry from ${file} to start a new conversation`,
+    );
+  }
   const prompt = promptText(text, options.includeHistory === true);
   const uuid = known?.id ?? randomUUID();
   const cwd = known?.cwd ?? process.cwd();
+  // The prompt follows `--` so that text which starts with `-` is never read as an option.
   const args = known
-    ? ['-p', prompt, '--resume', uuid, '--output-format', 'json']
-    : ['-p', prompt, '--session-id', uuid, '--name', name, '--output-format', 'json'];
+    ? ['-p', '--resume', uuid, '--output-format', 'json', '--', prompt]
+    : ['-p', '--session-id', uuid, '--name', name, '--output-format', 'json', '--', prompt];
   const answer = parseAnswer(await askClaude(args, cwd));
   mkdirSync(termDir(), { recursive: true });
   atomicWriteFileSync(join(termDir(), `${name}.seg`), renderTermSegment(name, answer));
@@ -146,21 +156,36 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
 /**
  * Adds the name's entry to sessions.json. The file is read again under its lock: other shells may have added entries
  * while claude ran, and writing back the copy read before the run would drop them. An entry that another run added
- * for the same name is kept, so the next run resumes that conversation.
+ * for the same name is kept, so the next run resumes that conversation. The answer has already been printed when this
+ * runs, so a failure here is a warning, not an exit 1: the user keeps the answer and learns which conversation is
+ * recorded.
  */
 function recordSession(file: string, name: string, entry: SessionEntry): void {
-  const locked = withStateFileMutationLock(
-    file,
-    () => {
-      const current = readSessions(file);
-      if (!Object.prototype.hasOwnProperty.call(current, name)) {
+  try {
+    const locked = withStateFileMutationLock(
+      file,
+      () => {
+        const current = readSessions(file);
+        if (Object.prototype.hasOwnProperty.call(current, name)) {
+          if (current[name].id !== entry.id) {
+            process.stderr.write(
+              `omc term: "${name}" was also started by another run; later runs use ${current[name].id}, this answer belongs to ${entry.id}\n`,
+            );
+          }
+          return;
+        }
         current[name] = entry;
         atomicWriteJsonSync(file, current);
-      }
-    },
-    true,
-  );
-  if (!locked.acquired) throw new Error(`could not lock ${file}; run the command again`);
+      },
+      true,
+    );
+    if (!locked.acquired) {
+      process.stderr.write(`omc term: could not lock ${file}; "${name}" is not recorded and the next run starts a new conversation\n`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`omc term: could not record "${name}" in ${file} (${message}); the next run starts a new conversation\n`);
+  }
 }
 
 function contextWindow(): number {
@@ -196,6 +221,8 @@ const fishQuote = (value: string): string => `'${value.replace(/[\\']/g, '\\$&')
 const powershellQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
 const nuQuote = (value: string): string => `"${value.replace(/[\\"]/g, '\\$&')}"`;
 
+// The unknown-command handlers return 127 when omc itself is not on PATH (for example after a directory change that
+// removes it). Without that guard, running `omc` would fall back into the same handler and recurse.
 function posixInit(name: string, seg: string, handler: string | null): string {
   const lines = [
     `export OMC_TERM_SESSION=${posixQuote(name)}`,
@@ -204,7 +231,13 @@ function posixInit(name: string, seg: string, handler: string | null): string {
     '@o() { @omc "$@"; }',
   ];
   if (handler) {
-    lines.push(`${handler}() {`, `  echo ${posixQuote(NOTICE)} >&2`, '  omc term run -- "$*"', '}');
+    lines.push(
+      `${handler}() {`,
+      '  command -v omc >/dev/null 2>&1 || { echo "$1: command not found" >&2; return 127; }',
+      `  echo ${posixQuote(NOTICE)} >&2`,
+      '  omc term run -- "$*"',
+      '}',
+    );
   }
   return `${lines.join('\n')}\n`;
 }
@@ -217,7 +250,16 @@ function fishInit(name: string, seg: string, withDefault: boolean): string {
     'function @o; @omc $argv; end',
   ];
   if (withDefault) {
-    lines.push(`function fish_command_not_found; echo ${fishQuote(NOTICE)} >&2; omc term run -- "$argv"; end`);
+    lines.push(
+      'function fish_command_not_found',
+      '  if not type -q omc',
+      '    echo "$argv[1]: command not found" >&2',
+      '    return 127',
+      '  end',
+      `  echo ${fishQuote(NOTICE)} >&2`,
+      '  omc term run -- "$argv"',
+      'end',
+    );
   }
   return `${lines.join('\n')}\n`;
 }
@@ -233,6 +275,7 @@ function powershellInit(name: string, seg: string, withDefault: boolean): string
     lines.push(
       '$ExecutionContext.InvokeCommand.CommandNotFoundAction = {',
       '  param($CommandName, $CommandLookupEventArgs)',
+      '  if (-not (Get-Command omc -ErrorAction SilentlyContinue)) { return }',
       '  $CommandLookupEventArgs.CommandScriptBlock = {',
       '    $text = (@($CommandName) + @($args) | ForEach-Object { "$_" }) -join " "',
       `    [Console]::Error.WriteLine(${powershellQuote(NOTICE)})`,
@@ -255,10 +298,14 @@ function nuInit(name: string, seg: string, withDefault: boolean): string {
   if (withDefault) {
     lines.push(
       '$env.config.hooks.command_not_found = {|command_name|',
-      "  let prompt = (try { commandline | str trim } catch { $command_name })",
-      `  print --stderr ${nuQuote(NOTICE)}`,
-      '  ^omc term run -- $prompt',
-      '  null',
+      '  if (which omc | is-empty) {',
+      '    null',
+      '  } else {',
+      "    let prompt = (try { commandline | str trim } catch { $command_name })",
+      `    print --stderr ${nuQuote(NOTICE)}`,
+      '    ^omc term run -- $prompt',
+      '    null',
+      '  }',
       '}',
     );
   }
