@@ -49,6 +49,7 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
+import { globToRegExp } from './glob.mjs';
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
@@ -114,32 +115,8 @@ function resolveMode(cfg) {
   return mode === 'deny' || mode === 'warn' ? mode : DEFAULT_MODE;
 }
 
-// Minimal glob support: `*` within a segment, `**` across segments. Patterns are
-// matched against both the cwd-relative and the absolute path so a user can write
+// Patterns are matched against both the cwd-relative and the absolute path so a user can write
 // either form in config.
-function globToRegExp(pattern) {
-  let out = '';
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        out += '.*';
-        i++;
-        if (pattern[i + 1] === '/') i++;
-      } else {
-        out += '[^/]*';
-      }
-      continue;
-    }
-    if (ch === '?') {
-      out += '[^/]';
-      continue;
-    }
-    out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`^${out}$`);
-}
-
 function isAllowlisted(cfg, absolutePath, cwd) {
   const patterns = Array.isArray(cfg?.allowPaths) ? cfg.allowPaths : [];
   if (patterns.length === 0) return false;
