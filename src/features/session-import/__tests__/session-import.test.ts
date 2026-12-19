@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync,
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parseClaudeCodeTranscript, parseClaudeExport } from '../claude.js';
 import { detectSessionFormat } from '../detect.js';
 import { boundDocumentBody, renderImportDocument } from '../render.js';
 import { queuePendingImport } from '../pending.js';
@@ -43,6 +44,20 @@ describe('session import: detection', () => {
     expect(detectSessionFormat(codexRollout(), undefined)).toEqual({ provider: 'codex', format: 'codex-rollout-jsonl' });
     const claude = '{"type":"user","sessionId":"s1","message":{"role":"user","content":"hi"}}\n';
     expect(detectSessionFormat(claude, undefined)).toEqual({ provider: 'claude', format: 'claude-code-jsonl' });
+  });
+
+  it('detects a Claude transcript that starts with more than 32 summary records', () => {
+    const summaries = Array.from({ length: 40 }, (_, index) => ({ type: 'summary', summary: `Earlier work ${index}`, leafUuid: `leaf-${index}` }));
+    const text = rolloutLines([...summaries, { type: 'user', sessionId: 'cc-long', message: { role: 'user', content: 'question' } }]);
+
+    expect(detectSessionFormat(text, undefined)).toEqual({ provider: 'claude', format: 'claude-code-jsonl' });
+  });
+
+  it('detects a Claude transcript that starts with more than 32 bookkeeping records before its first turn', () => {
+    const bookkeeping = Array.from({ length: 40 }, (_, index) => ({ type: 'file-history-snapshot', messageId: `m-${index}`, snapshot: {} }));
+    const text = rolloutLines([...bookkeeping, { type: 'user', sessionId: 'cc-late', message: { role: 'user', content: 'question' } }]);
+
+    expect(detectSessionFormat(text, undefined)).toEqual({ provider: 'claude', format: 'claude-code-jsonl' });
   });
 
   it('fails closed on a source that matches no supported envelope, and on a provider that does not match the source', () => {
@@ -409,6 +424,78 @@ describe('session import: Claude', () => {
     const result = importSessionFile(source, { importsDir });
 
     expect(result).toMatchObject({ messages: 2, quarantined: 0 });
+  });
+
+  it('skips meta and sidechain entries, takes the summary as the title, and counts every record it maps', () => {
+    const text = rolloutLines([
+      { type: 'summary', summary: 'Fix the parser', leafUuid: 'leaf-1' },
+      { type: 'user', sessionId: 'cc-meta', isMeta: true, message: { role: 'user', content: 'META-ONLY caveat text' } },
+      { type: 'user', sessionId: 'cc-meta', message: { role: 'user', content: 'visible question' } },
+      { type: 'assistant', sessionId: 'cc-meta', isSidechain: true, message: { role: 'assistant', content: [{ type: 'text', text: 'SIDECHAIN subagent text' }] } },
+      { type: 'assistant', sessionId: 'cc-meta', message: { role: 'assistant', content: [{ type: 'text', text: 'visible answer' }] } },
+    ]);
+
+    const parsed = parseClaudeCodeTranscript(text);
+
+    expect(parsed.conversation.title).toBe('Fix the parser');
+    expect(parsed.conversation.messages.map((message) => message.text)).toEqual(['visible question', 'visible answer']);
+    expect(parsed.mapped).toBe(5);
+  });
+
+  it('quarantines a malformed line of a Claude transcript as invalid_json and keeps the rest of the conversation', () => {
+    const text = `not json\n${rolloutLines([{ type: 'user', sessionId: 'cc-bad', message: { role: 'user', content: 'still here' } }])}`;
+
+    const parsed = parseClaudeCodeTranscript(text);
+
+    expect(parsed.quarantine.map((record) => record.reason)).toEqual(['invalid_json']);
+    expect(parsed.conversation.messages.map((message) => message.text)).toEqual(['still here']);
+  });
+
+  it('quarantines a non-object chat message as missing_fields and one with an unknown sender as unknown_record', () => {
+    const text = JSON.stringify({
+      uuid: 'conv-odd',
+      name: 'Odd',
+      chat_messages: [null, { sender: 'system', text: 'SYSTEM text' }, { sender: 'human', text: 'kept question' }],
+    });
+
+    const parsed = parseClaudeExport(text, undefined);
+
+    expect(parsed.quarantine.map((record) => record.reason)).toEqual(['missing_fields', 'unknown_record']);
+    expect(parsed.conversation.messages.map((message) => message.text)).toEqual(['kept question']);
+  });
+
+  it('refuses an unknown --conversation id with invalid_request', () => {
+    const source = exportFile(root);
+
+    expect(() => importSessionFile(source, { importsDir, conversationId: 'conv-zzz' })).toThrow(
+      expect.objectContaining({ code: 'invalid_request' }),
+    );
+  });
+
+  it('lists at most 20 conversations of a long export, with names masked and free of control characters', () => {
+    const source = join(root, 'many-conversations.json');
+    const conversations = Array.from({ length: 50 }, (_, index) => ({
+      uuid: `conv-${String(index).padStart(3, '0')}`,
+      name: index === 0 ? `\u001b[31m${KEY} ${'long title '.repeat(40)}\u001b[0m` : `Chat ${index}`,
+      chat_messages: [{ sender: 'human', text: 'hello' }],
+    }));
+    writeFileSync(source, JSON.stringify(conversations));
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(SessionImportError);
+    const message = (caught as SessionImportError).message;
+    expect((caught as SessionImportError).code).toBe('conversation_required');
+    expect(message.length).toBeLessThan(4000);
+    expect(message).toContain('conv-000');
+    expect(message).toContain('and 30 more');
+    expect(message).not.toContain('\u001b');
+    expect(message).not.toContain(KEY);
   });
 
   const exportFile = (root: string): string => {
