@@ -63,6 +63,7 @@ const root = process.env.FAKE_ROOT;
 const port = Number(argv.find((a) => a.startsWith('--remote-debugging-port=')).split('=')[1]);
 fs.appendFileSync(path.join(root, 'chrome-starts.log'), JSON.stringify(argv) + '\\n');
 fs.writeFileSync(path.join(root, 'chrome-argv.json'), JSON.stringify(argv));
+fs.writeFileSync(path.join(root, 'chrome-pid.txt'), String(process.pid));
 const server = http.createServer((req, res) => {
   if (req.url === '/json/version') {
     res.setHeader('content-type', 'application/json');
@@ -402,7 +403,7 @@ describe('launcher run, enable, disable, doctor', () => {
     const exited = new Promise<number | null>((resolveExit) => shell.on('exit', (code) => resolveExit(code)));
     await waitFor(() => existsSync(join(sb.root, 'npx-pa.json')) && existsSync(join(sb.root, 'npx-pb.json')));
     await waitFor(() => existsSync(join(sb.root, 'pid-a')) && existsSync(join(sb.root, 'pid-b')));
-    const chromePid = stateFile(sb).chromePid;
+    const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
     const pidA = Number(readFileSync(join(sb.root, 'pid-a'), 'utf8'));
 
     writeFileSync(join(sb.root, 'release-pa'), '');
