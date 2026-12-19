@@ -223,14 +223,13 @@ program
   });
 
 /**
- * Adapt command - Read adapter evidence (herdr, openclaw, hermes)
+ * Adapt command - Read adapter evidence (herdr, openclaw)
  */
 program
   .command('adapt <target> <op>')
   .description(`Read adapter evidence: <target> ${ADAPT_TARGETS.join('|')}, <op> ${ADAPT_OPS.join('|')}`)
   .option('--json', 'Print JSON')
-  .option('--write', 'With init: write the adapter manifest under the OMC state root')
-  .action(async (target: string, op: string, options: { json?: boolean; write?: boolean }) => {
+  .action(async (target: string, op: string, options: { json?: boolean }) => {
     process.exitCode = await adaptCommand(target, op, options);
   });
 

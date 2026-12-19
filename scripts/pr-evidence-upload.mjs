@@ -263,6 +263,7 @@ export async function probePrEvidence({
   stderr = process.stderr,
 }) {
   try {
+    if (env[SWITCH] !== '1') throw fail(EXIT.switchOff, `set ${SWITCH}=1 to probe the evidence upload`);
     const base = new URL(baseUrl);
     const pathName = pullPath(prUrl, base);
     const cookie = readCookie(env[COOKIE_FILE]);

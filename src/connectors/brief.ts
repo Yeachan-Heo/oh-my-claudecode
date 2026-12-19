@@ -6,7 +6,7 @@
  * Cards whose boundary is private_needs_review or forbidden are left out: the brief never carries private material.
  */
 
-import type { EvidenceCard } from './evidence-card.js';
+import type { EvidenceCard } from './signal-card.js';
 
 export const BRIEF_STOP_CONDITIONS = [
   'account boundary unclear',

@@ -1101,8 +1101,8 @@ With the switch on, the existing hooks report, each within a 250 ms budget:
 |-------|--------|----------------|
 | UserPromptSubmit | `keyword-detector.mjs` | `working` |
 | PostToolUse | `post-tool-verifier.mjs` | `working` |
-| SessionStart | `session-start.mjs` | `working` |
-| PermissionRequest | `permission-handler.mjs` | `blocked` |
+| SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact` |
+| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request only (the registered matcher is `Bash`); other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`) |
 | Stop | `persistent-mode.mjs` | `working` when the Stop output blocks the stop, `idle` otherwise |
 | SessionEnd | `session-end.mjs` | release the pane when no workflow is active, `idle` otherwise |
 

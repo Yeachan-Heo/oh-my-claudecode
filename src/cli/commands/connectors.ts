@@ -22,7 +22,7 @@ import {
   type PublishConsent,
   type PublishDraft,
 } from '../../connectors/publish-gate.js';
-import { appendEvidenceCards, readEvidenceCards, type EvidenceCard } from '../../connectors/evidence-card.js';
+import { appendEvidenceCards, readEvidenceCards, type EvidenceCard } from '../../connectors/signal-card.js';
 import {
   commentsSince,
   GhError,

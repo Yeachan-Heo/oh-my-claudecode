@@ -45,6 +45,8 @@ export function herdrBridgeEnabled(env = process.env) {
 export function mapLifecycleState(event, input = {}) {
   switch (event) {
     case 'SessionStart':
+      // startup, resume and clear leave the session waiting for its first prompt; only a compaction runs mid-turn.
+      return { state: input.source === 'compact' ? 'working' : 'idle' };
     case 'UserPromptSubmit':
     case 'PostToolUse':
       return { state: 'working' };

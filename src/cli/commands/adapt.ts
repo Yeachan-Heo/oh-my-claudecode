@@ -1,14 +1,13 @@
 /**
- * `omc adapt <target> <op>`: evidence about the adapter targets (herdr,
- * openclaw, hermes). Every op reads only, except `init --write`, which records
- * one manifest under <OMC state root>/adapters/<target>/ and nothing else.
+ * `omc adapt <target> <op>`: read-only evidence about the adapter targets (herdr,
+ * openclaw). Every op only reads; nothing is written.
  *
  * Each capability names its owner: `omc-owned` (OMC writes and reads it),
  * `shared-contract` (the target's documented protocol) or `target-observed`
  * (seen in the target's environment; not confirmed by the target itself).
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   herdrBridgeEnabled,
@@ -19,8 +18,8 @@ import {
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
-export const ADAPT_TARGETS = ['herdr', 'openclaw', 'hermes'] as const;
-export const ADAPT_OPS = ['probe', 'status', 'init', 'envelope', 'doctor'] as const;
+export const ADAPT_TARGETS = ['herdr', 'openclaw'] as const;
+export const ADAPT_OPS = ['probe', 'status', 'envelope', 'doctor'] as const;
 
 export type AdaptTarget = (typeof ADAPT_TARGETS)[number];
 export type AdaptOp = (typeof ADAPT_OPS)[number];
@@ -28,7 +27,6 @@ export type CapabilityOwner = 'omc-owned' | 'shared-contract' | 'target-observed
 
 export interface AdaptOptions {
   json?: boolean;
-  write?: boolean;
   cwd?: string;
 }
 
@@ -53,11 +51,6 @@ const CAPABILITIES: Record<AdaptTarget, Capability[]> = {
     { name: 'gate', owner: 'omc-owned', note: 'OMC_OPENCLAW=1 turns the OpenClaw hooks on' },
     { name: 'config-file', owner: 'omc-owned', note: 'OMC_OPENCLAW_CONFIG, or omc_config.openclaw.json in the Claude config dir' },
     { name: 'gateway-delivery', owner: 'target-observed', note: 'not confirmed on the OpenClaw side' },
-  ],
-  hermes: [
-    { name: 'home-directory', owner: 'target-observed', note: 'HERMES_HOME; read only' },
-    { name: 'file-list', owner: 'target-observed', note: 'top-level names under HERMES_HOME' },
-    { name: 'acp-and-session-store', owner: 'target-observed', note: 'not checked against Hermes code; this version reports presence only' },
   ],
 };
 
@@ -104,23 +97,8 @@ function openclawReport(env: NodeJS.ProcessEnv): Record<string, unknown> {
   };
 }
 
-function hermesReport(env: NodeJS.ProcessEnv): Record<string, unknown> {
-  const home = env.HERMES_HOME?.trim() || null;
-  const present = home !== null && existsSync(home) && statSync(home).isDirectory();
-  const entries = home !== null && present ? readdirSync(home).sort().slice(0, 64) : [];
-  return {
-    target: 'hermes',
-    home,
-    present,
-    entries,
-    capabilities: CAPABILITIES.hermes,
-  };
-}
-
 function reportFor(target: AdaptTarget, env: NodeJS.ProcessEnv, stateRoot: string): Record<string, unknown> {
-  if (target === 'herdr') return herdrReport(env, stateRoot);
-  if (target === 'openclaw') return openclawReport(env);
-  return hermesReport(env);
+  return target === 'herdr' ? herdrReport(env, stateRoot) : openclawReport(env);
 }
 
 function doctorChecks(target: AdaptTarget, report: Record<string, unknown>, stateRoot: string): Check[] {
@@ -134,13 +112,10 @@ function doctorChecks(target: AdaptTarget, report: Record<string, unknown>, stat
       { name: 'state-root', ok: existsSync(stateRoot), detail: stateRoot },
     ];
   }
-  if (target === 'openclaw') {
-    return [
-      { name: 'gate', ok: report.gate === 'on', detail: 'OMC_OPENCLAW=1' },
-      { name: 'config', ok: report.configPresent === true, detail: String(report.configPath) },
-    ];
-  }
-  return [{ name: 'home', ok: report.present === true, detail: String(report.home ?? 'HERMES_HOME is not set') }];
+  return [
+    { name: 'gate', ok: report.gate === 'on', detail: 'OMC_OPENCLAW=1' },
+    { name: 'config', ok: report.configPresent === true, detail: String(report.configPath) },
+  ];
 }
 
 function printValue(value: unknown, json: boolean | undefined): void {
@@ -184,18 +159,5 @@ export async function adaptCommand(target: string, op: string, options: AdaptOpt
     case 'doctor':
       printValue({ target: adaptTarget, checks: doctorChecks(adaptTarget, report, stateRoot) }, options.json);
       return 0;
-    case 'init': {
-      const dir = join(stateRoot, 'adapters', adaptTarget);
-      const manifest = { schema: ENVELOPE_SCHEMA, target: adaptTarget, capabilities };
-      if (!options.write) {
-        printValue({ target: adaptTarget, wouldWrite: join(dir, 'adapter.json'), manifest }, options.json);
-        return 0;
-      }
-      mkdirSync(dir, { recursive: true });
-      const file = join(dir, 'adapter.json');
-      writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-      printValue({ target: adaptTarget, written: file }, options.json);
-      return 0;
-    }
   }
 }
