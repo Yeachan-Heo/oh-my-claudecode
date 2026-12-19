@@ -13,11 +13,13 @@ describe('omc watch comments', () => {
   let previousWatch: string | undefined;
   let previousChannel: string | undefined;
   let previousTmuxPane: string | undefined;
+  let previousTmux: string | undefined;
 
   beforeEach(() => {
     previousWatch = process.env.OMC_WATCH;
     previousChannel = process.env.OMC_CHANNEL;
     previousTmuxPane = process.env.TMUX_PANE;
+    previousTmux = process.env.TMUX;
     delete process.env.OMC_WATCH;
     delete process.env.OMC_CHANNEL;
     process.exitCode = undefined;
@@ -31,6 +33,8 @@ describe('omc watch comments', () => {
     else process.env.OMC_CHANNEL = previousChannel;
     if (previousTmuxPane === undefined) delete process.env.TMUX_PANE;
     else process.env.TMUX_PANE = previousTmuxPane;
+    if (previousTmux === undefined) delete process.env.TMUX;
+    else process.env.TMUX = previousTmux;
     process.exitCode = undefined;
     vi.restoreAllMocks();
   });
@@ -40,6 +44,8 @@ describe('omc watch comments', () => {
     vi.mocked(watch.startAiCommentWatch).mockClear();
     vi.mocked(watch.deliverToTmuxPane).mockClear();
     process.env.OMC_WATCH = '1';
+    // Inside tmux: the pane of the watcher is TMUX_PANE, the pane the current code would type into.
+    process.env.TMUX = '/tmp/tmux-1000/default,1234,0';
     process.env.TMUX_PANE = '%4';
 
     await watchCommand().parseAsync(['comments'], { from: 'user' });
