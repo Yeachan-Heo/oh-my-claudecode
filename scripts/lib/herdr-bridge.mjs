@@ -362,16 +362,16 @@ function sessionOwnerPid(env) {
  * Record that this OMC session owns the pane. A crash of the owner is what the record lets the next SessionStart see.
  */
 function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
-  // SessionEnd clears a record only for its own session, so a record without a session id could never be cleared. An event without a
-  // session id (a skipped or non-JSON Stop) leaves the pane's record as it is.
-  if (sessionId === undefined) return;
   const nowMs = Date.now();
   const path = herdrAuthorityPath(stateRoot, paneId);
   const existing = readJson(path);
+  // SessionEnd clears a record only for its own session, so an event without a session id (a skipped or non-JSON Stop) keeps the
+  // session of the record it finds. A record without a session id could never be cleared.
+  const owner = sessionId ?? existing?.session_id;
   // Every report would otherwise fsync the record again for an update of updated_at alone. Rewrite it when the owner changes or it is stale.
   const unchanged = existing !== null
     && existing.pane_id === paneId
-    && existing.session_id === sessionId
+    && existing.session_id === owner
     && existing.owner_pid === ownerPid
     && Date.parse(existing.updated_at) > nowMs - AUTHORITY_REFRESH_MS;
   if (unchanged) return;
@@ -381,7 +381,7 @@ function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
     pane_id: paneId,
     source: HERDR_BRIDGE_SOURCE,
     owner_pid: ownerPid,
-    session_id: sessionId,
+    session_id: owner,
     acquired_at: existing?.acquired_at ?? now,
     updated_at: now,
   }, null, 2)}\n`);
