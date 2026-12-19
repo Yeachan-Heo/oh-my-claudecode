@@ -1,6 +1,6 @@
 # Provider workers
 
-Provider workers run Claude Code sessions and `omc team` workers against an alternative endpoint that speaks the Anthropic API. The provider is configuration: a profile in `providers.jsonc` names the base URL, the key source, the model identifiers and the limits. Nothing in the tools is tied to one provider. A preset for one provider is in `examples/provider/zai.providers.jsonc` (see the last section).
+Provider workers run Claude Code sessions and `omc team` workers against an alternative endpoint that speaks the Anthropic API. The provider is configuration: a profile in `providers.jsonc` names the base URL, the key source, the model identifiers and the limits. Nothing in the tools is tied to one provider. Presets for providers are in `examples/provider/` (Z.ai, MiniMax, Synthetic; see the preset sections).
 
 This page is the reference for the provider tools. Each part of the feature adds its own chapter below.
 
@@ -39,6 +39,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `worker.mcp` | `none` or `inherit` | `none` | |
 | `worker.disableJev` | boolean | `true` | Sets `OMC_JEV=off` for worker environments. |
 | `worker.ruleFile` | path or null | null | Rule text appended to the worker prompt. |
+| `worker.baseUrl` | URL string or null | null | Endpoint of the provider workers when it differs from `baseUrl` (same rule as `baseUrl`). Workers use a running worker gateway of this profile, else this address directly. See "Worker endpoint" at the end. |
 | `launch.disableJevInPrintMode`, `launch.jevWithoutCompaction` | boolean | `false`, `false` | Switches for print-mode sessions. |
 | `envPassthrough.names`, `envPassthrough.prefixes` | string[] | `[]`, `[]` | Extra variables passed to executor environments. |
 | `limits.maxSessions` | integer | `4` | Concurrent sessions on this profile. |
@@ -441,6 +442,14 @@ provider-accounts.cjs disable --settings <file>
 
 `examples/provider/zai.providers.jsonc` holds the Z.ai coding endpoint: base URL `https://api.z.ai/api/anthropic`, models `glm-5.4[1m]` (opus and sonnet) and `glm-5.3-flash[1m]` (haiku), model prefix `glm-`, quota adapter `monitor-limits`, error codes 1308, 1310 (quota) and 1305 (throttle), and a 1000000-token context window. Choose the key source yourself. The preset contains no personal or machine-specific values.
 
+## Preset: MiniMax
+
+`examples/provider/minimax.providers.jsonc` holds the MiniMax endpoint over the Anthropic Messages API: base URL `https://api.minimax.io/anthropic`, model `MiniMax-M3` for every tier, model prefix `MiniMax-`. Choose the key source yourself. The preset contains no personal or machine-specific values.
+
+## Preset: Synthetic
+
+`examples/provider/synthetic.providers.jsonc` holds the Synthetic endpoint over the Anthropic Messages API: base URL `https://api.synthetic.new/anthropic` (no `/v1`), model `hf:MiniMaxAI/MiniMax-M3` for every tier, model prefix `hf:MiniMaxAI/`. Choose the key source yourself. The preset contains no personal or machine-specific values.
+
 ## Local proxy
 
 `scripts/provider/provider-proxy.mjs` is a small reverse proxy that sits between provider sessions and the provider. One background server runs per state directory. It never starts by itself, with one exception: the account session launcher (see Account sessions) runs `provider-proxy.mjs start` before it reads the gateway. Otherwise nothing changes until `provider-proxy.mjs start` is run, and tools that look for it (`lib/proxy-state.cjs`) use the provider directly when no live proxy exists.
@@ -479,6 +488,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | `--api-key-file` | key of the first account (`file`) | File that holds the key. |
 | `--api-key-env` | key of the first account (`env`) | Name of a variable in the server environment. |
 | `--state-dir` | `<profile stateDir>/proxy` | State directory (mode 0700). Required when no profile is used. |
+| `--role` | `interactive` | `interactive` runs the gateway of the sessions. `worker` runs the gateway of the provider workers: upstream `worker.baseUrl` (required), state directory `<profile stateDir>/proxy-worker`, and a free port unless `--port` or `OMC_PROVIDER_PROXY_PORT` is given. `OMC_PROVIDER_PROXY_DIR` pins the state directory of the interactive gateway only. |
 | `--port` | `33177` | Loopback port; `0` asks the OS for a free one. A fixed port is the default because long-lived clients cache the proxy URL. |
 | `--max-concurrency` | `4` | Requests in flight to the provider. Set it to the concurrent-request allowance of your plan. |
 | `--idle-timeout` | `0` | Seconds without a request in flight or arriving before the server stops; `0` = never. |
@@ -544,3 +554,21 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - It cannot make the provider faster or raise a plan allowance; it only keeps the number of concurrent requests at the configured limit and hides throttling that passes.
 - A provider error that means "no access" or "quota exhausted" is retried forever unless a non-retryable pattern recognizes it. Match the provider error code and not only its wording; a pattern that also matches an unrelated message just returns that answer immediately. An example set of patterns is in the example profile under `examples/provider/`.
 - The quota endpoint of a provider is not proxied specially.
+
+## Worker endpoint
+
+One model can be served from two addresses: one for the interactive sessions and one for the provider workers (for example a plan that limits the concurrent requests of one address). The choice is explicit and set in the profile; nothing classifies the traffic:
+
+```jsonc
+"profiles": {
+  "acme": {
+    "baseUrl": "https://i.example/anthropic",
+    "worker": { "baseUrl": "https://b.example/anthropic" }
+  }
+}
+```
+
+- Without `worker.baseUrl` (the default `null`) the workers use the same address as the sessions, exactly as before.
+- With `worker.baseUrl`, a provider worker uses, in this order: the test pair (`OMC_PROVIDER_BASE_URL`), a running worker gateway of the profile, and then `worker.baseUrl` itself without a gateway.
+- The worker gateway is started with `provider-proxy.mjs start --profile acme --role worker`. It keeps the FIFO gate, the retries and the account pool of the profile, but it has its own state directory and its own port, so it runs next to the interactive gateway. It is a second process with a second permit pool.
+- The address of `worker.baseUrl` follows the rule of `baseUrl`: `https`, or `http` for a loopback host only.
