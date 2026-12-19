@@ -1010,6 +1010,20 @@ const signature = (record) => JSON.stringify({ ...record, rev: undefined, folded
 // back, not from a held-up hook: the window is settled and the event is applied last. `record` is null when the events give no list;
 // `changed` is false when the file already holds what they give. A file that cannot be read gives no base: only a call that replaces
 // the list is saved (see nextList).
+// The gate states of the stored items (set by `omc gate check --tasks`) carried onto the items the events give. A call that is not yet
+// settled is replayed over the base on every fold, and its items have no state: without the carry a fresh call would reopen a gate.
+const gateKeyOf = (gate) => JSON.stringify({ type: gate.type, until: gate.until, id: gate.id, number: gate.number });
+function carryGateStates(stored, items) {
+  if (!Array.isArray(stored) || !Array.isArray(items)) return items;
+  const states = new Map();
+  for (const x of stored) if (x?.gate?.state) states.set(gateKeyOf(x.gate), x.gate.state);
+  return items.map((x) => {
+    if (!x.gate || x.gate.state) return x;
+    const state = states.get(gateKeyOf(x.gate));
+    return state ? { ...x, gate: { ...x.gate, state } } : x;
+  });
+}
+
 export function foldEvents(start, events, key, env, now = Date.now()) {
   const snap = start.record;
   const done = new Set(Array.isArray(snap?.folded) ? snap.folded : []);
@@ -1048,6 +1062,7 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   if (!atEnd.record) return { record: snap ?? null, broken: atEnd.broken, absorbed, changed: false, done, generation };
   const record = {
     ...listFields(atEnd.record),
+    items: carryGateStates(snap?.items, atEnd.record.items),
     base: atBase.record ? listFields(atBase.record) : null,
     base_name: atBase.record !== initial && toBase.length ? toBase[toBase.length - 1].name : marks.settledName,
     last_event_ms: newest,

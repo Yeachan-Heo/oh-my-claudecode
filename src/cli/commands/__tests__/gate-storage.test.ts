@@ -59,6 +59,17 @@ describe("omc gate check --tasks on the list storage", () => {
     expect(taskOf("Merge")?.gate?.state).toBe("failed");
   });
 
+  // A call of the last few minutes is not settled into the base yet: it is replayed over the base on every read, and the state must survive the replay.
+  it("keeps the state of a fresh call through later reads", () => {
+    const fresh = Date.now();
+    call({ items: [{ content: "Merge", status: "pending", gate: { type: "gh_pr", number: 7 } }] }, fresh);
+    runGateCheck({ runsRoot: join(root, "runs"), now: fresh, ghRunner: closedPr, tasksFile: list.listPath(SESSION, list.MAIN, env) as string });
+    expect(taskOf("Merge")?.gate?.state).toBe("failed");
+    expect(taskOf("Merge")?.gate?.state).toBe("failed");
+    call({ done: [1] }, fresh + 1);
+    expect(taskOf("Merge")?.gate?.state).toBe("failed");
+  });
+
   it("keeps the state of a gate sent again with the whole list", () => {
     call({ items: [{ content: "Merge", status: "pending", gate: { type: "gh_pr", number: 7 } }] });
     runGateCheck({ runsRoot: join(root, "runs"), now: NOW, ghRunner: mergedPr, tasksFile: list.listPath(SESSION, list.MAIN, env) as string });
