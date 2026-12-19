@@ -1,4 +1,4 @@
-/* global process, Buffer, URL */
+/* global process, Buffer, URL, fetch, setTimeout */
 // Batch engine, OpenAI-compatible wire: the CLI runs as a child against a loopback fake of the Files and Batches API.
 // The fake keeps every request; the engine uploads one JSONL file and creates one batch per attempt.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
