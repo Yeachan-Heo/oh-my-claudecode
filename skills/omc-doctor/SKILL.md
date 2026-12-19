@@ -202,11 +202,11 @@ Print guide section `step-8` with the Guide block above, then run the Jev comman
 
 ### Step 9: Check for a Secret Scanner
 
-Print guide section `step-9` with the Guide block above, then run the secret-scan-hint command of that section and report what it prints, as it says.
+Run this step only when `OMC_SECRET_HINT` is `1`; unset or any other value skips it. Print guide section `step-9` with the Guide block above, then run the secret-scan-hint command of that section and report what it prints, as it says.
 
 **Diagnosis**:
 - If it prints a recommendation: INFO - no trace of a secret scanner (pre-commit config, git hooks or baseline file) was found in the working directory's repository; show the printed text as it is. Never WARN or CRITICAL
-- If it prints nothing: OK (a scanner trace is there, the directory is not a git repository, or `OMC_SECRET_HINT` is not `1`, the default)
+- If it prints nothing: OK (a scanner trace is there, or the directory is not a git repository)
 
 ---
 
@@ -231,7 +231,7 @@ After running all checks, output a report:
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
-| Secret scanner hint (Step 9) | OK/INFO | ... |
+| Secret scanner hint (Step 9, only when run) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |
 | Legacy Commands (~/.claude/commands/) | OK/WARN | ... |
