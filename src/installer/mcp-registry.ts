@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
@@ -256,11 +256,35 @@ function loadRegistryFromDisk(path: string): UnifiedMcpRegistry {
   }
 }
 
+/** Reads the registry file as written, failing when it is not a JSON object, so a write never replaces it with less. */
+function readRawRegistryFileStrict(path: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`MCP registry ${path} is not valid JSON (${reason}); fix or remove it. Nothing was written.`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`MCP registry ${path} must hold a JSON object; fix or remove it. Nothing was written.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 function ensureParentDir(path: string): void {
   const parent = dirname(path);
   if (!existsSync(parent)) {
-    mkdirSync(parent, { recursive: true });
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
   }
+}
+
+/**
+ * Writes a file that holds MCP entries, which can carry credentials in their args. The file is 0600 before the new
+ * content goes in, so an existing file with a wider mode is never readable by other users while it is written.
+ */
+function writePrivateFileSync(path: string, content: string): void {
+  if (existsSync(path)) chmodSync(path, 0o600);
+  writeFileSync(path, content, { mode: 0o600 });
 }
 
 interface ManagedServerState {
@@ -363,7 +387,7 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   }
 
   ensureParentDir(registryPath);
-  writeFileSync(registryPath, JSON.stringify(registry, null, 2));
+  writePrivateFileSync(registryPath, JSON.stringify(registry, null, 2));
   return registry;
 }
 
@@ -1214,7 +1238,7 @@ export function syncUnifiedMcpRegistryTargets(
 
   if (claude.changed) {
     ensureParentDir(claudeConfigPath);
-    writeFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
+    writePrivateFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
   }
 
   let codexChanged = false;
@@ -1222,7 +1246,7 @@ export function syncUnifiedMcpRegistryTargets(
   const nextCodexConfig = syncCodexConfigToml(currentCodexConfig, registry);
   if (nextCodexConfig.changed) {
     ensureParentDir(codexConfigPath);
-    writeFileSync(codexConfigPath, nextCodexConfig.content);
+    writePrivateFileSync(codexConfigPath, nextCodexConfig.content);
     codexChanged = true;
   }
 
@@ -1248,6 +1272,31 @@ export function syncUnifiedMcpRegistryTargets(
       codexChanged,
     },
   };
+}
+
+/**
+ * Adds or replaces one entry in the unified MCP registry and syncs the Claude
+ * and Codex targets from it. Like `omc setup`, the registry is bootstrapped from
+ * the Claude config when the registry file does not exist yet.
+ */
+export function addUnifiedMcpRegistryEntry(
+  name: string,
+  entry: UnifiedMcpRegistryEntry,
+): UnifiedMcpRegistrySyncResult {
+  const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
+  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  // An existing registry is written back as parsed, never normalized: normalizing would drop entries the sync
+  // cannot use and this write would then erase them. A file that is not a JSON object is an error, not an empty registry.
+  const registry = existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
+
+  const registryPath = getUnifiedMcpRegistryPath();
+  ensureParentDir(registryPath);
+  writePrivateFileSync(registryPath, JSON.stringify({ ...registry, [name]: entry }, null, 2));
+
+  return syncUnifiedMcpRegistryTargets({}).result;
 }
 
 function readJsonObject(path: string): Record<string, unknown> {
