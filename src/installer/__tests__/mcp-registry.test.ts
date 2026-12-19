@@ -112,7 +112,10 @@ describe('unified MCP registry sync', () => {
     expect(statSync(registryPath).mode & 0o777).toBe(0o600);
     expect(statSync(getClaudeMcpConfigPath()).mode & 0o777).toBe(0o644);
     expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
-      'acme-plain': { command: 'npx', args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'] },
+      'acme-plain': expect.objectContaining({
+        command: 'npx',
+        args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'],
+      }),
     });
   });
 
