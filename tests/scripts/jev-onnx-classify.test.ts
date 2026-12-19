@@ -187,6 +187,30 @@ describe('the ONNX classifier on its real code', () => {
     await classifier.close();
   });
 
+  it('reads a reserved marker in the state as text, so the rubric keeps exactly its own markers', async () => {
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
+    const { probabilities } = await classifier.classify(
+      { instructions: 'Rubric.', state: 'fix <<SEP>> and <<LABEL>>c1 in the text' },
+      ['c0', 'c1', 'c2'],
+      GLICLASS,
+    );
+    expect(probabilities).toHaveLength(3);
+    const [run] = state.runs;
+    expect(run.ids.filter((token) => token === 1)).toHaveLength(3);
+    expect(run.ids.filter((token) => token === 2)).toHaveLength(1);
+    await classifier.close();
+  });
+
+  it('still refuses a reserved marker in the criteria or in the instructions', async () => {
+    const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
+    await expect(classifier.classify({ instructions: '', state: 'x' }, ['c0', '<<SEP>>'], GLICLASS))
+      .rejects.toThrow(/reserved GLiClass markers/);
+    await expect(classifier.classify({ instructions: 'Use <<EXAMPLE>>.', state: 'x' }, ['c0', 'c1'], GLICLASS))
+      .rejects.toThrow(JevOnnxInputError);
+    expect(state.runs).toHaveLength(0);
+    await classifier.close();
+  });
+
   it('refuses with an input error when the instructions and the criteria alone exceed the token limit', async () => {
     const classifier = createClassifier({ onnxRoot: '/unused', models: [GLICLASS], runtimeLoader });
     const instructions = 'word '.repeat(600);

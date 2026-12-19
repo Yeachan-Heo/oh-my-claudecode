@@ -88,6 +88,18 @@ describe('time envelope (OMC_TIME_ENVELOPE)', () => {
     expect(context.endsWith(` ${suffix}`)).toBe(true);
   });
 
+  it('measures the elapsed time from the previous prompt, not from the first one', () => {
+    run('hi', { env: ON });
+    expect(contextOf(run('hi', { at: laterBy(30), env: ON }))).toMatch(/ \+30s$/);
+    expect(contextOf(run('hi', { at: laterBy(40), env: ON }))).toMatch(/ \+10s$/);
+  });
+
+  it('keeps the last prompt time per session: a new session has no elapsed time, and the other session keeps its own', () => {
+    run('hi', { session: 'a', env: ON });
+    expect(contextOf(run('hi', { session: 'b', at: laterBy(30), env: ON }))).toMatch(/\(Europe\/Berlin\)$/);
+    expect(contextOf(run('hi', { session: 'a', at: laterBy(60), env: ON }))).toMatch(/ \+1m$/);
+  });
+
   it('keeps the output unchanged when the switch is off', () => {
     expect(run('hi')).toBe('{"continue":true,"suppressOutput":true}');
   });

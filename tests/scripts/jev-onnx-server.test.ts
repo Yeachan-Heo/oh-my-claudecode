@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { request as httpRequest, type ClientRequest } from 'node:http';
 import { scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { createClassifier, installRuntime, JevOnnxRuntimeError, JevOnnxUnsupportedModelError } from '../../scripts/lib/jev-onnx/classify.mjs';
 import { answerFor, classifiedInput, instructionsText, questionLabels, JevOnnxInputError } from '../../scripts/lib/jev-onnx/answers.mjs';
@@ -124,6 +125,15 @@ describe('answers of the local decision server', () => {
     expect(await answer({ task: 'fix typo' }, 1000, false)).not.toHaveProperty('truncated');
     expect(await answer('x'.repeat(50), 10, false)).toMatchObject({ type: 'choice', choice: 'small', truncated: true });
     expect(await answer({ task: 'fix typo' }, 1000, true)).toMatchObject({ type: 'choice', truncated: true });
+  });
+
+  it('gives a truncated score no compaction score in the hook, and the same answer unmarked a score', async () => {
+    const { scoreOfAnswer } = await import('../../hooks/jev-compaction.mjs') as {
+      scoreOfAnswer: (answer: unknown) => number | undefined;
+    };
+    const score = { type: 'score', score: 2, confidence: 0.5 };
+    expect(scoreOfAnswer(score)).toBeDefined();
+    expect(scoreOfAnswer({ ...score, truncated: true })).toBeUndefined();
   });
 });
 
@@ -310,6 +320,74 @@ describe('the local decision server over HTTP', () => {
     expect(result.answers.size).toMatchObject({ type: 'choice', choice: 'small' });
     expect(headers).toHaveLength(1);
     expect(headers[0].authorization).toBeUndefined();
+  });
+});
+
+const SIZE_QUESTION = { type: 'choice', criteria: { small: 'tiny change', large: 'big change' } };
+
+/** A request sent with the given headers, whatever they say (fetch would not send a Host header of its own choice). */
+function rawPost(url: string, headers: Record<string, string>, body: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, { method: 'POST', headers: { 'Content-Length': String(Buffer.byteLength(body)), ...headers } }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+describe('the local decision server refuses what a page on another site or a dropped client sends', () => {
+  it('refuses a Host that is not a loopback address, and a body that is not application/json', async () => {
+    const url = await serve(fakeClassify);
+    const body = JSON.stringify(TASK_BODY);
+    const port = (server!.address() as AddressInfo).port;
+    expect(await rawPost(url, { 'Content-Type': 'application/json', Host: 'attacker.example' }, body)).toBe(403);
+    expect(await rawPost(url, { 'Content-Type': 'application/json', Host: `localhost:${port}` }, body)).toBe(403);
+    expect(await rawPost(url, { 'Content-Type': 'text/plain', Host: `127.0.0.1:${port}` }, body)).toBe(415);
+    expect(await rawPost(url, { 'Content-Type': 'application/json; charset=utf-8', Host: `127.0.0.1:${port}` }, body)).toBe(200);
+    expect(await rawPost(url, { 'Content-Type': 'application/json', Host: `[::1]:${port}` }, body)).toBe(200);
+  });
+
+  it('answers 503 once 8 requests are in flight, and answers the held ones when they finish', async () => {
+    // The server's cap on requests in flight (MAX_PENDING): one more than this gets 503.
+    const MAX_PENDING = 8;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered = 0;
+    const url = await serve(async () => {
+      entered++;
+      await gate;
+      return whole([0.8, 0.2]);
+    });
+    const body = JSON.stringify({ state: { task: 'x' }, questions: { size: SIZE_QUESTION } });
+    const held = Array.from({ length: MAX_PENDING }, () => post(url, body));
+    await vi.waitFor(() => expect(entered).toBe(MAX_PENDING));
+    expect((await post(url, body)).status).toBe(503);
+    release();
+    for (const response of await Promise.all(held)) expect(response.status).toBe(200);
+  });
+
+  it('stops a batch after the current question when its client goes away', async () => {
+    let calls = 0;
+    let client: ClientRequest | undefined;
+    const url = await serve(async () => {
+      calls++;
+      if (calls === 1) {
+        client!.destroy();
+        // The server sees the closed connection while this question is still being classified.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return whole([0.8, 0.2]);
+    });
+    const body = JSON.stringify({ state: { task: 'x' }, questions: { a: SIZE_QUESTION, b: SIZE_QUESTION, c: SIZE_QUESTION } });
+    const req = httpRequest(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) } });
+    req.on('error', () => {});
+    client = req;
+    req.end(body);
+    await vi.waitFor(() => expect(calls).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(calls).toBe(1);
   });
 });
 
@@ -527,24 +605,71 @@ describe('the classifier and the serve command', () => {
     expect(() => classifier.classify('text', ['a', 'b'], 'other-model')).toThrow(/not served/);
   });
 
-  it('serve is off without OMC_JEV_ONNX=1, refuses a non-loopback host, and exits 2 without fetching when the runtime is missing', async () => {
-    const lines: string[] = [];
-    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+  it('serve is off without OMC_JEV_ONNX=1, and each refused setting, host, model or missing runtime exits 2 with its own message', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const refuse = async (host: string, env: Record<string, string>, models: string[] = []) => {
+      const lines: string[] = [];
+      const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+      const code = await jevOnnxServeCommand({ host, port: 0, models, omcRoot: root, env, io });
+      return { code, text: lines.join('\n') };
+    };
+    const on = { OMC_JEV_ONNX: '1' };
+    const refusals: Array<[string, () => Promise<{ code: number; text: string }>, RegExp]> = [
+      ['the switch off', () => refuse('127.0.0.1', {}), /omc jev-onnx serve is off: set OMC_JEV_ONNX=1/],
+      ['a non-loopback host', () => refuse('0.0.0.0', on), /host must be a loopback address \(127\.0\.0\.1 or ::1\), got "0\.0\.0\.0"/],
+      ['threads over 8', () => refuse('127.0.0.1', { ...on, OMC_JEV_ONNX_THREADS: '9' }), /OMC_JEV_ONNX_THREADS must be an integer 1-8, got "9"/],
+      ['loaded models over 5', () => refuse('127.0.0.1', { ...on, OMC_JEV_ONNX_MAX_LOADED: '6' }), /OMC_JEV_ONNX_MAX_LOADED must be an integer 1-5, got "6"/],
+      ['zero characters', () => refuse('127.0.0.1', { ...on, OMC_JEV_ONNX_MAX_CHARS: '0' }), /OMC_JEV_ONNX_MAX_CHARS must be an integer 1-100000, got "0"/],
+      ['an unknown model', () => refuse('127.0.0.1', on, ['no-such-model']), /unknown model no-such-model/],
+      ['a missing runtime', () => refuse('127.0.0.1', on), /the ONNX runtime is not installed or cannot load/],
+    ];
     try {
-      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: {}, io })).toBe(2);
-      expect(lines.at(-1)).toMatch(/OMC_JEV_ONNX=1/);
-
-      const on = { OMC_JEV_ONNX: '1' };
-      expect(await jevOnnxServeCommand({ host: '0.0.0.0', port: 0, models: [], omcRoot: root, env: on, io })).toBe(2);
-      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: { ...on, OMC_JEV_ONNX_THREADS: '9' }, io })).toBe(2);
-      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: ['no-such-model'], omcRoot: root, env: on, io })).toBe(2);
-      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: on, io })).toBe(2);
-      expect(lines.join('\n')).toMatch(/runtime is not installed/);
+      for (const [name, call, message] of refusals) {
+        const result = await call();
+        expect(result.code, name).toBe(2);
+        expect(result.text, name).toMatch(message);
+      }
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('serve starts with its settings, answers a request, and stops on SIGINT with exit 0', async () => {
+    const seen: Array<{ state: string; labels: string[] }> = [];
+    const fake = {
+      models: ['gliclass-edge-v3.0'],
+      warm: async () => {},
+      classify: async (input: { state: string }, labels: string[]) => {
+        seen.push({ state: input.state, labels });
+        return whole(labels.map(() => 1 / labels.length));
+      },
+      close: async () => {},
+    };
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+    const running = jevOnnxServeCommand({
+      host: '127.0.0.1',
+      port: 0,
+      models: [],
+      omcRoot: root,
+      env: { OMC_JEV_ONNX: '1', OMC_JEV_ONNX_MAX_CHARS: '20' },
+      io,
+      makeClassifier: () => fake as unknown as ReturnType<typeof createClassifier>,
+    });
+    await vi.waitFor(() => expect(lines.some((line) => line.startsWith('serving '))).toBe(true));
+    const port = /127\.0\.0\.1:(\d+)/.exec(lines.find((line) => line.startsWith('serving ')) ?? '')?.[1];
+    const response = await post(`http://127.0.0.1:${port}${JEV_PATH}`, JSON.stringify({
+      state: 'x'.repeat(100),
+      questions: { size: { type: 'choice', criteria: { small: 'tiny change', large: 'big change' } } },
+    }));
+    expect(response.status).toBe(200);
+    const json = await response.json() as { answers: { size: { truncated?: boolean } } };
+    // OMC_JEV_ONNX_MAX_CHARS reaches the server: the state is cut to 20 characters and the answer says so.
+    expect(seen[0].state).toHaveLength(20);
+    expect(json.answers.size.truncated).toBe(true);
+    process.emit('SIGINT');
+    expect(await running).toBe(0);
   });
 });
 
@@ -573,6 +698,31 @@ describe('the probe', () => {
     expect(formatProbe(result)).toMatch(/^accuracy 0\.75 \(3\/4\)/);
     expect(result.minTop).toBeCloseTo(0.8, 12);
     expect(result.maxTop).toBeCloseTo(0.8, 12);
+  });
+
+  it('counts the examples the classifier cut to its token limit, and prints the count only when there are some', async () => {
+    const examples = parseExamples([
+      '{"text":"a","labels":["x","y"],"expected":"x"}',
+      '{"text":"b","labels":["x","y"],"expected":"y"}',
+    ].join('\n'));
+    const measure = (cut: (call: number) => boolean) => {
+      let call = 0;
+      return runProbe({
+        classify: async (_input, labels) => {
+          call++;
+          return { probabilities: labels.map((label) => (label === 'x' ? 0.9 : 0.1)), truncated: cut(call) };
+        },
+        examples,
+        modelId: DEFAULT_MODEL_ID,
+      });
+    };
+    const cut = await measure((call) => call === 2);
+    expect(cut.rows.map((row) => row.truncated)).toEqual([false, true]);
+    expect(cut.truncated).toBe(1);
+    expect(formatProbe(cut)).toMatch(/; 1\/2 examples were cut to the token limit$/);
+    const uncut = await measure(() => false);
+    expect(uncut.truncated).toBe(0);
+    expect(formatProbe(uncut)).not.toMatch(/cut/);
   });
 
   it('refuses an examples file with a bad line, naming the line', () => {
