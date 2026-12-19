@@ -72,6 +72,16 @@ describe('borda round log', () => {
     expect(existsSync(join(runDir, 'borda.jsonl'))).toBe(true);
   });
 
+  it('resets the streak when a round is won by B or AB', () => {
+    const aWins = [['A', 'AB', 'B'], ['A', 'B', 'AB']];
+    const bWins = [['B', 'AB', 'A'], ['B', 'A', 'AB']];
+    expect(bordaRound({ runDir, ranks: aWins, seed: 1 }).streak).toBe(1);
+    expect(bordaRound({ runDir, ranks: bWins, seed: 2 }).streak).toBe(0);
+    const again = bordaRound({ runDir, ranks: aWins, seed: 3 });
+    expect(again.streak).toBe(1);
+    expect(again.converged).toBe(false);
+  });
+
   it('refuses a run past the ceiling of 25', () => {
     const row = `${JSON.stringify({ seed: 0, sums: { A: 0, AB: 0, B: 0 }, winner: 'B' })}\n`;
     appendFileSync(join(runDir, 'borda.jsonl'), row.repeat(MAX_BORDA_RUNS));

@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, LABELS } from '../../scripts/git-guardrails.mjs';
 
@@ -148,7 +148,8 @@ describe('delivery check hook', () => {
       symlinkSync(target, link);
       return link;
     }],
-    ['a relative path', () => 'check.cjs'],
+    // A real script, named by a path relative to the repository: only the absolute-path rule refuses it.
+    ['a relative path', (repo: string) => relative(repo, makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');'))],
     ['a script inside the repository', (repo: string) => {
       const script = join(repo, 'check.cjs');
       writeFileSync(script, `#!${process.execPath}\nprocess.stdout.write('{"verdict":"accepted"}');\n`);

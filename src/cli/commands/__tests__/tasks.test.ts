@@ -161,6 +161,37 @@ describe('tasksCommand', () => {
   });
 });
 
+describe('tasksCommand gated tasks', () => {
+  // A gate is read with the switch of gate nodes (OMC_GRAPH_WAITS=1); the rendering names an open gate, a failed one, and shows no block once satisfied.
+  it('shows blocked for an open or failed gate and none for a satisfied one', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    L.recordListCall(
+      {
+        session_id: sid,
+        tool_name: LIST_TOOL,
+        tool_input: {
+          items: [
+            { content: 'Open merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } },
+            { content: 'Failed run', status: 'pending', gate: { type: 'gh_run', id: '42' } },
+            { content: 'Done merge', status: 'pending', gate: { type: 'gh_pr', number: 8 } },
+          ],
+        },
+      },
+      env(),
+    );
+    const path = L.listPath(sid, L.MAIN, env()) as string;
+    L.setGateStates(path, (gate) => (gate.type === 'gh_run' ? 'failed' : gate.number === 8 ? 'satisfied' : undefined), env());
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).toContain('Open merge  blocked: gh_pr');
+    expect(text).toContain('Failed run  blocked: gh_run (failed)');
+    expect(text).toContain('Done merge');
+    expect(text).not.toContain('Done merge  blocked');
+  });
+});
+
 describe('tasksCommand edits of the main list (user edits)', () => {
   const seedMain = (sid: string, items: Array<{ content: string; status: string }> = [
     { content: 'Alpha', status: 'in_progress' },
