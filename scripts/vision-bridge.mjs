@@ -1,4 +1,4 @@
-/* global process */
+/* global process, console */
 // PostToolUse hook for Read (switch OMC_VISION_BRIDGE=1). When the default model of the provider profile has no image input
 // (vision false), the image of a Read result is replaced by its description from the profile's vision model, as text. The
 // replacement keeps the text shape of a Read result and holds the description inside the untrusted frame. Only the image shape
