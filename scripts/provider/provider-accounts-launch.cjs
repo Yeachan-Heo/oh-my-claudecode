@@ -13,20 +13,20 @@
 //
 // Exit codes: 2 bad configuration or usage, 3 no gateway or cannot prepare the copy, 127 `claude` cannot be started, otherwise the exit code of
 // `claude` (128 + signal number after a signal).
-const { chmodSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
-const { basename, join } = require('node:path');
+const { basename, join, resolve } = require('node:path');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
-const { configDirOf } = require('./lib/env.cjs');
+const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
 
 // Variables that take precedence over the subscription login (an API key, an auth token, an OAuth token): removed from the child environment.
 const CREDENTIAL_VARIABLES = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'];
-const SESSION_COPY_MAX_AGE_MS = 86400_000;
 
 const fail = (code, text) => { console.error(`provider-accounts-launch: ${mask(text)}`); process.exit(code); };
 const argv = process.argv.slice(2);
@@ -40,6 +40,8 @@ try {
 }
 const profile = loaded.profile;
 if (!profile.accountPool.enabled) fail(2, `the account pool is off in profile ${profile.name} (accountPool.enabled); start aborted`);
+// The gateway forwards to profile.baseUrl: a session routed to a foreign provider would send Claude model names there, so the upstream must be Anthropic.
+if (!isAnthropicUrl(profile.baseUrl)) fail(2, `the profile ${profile.name} has a baseUrl outside Anthropic (api.anthropic.com or a subdomain of anthropic.com); start aborted`);
 
 // Reads a settings file as an object; null when the file does not exist. The user settings (the config directory of the host) and the --settings
 // file must not carry an apiKeyHelper: it turns the login off.
@@ -63,6 +65,8 @@ function readSettingsObject(file, label) {
 const userSettings = readSettingsObject(join(configDirOf(process.env, homedir()), 'settings.json'), 'the user settings file');
 if (userSettings && userSettings.apiKeyHelper) fail(2, 'the user settings file has an apiKeyHelper, which turns the subscription login off; start aborted');
 
+// Only the separate form `--settings <file>` is read; `--settings=<file>` would skip the apiKeyHelper check, so it is refused.
+if (argv.some((a) => a.startsWith('--settings='))) fail(2, 'use --settings <file> with a separate argument, not --settings=<file>; start aborted');
 const at = argv.indexOf('--settings');
 if (at >= 0 && (at + 1 >= argv.length || argv[at + 1] === '')) fail(2, '--settings has no file; start aborted');
 const source = at >= 0 ? argv[at + 1] : null;
@@ -82,15 +86,16 @@ if (!client) fail(3, 'the account gateway is not running; start aborted');
 
 const accountsDir = statePath(profile, process.env, 'accounts');
 const settingsDir = join(accountsDir, 'settings');
-// Copies of sessions started without --settings are removed when the child ends; a copy left by a killed starter is removed after a day.
+// Copies of sessions started without --settings are removed when the child ends. A copy left by a starter that was killed is removed by the next start, but
+// only when its process (the number in the name) is gone: a session that runs for days keeps its copy.
+const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 function sweepSessionCopies() {
   let names = [];
   try { names = readdirSync(settingsDir); } catch { return; }
   for (const name of names) {
-    if (!/^session-\d+\.json$/.test(name)) continue;
-    try {
-      if (Date.now() - statSync(join(settingsDir, name)).mtimeMs > SESSION_COPY_MAX_AGE_MS) unlinkSync(join(settingsDir, name));
-    } catch { /* raced with another start */ }
+    const match = /^session-(\d+)\.json$/.exec(name);
+    if (!match || processAlive(Number(match[1]))) continue;
+    try { unlinkSync(join(settingsDir, name)); } catch { /* raced with another start */ }
   }
 }
 
@@ -99,8 +104,11 @@ if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or 
 
 mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
 sweepSessionCopies();
-// The copy: a fixed name for --settings (a repeated start overwrites it), a per-process name without --settings.
-const copy = source ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-accounts.json`) : join(settingsDir, `session-${process.pid}.json`);
+// The copy: a name for --settings built from the file name and a hash of its full path (two files with one name in different directories get two copies),
+// a per-process name without --settings.
+const copy = source
+  ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(resolve(source)).digest('hex').slice(0, 12)}-accounts.json`)
+  : join(settingsDir, `session-${process.pid}.json`);
 try {
   const full = settingsLib.addAccountsSession(settings, {
     profile,

@@ -469,15 +469,41 @@ const programDenial = (text) => {
 };
 // The credential rules of an account session: credential files and key files of the profile, globs that build a credential name, the environment of
 // processes. The executor rules (launch, stop, git, paths, supervision) do not apply to a session that the user or the lead runs.
-const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
+const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the user for the value you need';
+// The environment rule of an account session. A command that prints the environment is refused where it is run: env with no command after its options and
+// assignments, printenv, export or declare with -p or no name, set with no argument, and the PowerShell forms (Get-Variable, GetEnvironmentVariable, Env:).
+// A token variable is refused by its reference ($ANTHROPIC_CUSTOM_HEADERS, ${ANTHROPIC_AUTH_TOKEN}, %ANTHROPIC_API_KEY%), and an indirect expansion ${!x} and a glob in /proc
+// by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
+// so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
+const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command, printenv, export or declare with -p or no name, set with no argument, Env:) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
+const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?<![\w./-])Env:/];
+const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
+const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
+// The printing forms: env prints when no command follows its options and assignments; export, declare and typeset print with -p or with no name; set prints with no argument.
+const printsEnvironment = (name, args) => {
+  if (name === 'env') return args.every((w) => w.startsWith('-') || isAssignment(w));
+  if (name === 'export' || name === 'declare' || name === 'typeset') return args.every((w) => w.startsWith('-')) || args.includes('-p');
+  if (name === 'set') return args.length === 0;
+  return true;
+};
+const credentialEnvHit = (text) => {
+  if (CREDENTIAL_ENV_TEXT.some((re) => re.test(text))) return CREDENTIAL_ENV_MESSAGE;
+  for (const statement of text.split(/&&|\|\||[;&|\n()`]/)) {
+    const words = statement.trim().split(/\s+/).filter(Boolean);
+    const at = words.findIndex((w) => !(isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || (WRAPPERS.has(base(w)) && base(w) !== 'env') || w.startsWith('-') || /^\d+[smhd]?$/.test(w)));
+    if (at < 0) continue;
+    const name = base(words[at]).toLowerCase();
+    if (CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1))) return CREDENTIAL_ENV_MESSAGE;
+  }
+  return null;
+};
 function credentialReason(raw, config) {
   const joined = raw.replace(/\\\n/g, '');
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, '');
-  const plainWin = decodeAnsiC(joined).replace(/["']/g, '');
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
-  return procProcessDenial(plain) || groupPathDenial(plain) || envHit(plain, plainWin);
+  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain);
 }
 
 // Returns the reason of a denial (text) or null.
