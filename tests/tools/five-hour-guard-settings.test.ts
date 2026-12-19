@@ -1052,7 +1052,7 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     expect(g.stdout, 'the entry that add wrote').not.toMatch(/WARNING/);
   });
 
-  it.skipIf(!IS_WINDOWS)('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8 under a code page that is not UTF-8: add, check and remove work (Windows only)', () => {
+  it('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8 under a code page that is not UTF-8: add, check and remove work', () => {
     const f = fixture('settings-cfg-utf8');
     const dir = join(f.dir, 'za\u017c\u00f3\u0142\u0107');   // a directory named with non-ASCII letters
     mkdirSync(dir, { recursive: true });
@@ -1062,8 +1062,8 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     writeFileSync(cfg, JSON.stringify({ pause_file: f.pause, settings_file: settings, hook_log_file: f.hookLog }), 'utf8');
     // -X utf8=0 keeps the locale encoding for files and the standard streams even where UTF-8 mode would be the default (Python 3.15+,
     // the C locale), as on a Windows machine whose locale is not UTF-8; -I keeps PYTHON* variables of the environment out.
-    // The test runs on Windows only: on the other systems the locale is UTF-8 or coerced to UTF-8 (PEP 538), so it would prove nothing there.
-    const env: NodeJS.ProcessEnv = { ...ENV };
+    // LC_ALL=C makes the POSIX locale ASCII, so the same premise holds there (without it a POSIX locale is UTF-8 or coerced to UTF-8, PEP 538).
+    const env: NodeJS.ProcessEnv = { ...ENV, LC_ALL: 'C' };
     const py = (args: string[]) => spawnSync(PYBIN, ['-X', 'utf8=0', '-I', SETTINGS_TOOL, ...args], { encoding: 'utf8', env, timeout: 60000 });
     {
       // the codec name, not the alias: a UTF-8 code page is reported as cp65001
@@ -1094,12 +1094,18 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     const busy = fixture('settings-replace-in-use');
     write(busy, base());
     const before = readText(busy.settings);
-    const r2 = runPyCode(LOCK_DRIVER, ['replace', busy.settings, SETTINGS_TOOL, 'add', '--settings', busy.settings, '--pause-file', busy.pause, '--hook-log', busy.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
+    // the settings path goes through a link to its directory: the tool replaces the file that the link resolves to, which is not the path it was
+    // given (macOS: /var is /private/var, so the same happens to every temporary directory there). Windows has no such link here: its 8.3 names resolve the same way.
+    const via = join(dirname(busy.dir), 'settings-replace-in-use-via');
+    if (!IS_WINDOWS) symlinkSync(busy.dir, via, 'dir');
+    const viaSettings = IS_WINDOWS ? busy.settings : join(via, 'settings.json');
+    const r2 = runPyCode(LOCK_DRIVER, ['replace', viaSettings, SETTINGS_TOOL, 'add', '--settings', viaSettings, '--pause-file', busy.pause, '--hook-log', busy.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
     expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
     expect(r2.stderr).toMatch(/in use by another program/);
     expect(r2.stderr).not.toMatch(/Traceback/);
     expect(readText(busy.settings), 'nothing was written').toBe(before);
     expect(backups(busy), 'the backup made for the replace is removed').toHaveLength(0);
+    expect(readdirSync(busy.dir).filter((n) => n.endsWith('.tmp')), 'the temporary file of the write is removed').toEqual([]);
   });
 
   it.skipIf(IS_WINDOWS)('add names the POSIX sh that the probe needs when the process has no sh on its PATH, and what to do about it', () => {
@@ -1110,6 +1116,9 @@ while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
     const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)], { env: { ...ENV, PATH: empty } });
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/needs a POSIX sh on the PATH/);
+    // the hint names the directory to put on the PATH, spelled as it is on Windows: a backslash is not an escape in it
+    expect(r.stderr).toContain('put the usr\\bin directory of Git for Windows on PATH');
+    expect(r.stderr, 'no backspace character in the hint').not.toMatch(/\x08/);
     expect(readText(f.settings), 'nothing was written').toBe(JSON.stringify(base(), null, 2) + '\n');
   });
 

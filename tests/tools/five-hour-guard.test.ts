@@ -2940,12 +2940,36 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const bs = String.fromCharCode(92);
     const native = dir.replace(/\//g, bs);   // the directory of the test with the separators Windows writes, as a second entry that exists
     const drive = native.slice(0, 2);
-    writeFileSync(f.settings, JSON.stringify({ env: { PATH: `${drive}bin;${native}` }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && audit` }] }] } }), 'utf8');
-    writeConfig(f, { state_file: audit });
+    // the file of the guard is in a directory that no entry of the PATH reaches, so only the unknown entry can refuse the start; the control
+    // runs the same command with the known entry alone, which is read to its end (the file of the guard is not named there)
+    const guardDir = join(f.dir, 'guard-dir');
+    mkdirSync(guardDir);
+    const run = (path: string) => {
+      writeFileSync(f.settings, JSON.stringify({ env: { PATH: path }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && audit` }] }] } }), 'utf8');
+      writeConfig(f, { state_file: join(guardDir, 'audit') });
+      return runSync(GUARD, guardArgs(f, ['--once']));
+    };
+    const r = run(`${drive}bin;${native}`);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, 'the PATH of the settings with C:bin is unknown, so the command is not read to its end').toMatch(/read to its end/);
+    expect(readText(audit), 'the program is intact').toBe(program);
+    const control = run(native);
+    expect(control.status, `control: ${control.stdout}${control.stderr}`).toBe(0);
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a relative operand after a cd is read past a nested bash -c that holds a gettext quote: the program of another hook in the directory of the cd is the log file, so the start is refused', () => {
+    const f = fixture('win-nested-gettext', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const dir = join(f.dir, 'hooks');
+    mkdirSync(dir);
+    const audit = join(dir, 'audit.py');
+    writeFileSync(audit, '', 'utf8');   // an empty script of another hook, which the log file is
+    // the gettext quote is in the nested command: its scan raises before the words of the outer command are read
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && python audit.py; bash -c 'echo $"x"'` }] }] } }), 'utf8');
+    writeConfig(f, { log_file: audit });
     const r = runSync(GUARD, guardArgs(f, ['--once']));
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
-    expect(r.stderr, 'the PATH of the settings with C:bin is unknown, so the command is not read to its end').toMatch(/not read to its end|are the same file/);
-    expect(readText(audit), 'the program is intact').toBe(program);
+    expect(r.stderr, 'the log file is the program that the command runs after the cd').toMatch(/"log_file" \(.*audit\.py\) and "program of another hook" \(.*audit\.py\) are the same file/);
+    expect(readText(audit), 'the script is left as it was').toBe('');
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows the PATH of settings.json under the spelling Path (the one Windows writes) is the PATH of the hook as well: a bare program that a file of the guard in one of its directories names is the same file, as with PATH', () => {
@@ -2995,15 +3019,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const r = start(`PATH=${msys}/shadow-bin:/usr/bin audit`, join(shadow, 'audit'));
     expect(r.status, `${msys}: ${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/comes before the program/);
-    // an entry of the MSYS tree that is no drive makes the PATH unknown: the command is not read to its end. The second directory holds the file of
-    // the guard as the program of another hook, so the search ends there and nothing is shadowed: only the unknown entry refuses the command
+    // an entry of the MSYS tree that is no drive makes the PATH unknown: the command is not read to its end. The file of the guard is in a directory
+    // that no entry of the PATH reaches, so only the unknown entry can refuse the start; the control gives the known entry alone and is read to its end
     const existing = join(f.dir, 'shadow-bin-2');
     mkdirSync(existing);
     writeFileSync(join(existing, 'audit'), '# a program of another hook\n', 'utf8');
-    const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin-2 audit`, join(existing, 'audit'));
+    const guardDir = join(f.dir, 'guard-dir');
+    mkdirSync(guardDir);
+    const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin-2 audit`, join(guardDir, 'audit'));
     expect(unknown.status, `${unknown.stdout}${unknown.stderr}`).toBe(2);
-    expect(unknown.stderr).toMatch(/not read to its end|are the same file/);
+    expect(unknown.stderr).toMatch(/read to its end/);
     expect(readText(join(existing, 'audit')), 'the program is intact').toBe('# a program of another hook\n');
+    const control = start(`PATH=${msys}/shadow-bin-2 audit`, join(guardDir, 'audit'));
+    expect(control.status, `control: ${control.stdout}${control.stderr}`).toBe(0);
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows the PATH that settings.json gives is split at ";", the form the system writes it in: the state file in its first directory is the program of a bare word, and it comes before the program', () => {
@@ -4094,7 +4122,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused) {
       const r = start(command, settingsEnv);
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, JSON.stringify(command)).toMatch(/not read to its end|are the same file/);
+      expect(r.stderr, JSON.stringify(command)).toMatch(IS_WINDOWS ? /not read to its end|are the same file/ : /not read to its end/);
       expect(r.stderr).not.toMatch(/Traceback/);
       expect(readText(audit), `${JSON.stringify(command)}: the file is intact`).toBe(text);
     }
