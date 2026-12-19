@@ -251,7 +251,9 @@ async function acquire(profile, env) {
     writeLease(dir);
     const deadline = Date.now() + service.readyTimeoutMs + READY_SLACK_MS;
     for (;;) {
-      if (await probe(service.healthUrl)) return { ok: true };
+      // A record marked stopping belongs to a server that is going away: its answer is not ready. The next round starts a new service once
+      // the supervisor has removed the record.
+      if (await probe(service.healthUrl) && readJson(pidFileOf(dir))?.stopping !== true) return { ok: true };
       const failed = freshFailure(readJson(pidFileOf(dir)));
       if (failed) {
         return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
@@ -310,8 +312,17 @@ function supervise(profile, env) {
     }
     process.exit(0);
   };
-  const stopServer = (note) => {
+  // The record is marked stopping before any signal, so a launcher that probes the draining server does not take its answer as ready (see
+  // acquire). An idle stop gives way to a lease taken since its decision: the launcher that took the lease reads the mark after it probes.
+  const stopServer = (note, { unlessLeased = false } = {}) => {
     if (stopping || finished) return;
+    record.stopping = true;
+    save();
+    if (unlessLeased && liveLeases(dir) > 0) {
+      record.stopping = false;
+      save();
+      return;
+    }
     stopping = true;
     log.line(`stopping the server: ${note}`);
     if (server.pid) signalTree(server.pid, 'SIGTERM');
@@ -357,7 +368,7 @@ function supervise(profile, env) {
       return;
     }
     if (liveLeases(dir) > 0) idleSince = now;
-    else if (service.idleStopMs > 0 && now - idleSince >= service.idleStopMs) stopServer(`idle for ${service.idleStopMs} ms without leases`);
+    else if (service.idleStopMs > 0 && now - idleSince >= service.idleStopMs) stopServer(`idle for ${service.idleStopMs} ms without leases`, { unlessLeased: true });
   }, TICK_MS);
 }
 
