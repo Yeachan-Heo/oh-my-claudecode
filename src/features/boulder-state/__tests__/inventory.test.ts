@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { access, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
   archivePlan,
   listPlanInventory,
@@ -170,6 +171,37 @@ describe('listPlanInventory', () => {
     await expect(listPlanInventory(dir, { limit: 101 })).rejects.toThrow(/limit/);
   });
 
+  it('pins no ultragoal plan while several exist', async () => {
+    await seedScenario();
+    await writeAt(join(dir, '.omc/ultragoal/plans/u2/goals.json'), goalsJson(['complete']), NOW - 500);
+
+    const inventory = await listPlanInventory(dir, {});
+
+    expect(Object.fromEntries(inventory.candidates.filter((candidate) => candidate.kind === 'ultragoal').map((candidate) => [candidate.id, candidate.pinned]))).toEqual({ u1: false, u2: false });
+  });
+
+  it('lists ultragoal plans under OMC_STATE_DIR outside the project, and planner plans under the project', async () => {
+    const state = `${dir}-central-state`;
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = state;
+    try {
+      await writeAt(join(dir, '.omc/plans/a.md'), '- [ ] x\n', NOW - 100);
+      const omcRoot = getOmcRoot(dir);
+      await writeAt(join(omcRoot, 'ultragoal/plans/c1/goals.json'), goalsJson(['pending']), NOW - 50);
+
+      const inventory = await listPlanInventory(dir, {});
+
+      expect(inventory.candidates.map((candidate) => [candidate.id, candidate.kind, candidate.path])).toEqual([
+        ['c1', 'ultragoal', join(omcRoot, 'ultragoal/plans/c1')],
+        ['a', 'planner', '.omc/plans/a.md'],
+      ]);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      await rm(state, { recursive: true, force: true });
+    }
+  });
+
   it('lists archived plans only when asked', async () => {
     await seedScenario();
     await archivePlan(dir, 'b', { yes: true });
@@ -199,6 +231,20 @@ describe('archivePlan and restorePlan', () => {
     const restored = await restorePlan(dir, 'b', { yes: true });
     expect(restored).toMatchObject({ moved: true, destination: join(dir, '.omc/plans/b.md') });
     await expect(access(join(dir, '.omc/plans/b.md'))).resolves.toBeUndefined();
+  });
+
+  it('refuses to archive the sole ultragoal plan, which the resolver selects', async () => {
+    await seedScenario();
+
+    await expect(archivePlan(dir, 'u1', { yes: true })).rejects.toThrow(/pinned/);
+    await expect(access(join(dir, '.omc/ultragoal/plans/u1/goals.json'))).resolves.toBeUndefined();
+  });
+
+  it('refuses to archive the legacy ultragoal:default plan, which fails the id pattern', async () => {
+    await writeAt(join(dir, '.omc/ultragoal/goals.json'), goalsJson(['complete']), NOW - 100);
+
+    await expect(archivePlan(dir, 'ultragoal:default', { yes: true })).rejects.toThrow(/Invalid plan id/);
+    await expect(access(join(dir, '.omc/ultragoal/goals.json'))).resolves.toBeUndefined();
   });
 
   it('refuses to archive the pinned planner plan', async () => {

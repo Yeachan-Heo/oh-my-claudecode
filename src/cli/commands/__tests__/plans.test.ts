@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { access, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -135,6 +136,72 @@ describe('omc plans', () => {
     await expect(access(join(cwd, '.omc/plans/.archive/b.md'))).resolves.toBeUndefined();
     const inventory = JSON.parse(captured.out[0]!) as { candidates: Array<{ id: string }> };
     expect(inventory.candidates.map((candidate) => candidate.id)).toEqual(['b']);
+  });
+
+  it('restore previews first, then with --yes moves an archived plan back', async () => {
+    await run(['archive', 'b', '--yes']);
+    const captured = captureConsole();
+    try {
+      await run(['restore', 'b']);
+    } finally {
+      captured.restore();
+    }
+
+    expect(process.exitCode).toBeUndefined();
+    expect(captured.out.join('\n')).toMatch(/would move .*\.archive[\\/]b\.md -> .*plans[\\/]b\.md \(pass --yes to restore\)/);
+    await expect(access(join(cwd, '.omc/plans/.archive/b.md'))).resolves.toBeUndefined();
+    await expect(access(join(cwd, '.omc/plans/b.md'))).rejects.toThrow();
+
+    const done = captureConsole();
+    try {
+      await run(['restore', 'b', '--yes']);
+    } finally {
+      done.restore();
+    }
+
+    expect(done.out.join('\n')).toMatch(/^restored b: /m);
+    await expect(access(join(cwd, '.omc/plans/b.md'))).resolves.toBeUndefined();
+    await expect(access(join(cwd, '.omc/plans/.archive/b.md'))).rejects.toThrow();
+  });
+
+  it('list without --json prints a page and the next offset when plans remain', async () => {
+    const first = captureConsole();
+    try {
+      await run(['list', '--limit', '1']);
+    } finally {
+      first.restore();
+    }
+
+    expect(first.out).toHaveLength(2);
+    expect(first.out[0]).toMatch(/^b\s+planner\s+complete\s/);
+    expect(first.out[1]).toBe('more plans: rerun with --offset 1');
+
+    const second = captureConsole();
+    try {
+      await run(['list', '--limit', '1', '--offset', '1']);
+    } finally {
+      second.restore();
+    }
+
+    expect(second.out).toHaveLength(1);
+    expect(second.out[0]).toMatch(/^a\s+planner\s+open\s/);
+  });
+
+  it('finds the plans of the git repository from a subdirectory', async () => {
+    execFileSync('git', ['init', '-q'], { cwd });
+    const sub = join(cwd, 'src/deep');
+    await mkdir(sub, { recursive: true });
+    process.chdir(sub);
+    const captured = captureConsole();
+    try {
+      await run(['list', '--json']);
+    } finally {
+      captured.restore();
+    }
+
+    const inventory = JSON.parse(captured.out[0]!) as { candidates: Array<{ id: string; pinned: boolean }> };
+    expect(inventory.candidates.map((candidate) => candidate.id)).toEqual(['b', 'a']);
+    expect(inventory.candidates.find((candidate) => candidate.id === 'a')?.pinned).toBe(true);
   });
 
   it('handoff prints the assignment block for a known plan', async () => {

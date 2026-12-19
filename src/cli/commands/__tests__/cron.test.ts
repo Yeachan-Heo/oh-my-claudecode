@@ -388,6 +388,42 @@ describe('omc cron run', () => {
     expect(longest).toBeGreaterThan(3000);
   });
 
+  it('delivers the tail of a script that prints more than 1 MiB, instead of a buffer error', async () => {
+    registerJob('chatty', "head -c 2097152 /dev/zero | tr '\\0' a\n", { platforms: ['telegram'] });
+
+    const code = await runCli(['run', 'chatty', '--cwd', cwd]);
+
+    expect(code).toBe(0);
+    const payload = (dispatchNotifications.mock.calls[0] as unknown as [unknown, string, { message: string }])[2];
+    expect(payload.message).not.toContain('failed');
+    expect(payload.message).toMatch(/a{3000,}/);
+  });
+
+  it('reports a script whose output exceeds the 8 MiB buffer as too large, not as a failed start', async () => {
+    registerJob('huge', "head -c 9437184 /dev/zero | tr '\\0' a\n", { platforms: ['telegram'] });
+
+    await runCli(['run', 'huge', '--cwd', cwd]);
+
+    const payload = (dispatchNotifications.mock.calls[0] as unknown as [unknown, string, { message: string }])[2];
+    expect(payload.message).toContain('output larger than 8 MiB');
+    expect(payload.message).not.toContain('cannot start');
+  });
+
+  it('sends a cron output without the tmux pane of the run, so no chat reply can reach that shell', async () => {
+    const savedPane = process.env.TMUX_PANE;
+    process.env.TMUX_PANE = '%7';
+    try {
+      registerJob('paned', 'echo hello\n', { platforms: ['telegram'] });
+      await runCli(['run', 'paned', '--cwd', cwd]);
+    } finally {
+      if (savedPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = savedPane;
+    }
+
+    const payload = (dispatchNotifications.mock.calls[0] as unknown as [unknown, string, { tmuxPaneId?: string }])[2];
+    expect(payload.tmuxPaneId).toBe('');
+  });
+
   it('refuses to run a registered script that was replaced by a symlink', async () => {
     registerJob('swap', 'echo hi\n', { platforms: ['telegram'] });
     const target = writeScript('scripts/evil.sh', 'echo pwned\n');
@@ -398,6 +434,47 @@ describe('omc cron run', () => {
 
     expect(code).toBe(1);
     expect(dispatchNotifications).not.toHaveBeenCalled();
+  });
+});
+
+describe('cron removal on Windows', () => {
+  const win32 = { platform: 'win32' as const, execPath: 'node', cliPath: 'omc.js' };
+
+  /** A runner whose schtasks delete fails with status 1, and whose query says whether the task still exists. */
+  function failingDelete(taskExists: boolean): IntakeRunner {
+    return (cmd, args) => {
+      if (cmd === 'schtasks' && args[0] === '/Delete') {
+        return { status: 1, stdout: '', stderr: 'ERROR: The system cannot find the file specified.' } satisfies IntakeExecResult;
+      }
+      if (cmd === 'schtasks' && args[0] === '/Query') {
+        return { status: taskExists ? 0 : 1, stdout: '', stderr: '' } satisfies IntakeExecResult;
+      }
+      throw new Error(`unexpected host command in test: ${cmd} ${args.join(' ')}`);
+    };
+  }
+
+  it('drops the registry entry of a task that is already gone, so the name can be added again', () => {
+    const host = fakeHost('');
+    writeScript('.omc/cron-scripts/gone.sh', 'true\n');
+    cron.addCronJob({ cwd, name: 'gone', cron: '*/5 * * * *', script: '.omc/cron-scripts/gone.sh', platforms: ['telegram'] }, { ...win32, runner: host.runner });
+    expect(cron.listCronJobs(cwd).map((job) => job.name)).toEqual(['gone']);
+
+    const result = cron.removeCronJob({ cwd, name: 'gone' }, { ...win32, runner: failingDelete(false) });
+
+    expect(result.exitCode).toBe(0);
+    expect(cron.listCronJobs(cwd)).toEqual([]);
+  });
+
+  it('keeps the registry entry when the task still exists and its delete fails', () => {
+    const host = fakeHost('');
+    writeScript('.omc/cron-scripts/kept.sh', 'true\n');
+    cron.addCronJob({ cwd, name: 'kept', cron: '*/5 * * * *', script: '.omc/cron-scripts/kept.sh', platforms: ['telegram'] }, { ...win32, runner: host.runner });
+
+    const result = cron.removeCronJob({ cwd, name: 'kept' }, { ...win32, runner: failingDelete(true) });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('schtasks could not delete the task');
+    expect(cron.listCronJobs(cwd).map((job) => job.name)).toEqual(['kept']);
   });
 });
 

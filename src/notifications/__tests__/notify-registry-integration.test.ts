@@ -144,6 +144,26 @@ describe("notify() -> session-registry integration", () => {
     expect(mockRegisterMessage).toHaveBeenCalledWith(expect.objectContaining({ tmuxPaneId: "%42" }));
   });
 
+  it("registers no pane for a cron output, even when the current tmux pane is known, so no chat reply reaches that shell", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "discord-msg-cron" }),
+      }),
+    );
+
+    const sent = await notify("cron-output", {
+      sessionId: "cron:disk",
+      projectPath: "/test/project",
+      cronOutput: "disk 91%",
+    });
+
+    expect(sent!.anySuccess).toBe(true);
+    expect(mockRegisterMessage).not.toHaveBeenCalled();
+  });
+
   it("registers discord-bot messageId in session registry after dispatch", async () => {
     vi.stubGlobal(
       "fetch",

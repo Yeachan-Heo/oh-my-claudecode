@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { canonicalJson, sealGraphDescriptor } from "../../descriptor.js";
 import { isGraphSucceeded } from "../../scheduler.js";
 import { runGraph } from "../../runtime/runner.js";
+import { classifyRunFiles } from "../../runtime/run-state.js";
 import { FileJournal } from "../../runtime/journal.js";
 import { FileProjectionStore } from "../../runtime/store.js";
 import { EXIT_CODES } from "../../runtime/types.js";
@@ -849,6 +850,77 @@ describe("runGraph human-ask expiry and suspension", () => {
     expect(rerun.terminal).toBe("failed");
     expect(rerun.exit_code).toBe(EXIT_CODES.CORRUPT_JOURNAL);
     expect(executor.calls).toEqual([]);
+  });
+
+  it("classifies a suspended human-ask run from its files whatever the shell exports, so status and gc can read it", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: { open: () => Date.now() + 600_000, close: () => undefined, poll: () => null },
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+
+    const runDir = join(runsRoot, sealed.run_id);
+    const previous = process.env.OMC_GRAPH_WAITS;
+    delete process.env.OMC_GRAPH_WAITS;
+    try {
+      const classified = classifyRunFiles(sealed.run_id, {
+        descriptor: readFileSync(join(runDir, "descriptor.json"), "utf8"),
+        journal: null,
+        projection: readFileSync(join(runDir, "projection.json"), "utf8"),
+      });
+      expect(classified.state === "unreadable" ? classified.reason : "readable").not.toBe("descriptor-malformed");
+    } finally {
+      if (previous !== undefined) process.env.OMC_GRAPH_WAITS = previous;
+    }
+  });
+
+  it("keeps the suspension marker through a resume that dispatches nothing, so a later rerun still resumes", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    let answer: { env: string } | null = null;
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => answer,
+    };
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+
+    // Resume without the flag while the question is still open, and abort before anything is dispatched.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      runGraph(sealed, {
+        runsRoot,
+        executors: [allSucceed()],
+        prompter: { prompt: async () => "approved" },
+        askPrompter,
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow(/aborted/);
+
+    answer = { env: "staging" };
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(resumed.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["deploy", "term"]);
   });
 });
 
