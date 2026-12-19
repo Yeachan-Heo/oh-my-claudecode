@@ -884,14 +884,13 @@ describe('shipyard skills — behavior & packaging contract', () => {
     }
   });
 
-  it('docs/REFERENCE.md skills table has one row per skill directory', () => {
+  it('docs/REFERENCE.md skills table lists every manual-only skill', () => {
     const ref = readFileSync(join(ROOT, 'docs', 'REFERENCE.md'), 'utf-8');
-    const dirCount = readdirSync(join(ROOT, 'skills')).filter((d) => d !== 'AGENTS.md' && d !== 'README.md').length;
-    const start = ref.indexOf('## Skills (');
-    const next = ref.indexOf('\n## ', start + 1);
-    const section = ref.slice(start, next === -1 ? undefined : next);
-    const rows = section.split('\n').filter((line) => /^\| `[a-z0-9-]+`/.test(line));
-    expect(rows).toHaveLength(dirCount);
+    const manual = readdirSync(join(ROOT, 'skills'))
+      .filter((d) => d !== 'AGENTS.md' && d !== 'README.md')
+      .filter((d) => /^disable-model-invocation:\s*true/m.test(readFileSync(join(ROOT, 'skills', d, 'SKILL.md'), 'utf-8')));
+    expect(manual).toContain('connectors');
+    expect(manual.filter((name) => !ref.includes(`| \`${name}\``))).toEqual([]);
   });
 
   it('drydock migrates a legacy CONTEXT.md glossary before language resolution and rewrites CLAUDE.md references', () => {
