@@ -27,6 +27,10 @@ function parseChannels(stdout: string): DoctorOutcome {
   try {
     payload = JSON.parse(stdout);
   } catch {
+    payload = null;
+  }
+  // JSON.parse also accepts null, a number or an array: only a non-null object is an envelope.
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
     return { kind: 'error', message: 'agent-reach doctor --json did not print a JSON object' };
   }
   const envelope = payload as { ok?: unknown; error?: { message?: unknown } | null; result?: { channels?: unknown } };

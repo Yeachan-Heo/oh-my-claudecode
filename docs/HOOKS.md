@@ -1099,14 +1099,14 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 `OMC_HERDR_BRIDGE=1` makes OMC report its lifecycle to the Herdr pane that hosts the session: `working`, `blocked` or `idle`. It acts only inside a Herdr pane (`HERDR_ENV=1` with a well-formed `HERDR_PANE_ID`) and only through a Herdr binary named by an absolute `HERDR_BIN_PATH`, or a `HERDR_SOCKET_PATH`. Without the switch the hooks start no bridge process.
 
-With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run synchronously and the wait does not cut them short: the state root lookup (one git call) and the sequence lock, which waits at most 100 ms. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
+With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run synchronously and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
 
 | Event | Script | Reported state |
 |-------|--------|----------------|
 | UserPromptSubmit | `keyword-detector.mjs` | `working` |
 | PostToolUse | `post-tool-verifier.mjs` | `working` |
 | SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact` |
-| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`) |
+| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`). `blocked` is sent when the prompt opens and no hook reports the answer, so the pane stays `blocked` until the next report (the tool's PostToolUse) |
 | Stop | `persistent-mode.mjs` | `working` when persistent-mode's Stop output blocks the stop, `idle` otherwise. Other Stop hooks (`context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `code-simplifier.mjs`) can block the stop without this report, so the pane then shows `idle` until the next UserPromptSubmit or PostToolUse |
 | SessionEnd | `session-end.mjs` | release the pane when no workflow is active, `idle` otherwise. The report is sent after the wiki capture intent is sealed and the bootstrap has run, so a slow Herdr call cannot delay them |
 

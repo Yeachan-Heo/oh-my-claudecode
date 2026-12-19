@@ -66,7 +66,20 @@ function listenSocket(onRequest) {
   return new Promise((resolve) => server.listen(path, () => resolve({ server, path })));
 }
 
+// Variables a developer pane sets for its own Herdr and OMC: a test must not route its reports to the real socket or change the owner.
+const AMBIENT_HERDR_ENV = ['HERDR_SOCKET_PATH', 'OMC_TEAM_WORKER', 'OMC_SESSION_OWNER_PID'];
+let savedAmbient;
+
+// A child environment with the ambient Herdr variables removed; the test then adds its own.
+function isolatedEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  for (const key of AMBIENT_HERDR_ENV) delete env[key];
+  return env;
+}
+
 beforeEach(() => {
+  savedAmbient = Object.fromEntries(AMBIENT_HERDR_ENV.map((key) => [key, process.env[key]]));
+  for (const key of AMBIENT_HERDR_ENV) delete process.env[key];
   dir = mkdtempSync(join(tmpdir(), 'omc-herdr-'));
   stateRoot = join(dir, 'omc');
   mkdirSync(stateRoot, { recursive: true });
@@ -74,6 +87,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const key of AMBIENT_HERDR_ENV) {
+    if (savedAmbient[key] === undefined) delete process.env[key];
+    else process.env[key] = savedAmbient[key];
+  }
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -157,7 +174,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
       const children = Array.from({ length: 20 }, () => new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [REPORT_SCRIPT], {
           cwd: dir,
-          env: { ...process.env, ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir },
+          env: isolatedEnv({ ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir }),
         });
         child.on('error', reject);
         child.on('exit', (code) => resolve(code));
@@ -184,7 +201,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
       const children = Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [REPORT_SCRIPT], {
           cwd: dir,
-          env: { ...process.env, ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir },
+          env: isolatedEnv({ ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir }),
         });
         child.on('error', reject);
         child.on('exit', (code) => resolve(code));
@@ -480,7 +497,7 @@ function runHookScript(script, payload, { switchOn = true, extraEnv = {} } = {})
     ...extraEnv,
   };
   if (!switchOn) delete env.OMC_HERDR_BRIDGE;
-  for (const key of ['CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS', 'HERDR_SOCKET_PATH']) delete env[key];
+  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS']) delete env[key];
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(SCRIPTS_DIR, script)], { cwd: dir, env });
     let stdout = '';

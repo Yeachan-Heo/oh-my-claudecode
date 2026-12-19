@@ -16,11 +16,11 @@ A route that needs cookies, platform login, private groups or DMs stops at metad
 
 | Score | Meaning |
 | --- | --- |
-| 0 | noise, unavailable or stale |
-| 1 | weak exploratory signal |
-| 2 | emerging signal |
-| 3 | mature signal |
+| 0 | exploratory: fewer than 10 stars |
+| 1 | weak but visible: 10 or more stars |
+| 2 | emerging: 100 or more stars |
+| 3 | mature: 1000 or more stars |
 
-GitHub repositories score by stars: 1000 or more gives 3, 100 or more gives 2, 10 or more gives 1, fewer gives 0.
+The score is a popularity proxy only. It does not check availability or staleness.
 
 Use public attention only as a clue. Do not copy unverified claims from drama or rumor into a draft.

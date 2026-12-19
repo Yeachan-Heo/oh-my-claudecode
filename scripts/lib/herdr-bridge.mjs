@@ -37,6 +37,8 @@ const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
+// The authority record is rewritten at least this often while its owner reports.
+const AUTHORITY_REFRESH_MS = 5 * 60 * 1000;
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
   'elicitation_dialog',
@@ -329,9 +331,17 @@ function sessionOwnerPid(env) {
  * Record that this OMC session owns the pane. A crash of the owner is what the record lets the next SessionStart see.
  */
 function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
   const existing = readAuthority(stateRoot);
+  // Every report would otherwise fsync the record again for an update of updated_at alone. Rewrite it when the owner changes or it is stale.
+  const unchanged = existing !== null
+    && existing.pane_id === paneId
+    && existing.session_id === sessionId
+    && existing.owner_pid === ownerPid
+    && Date.parse(existing.updated_at) > nowMs - AUTHORITY_REFRESH_MS;
+  if (unchanged) return;
   mkdirSync(dirname(authorityPath(stateRoot)), { recursive: true });
+  const now = new Date(nowMs).toISOString();
   atomicWriteFileSync(authorityPath(stateRoot), `${JSON.stringify({
     pane_id: paneId,
     source: HERDR_BRIDGE_SOURCE,
