@@ -7,7 +7,6 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
-import { tagCategory } from '../mcp/disable-tools.js';
 import { sandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 
