@@ -63,6 +63,9 @@ new one.
      - `.omc/skills/<skill-name>.md`
    - Remember that uncommitted skills are still worktree-local until committed or copied to a user-level directory.
 5. Draft the rest of the skill file with clear triggers, steps, success criteria, and pitfalls.
+   When the drafted skill enforces ordering or verification, read `references/enforcement-patterns.md`
+   next to this SKILL.md and use one Iron Law, a rationalization table built from an observed failure,
+   and a terminal state.
 6. Point out anything still too fuzzy to encode safely.
 
 ## Rules
