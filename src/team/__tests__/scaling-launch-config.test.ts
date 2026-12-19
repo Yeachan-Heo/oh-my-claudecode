@@ -410,6 +410,50 @@ describe('scaleUp launch config', () => {
     })!).toBeLessThan(splitIndex);
   });
 
+  it('gives a scale-up worker of a role with a CLI account its CLI home, kept on the worker', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex', 'exec']);
+    config = makeConfig({
+      resolved_routing: {
+        executor: {
+          primary: {
+            provider: 'codex', model: 'codex-snapshot-model', agent: 'executor',
+            cliHome: { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' },
+          },
+          fallback: { provider: 'claude', model: '', agent: 'executor' },
+        },
+      } as TeamConfig['resolved_routing'],
+      resolved_routing_roles: undefined,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'executor' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true });
+    expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalledWith(
+      'demo-session:0',
+      expect.objectContaining({ paneId: '%12', providerTarget: 'demo-session:0' }),
+      expect.objectContaining({
+        envVars: expect.objectContaining({ CODEX_HOME: '/home/tester/.codex-2' }),
+      }),
+    );
+    const reservation = monitorMocks.saveTeamConfigAtRevision.mock.calls
+      .map(([candidate]) => candidate as TeamConfig)
+      .find(candidate => candidate.workers.some(worker => worker.name === 'worker-1' && worker.operational_state === 'starting'));
+    expect(reservation!.workers[0]).toMatchObject({
+      cli_home: { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' },
+    });
+    const activeWorker = teamOpsMocks.teamWriteWorkerIdentity.mock.calls
+      .map(call => call[2] as { name?: string; cli_home?: unknown })
+      .find(worker => worker.name === 'worker-1');
+    expect(activeWorker?.cli_home).toEqual({ account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' });
+  });
+
   it('passes the immutable team defaults to scale-up resolution', async () => {
     modelContractMocks.resolveDefaultWorkerModel.mockReturnValue('composer-2.5');
     modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/cursor', '--model', 'composer-2.5']);
