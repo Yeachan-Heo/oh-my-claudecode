@@ -23,6 +23,7 @@ import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId }
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1293,6 +1294,10 @@ async function main() {
       }
     }
 
+    // PR watch: remember the session's own comment links, then add the events pending for this session.
+    await prWatchRecordOwnComments(data);
+    const prWatchText = await prWatchInboxText(data);
+
     // Generate contextual message
     const message = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
@@ -1303,6 +1308,7 @@ async function main() {
         toolInput,
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      prWatchText,
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse

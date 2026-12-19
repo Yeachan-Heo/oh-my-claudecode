@@ -17,6 +17,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
@@ -2299,6 +2300,13 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
+    const prWatchText = await prWatchInboxText(data);
+    if (prWatchText) {
+      messages = [...messages, prWatchText];
+      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
     if (messages.length > 0 || userMessages.length > 0) {
