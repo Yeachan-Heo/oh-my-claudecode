@@ -79,7 +79,8 @@ describe('event journal of the task lists', () => {
     const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
     const sid = 'journal-order';
     await hook(c, listCall(sid, 1, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }), environment);
-    await hook(c, listCall(sid, 2, { start: 1 }), environment);
+    // The first task of a replaced list is in progress already, so the start of task 2 is the change of the second call.
+    await hook(c, listCall(sid, 2, { start: 2 }), environment);
     await hook(c, listCall(sid, 3, { done: [1] }), environment);
 
     expect(recordNames(c)).toEqual(['000000000001.json', '000000000002.json', '000000000003.json']);
