@@ -17,7 +17,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
-import { refreshRepoMapInBackground, repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-start.mjs';
+import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1677,8 +1677,12 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
   const repoMapEnabled = repoMapStartEnabled();
-  // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session.
-  if (repoMapEnabled) refreshRepoMapInBackground(directory, getRuntimeBaseDir());
+  // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
+  // finds no refresh of the folder running; the block module loads only with the switch on.
+  if (repoMapEnabled) {
+    const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+    refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
+  }
   const [wiki, summary, tree, repoMap] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,

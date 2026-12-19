@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { sep } from 'node:path';
 
-export const BYTES_PER_TOKEN = 4;
 const RECENT_FILES = 20;
 const RECENT_COMMITS = 50;
 // A name defined in more files than this carries no link (common names such as `get`).

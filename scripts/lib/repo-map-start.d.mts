@@ -5,14 +5,6 @@ export interface RepoMapStartBlock {
   full: string;
 }
 
-export function repoMapStartEnabled(env?: NodeJS.ProcessEnv): boolean;
-
-/** OMC_REPO_MAP_START_TOKENS: the map budget in tokens (default 1024, at most 4096). */
-export function repoMapStartTokens(env?: NodeJS.ProcessEnv): number;
-
-/** Characters the switch adds to the SessionStart budget; zero with the switch off. */
-export function repoMapStartBudgetChars(env?: NodeJS.ProcessEnv): number;
-
 /** The cache file of a folder under the state root. */
 export function repoMapCachePath(stateRoot: string, directory: string): string;
 
@@ -24,13 +16,19 @@ export function repoMapStartBlock(
 ): RepoMapStartBlock | null;
 
 export interface SpawnedChild {
+  on(event: 'error', listener: () => void): unknown;
   unref(): void;
 }
 
 export interface RefreshOptions {
+  /** The OMC state root: the refresh lock sits next to the cache file. */
+  stateRoot: string;
   env?: NodeJS.ProcessEnv;
   spawnFn?: (command: string, args: string[], options: Record<string, unknown>) => SpawnedChild;
 }
 
-/** Starts one detached child that refreshes the cache of the folder. False inside a background child. */
-export function refreshRepoMapInBackground(directory: string, runtimeBase: string, options?: RefreshOptions): boolean;
+/**
+ * Starts one detached child that refreshes the cache of the folder. False inside a background child, when the plugin root
+ * lacks zod or @ast-grep/napi, and while another refresh of the folder holds the lock.
+ */
+export function refreshRepoMapInBackground(directory: string, runtimeBase: string, options: RefreshOptions): boolean;

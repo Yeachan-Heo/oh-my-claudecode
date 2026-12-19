@@ -18,7 +18,13 @@ import {
   type SymbolDef,
   type SymbolRef,
 } from "../lib/symbol-extract.js";
-import { BYTES_PER_TOKEN, orderByRank, recentGitFiles, renderBody, toPosix } from "../../scripts/lib/repo-map-core.mjs";
+import { orderByRank, recentGitFiles, renderBody, toPosix } from "../../scripts/lib/repo-map-core.mjs";
+import {
+  BYTES_PER_TOKEN,
+  CACHE_VERSION,
+  DEFAULT_BUDGET_TOKENS,
+  MAX_BUDGET_TOKENS,
+} from "../../scripts/lib/repo-map-config.mjs";
 import {
   AST_GREP_RECOVERY_GUIDANCE,
   getFilesForLanguage,
@@ -28,9 +34,6 @@ import {
 
 const MAX_FILES = 1000;
 const FIRST_PASS_MS = 20_000;
-const DEFAULT_BUDGET_TOKENS = 1024;
-const MAX_BUDGET_TOKENS = 4096;
-const CACHE_VERSION = 1;
 
 interface CachedFile {
   mtimeMs: number;

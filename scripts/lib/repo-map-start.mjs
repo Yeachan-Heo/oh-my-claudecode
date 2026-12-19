@@ -1,42 +1,24 @@
 // The repo map block of the SessionStart context (opt-in: OMC_REPO_MAP_START=1). The block is read from the cache that the
 // repo_map tool writes (src/tools/repo-map-tools.ts); this module never parses a source file. A cached file that changed or
-// disappeared since it was cached is left out, and a detached child refreshes the cache for the next session.
+// disappeared since it was cached is left out, and a detached child refreshes the cache for the next session. The switch
+// and the budget are in repo-map-config.mjs; session-start.mjs loads this module only with the switch on.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { cleanHostText } from './context-text-sanitize.mjs';
-import { BYTES_PER_TOKEN, orderByRank, recentGitFiles, renderBody } from './repo-map-core.mjs';
+import { BYTES_PER_TOKEN, CACHE_VERSION, DEFAULT_BUDGET_TOKENS } from './repo-map-config.mjs';
+import { orderByRank, recentGitFiles, renderBody } from './repo-map-core.mjs';
 
-const CACHE_VERSION = 1; // Must match src/tools/repo-map-tools.ts.
-const DEFAULT_BUDGET_TOKENS = 1024;
-const MAX_BUDGET_TOKENS = 4096;
-// The `<repo-map>` tags and the line breaks around the body.
-const TAG_CHARS = 32;
 const PATH_CHARS = 200;
 const SIGNATURE_CHARS = 120;
-
-function switchOn(value) {
-  return ['1', 'true'].includes(String(value ?? '').trim().toLowerCase());
-}
-
-export function repoMapStartEnabled(env = process.env) {
-  return switchOn(env.OMC_REPO_MAP_START);
-}
-
-// OMC_REPO_MAP_START_TOKENS: a positive integer up to the tool's maximum; any other value is the default.
-export function repoMapStartTokens(env = process.env) {
-  const parsed = Number((env.OMC_REPO_MAP_START_TOKENS || '').trim());
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) return DEFAULT_BUDGET_TOKENS;
-  return Math.min(parsed, MAX_BUDGET_TOKENS);
-}
-
-// Characters that the switch adds to the SessionStart budget: the map budget and its tags. Zero with the switch off.
-export function repoMapStartBudgetChars(env = process.env) {
-  return repoMapStartEnabled(env) ? repoMapStartTokens(env) * BYTES_PER_TOKEN + TAG_CHARS : 0;
-}
+// The refresh child stops itself after this long. The tool's first pass is capped at 20 s, so this is a hard limit only.
+const REFRESH_TIMEOUT_MS = 2 * 60_000;
+// A lock older than this belongs to a child that was killed before it removed the lock.
+const REFRESH_LOCK_MS = 10 * 60_000;
 
 // The cache file of a folder, named as repo_map names it: the first 16 hex characters of the sha256 of the folder path.
 export function repoMapCachePath(stateRoot, directory) {
@@ -80,14 +62,63 @@ export function repoMapStartBlock(directory, stateRoot, { budgetTokens = DEFAULT
   return { full: ['<repo-map>', ...body, '</repo-map>'].join('\n') };
 }
 
+// The child imports dist/tools/repo-map-tools.js, whose bare imports (zod, @ast-grep/napi) resolve from the plugin root's
+// node_modules. Without them the child would fail with no cache written, so the refresh is not started.
+function packagesResolve(runtimeBase) {
+  try {
+    const require = createRequire(join(runtimeBase, 'package.json'));
+    require.resolve('zod');
+    require.resolve('@ast-grep/napi');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// One refresh child per folder at a time. False while a lock younger than REFRESH_LOCK_MS is held.
+function takeRefreshLock(lock) {
+  try {
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, String(process.pid), { flag: 'wx' });
+    return true;
+  } catch (error) {
+    if (error?.code !== 'EEXIST') return false;
+  }
+  try {
+    if (Date.now() - statSync(lock).mtimeMs < REFRESH_LOCK_MS) return false;
+    writeFileSync(lock, String(process.pid));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Starts a detached child that runs repo_map over the directory, which writes the cache for the next session. Returns false
-// inside a background child, where nothing starts. The child's failure is silent: the block then keeps the older cache.
-export function refreshRepoMapInBackground(directory, runtimeBase, { env = process.env, spawnFn = spawn } = {}) {
+// inside a background child, where nothing starts; when the plugin root lacks the packages; and while another refresh of the
+// folder holds the lock. The child's failure is silent: the block then keeps the older cache.
+export function refreshRepoMapInBackground(directory, runtimeBase, { stateRoot, env = process.env, spawnFn = spawn } = {}) {
   if (env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
+  if (!packagesResolve(runtimeBase)) return false;
+  const lock = `${repoMapCachePath(stateRoot, directory)}.lock`;
+  const release = () => {
+    try {
+      unlinkSync(lock);
+    } catch {
+      // Already gone.
+    }
+  };
+  if (!takeRefreshLock(lock)) return false;
   const toolUrl = pathToFileURL(join(runtimeBase, 'dist', 'tools', 'repo-map-tools.js')).href;
-  const childSource = `import(${JSON.stringify(toolUrl)})\n`
-    + `  .then(({ repoMapTool }) => repoMapTool.handler({ path: ${JSON.stringify(directory)} }))\n`
-    + `  .catch(() => {});`;
+  const childSource = [
+    `import { unlinkSync } from 'node:fs';`,
+    `const release = () => { try { unlinkSync(${JSON.stringify(lock)}); } catch { /* already gone */ } };`,
+    `const stop = setTimeout(() => { release(); process.exit(0); }, ${REFRESH_TIMEOUT_MS});`,
+    `stop.unref();`,
+    `import(${JSON.stringify(toolUrl)})`,
+    `  .then(({ repoMapTool }) => repoMapTool.handler({ path: ${JSON.stringify(directory)} }))`,
+    `  .catch(() => {})`,
+    `  .finally(() => { clearTimeout(stop); release(); });`,
+  ].join('\n');
   try {
     const child = spawnFn(process.execPath, ['--input-type=module', '-e', childSource], {
       cwd: directory,
@@ -96,9 +127,12 @@ export function refreshRepoMapInBackground(directory, runtimeBase, { env = proce
       windowsHide: true,
       env: { ...env, OMC_HOOK_BACKGROUND_CHILD: '1' },
     });
+    // A spawn that fails (EMFILE, EAGAIN) arrives as this event; without a listener it would end the hook.
+    child.on('error', release);
     child.unref();
     return true;
   } catch {
+    release();
     return false;
   }
 }

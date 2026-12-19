@@ -17,9 +17,6 @@ export interface RankedFile {
   refs: RankedRef[];
 }
 
-/** Bytes per token of the map budget. */
-export const BYTES_PER_TOKEN: number;
-
 export function toPosix(path: string): string;
 
 /** Files changed in the last commits, most recent first, relative to root. */
