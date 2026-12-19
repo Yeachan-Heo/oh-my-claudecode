@@ -183,8 +183,8 @@ describe.each(SQLITE_ENGINES)('sqlite_read refusals on the %s engine', (engine) 
 
 describe('sqlite_read limits and bad input', () => {
   it('stops a query that never ends at the time limit, and the next call still answers', async () => {
-    // The recursion has no end. The database work runs in a child process that is killed at the limit, and the call
-    // settles only after that process has exited, so the elapsed time bounds the whole run.
+    // The recursion has no end. The database work runs in a child process that is killed at the limit. That the call
+    // settles only after the process has exited is checked in run-in-worker.test.ts; here the elapsed time bounds the run.
     const endless =
       'SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT x FROM c)';
     const started = Date.now();

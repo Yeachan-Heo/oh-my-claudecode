@@ -1,9 +1,37 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { execFileSync, spawn } from 'child_process';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runInChildProcess, runInWorker, toolWorkerScriptPath } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
+let dir: string;
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'omc-run-in-worker-'));
+});
+
+afterAll(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** Polls until `path` exists, so a test can wait for the child process to start its task. */
+async function waitForFile(path: string): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !existsSync(path); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/** True when no process with this id exists any more. */
+function isGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
 beforeAll(() => {
   // The worker script bridge/tool-worker.cjs is not committed. It is rebuilt on every run: a bundle left by an earlier run
   // of the same CI workspace can predate this checkout's entry.
@@ -16,11 +44,14 @@ describe('runInChildProcess', () => {
   }, 20_000);
 
   it('stops a task past its limit, and rejects only once the child process has exited', async () => {
-    // The busy task spins for a minute. The child is killed at the limit and the promise settles after its exit, so the
-    // rejection comes at the limit; a child that were not killed would hold the promise until the spin ends.
-    const started = Date.now();
-    await expect(runInChildProcess('busy', { ms: 60_000 }, 500)).rejects.toThrow(/timed out/);
-    expect(Date.now() - started).toBeLessThan(30_000);
+    // The busy task spins for a minute and writes its pid first. The promise must settle only after that process is
+    // gone: a rejection from the timer alone would leave the process alive while the call already returned.
+    const pidFile = join(dir, 'busy.pid');
+    const outcome = expect(runInChildProcess('busy', { ms: 60_000, pidFile }, 5_000)).rejects.toThrow(/timed out/);
+    await waitForFile(pidFile);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await outcome;
+    expect(isGone(pid)).toBe(true);
     await expect(runInChildProcess('echo', { ok: true }, 10_000)).resolves.toEqual({ ok: true });
   }, 40_000);
 

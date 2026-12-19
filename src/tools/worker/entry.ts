@@ -5,6 +5,7 @@
  * (runInChildProcess) it reads the request as JSON from stdin and writes the reply as JSON to stdout, then exits.
  * Tasks are internal: no tool handler exposes them by name.
  */
+import { writeFileSync } from 'fs';
 import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
@@ -19,9 +20,12 @@ const TASKS: Record<string, Task> = {
     const { operation, engines } = payload as { operation: SqliteOperation; engines?: SqliteEngine[] };
     return runSqliteOperation(operation, engines);
   },
-  // Spins for payload.ms milliseconds: lets the time limit of runInWorker be checked.
+  // Spins for payload.ms milliseconds: lets the time limit be checked. With payload.pidFile it first writes its process id
+  // there, so a test can see whether the process still exists.
   busy: (payload) => {
-    const end = Date.now() + Number((payload as { ms?: unknown }).ms);
+    const { ms, pidFile } = payload as { ms: unknown; pidFile?: string };
+    if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
+    const end = Date.now() + Number(ms);
     while (Date.now() < end) {
       // spin
     }
