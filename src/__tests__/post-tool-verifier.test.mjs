@@ -1689,3 +1689,60 @@ describe('Agent is handled like Task', () => {
     }
   });
 });
+
+describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
+  it('adds the recovery hint for a 403 WebFetch result with the switch on', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: 'Request failed with status code 403 Forbidden',
+        session_id: 'page-recovery-403',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    const context = out.hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('blocked-page-recovery/SKILL.md');
+    expect(context).toContain('example.com');
+  });
+
+  it('recognises a bot-wall title in an object response', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: { result: '<title>Just a moment...</title>' },
+        session_id: 'page-recovery-wall',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('blocked-page-recovery/SKILL.md');
+  });
+
+  it('does not hint for a long page that only mentions 403 Forbidden', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: `403 Forbidden ${'x'.repeat(6000)}`,
+        session_id: 'page-recovery-long',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
+  });
+
+  it('adds no hint without the switch', () => {
+    const out = runPostToolVerifier({
+      tool_name: 'WebFetch',
+      tool_input: { url: 'https://example.com/a' },
+      tool_response: 'Request failed with status code 403 Forbidden',
+      session_id: 'page-recovery-off',
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
+  });
+});
