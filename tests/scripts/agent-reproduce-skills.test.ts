@@ -254,9 +254,9 @@ describe("normalize_trace.py Responses API items", () => {
 
     const refMessages = JSON.parse(ref.stdout).requests[0].messages;
     const candMessages = JSON.parse(cand.stdout).requests[0].messages;
-    expect(refMessages[2].type).toBe("function_call_output");
-    expect(refMessages[1].type).toBe("function_call");
     expect(refMessages[2].content_hash).not.toBe(candMessages[2].content_hash);
+    expect(refMessages[1].type).toBe("function_call");
+    expect(refMessages[2].type).toBe("function_call_output");
 
     const result = run("python3", [COMPARE, refOut, candOut]);
     expect(result.status).toBe(1);
