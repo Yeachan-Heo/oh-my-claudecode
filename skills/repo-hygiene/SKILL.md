@@ -77,4 +77,4 @@ A run produces one branch with one commit per accepted fix, so a reviewer can au
 
 ## CI example
 
-`example-workflow.yml` shows a scan job and a fix job. A repository that wants this copies it into its own `.github/workflows/`, sets `ANTHROPIC_API_KEY` as a repository secret, and installs the oh-my-claudecode plugin on the runner. The scan job runs with no GitHub token permissions.
+`example-workflow.yml` shows a scan job and a fix job. A repository that wants this copies it into its own `.github/workflows/`, sets `ANTHROPIC_API_KEY` as a repository secret, and installs the oh-my-claudecode plugin on the runner. The scan job runs with a read-only contents permission and no write scope.

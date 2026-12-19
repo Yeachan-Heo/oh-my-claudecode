@@ -13,7 +13,9 @@ permissions: {}
 jobs:
   scan:
     runs-on: ubuntu-latest
-    permissions: {}
+    # contents: read lets actions/checkout clone a private repository; no write scope.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +44,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Keeps the write token out of .git/config, where the fix phase's git commands could read it.
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -54,17 +58,29 @@ jobs:
           path: .hygiene/
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code
-      - name: Fix phase and push the branch
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - name: Create the fix branch
+        id: branch
         run: |
           set -euo pipefail
           git config user.name "repo-hygiene"
           git config user.email "repo-hygiene@users.noreply.github.com"
           branch="repo-hygiene/${GITHUB_RUN_ID}"
           git checkout -b "$branch"
-          base=$(git rev-parse HEAD)
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Fix phase (this step has no GitHub token)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
           claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: .hygiene" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git:*)" "Bash(npx:*)" "Bash(npm run lint:*)"
-          if [ "$(git rev-parse HEAD)" != "$base" ]; then
-            git push origin "HEAD:refs/heads/$branch"
+      - name: Push the fix branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.branch }}
+          BASE: ${{ steps.branch.outputs.base }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$BASE" ]; then
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/$BRANCH"
           fi

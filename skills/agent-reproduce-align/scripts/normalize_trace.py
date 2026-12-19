@@ -62,6 +62,9 @@ SCHEMA_KEYS = (
     "nullable",
 )
 
+# Per-item ids that change on every run; excluded when an item is hashed whole.
+VOLATILE_ITEM_KEYS = ("call_id", "id")
+
 PARITY_BODY_VALUE_KEYS = (
     "model",
     "stream",
@@ -174,12 +177,19 @@ def summarize_messages(value: Any) -> list[dict[str, Any]]:
     for item in messages:
         if not isinstance(item, dict):
             continue
-        content = item.get("content", "")
+        if "content" in item:
+            content = item["content"]
+        else:
+            # Responses API items such as function_call and function_call_output
+            # carry their payload in other keys (name, arguments, output), so hash
+            # the whole item to keep those differences visible.
+            content = {k: v for k, v in item.items() if k not in VOLATILE_ITEM_KEYS}
         if not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False, sort_keys=True)
         summary.append(
             {
                 "role": item.get("role"),
+                "type": item.get("type"),
                 "content_hash": content_hash(content),
                 "content_len": len(content),
             }
