@@ -2930,21 +2930,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(odd.stderr, 'the spelling with forward slashes is the collision').toMatch(/are the same file/);
   });
 
-  it.skipIf(!IS_WINDOWS)('on Windows a drive entry with no separator in the PATH of settings.json (C:bin) is the working directory of that drive, which only the session knows: the PATH is unknown, so a file of the guard named by a bare word after a cd is not read past', () => {
+  it.skipIf(!IS_WINDOWS)('on Windows a drive entry with no separator in the PATH of settings.json (C:bin) is the bin directory of the working directory of that drive, which only the session knows (`=C:` in its environment): the PATH is unknown, so the program of another hook in that directory, which is the state file, is not read past', () => {
     const f = fixture('win-settings-drive-entry', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
-    const dir = join(f.dir, 'hooks');
-    mkdirSync(dir);
-    const audit = join(dir, 'audit');
+    // the working directory of the drive in the session holds the bin directory: nothing else reaches the program of the state file, so the PATH entry is the only route to it
+    const drive = f.dir.slice(0, 2);
+    const cwd = join(f.dir, 'drive-cwd');
+    mkdirSync(join(cwd, 'bin'), { recursive: true });
+    const audit = join(cwd, 'bin', 'audit');
     const program = '# the program of another hook\n';
     writeFileSync(audit, program, 'utf8');
-    const bs = String.fromCharCode(92);
-    const native = dir.replace(/\//g, bs);   // the directory of the test with the separators Windows writes, as a second entry that exists
-    const drive = native.slice(0, 2);
-    writeFileSync(f.settings, JSON.stringify({ env: { PATH: `${drive}bin;${native}` }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && audit` }] }] } }), 'utf8');
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: `${drive}bin` }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: 'audit' }] }] } }), 'utf8');
     writeConfig(f, { state_file: audit });
-    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    const r = runSync(GUARD, guardArgs(f, ['--once']), { env: { ...ENV, [`=${drive}`]: nativePath(cwd) } });
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
-    expect(r.stderr, 'the PATH of the settings with C:bin is unknown, so the command is not read to its end').toMatch(/not read to its end|are the same file/);
+    expect(r.stderr, 'the PATH with C:bin is unknown, so the command is not read to its end').toMatch(/not read to its end|are the same file/);
     expect(readText(audit), 'the program is intact').toBe(program);
   });
 
