@@ -9,11 +9,19 @@
  * The user file uses the form { "adapters": { "<name>": { ... } } }.
  */
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'fs';
-import { homedir } from 'os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import { PORT_PLACEHOLDER, type ConnectMode } from './dap-client.js';
 import { getProjectOmcDir } from '../../lib/worktree-paths.js';
+
+export interface AttachTarget {
+  pid?: number;
+  port?: number;
+  host?: string;
+}
+
+/** The attach arguments of a target, in the names the adapter's DAP server reads. Merged over the attach defaults. */
+export type AttachArguments = (target: AttachTarget) => Record<string, unknown>;
 
 export interface AdapterSpec {
   command: string;
@@ -23,6 +31,7 @@ export interface AdapterSpec {
   rootMarkers: string[];
   launchDefaults: Record<string, unknown>;
   attachDefaults: Record<string, unknown>;
+  attachArguments: AttachArguments;
   acceptsDirectoryProgram: boolean;
   skipAttachRequest: boolean;
   /** What to install, shown when the adapter is missing. */
@@ -55,8 +64,20 @@ const userEntrySchema = z.object({
 
 const adaptersFileSchema = z.object({ adapters: z.record(z.unknown()) });
 
-/** Replaced in an argument by the path of dapDebugServer.js (see resolveJsDebugServer). */
-const JS_DEBUG_SERVER_PLACEHOLDER = '$' + '{jsDebugServer}';
+/** The pid as the adapter names it, and a port as a top-level host and port. */
+function genericAttachArguments(target: AttachTarget): Record<string, unknown> {
+  return target.pid !== undefined ? { pid: target.pid } : { port: target.port, host: target.host };
+}
+
+/** debugpy reads processId for a pid, and connect for a port that a process opened with debugpy.listen. */
+function debugpyAttachArguments(target: AttachTarget): Record<string, unknown> {
+  return target.pid !== undefined ? { processId: target.pid } : { connect: { host: target.host, port: target.port } };
+}
+
+/** Delve reads processId for a pid of a local attach. */
+function dlvAttachArguments(target: AttachTarget): Record<string, unknown> {
+  return target.pid !== undefined ? { processId: target.pid } : genericAttachArguments(target);
+}
 
 /** Built-in adapters. The user file may change or replace them; the project file cannot. */
 const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
@@ -70,6 +91,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: {},
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
+    attachArguments: genericAttachArguments,
     installHint: 'Install GDB 14 or newer, which has the DAP interpreter (gdb --interpreter=dap).',
   },
   'lldb-dap': {
@@ -82,6 +104,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: {},
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
+    attachArguments: genericAttachArguments,
     installHint: 'Install LLDB and put lldb-dap on PATH.',
   },
   codelldb: {
@@ -94,6 +117,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: {},
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
+    attachArguments: genericAttachArguments,
     installHint: 'Install CodeLLDB and put codelldb on PATH.',
   },
   debugpy: {
@@ -106,6 +130,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: { justMyCode: false },
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
+    attachArguments: debugpyAttachArguments,
     installHint: 'Install debugpy for the python3 on PATH: python3 -m pip install debugpy.',
   },
   dlv: {
@@ -118,6 +143,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: { mode: 'local' },
     acceptsDirectoryProgram: true,
     skipAttachRequest: false,
+    attachArguments: dlvAttachArguments,
     installHint: 'Install Delve: go install github.com/go-delve/delve/cmd/dlv@latest.',
   },
   rdbg: {
@@ -130,21 +156,8 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: { type: 'rdbg' },
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
+    attachArguments: genericAttachArguments,
     installHint: 'Install the debug gem: gem install debug.',
-  },
-  // The adapter is vscode-js-debug's dapDebugServer.js, run with node. It is not an npm package.
-  'js-debug-adapter': {
-    command: 'node',
-    args: [JS_DEBUG_SERVER_PLACEHOLDER, PORT_PLACEHOLDER, '127.0.0.1'],
-    connectMode: 'tcp',
-    fileTypes: ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'],
-    rootMarkers: ['package.json', 'tsconfig.json', 'jsconfig.json'],
-    launchDefaults: { request: 'launch', type: 'pwa-node', stopOnEntry: true },
-    attachDefaults: { request: 'attach', type: 'pwa-node' },
-    acceptsDirectoryProgram: false,
-    skipAttachRequest: false,
-    installHint:
-      'Download dapDebugServer.js from the vscode-js-debug releases and set JS_DEBUG_DAP_SERVER=<path to dapDebugServer.js>.',
   },
 };
 
@@ -194,6 +207,7 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
       rootMarkers: entry.rootMarkers ?? base?.rootMarkers ?? [],
       launchDefaults: entry.launchDefaults ?? base?.launchDefaults ?? {},
       attachDefaults: entry.attachDefaults ?? base?.attachDefaults ?? {},
+      attachArguments: base?.attachArguments ?? genericAttachArguments,
       acceptsDirectoryProgram: entry.acceptsDirectoryProgram ?? base?.acceptsDirectoryProgram ?? false,
       skipAttachRequest: entry.skipAttachRequest ?? base?.skipAttachRequest ?? false,
     };
@@ -230,30 +244,8 @@ function isExecutableFile(path: string): boolean {
 }
 
 /**
- * dapDebugServer.js for js-debug-adapter: JS_DEBUG_DAP_SERVER, then the paths the Mason and the release-tarball
- * installs use. Returns null when none exists.
- */
-export function resolveJsDebugServer(): string | null {
-  const dataHome = process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share');
-  const candidates = [
-    ...(process.env.JS_DEBUG_DAP_SERVER ? [resolve(process.env.JS_DEBUG_DAP_SERVER)] : []),
-    join(dataHome, 'nvim', 'mason', 'packages', 'js-debug-adapter', 'js-debug', 'src', 'dapDebugServer.js'),
-    join(homedir(), '.local', 'opt', 'js-debug', 'src', 'dapDebugServer.js'),
-  ];
-  return candidates.find((candidate) => isFile(candidate)) ?? null;
-}
-
-function isFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/**
  * The adapter `name`, with its command and its arguments resolved.
- * @throws Error when the name is unknown, or the command or the js-debug server is not installed.
+ * @throws Error when the name is unknown, or the command is not installed.
  */
 export function resolveAdapter(name: string, cwd: string, config: AdapterConfig): ResolvedAdapter {
   const spec = config.adapters[name];
@@ -264,20 +256,11 @@ export function resolveAdapter(name: string, cwd: string, config: AdapterConfig)
     );
   }
   const hint = spec.installHint ? ` ${spec.installHint}` : '';
-  let args = spec.args;
-  if (spec.args.some((arg) => arg.includes(JS_DEBUG_SERVER_PLACEHOLDER))) {
-    const server = resolveJsDebugServer();
-    if (!server) {
-      throw new Error(`No debugger adapter available: ${name} needs dapDebugServer.js, which was not found.${hint}`);
-    }
-    args = spec.args.map((arg) => arg.split(JS_DEBUG_SERVER_PLACEHOLDER).join(server));
-  }
-  // node is the usual runner; a bun-only install runs the same script with the binary that runs OMC.
-  const executable = findExecutable(spec.command, cwd) ?? (spec.command === 'node' ? process.execPath : null);
+  const executable = findExecutable(spec.command, cwd);
   if (!executable) {
     throw new Error(`No debugger adapter available: ${name} needs ${spec.command}, which is not installed or not on PATH.${hint}`);
   }
-  return { ...spec, args, name, executable };
+  return { ...spec, name, executable };
 }
 
 /** Whether any directory from `start` up to the filesystem root holds one of the markers. */
@@ -335,48 +318,22 @@ function runtimeAdapterForPid(pid: number): string | undefined {
   } catch {
     return undefined;
   }
-  if (command === 'node' || command === 'nodejs') return 'js-debug-adapter';
   if (/^python\d*(\.\d+)?$/.test(command)) return 'debugpy';
   if (command === 'ruby') return 'rdbg';
   return undefined;
 }
 
-/** Whether a V8 inspector answers on host:port (node --inspect). */
-async function isV8Inspector(host: string, port: number): Promise<boolean> {
-  try {
-    const response = await fetch(`http://${host}:${port}/json/version`, { signal: AbortSignal.timeout(1_000) });
-    if (!response.ok) return false;
-    const body = (await response.json()) as Record<string, unknown>;
-    return typeof body['V8-Version'] === 'string';
-  } catch {
-    return false;
-  }
-}
-
-export interface AttachTarget {
-  pid?: number;
-  port?: number;
-  host?: string;
-}
-
 /**
- * The adapter for an attach whose adapter is not named. A pid picks the adapter of its runtime; a port picks
- * js-debug-adapter when a V8 inspector answers there, debugpy otherwise. Then the native debuggers, then any adapter.
+ * The adapter for an attach whose adapter is not named. A pid picks the adapter of its runtime; a port picks debugpy.
+ * Then the native debuggers, then any adapter.
  */
-export async function selectAttachAdapter(
-  target: AttachTarget,
-  cwd: string,
-  config: AdapterConfig,
-): Promise<ResolvedAdapter> {
+export function selectAttachAdapter(target: AttachTarget, cwd: string, config: AdapterConfig): ResolvedAdapter {
   const preferred: string[] = [];
   if (target.pid !== undefined) {
     const runtime = runtimeAdapterForPid(target.pid);
     if (runtime) preferred.push(runtime);
   }
-  if (target.port !== undefined) {
-    if (await isV8Inspector(target.host ?? '127.0.0.1', target.port)) preferred.push('js-debug-adapter');
-    preferred.push('debugpy');
-  }
+  if (target.port !== undefined) preferred.push('debugpy');
   preferred.push('gdb', 'lldb-dap', ...Object.keys(config.adapters));
   let firstError: unknown;
   for (const name of preferred) {

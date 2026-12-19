@@ -674,8 +674,8 @@ async function attach(args: DebugArgs): Promise<string> {
   const adapter =
     args.adapter !== undefined && args.adapter.trim() !== ''
       ? resolveAdapter(args.adapter, cwd, config)
-      : await selectAttachAdapter({ pid: args.pid, port: args.port, host: LOOPBACK }, cwd, config);
-  const target = args.pid !== undefined ? { pid: args.pid } : { port: args.port, host: LOOPBACK };
+      : selectAttachAdapter({ pid: args.pid, port: args.port, host: LOOPBACK }, cwd, config);
+  const target = adapter.attachArguments({ pid: args.pid, port: args.port, host: LOOPBACK });
   const session = await DebugSession.open(spawnSpec(adapter, cwd));
   session.mode = 'attached';
   setActiveSession(session);

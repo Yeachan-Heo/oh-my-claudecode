@@ -5,10 +5,10 @@
  * nothing. An I/O error while the files are written can leave the sections written before it. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
  */
 
-import { closeSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
+import { closeSync, fstatSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { z } from 'zod';
-import { atomicWriteFileSync } from '../lib/atomic-write.js';
+import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import {
   applyOps,
@@ -54,13 +54,18 @@ export interface EditResult {
   isError?: boolean;
 }
 
+const UTF8_BOM = '\uFEFF';
+
 /** One file to write: its content before and after the call, and the file operations of its section. */
 interface Plan {
   path: string;
   real: string;
   eol: string;
+  /** The text without a leading BOM; `bom` says whether the file had one, and writePlans puts it back. */
   before: string;
   after: string | null;
+  bom: boolean;
+  snapshot: UserFileSnapshot;
   remove: boolean;
   moveTo: string | null;
 }
@@ -70,21 +75,35 @@ const text = (body: string, isError = false): EditResult => ({
   ...(isError ? { isError: true } : {}),
 });
 
-/** The real path and the text of a project file. Refuses a file that is not regular, not inside the project, or not UTF-8. */
-function readTarget(path: string): { real: string; text: string } {
+/**
+ * The real path, the text, the BOM flag and the identity of a project file. Refuses a file that is not regular, not inside the
+ * project, not UTF-8, or that has other hard links (the write would split them). The text has no BOM: the tag and the lines are
+ * taken over it, as the Read hook takes them, and writePlans writes the BOM back.
+ */
+function readTarget(path: string): { real: string; text: string; bom: boolean; snapshot: UserFileSnapshot } {
   const real = resolveToolFile(resolve(validateWorkingDirectory(), path), { insideProject: true });
   const fd = openRegularFile(real);
   let bytes: Buffer;
+  let snapshot: UserFileSnapshot;
   try {
+    const stats = fstatSync(fd, { bigint: true });
+    if (stats.nlink > 1n) {
+      throw new EditError('path', `${path} has ${stats.nlink} hard links; refusing to edit it because the write would split them`);
+    }
+    snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
     bytes = readFileSync(fd);
   } finally {
     closeSync(fd);
   }
+  let decoded: string;
   try {
-    return { real, text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+    // ignoreBOM keeps a leading BOM in the output, so it can be told apart and written back.
+    decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw new EditError('invalid_utf8', `${path} is not UTF-8 text`);
   }
+  const bom = decoded.startsWith(UTF8_BOM);
+  return { real, text: bom ? decoded.slice(1) : decoded, bom, snapshot };
 }
 
 function eolOf(content: string): string {
@@ -189,6 +208,8 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
     eol: eolOf(target.text),
     before: target.text,
     after: null,
+    bom: target.bom,
+    snapshot: target.snapshot,
     remove: parsed.rem,
     moveTo: null,
   };
@@ -211,7 +232,17 @@ function planFind(body: string[]): Plan {
   const target = readTarget(parsed.path);
   const { lines, trailingNewline } = splitLines(target.text);
   const after = joinLines(applyOps(lines, compileFind(lines, parsed)), trailingNewline);
-  return { path: parsed.path, real: target.real, eol: eolOf(target.text), before: target.text, after, remove: false, moveTo: null };
+  return {
+    path: parsed.path,
+    real: target.real,
+    eol: eolOf(target.text),
+    before: target.text,
+    after,
+    bom: target.bom,
+    snapshot: target.snapshot,
+    remove: false,
+    moveTo: null,
+  };
 }
 
 // Whether a path exists as an entry (a symlink or a directory counts; a dangling symlink too).
@@ -337,9 +368,13 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
   return notes;
 }
 
+// Writes each changed file in place of its old one, keeping its mode, owner and BOM. The snapshot taken at the read refuses a file
+// that changed since.
 function writePlans(plans: Plan[]): void {
   for (const plan of plans) {
-    if (plan.after !== null) atomicWriteFileSync(plan.real, plan.eol === '\r\n' ? plan.after.replace(/\n/g, '\r\n') : plan.after);
+    if (plan.after === null) continue;
+    const body = plan.eol === '\r\n' ? plan.after.replace(/\n/g, '\r\n') : plan.after;
+    atomicReplaceUserFileSync(plan.real, (plan.bom ? UTF8_BOM : '') + body, plan.snapshot);
   }
   for (const plan of plans) {
     if (plan.remove) unlinkSync(plan.real);

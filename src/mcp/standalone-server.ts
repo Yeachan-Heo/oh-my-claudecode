@@ -19,12 +19,10 @@ import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
-import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
-import { closeLspDaemonConnection } from '../tools/lsp/daemon/ensure.js';
-import { isLspDaemonEnabled } from '../tools/lsp/daemon/client.js';
 
 hardenWindowsExeSearch();
 
@@ -106,12 +104,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    // With the shared daemon this process owns no language servers; closing its lease is enough.
-    if (isLspDaemonEnabled()) {
-      await closeLspDaemonConnection();
-    } else {
-      await disconnectAllLsp();
-    }
+    await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
   }

@@ -10,6 +10,7 @@
 import { statSync } from 'node:fs';
 import { snapshotTag, splitLines } from './edit-apply.mjs';
 import { readRegularFile } from './regular-file.mjs';
+import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const TAG_LINE_MAX = 120;
 const LONG_LINE = 2000;
@@ -31,12 +32,12 @@ export function unseenLines({ text, lines }) {
 
 /**
  * The tag line for a Read that the hook sees. '' when the file cannot be read as a regular file of a size that fits, so a
- * Read is never refused by the hook.
+ * Read is never refused by the hook. The tag is taken over the text without a UTF-8 BOM, which is the text edit_file checks.
  */
 export function hashlineForRead({ displayPath, filePath }) {
   try {
     if (statSync(filePath).size > MAX_READ_BYTES) return '';
-    return hashlineTagLine(displayPath, readRegularFile(filePath));
+    return hashlineTagLine(displayPath, stripLeadingUtf8Bom(readRegularFile(filePath)));
   } catch {
     return '';
   }

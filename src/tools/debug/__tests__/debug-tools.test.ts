@@ -155,7 +155,7 @@ const project = join(work, 'project');
 const omcHome = join(work, 'omc-home');
 const emptyHome = join(work, 'home');
 const savedEnv: Record<string, string | undefined> = {};
-const EXTRA_ENV = ['OMC_HOME', 'HOME', 'XDG_DATA_HOME', 'FAKE_DAP_LOG', 'JS_DEBUG_DAP_SERVER'];
+const EXTRA_ENV = ['OMC_HOME', 'HOME', 'XDG_DATA_HOME', 'FAKE_DAP_LOG'];
 
 function setEnv(name: string, value: string | undefined): void {
   if (value === undefined) delete process.env[name];
@@ -211,7 +211,6 @@ beforeAll(() => {
   setEnv('HOME', emptyHome);
   setEnv('XDG_DATA_HOME', join(emptyHome, 'data'));
   setEnv('FAKE_DAP_LOG', requestLog);
-  setEnv('JS_DEBUG_DAP_SERVER', undefined);
 });
 
 afterAll(async () => {

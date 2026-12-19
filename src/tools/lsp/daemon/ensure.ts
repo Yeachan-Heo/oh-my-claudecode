@@ -209,6 +209,9 @@ export function resolveDaemonEntry(moduleDir: string = path.dirname(fileURLToPat
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[1];
 }
 
+/** After a failed start the daemon is not tried again for this long; every call in the meantime fails at once. */
+const RETRY_AFTER_FAILURE_MS = 60_000;
+
 /**
  * The daemon connection of this process: one attached connection, re-established after the daemon closes it. `options` is read
  * at each connect; `now` is the clock of the failure memo.
@@ -216,6 +219,9 @@ export function resolveDaemonEntry(moduleDir: string = path.dirname(fileURLToPat
 export class SharedLspDaemon {
   private sharedConnection: LspDaemonConnection | null = null;
   private connecting: Promise<LspDaemonConnection> | null = null;
+  // The last failed start, and the time before which the daemon is not tried again.
+  private failure: LspDaemonUnavailableError | null = null;
+  private retryAt = 0;
 
   constructor(
     private readonly options: () => EnsureOptions,
@@ -224,18 +230,25 @@ export class SharedLspDaemon {
 
   private connect(): Promise<LspDaemonConnection> {
     if (this.sharedConnection && !this.sharedConnection.isClosed) return Promise.resolve(this.sharedConnection);
-    this.connecting ??= ensureLspDaemonConnection(this.options()).then(
-      (connection) => {
-        this.sharedConnection = connection;
-        this.connecting = null;
-        return connection;
-      },
-      (error: unknown) => {
-        this.connecting = null;
-        throw error;
-      },
-    );
+    if (this.failure && this.now() < this.retryAt) return Promise.reject(this.failure);
+    this.connecting ??= this.open();
     return this.connecting;
+  }
+
+  private async open(): Promise<LspDaemonConnection> {
+    try {
+      const connection = await ensureLspDaemonConnection(this.options());
+      this.sharedConnection = connection;
+      this.failure = null;
+      return connection;
+    } catch (error) {
+      const unavailable = error instanceof LspDaemonUnavailableError ? error : new LspDaemonUnavailableError(messageOf(error));
+      this.failure = unavailable;
+      this.retryAt = this.now() + RETRY_AFTER_FAILURE_MS;
+      throw unavailable;
+    } finally {
+      this.connecting = null;
+    }
   }
 
   /** Runs one LSP tool on the daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
