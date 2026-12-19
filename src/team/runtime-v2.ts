@@ -2942,6 +2942,19 @@ async function refuseUnspawnedRecoveryPane(
 }
 
 /**
+ * Whether the provider proves the pane gone. Membership in the team's target is not needed for that, so a pane the team
+ * no longer holds can still be proven dead.
+ */
+async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<boolean> {
+  if (!ownership) return false;
+  return (
+    (await getOwnedWorkerLiveness(ownership).catch(
+      () => "unknown" as const,
+    )) === "dead"
+  );
+}
+
+/**
  * The split markers of a recovery: each pane attempt id, and the pane id its split proved, or null when the marker
  * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
  */
@@ -2982,8 +2995,9 @@ async function readRecoveryPaneSplits(
 
 /**
  * Settles the split panes an earlier attempt of this recovery left behind, once the binary is refused. A marker names its
- * pane when its split proved it. A marker without one, or a pane that cannot be adopted, or a stop that is not proven,
- * keeps the refusal transient. With no marker, the refusal is final.
+ * pane when its split proved it. A marker without one keeps the refusal transient, and so does a stop that is not
+ * proven. A pane the team no longer holds, so that it cannot be adopted, clears its marker only when the provider proves
+ * it dead; nothing is sent to it. With no marker, the refusal is final.
  */
 async function refuseRecordedRecoveryPanes(
   instance: TeamInstanceBinding,
@@ -2991,13 +3005,27 @@ async function refuseRecordedRecoveryPanes(
   recoveryId: string,
   error: unknown,
   adopt: (paneId: string) => Promise<WorkerPaneOwnership | null>,
+  unadopted: (paneId: string) => WorkerPaneOwnership | null,
 ): Promise<RecoverDeadWorkerV2Error> {
   const splits = await readRecoveryPaneSplits(input, recoveryId);
   if (!splits) return "worker_cleanup_incomplete";
   const refused = recoveryDescriptorError(error);
   for (const split of splits) {
-    const ownership = split.paneId ? await adopt(split.paneId) : null;
-    if (!ownership) return "worker_cleanup_incomplete";
+    if (!split.paneId) return "worker_cleanup_incomplete";
+    const ownership = await adopt(split.paneId);
+    if (!ownership) {
+      const dead = await paneProvenDead(unadopted(split.paneId));
+      if (!dead) return "worker_cleanup_incomplete";
+      await withTeamInstanceLifecycleLock(
+        instance.cwd,
+        instance.team_name,
+        async () => {
+          await assertTeamInstanceUnderLock(instance);
+          await clearRecoveryPaneSplit(input, recoveryId, split.paneAttemptId);
+        },
+      );
+      continue;
+    }
     const stopped = await refuseUnspawnedRecoveryPane(
       instance,
       input,
@@ -5704,6 +5732,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 });
                 return adopted.ok ? adopted.ownership : null;
               },
+              (paneId) => configuredPaneOwnership(owner.config, { pane_id: paneId }),
             ),
           };
         }
@@ -5815,7 +5844,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             ownershipResult.ownership.paneId,
           );
         } catch {
-          return { ok: false, error: "runtime_owner_unavailable" };
+          // No marker names the proven pane, so no retry could stop it: it is stopped now.
+          const stopped = await withTeamInstanceLifecycleLock(
+            instance.cwd,
+            instance.team_name,
+            async () => {
+              await assertTeamInstanceUnderLock(instance);
+              return discardRecoveryPane(
+                input,
+                sagaInput.recoveryId,
+                ownershipResult.ownership,
+                paneAttemptId,
+              );
+            },
+          );
+          return {
+            ok: false,
+            error: stopped ? "runtime_owner_unavailable" : "worker_cleanup_incomplete",
+          };
         }
         if (recoveryProvider === "tmux") {
           try {
