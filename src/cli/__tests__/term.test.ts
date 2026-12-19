@@ -249,7 +249,7 @@ describe('renderTermSegment', () => {
 });
 
 describe('omc term init', () => {
-  it.each(['bash', 'zsh', 'fish', 'pwsh', 'nu'] as const)('%s without --default defines no command-not-found handler', (shell) => {
+  it.each(['bash', 'zsh', 'fish'] as const)('%s without --default defines no command-not-found handler', (shell) => {
     expect(termInitScript(shell, { name: 'rev', default: false })).not.toMatch(/command_not_found|CommandNotFound/);
   });
 
@@ -265,30 +265,10 @@ describe('omc term init', () => {
     checkSyntax('bash', termInitScript('bash', { name: 'rev', default: true }));
   });
 
-  it.skipIf(!hasShell('pwsh'))('pwsh --default parses as a PowerShell script block', () => {
-    const file = join(root, 'init.ps1');
-    writeFileSync(file, termInitScript('pwsh', { name: 'rev', default: true }));
-    const result = spawnSync(
-      'pwsh',
-      ['-NoProfile', '-Command', `$null = [scriptblock]::Create((Get-Content -Raw -LiteralPath '${file}'))`],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-  });
-
-  it.skipIf(!hasShell('nu'))('nu --default parses and sources', () => {
-    const file = join(root, 'init.nu');
-    writeFileSync(file, termInitScript('nu', { name: 'rev', default: true }));
-    const result = spawnSync('nu', ['--no-config-file', '-c', `source '${file}'`], { encoding: 'utf8' });
-    expect(result.status, result.stderr).toBe(0);
-  });
-
   it.each([
     ['bash', 'command_not_found_handle'],
     ['zsh', 'command_not_found_handler'],
     ['fish', 'function fish_command_not_found'],
-    ['pwsh', 'CommandNotFoundAction'],
-    ['nu', 'command_not_found'],
   ] as const)('%s --default defines its handler and checks that omc is on PATH', (shell, handler) => {
     const script = termInitScript(shell, { name: 'rev', default: true });
     expect(script).toContain(handler);
@@ -333,5 +313,11 @@ describe('omc term init', () => {
     expect(process.exitCode).toBeUndefined();
     await omc('init', 'bash', '--name', '../escape');
     expect(process.exitCode).toBe(2);
+  });
+
+  it('refuses PowerShell and nu, whose @omc names do not parse there', async () => {
+    await omc('init', 'pwsh', '--name', 'rev');
+    expect(process.exitCode).toBe(2);
+    expect(stderr).toContain('unknown shell "pwsh"');
   });
 });

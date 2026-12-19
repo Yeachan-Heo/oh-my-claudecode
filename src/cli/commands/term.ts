@@ -210,16 +210,16 @@ export function renderTermSegment(name: string, answer: Partial<TermAnswer>): st
   return `${name}${cost}`;
 }
 
-export type TermShell = 'bash' | 'zsh' | 'fish' | 'pwsh' | 'nu';
+// PowerShell and nu are not offered: their @omc and @o names do not parse there (PowerShell rejects `function @omc`),
+// and no test runs their init code yet.
+export type TermShell = 'bash' | 'zsh' | 'fish';
 
-const TERM_SHELLS: readonly TermShell[] = ['bash', 'zsh', 'fish', 'pwsh', 'nu'];
+const TERM_SHELLS: readonly TermShell[] = ['bash', 'zsh', 'fish'];
 
 const NOTICE = 'omc: sending to model (Ctrl-C cancels)';
 
 const posixQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 const fishQuote = (value: string): string => `'${value.replace(/[\\']/g, '\\$&')}'`;
-const powershellQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
-const nuQuote = (value: string): string => `"${value.replace(/[\\"]/g, '\\$&')}"`;
 
 // The unknown-command handlers return 127 when omc itself is not on PATH (for example after a directory change that
 // removes it). Without that guard, running `omc` would fall back into the same handler and recurse.
@@ -264,54 +264,6 @@ function fishInit(name: string, seg: string, withDefault: boolean): string {
   return `${lines.join('\n')}\n`;
 }
 
-function powershellInit(name: string, seg: string, withDefault: boolean): string {
-  const lines = [
-    `$env:OMC_TERM_SESSION = ${powershellQuote(name)}`,
-    `function omc_term_seg { Get-Content -Raw -LiteralPath ${powershellQuote(seg)} -ErrorAction SilentlyContinue }`,
-    'function @omc { & omc term run -- ($args -join " ") }',
-    'function @o { & omc term run -- ($args -join " ") }',
-  ];
-  if (withDefault) {
-    lines.push(
-      '$ExecutionContext.InvokeCommand.CommandNotFoundAction = {',
-      '  param($CommandName, $CommandLookupEventArgs)',
-      '  if (-not (Get-Command omc -ErrorAction SilentlyContinue)) { return }',
-      '  $CommandLookupEventArgs.CommandScriptBlock = {',
-      '    $text = (@($CommandName) + @($args) | ForEach-Object { "$_" }) -join " "',
-      `    [Console]::Error.WriteLine(${powershellQuote(NOTICE)})`,
-      '    & omc term run -- $text',
-      '  }.GetNewClosure()',
-      '  $CommandLookupEventArgs.StopSearch = $true',
-      '}',
-    );
-  }
-  return `${lines.join('\n')}\n`;
-}
-
-function nuInit(name: string, seg: string, withDefault: boolean): string {
-  const lines = [
-    `$env.OMC_TERM_SESSION = ${nuQuote(name)}`,
-    `def omc_term_seg [] { try { open --raw ${nuQuote(seg)} | str trim } catch { '' } }`,
-    "def --wrapped @omc [...args] { ^omc term run -- ($args | str join ' ') }",
-    "def --wrapped @o [...args] { ^omc term run -- ($args | str join ' ') }",
-  ];
-  if (withDefault) {
-    lines.push(
-      '$env.config.hooks.command_not_found = {|command_name|',
-      '  if (which omc | is-empty) {',
-      '    null',
-      '  } else {',
-      "    let prompt = (try { commandline | str trim } catch { $command_name })",
-      `    print --stderr ${nuQuote(NOTICE)}`,
-      '    ^omc term run -- $prompt',
-      '    null',
-      '  }',
-      '}',
-    );
-  }
-  return `${lines.join('\n')}\n`;
-}
-
 /** The code a shell evaluates to get @omc, @o and the prompt segment; with --default, the unknown-command handler. */
 export function termInitScript(shell: TermShell, options: { name: string; default: boolean }): string {
   const seg = join(termDir(), `${options.name}.seg`);
@@ -322,10 +274,6 @@ export function termInitScript(shell: TermShell, options: { name: string; defaul
       return posixInit(options.name, seg, options.default ? 'command_not_found_handler' : null);
     case 'fish':
       return fishInit(options.name, seg, options.default);
-    case 'pwsh':
-      return powershellInit(options.name, seg, options.default);
-    case 'nu':
-      return nuInit(options.name, seg, options.default);
   }
 }
 
@@ -362,7 +310,7 @@ export function registerTermCommand(program: Command): void {
     });
   term
     .command('init <shell>')
-    .description('Print the shell code (bash, zsh, fish, pwsh or nu) that defines @omc and @o; eval it from your shell config')
+    .description('Print the shell code (bash, zsh or fish) that defines @omc and @o; eval it from your shell config')
     .option('--name <name>', 'session name for this shell (default: a new name per init)')
     .option('--default', 'answer commands the shell cannot resolve')
     .action(async (shell: string, options: { name?: string; default?: boolean }) => {
