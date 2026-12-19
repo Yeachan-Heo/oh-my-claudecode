@@ -942,6 +942,20 @@ While a group is enabled, the server sends one instructions line for it.
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 
+### Archive tools
+
+#### `archive_read`
+
+Lists and reads a zip, tar, or tar.gz archive without unpacking it to disk. A zip is read from its central directory and an entry is inflated when it is read; a tar.gz is inflated once, up to 64 MB. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused, and so are archives with more than 8192 entries.
+
+A text file or a listing is paged. A page holds at most 32 KB and ends with a line that names the `offset` to continue from. `offset` and `limit` choose the first line or listing index and the most lines returned.
+
+```
+archive_read(path="dist/build.zip")
+archive_read(path="dist/build.zip", entry="docs/readme.txt")
+archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
+```
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.

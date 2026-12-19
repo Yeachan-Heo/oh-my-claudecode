@@ -3,6 +3,7 @@
  * table below with the payload it is given, and posts the result (or the error message) to the thread that started it.
  * Tasks are internal: no tool handler exposes them by name.
  */
+import { gunzipSync, inflateRawSync } from 'zlib';
 import { parentPort, workerData } from 'worker_threads';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
@@ -16,6 +17,17 @@ const TASKS: Record<string, Task> = {
   sqlite: (payload) => {
     const { operation, engines } = payload as { operation: SqliteOperation; engines?: SqliteEngine[] };
     return runSqliteOperation(operation, engines);
+  },
+  // Inflates raw deflate data, or gzip data when payload.gzip is set. Output longer than payload.maxOutputLength is
+  // reported as overLimit instead of an error, so the caller can name its own limit.
+  inflate: (payload) => {
+    const { data, gzip, maxOutputLength } = payload as { data: Uint8Array; gzip: boolean; maxOutputLength: number };
+    try {
+      return { data: gzip ? gunzipSync(data, { maxOutputLength }) : inflateRawSync(data, { maxOutputLength }) };
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE') return { overLimit: true };
+      throw error;
+    }
   },
   // Spins for payload.ms milliseconds: lets the time limit of runInWorker be checked.
   busy: (payload) => {
