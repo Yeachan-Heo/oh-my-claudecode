@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
+import { currentHorizon } from '../../../../scripts/lib/quota-horizon.mjs';
 import { ultragoalCommand } from '../ultragoal.js';
 import { readModeState, writeModeState } from '../../../lib/mode-state-io.js';
 import { recordSessionPlanId } from '../../../ultragoal/artifacts.js';
@@ -479,6 +481,78 @@ describe('omc ultragoal CLI', () => {
       await ultragoalCommand(['frobnicate']);
       expect(process.exitCode).toBe(1);
       expect(captured.err.join('\n')).toMatch(/\[ultragoal\] Unknown ultragoal command: frobnicate/);
+    });
+  });
+});
+
+describe('omc ultragoal start-next --basis (OMC_QUOTA_HORIZON=1)', () => {
+  const KEYS = ['OMC_QUOTA_HORIZON', 'CLAUDE_SESSION_ID'] as const;
+  let saved: Record<string, string | undefined>;
+  let captured: ReturnType<typeof captureConsole>;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    process.env.OMC_QUOTA_HORIZON = '1';
+    process.env.CLAUDE_SESSION_ID = 's1';
+    captured = captureConsole();
+    process.exitCode = 0;
+  });
+
+  afterEach(() => {
+    captured.restore();
+    process.exitCode = 0;
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  async function writeHudCache(cwd: string): Promise<void> {
+    const dir = join(cwd, '.omc', 'state', 'sessions', 's1');
+    await mkdir(dir, { recursive: true });
+    const resetsAt = Math.floor((Date.now() + 42 * 60_000) / 1000);
+    await writeFile(join(dir, 'hud-stdin-cache.json'), JSON.stringify({
+      session_id: 's1',
+      rate_limits: { five_hour: { used_percentage: 78, resets_at: resetsAt }, seven_day: { used_percentage: 30 } },
+    }));
+  }
+
+  it('refuses a stale basis with stale_basis, exits 1 and writes the current packet to horizon-recovery.json', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await writeHudCache(cwd);
+      await ultragoalCommand(['start-next', 'G002-second', '--basis', 'zly']);
+      expect(process.exitCode).toBe(1);
+      expect(captured.err.join('\n')).toMatch(/stale_basis/);
+      const recovery = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/horizon-recovery.json'), 'utf-8')) as { givenBasis: string; packet: string };
+      expect(recovery.givenBasis).toBe('zly');
+      expect(recovery.packet).toMatch(/\[QUOTA HORIZON\]/);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ id: string; status: string }> };
+      expect(plan.goals.find((goal) => goal.id === 'G002-second')?.status).toBe('pending');
+    });
+  });
+
+  it('starts the named goal when the basis is the current one', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await writeHudCache(cwd);
+      const basis = currentHorizon({ omcRoot: join(cwd, '.omc') })?.basis;
+      expect(basis).toMatch(/^[0-9a-f]{12}$/);
+      await ultragoalCommand(['start-next', 'G002-second', '--basis', basis as string]);
+      expect(process.exitCode).toBe(0);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ id: string; status: string }> };
+      expect(plan.goals.find((goal) => goal.id === 'G002-second')?.status).toBe('in_progress');
+    });
+  });
+
+  it('ignores --basis without the switch, as before', async () => {
+    delete process.env.OMC_QUOTA_HORIZON;
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await writeHudCache(cwd);
+      await ultragoalCommand(['start-next', 'G002-second', '--basis', 'zly']);
+      expect(process.exitCode).toBe(0);
+      expect(existsSync(join(cwd, '.omc/ultragoal/horizon-recovery.json'))).toBe(false);
     });
   });
 });

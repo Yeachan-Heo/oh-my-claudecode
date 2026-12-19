@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { quotaHorizonEnabled } from '../../../scripts/lib/quota-horizon.mjs';
 import {
   ClaudeGoalSnapshotError,
   formatClaudeGoalReconciliation,
@@ -135,7 +136,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id', '--basis']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -374,7 +375,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const goalId = positionalText(rest);
       if (goalId.split(/\s+/).filter(Boolean).length > 1) throw new UltragoalError('Expected at most one positional ultragoal id.');
-      const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId });
+      // --basis is checked only with OMC_QUOTA_HORIZON=1; without the switch it is not read. A bare --basis is refused as a stale basis.
+      const basis = quotaHorizonEnabled() && hasFlag(rest, '--basis') ? readValue(rest, '--basis') ?? '' : undefined;
+      const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId, basis });
       recordSessionPlanId(cwd, planId);
       if (!result.goal) {
         if (json) printJson({ ok: true, done: result.done, summary: summarizeUltragoalPlan(result.plan) });

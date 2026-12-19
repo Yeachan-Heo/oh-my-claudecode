@@ -473,6 +473,7 @@ Two further switches apply to the ultragoal Stop block. `OMC_JEV_STOP_BACKGROUND
 | `OMC_JEV_STOP_PROGRESS` | (unset) | `1` enables the acknowledged blocked exit, the progress condition and the release after 6 blocks without progress for the ultragoal Stop block. Any other value leaves the Stop block unchanged. |
 | `OMC_JEV_STOP_BACKGROUND_WAIT` | (unset) | `1` releases a Stop that waits on the session's background work without spending the block counter. Needs `OMC_JEV_STOP_PROGRESS=1`. Any other value leaves the progress branch unchanged. |
 | `OMC_JEV_STOP_CONTEXT_OUTPUT` | (unset) | `1` puts the ultragoal Stop block text in `hookSpecificOutput.additionalContext` instead of `reason`. Any other value keeps `reason`. |
+| `OMC_QUOTA_HORIZON` | (unset) | `1` adds a short `[QUOTA HORIZON]` recommendation (core goal, up to five next goals, quota state) to the session start and the prompt context while the 5 hour or weekly quota is tight. It is sent once per change of posture or goals, reads only the HUD statusline cache or the usage cache (sources older than 15 minutes are ignored), and is silent otherwise. `omc ultragoal start-next <id> --basis <basis>` refuses a basis that is not current (`stale_basis`, exit 1) and writes `.omc/ultragoal/horizon-recovery.json`. |
 
 ### Mode State Management
 
