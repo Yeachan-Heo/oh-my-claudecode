@@ -420,6 +420,20 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
+## Local Voice Conversation
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+
+The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
+
+### Implementation
+
+- Modules: `src/voice/` (`tts.ts`).
+
 ## Jev Task-Size Configuration
 
 Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
