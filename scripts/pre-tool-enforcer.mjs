@@ -3622,7 +3622,6 @@ async function main() {
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
-
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory);
     if (tddDeny) {
