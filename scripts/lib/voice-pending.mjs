@@ -86,10 +86,18 @@ export function consumeVoicePending(stateRoot, now) {
   return `${SPOKEN_REQUEST_NOTE}\n\n`;
 }
 
-/** Resolves the global state root from the compiled helper, then consumes the marker. */
+/**
+ * Resolves the global state root from the compiled helper, then consumes the marker. A failure here (an unreadable
+ * speaker record, a file where a record should be) yields no note: the prompt hook calls this on every prompt, and a
+ * throw would drop all keyword handling for that prompt.
+ */
 export async function consumeSpokenRequestNote(now) {
-  const pathsModule = join(__dirname, '..', '..', 'dist', 'utils', 'paths.js');
-  if (!existsSync(pathsModule)) return null;
-  const { getGlobalOmcStateRoot } = await import(pathToFileURL(pathsModule).href);
-  return consumeVoicePending(getGlobalOmcStateRoot(), now);
+  try {
+    const pathsModule = join(__dirname, '..', '..', 'dist', 'utils', 'paths.js');
+    if (!existsSync(pathsModule)) return null;
+    const { getGlobalOmcStateRoot } = await import(pathToFileURL(pathsModule).href);
+    return consumeVoicePending(getGlobalOmcStateRoot(), now);
+  } catch {
+    return null;
+  }
 }

@@ -435,7 +435,7 @@ Internal library: the speech engine runner. Nothing calls `speak()` yet, so no r
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_VOICE` | off | `1` adds the spoken-request note to prompts within 60 seconds of a spoken request. Read by `scripts/keyword-detector.mjs`. |
+| `OMC_VOICE` | off | `1` adds the spoken-request note to prompts within 60 seconds of a spoken request. Read by `scripts/keyword-detector.mjs`. The marker and the speech record are shared by all sessions of the state directory: the first prompt, in any session, that reaches the hook within 60 seconds takes the note and stops the speech, so with several Claude sessions open the note can land in another session than the one that heard the request. |
 | `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
