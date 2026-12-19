@@ -205,6 +205,7 @@ const gitPart = (team, worker, cwd, status, env, opts) => {
     diff = git(['diff', '--shortstat', `${base.out}..${branch}`], cwd, env, opts);
     const stat = parseShortstat(diff.out);
     if (stat) { out.files_changed = stat.files; out.added = stat.added; out.removed = stat.removed; }
+    else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: that is zero changes, not no data
   }
   // success_without_changes: status success and an empty base..branch diff (the diff worked and printed nothing)
   if (status === 'success' && diff.code === 0 && !diff.out) out.success_without_changes = true;
