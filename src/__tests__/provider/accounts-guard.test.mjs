@@ -22,8 +22,13 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
   let env;
   let ENV;
   let accountsDir;
+  let proxyDir;
+  let savedHome;
   beforeAll(() => {
     tmp = makeTmp('accounts-guard-');
+    // The `~` and `$HOME` forms are derived from the home directory of the process: the fixture home stands for it.
+    savedHome = process.env.HOME;
+    process.env.HOME = join(tmp.dir, 'home');
     const keyFile = join(tmp.dir, 'keys', 'main.token');
     mkdirSync(join(tmp.dir, 'keys'), { recursive: true });
     writeFileSync(keyFile, 'FAKE-TOKEN-0123456789\n', { mode: 0o600 });
@@ -51,14 +56,20 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: providersFile };
     const { profile } = loadProfile(env);
     accountsDir = statePath(profile, env, 'accounts');
+    proxyDir = statePath(profile, env, 'proxy');
+    // The guard configuration of a real account session: the one addAccountsSession writes into the settings copy.
+    const session = settings.addAccountsSession({}, { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'test-token', accountsDir, proxyDir, guardPath: GUARD });
     ENV = {
       HOME: join(tmp.dir, 'home'),
       OMC_ACCOUNT_POOL: 'anthropic',
       OMC_ACCOUNTS_STATE_DIR: accountsDir,
-      OMC_ACCOUNTS_GUARD: settings.guardEnv(profile),
+      OMC_ACCOUNTS_GUARD: session.env.OMC_ACCOUNTS_GUARD,
     };
   });
-  afterAll(() => { tmp.cleanup(); });
+  afterAll(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    tmp.cleanup();
+  });
 
   const bash = (command, env2 = ENV) => guard.guardResponse({ tool_name: 'Bash', tool_input: { command } }, env2);
 
@@ -82,6 +93,21 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
   it('lets through ps with plain options and env that runs a command: the environment rule reads only what prints it', () => {
     const no = ['ps -o pid,comm', 'env -u HOME node -e 1', 'env FOO=1 node -e 1'];
     expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('refuses reading the gateway client token of the proxy directory, in the absolute, home and relative forms, from Bash and from the file tools', () => {
+    const clientToken = join(proxyDir, 'client-token');
+    // The token is in the proxy directory, a sibling of the accounts directory, so the accounts-directory rules do not cover it.
+    expect(clientToken.startsWith(accountsDir)).toBe(false);
+    const yes = [
+      `cat ${clientToken}`,
+      'cat ~/.omc/state/provider/acme/proxy/client-token',
+      'cat $HOME/.omc/state/provider/acme/proxy/client-token',
+      'cd ~/.omc/state/provider/acme/proxy && cat client-token',
+      'cd ~/.omc/state/provider/acme && cat accounts/settings/session-1.json',
+    ];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: clientToken } }, ENV))).toBe(true);
   });
 
   it('lets through the executor rules that do not apply to a session the user runs: launching claude, git push, stopping a process, writes outside the task', () => {
@@ -121,6 +147,20 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
       'kubectl set image deploy/web app=img:2',
     ];
     expect(scenario.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('quoted text is one word: a commit scope, a regex group or a quoted separator is ordinary work; a substitution or a shell string that prints the environment is refused', () => {
+    const ordinary = [
+      'git commit -m "fix(env): load vars"',
+      'git commit -m "fix(set): x; y"',
+      'grep -E "(env|set)" src/config.ts',
+      "grep -n 'env|set' f",
+      'echo "done (set)"',
+      'echo "(export)"',
+    ];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+    const refused = ['echo $(env)', 'echo "$(env)"', 'echo `env`', 'bash -c "env"', 'x; env', 'git log && printenv'];
+    expect(refused.filter((c) => !denied(bash(c)))).toEqual([]);
   });
 
   it('the denial of the credential scope is addressed to the user, not to a lead', () => {

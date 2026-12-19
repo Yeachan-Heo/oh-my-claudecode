@@ -499,9 +499,34 @@ const printsEnvironment = (name, args) => {
   if (name === 'set') return args.length === 0;
   return true;
 };
-const credentialEnvHit = (text) => {
-  if (CREDENTIAL_ENV_TEXT.some((re) => re.test(text))) return CREDENTIAL_ENV_MESSAGE;
-  for (const statement of text.split(/&&|\|\||[;&|\n()`]/)) {
+// The statements of a command text for the environment rule, read with the quotes: a quoted string is one word and its separators ( ) | & ; and newline
+// do not split it, so `git commit -m "fix(env): x"` is one statement whose command is git. A command substitution inside double quotes ($(...) and backticks)
+// and a backtick outside them still split, because they run commands. The quotes and backslashes are dropped from the returned statements.
+const commandStatements = (quoted) => {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let substitutions = 0; // open $( ... ) inside double quotes: each ) closes one
+  for (let i = 0; i < quoted.length; i += 1) {
+    const c = quoted[i];
+    if (quote === "'") { if (c === "'") quote = null; else cur += c; continue; }
+    if (quote === '"') {
+      if (c === '"') { quote = null; continue; }
+      if (c === '$' && quoted[i + 1] === '(') { out.push(cur); cur = ''; substitutions += 1; i += 1; continue; }
+      if (c === '`' || (c === ')' && substitutions > 0)) { if (c === ')') substitutions -= 1; out.push(cur); cur = ''; continue; }
+      cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; continue; }
+    if (/[()|&;\n`]/.test(c)) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out.map((statement) => statement.replace(/["'\\]/g, ''));
+};
+const credentialEnvHit = (plain, quoted) => {
+  if (CREDENTIAL_ENV_TEXT.some((re) => re.test(plain))) return CREDENTIAL_ENV_MESSAGE;
+  for (const statement of commandStatements(quoted)) {
     const words = statement.trim().split(/\s+/).filter(Boolean);
     const at = words.findIndex((w) => !(isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || (WRAPPERS.has(base(w)) && base(w) !== 'env') || w.startsWith('-') || /^\d+[smhd]?$/.test(w)));
     if (at < 0) continue;
@@ -517,7 +542,7 @@ function credentialReason(raw, config) {
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
   if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an environment option shows the environment of every process it lists
-  return builtWordDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain);
+  return builtWordDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
 }
 
 // Returns the reason of a denial (text) or null.

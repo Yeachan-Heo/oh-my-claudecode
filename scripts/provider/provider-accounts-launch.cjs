@@ -91,8 +91,9 @@ const settingsDir = join(accountsDir, 'settings');
 const inSettingsDir = (path) => { try { return realpathSync(dirname(path)) === realpathSync(settingsDir); } catch { return false; } };
 // A session copy belongs to the start that wrote it and is removed when that start ends; a resume gets its own copy, so it is never given one.
 if (source && settingsLib.SESSION_COPY_NAME.test(basename(source)) && inSettingsDir(resolve(source))) fail(2, 'a session copy (session-<pid>.json) is not resumed through --settings; start the session with --resume <id> and no --settings; start aborted');
-// Copies of sessions started without --settings are removed when the child ends. A copy left by a starter that was killed is removed by the next start, but
-// only when its process (the number in the name) is gone: a session that runs for days keeps its copy.
+// Copies of sessions started without --settings are removed when the child ends, except for a background start (--bg): the starter returns at once and the
+// session lives on, so its copy stays (background-<pid>.json, which the sweep below never touches). A copy left by a starter that was killed is removed by the
+// next start, but only when its process (the number in the name) is gone: a session that runs for days keeps its copy.
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 function sweepSessionCopies() {
   let names = [];
@@ -111,13 +112,14 @@ mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
 sweepSessionCopies();
 // The copy: a named copy that already sits in the settings directory (the resume command of enable names it) is rewritten in place; a --settings file elsewhere gets a
 // name from its file name and a hash of its full path (two files with one name in different directories get two copies); without --settings the copy is
-// per process.
+// per process: session-<pid>.json, or background-<pid>.json for a background start.
 const sourcePath = source ? resolve(source) : null;
+const background = argv.includes('--bg');
 const copy = sourcePath !== null && inSettingsDir(sourcePath)
   ? sourcePath
   : source
     ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(sourcePath).digest('hex').slice(0, 12)}-accounts.json`)
-    : join(settingsDir, `session-${process.pid}.json`);
+    : join(settingsDir, `${background ? 'background' : 'session'}-${process.pid}.json`);
 try {
   const full = settingsLib.addAccountsSession(settings, {
     profile,
@@ -125,6 +127,7 @@ try {
     port: client.port,
     token: client.token,
     accountsDir,
+    proxyDir: proxyDir(profile, process.env),
     guardPath: join(__dirname, 'provider-bash-guard.cjs'),
   });
   withAccountsLock(accountsDir, () => {
@@ -142,12 +145,15 @@ const args = [...argv];
 if (at >= 0) args[at + 1] = copy;
 else args.push('--settings', copy);
 
-const removeSessionCopy = () => { if (!source) { try { unlinkSync(copy); } catch { /* already gone */ } } };
+// The copy of a session without --settings goes when the child ends; a background start keeps it (the session may read it later). A child that never
+// started leaves no session behind, so its copy goes in every case.
+const removeSessionCopy = () => { if (!source && !background) { try { unlinkSync(copy); } catch { /* already gone */ } } };
+const removeUnstartedCopy = () => { if (!source) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' };
 for (const name of CREDENTIAL_VARIABLES) delete env[name];
 const child = spawn(claude, args, { stdio: 'inherit', env });
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, (name) => { try { child.kill(name); } catch { /* already ended */ } });
-child.on('error', (e) => { removeSessionCopy(); fail(127, `cannot start ${claude}: ${e.code || e.message}`); });
+child.on('error', (e) => { removeUnstartedCopy(); fail(127, `cannot start ${claude}: ${e.code || e.message}`); });
 child.on('exit', (code, signal) => {
   removeSessionCopy();
   process.exit(code ?? (signal ? 128 + (SIGNAL_NUMBERS[signal] ?? 0) : 0));

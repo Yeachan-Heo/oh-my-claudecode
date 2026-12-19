@@ -138,7 +138,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(statSync(copy).mode & 0o777).toBe(0o600);
       const settings = JSON.parse(readFileSync(copy, 'utf8'));
       const added = Object.keys(settings.env).filter((name) => name !== 'SESSION_ROLE').sort();
-      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
       expect(settings.env).toMatchObject({
         SESSION_ROLE: 'lane',
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
@@ -146,7 +146,6 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
         OMC_ACCOUNT_POOL: 'anthropic',
         OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
         OMC_ACCOUNTS_STATE_DIR: f.accountsDir,
-        OMC_ACCOUNTS_PROFILE: 'acme',
       });
       expect(JSON.parse(settings.env.OMC_ACCOUNTS_GUARD).blockedCommands).toContain('claude');
       expect(settings.apiKeyHelper).toBeUndefined();
@@ -170,16 +169,33 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     }
   });
 
-  it('(6) without --settings: the copy starts from an empty object, is removed when the child ends', async () => {
+  it('(6) without --settings and without --bg: the copy starts from an empty object, is removed when the child ends', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      expect(copy.startsWith(join(f.accountsDir, 'settings', 'session-'))).toBe(true);
+      expect(existsSync(copy)).toBe(false);
+      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12) a background start (--bg) without --settings keeps its copy after the starter returns, and a later start does not sweep it', async () => {
     const f = fixture();
     const stub = gateway(f);
     try {
       const r = f.run(['--bg', 'prompt']);
       expect(r.status, r.stderr).toBe(0);
       const copy = r.argv[r.argv.indexOf('--settings') + 1];
-      expect(copy.startsWith(join(f.accountsDir, 'settings', 'session-'))).toBe(true);
-      expect(existsSync(copy)).toBe(false);
-      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+      expect(copy.startsWith(join(f.accountsDir, 'settings', 'background-'))).toBe(true);
+      expect(existsSync(copy)).toBe(true);
+      const later = f.run(['--bg', 'prompt']);
+      expect(later.status, later.stderr).toBe(0);
+      expect(existsSync(copy)).toBe(true);
     } finally {
       await stub.stop();
     }
@@ -264,7 +280,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       const settingsDir = join(f.accountsDir, 'settings');
       mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
       const copy = join(settingsDir, 'lane-copy.json');
-      const seeded = settingsLib.addAccountsSession({ env: { SESSION_ROLE: 'lane' } }, { profile: f.profile, baseUrl: f.baseUrl, port: PORT, token: TOKEN, accountsDir: f.accountsDir, guardPath: GUARD });
+      const seeded = settingsLib.addAccountsSession({ env: { SESSION_ROLE: 'lane' } }, { profile: f.profile, baseUrl: f.baseUrl, port: PORT, token: TOKEN, accountsDir: f.accountsDir, proxyDir: f.proxyDir, guardPath: GUARD });
       writeFileSync(copy, json(seeded), { mode: 0o600 });
       const r = f.run(['--bg', '--settings', copy, 'prompt']);
       expect(r.status, r.stderr).toBe(0);
@@ -318,7 +334,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     try {
       const r = f.run(['--bg', 'prompt']);
       expect(r.status, r.stderr).toBe(0);
-      expect(r.stderr).toMatch(/settings copy .*session-\d+\.json/);
+      expect(r.stderr).toMatch(/settings copy .*background-\d+\.json/);
     } finally {
       await stub.stop();
     }
@@ -345,6 +361,14 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).not.toContain(KEY);
     expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+  });
+
+  it('(7b) the same profile with the account pool off: provider-launch does not refuse it for the subscription account (the start is unchanged)', () => {
+    const f = fixture({ pool: false });
+    const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+      env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+    });
+    expect(r.stderr).not.toMatch(/subscription account/);
   });
 });
 
