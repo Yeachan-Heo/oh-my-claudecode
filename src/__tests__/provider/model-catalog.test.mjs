@@ -197,7 +197,9 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
         models: { sonnet: { id: 'fixture-big' }, default: 'sonnet' },
         cache: { ...fixtureCache({ 'fixture-big': { context: 1000000 } }), projectionVersion: 0 },
       });
-      expect(sessionEnv(base).CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('200000');
+      const e = sessionEnv(base);
+      expect(e).not.toHaveProperty('CLAUDE_CODE_MAX_CONTEXT_TOKENS');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
     });
 
     it('with the switch off the cache is not read and the environment is unchanged', () => {
@@ -217,7 +219,7 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
         cache: fixtureCache({ 'glm-5': { context: 1000000, output: 131072 } }),
       });
       const { profile: p } = profile.loadProfile({ ...base, ...SWITCHES });
-      expect(p.windows.sonnet).toEqual({ contextWindow: 1000000 });
+      expect(p.windows.sonnet).toEqual({ contextWindow: 1000000, fallback: false });
       expect(p.models.sonnet).not.toHaveProperty('maxOutput');
       expect(p.models.sonnet).not.toHaveProperty('input');
     });
