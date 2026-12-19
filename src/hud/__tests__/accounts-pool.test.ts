@@ -25,11 +25,17 @@ describe('accountsStateDir', () => {
 describe('accountPoolView and renderAccountPool', () => {
   let dir: string;
   let accounts: string;
+  // A live process whose command line carries the gateway marker: the gateway as the client sees it.
+  let gateway: ReturnType<typeof spawn>;
 
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-hud-accounts-'));
     accounts = join(dir, 'state', 'accounts');
     mkdirSync(accounts, { recursive: true });
+    gateway = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'provider-proxy', '_serve'], { stdio: 'ignore' });
+  });
+  afterAll(() => {
+    gateway.kill();
   });
 
   afterAll(() => {
@@ -56,7 +62,7 @@ describe('accountPoolView and renderAccountPool', () => {
   });
 
   it('shows the account, its soft pin mode, the bench in force and the last change with its reset', () => {
-    writePid(`${process.pid}\n`);
+    writePid(`${gateway.pid}\n`);
     writeState({
       sessions: { s1: { account: 'b', lastSeen: T0, pin: { account: 'b', strict: false } } },
       bench: { accounts: { b: { until: T0 + 3_600_000, reason: 'billing', reset: T0 + 3_600_000 } }, models: {} },
@@ -88,7 +94,7 @@ describe('accountPoolView and renderAccountPool', () => {
   });
 
   it('shows the global pin for a session that has no pin of its own, soft or strict', () => {
-    writePid(`${process.pid}\n`);
+    writePid(`${gateway.pid}\n`);
     writeJournal([]);
     writeState({ sessions: { fresh: { account: 'a', lastSeen: T0 } }, globalPin: { account: 'a', strict: false }, bench: { accounts: {}, models: {} } });
     expect(accountPoolView(accounts, 'fresh', T0, {}).mode).toBe('soft');
@@ -97,7 +103,7 @@ describe('accountPoolView and renderAccountPool', () => {
   });
 
   it('shows the session pin over the global pin', () => {
-    writePid(`${process.pid}\n`);
+    writePid(`${gateway.pid}\n`);
     writeJournal([]);
     writeState({ sessions: { s1: { account: 'a', lastSeen: T0, pin: { account: 'a', strict: false } } }, globalPin: { account: 'b', strict: true }, bench: { accounts: {}, models: {} } });
     expect(accountPoolView(accounts, 's1', T0, {}).mode).toBe('soft');
@@ -109,6 +115,12 @@ describe('accountPoolView and renderAccountPool', () => {
     rmSync(join(gatewayDir(), 'proxy.pid'), { force: true });
     expect(accountPoolView(accounts, null, T0, {}).gatewayDown).toBe(true);
     writePid('not a pid\n');
+    expect(accountPoolView(accounts, null, T0, {}).gatewayDown).toBe(true);
+  });
+
+  it('reports a live pid whose command line is not the gateway as down (a recycled pid is no gateway)', () => {
+    writePid(`${process.pid}\n`);
+    writeJournal([]);
     expect(accountPoolView(accounts, null, T0, {}).gatewayDown).toBe(true);
   });
 
@@ -124,7 +136,7 @@ describe('accountPoolView and renderAccountPool', () => {
   it('reads the gateway directory from OMC_PROVIDER_PROXY_DIR when it is set', () => {
     const elsewhere = join(dir, 'elsewhere');
     mkdirSync(elsewhere, { recursive: true });
-    writeFileSync(join(elsewhere, 'proxy.pid'), `${process.pid}\n`);
+    writeFileSync(join(elsewhere, 'proxy.pid'), `${gateway.pid}\n`);
     writeState({ sessions: {}, bench: { accounts: {}, models: {} } });
     writeJournal([]);
     expect(accountPoolView(accounts, null, T0, { OMC_PROVIDER_PROXY_DIR: elsewhere }).gatewayDown).toBe(false);

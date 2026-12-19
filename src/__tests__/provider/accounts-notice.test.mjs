@@ -60,6 +60,17 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
   }
 
   describe('outside an account session', () => {
+    it('Stop and UserPromptSubmit end with no output and write no cursor when OMC_ACCOUNTS_STATE_DIR is unset', () => {
+      const f = fixture();
+      f.journal(moveRow(T0, 's1', 'a', 'b', 'benched'));
+      for (const hook_event_name of ['Stop', 'UserPromptSubmit']) {
+        const r = f.run({ hook_event_name, session_id: 's1' }, { OMC_ACCOUNTS_STATE_DIR: undefined, OMC_ACCOUNT_POOL: undefined });
+        expect(r.status).toBe(0);
+        expect(r.out).toBe('');
+      }
+      expect(existsSync(join(f.accounts, 'cursors'))).toBe(false);
+    });
+
     it('ends with no output and writes nothing when OMC_ACCOUNTS_STATE_DIR is unset', () => {
       const f = fixture();
       const r = f.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'rate_limit' }, { OMC_ACCOUNTS_STATE_DIR: undefined });
@@ -121,6 +132,30 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(message(r.out)).toBe('The account gateway is not running and could not be restarted.');
     });
 
+    it('prints the change and ends with exit 0 when the cursor cannot be written (a file named cursors is in the way)', () => {
+      const f = fixture();
+      f.journal(moveRow(T0, 's1', 'a', 'b', 'benched'));
+      writeFileSync(join(f.accounts, 'cursors'), 'not a directory\n');
+      const r = f.run({ hook_event_name: 'Stop', session_id: 's1' });
+      expect(r.status).toBe(0);
+      expect(message(r.out)).toBe('account changed from a to b');
+    });
+
+    it('records a failed restart in a stamp file: the next prompt answers at once with the same message', () => {
+      const f = fixture();
+      const proxy = join(f.accounts, '..', 'proxy');
+      mkdirSync(proxy, { recursive: true, mode: 0o700 });
+      writeFileSync(join(proxy, 'proxy.pid'), `${DEAD_PID}\n`);
+      writeFileSync(join(proxy, 'proxy.port'), '41999\n');
+      const first = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, { OMC_ACCOUNT_POOL: 'anthropic' });
+      expect(message(first.out)).toBe('The account gateway is not running and could not be restarted.');
+      expect(existsSync(join(f.accounts, 'gateway-restart-failed'))).toBe(true);
+      const started = Date.now();
+      const second = f.run({ hook_event_name: 'UserPromptSubmit', session_id: 's1' }, { OMC_ACCOUNT_POOL: 'anthropic' });
+      expect(message(second.out)).toBe('The account gateway is not running and could not be restarted.');
+      expect(Date.now() - started).toBeLessThan(20_000);
+    });
+
     it('leaves a running gateway alone', async () => {
       const f = fixture();
       const stub = stubProxyProcess(join(f.dir, 'stub-on'));
@@ -157,6 +192,8 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
         OMC_ACCOUNTS_PROFILE: 'acme',
         OMC_PROVIDER_PROFILES_FILE: profilesFile,
         OMC_PROVIDER_STATE_DIR: join(f.dir, 'state'),
+        // an OS-assigned port: the default 33177 may be the port of a gateway the developer runs
+        OMC_PROVIDER_PROXY_PORT: '0',
       };
       const full = { ...f.env, ...env };
       const { profile: loaded } = loadProfile(full);
@@ -174,7 +211,7 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
   });
 
   describe('StopFailure', () => {
-    it('appends one row under the pool lock and returns only the terminal sequences', () => {
+    it('appends one row and returns only the terminal sequences', () => {
       const f = fixture();
       const secret = 'A'.repeat(48);
       const r = f.run(

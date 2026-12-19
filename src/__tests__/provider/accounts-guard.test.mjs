@@ -91,8 +91,13 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
   });
 
   it('lets through ps with plain options and env that runs a command: the environment rule reads only what prints it', () => {
-    const no = ['ps -o pid,comm', 'env -u HOME node -e 1', 'env FOO=1 node -e 1'];
+    const no = ['ps -o pid,comm', 'env -u HOME node -e 1', 'env FOO=1 node -e 1', 'docker ps', 'docker ps --filter name=api', 'kubectl get pods -o wide'];
     expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('refuses the environment in a shell string after -c, read as a command of its own (the quoted body is not one word)', () => {
+    const yes = ["bash -c 'cd /tmp; env'", 'sh -c "cd /tmp && printenv"', "sudo sh -c 'ls; env'"];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
   });
 
   it('refuses reading the gateway client token of the proxy directory, in the absolute, home and relative forms, from Bash and from the file tools', () => {

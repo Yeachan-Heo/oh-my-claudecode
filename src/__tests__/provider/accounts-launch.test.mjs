@@ -251,6 +251,20 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     }
   });
 
+  it('(16) a start with a `--` before the prompt: the copy flag goes before the terminator, so claude reads it as a flag and the prompt stays the last argument', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--', 'fix it']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.argv.indexOf('--settings')).toBeGreaterThan(-1);
+      expect(r.argv.indexOf('--settings')).toBeLessThan(r.argv.indexOf('--'));
+      expect(r.argv.at(-1)).toBe('fix it');
+    } finally {
+      await stub.stop();
+    }
+  });
+
   it('(8) a profile whose upstream is not Anthropic: exit 2, claude not called (the gateway would send Claude model names to a foreign provider)', async () => {
     const f = fixture({ baseUrl: FOREIGN_TARGET });
     const stub = gateway(f);
@@ -411,6 +425,21 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).not.toContain(KEY);
     expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+  });
+
+  it('(7d) the same profile with a running gateway: provider-launch starts through it (exit 0, claude called, no refusal for the subscription account)', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+        env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+      });
+      expect(r.stderr).not.toMatch(/subscription account/);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
+    } finally {
+      await stub.stop();
+    }
   });
 
   it('(7b) the same profile with the account pool off: provider-launch does not refuse it for the subscription account (the start is unchanged)', () => {

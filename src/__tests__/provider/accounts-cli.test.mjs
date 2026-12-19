@@ -366,7 +366,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       const run = inProcess(['disable', '--settings', file], c.session('sess-7'));
       expect(run.status).toBe(0);
       expect(run.text).not.toMatch(/^disabled$/m);
-      expect(run.text).toMatch(/keeps the gateway/);
+      expect(run.text).toMatch(/may keep the gateway until it ends/);
       expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' }, hooks: { PreToolUse: [USER_HOOK] } });
       expect(statSync(file).mode & 0o777).toBe(0o600);
       expect(readdirSync(dirname(file)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
@@ -398,12 +398,22 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       expect(readFileSync(outside, 'utf8')).toBe(before);
     });
 
-    it('a ".." spelling of the accounts settings directory names the same copy: it is disabled', () => {
+    it('a ".." spelling that returns to the accounts settings directory names the same copy: it is disabled (the .. is written by hand, path.join would drop it)', () => {
       const c = setup();
       const file = settingsCopy(c);
-      const spelled = join(dirname(file), '..', 'settings', basename(file));
+      const spelled = `${dirname(file)}/../settings/${basename(file)}`;
+      expect(spelled).toContain('/../');
       expect(inProcess(['disable', '--settings', spelled], c.session('sess-7')).status).toBe(0);
       expect(settingsOf(file).env).toEqual({ KEEP: '1' });
+    });
+
+    it('a ".." spelling that leaves the accounts settings directory is refused: exit 2, the copy is byte-identical', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const before = readFileSync(file, 'utf8');
+      const spelled = `${dirname(file)}/../x/${basename(file)}`;
+      expect(inProcess(['disable', '--settings', spelled], c.session('sess-7')).status).toBe(2);
+      expect(readFileSync(file, 'utf8')).toBe(before);
     });
 
     it('a symlink to the accounts settings directory names the same copy: it is disabled', () => {
