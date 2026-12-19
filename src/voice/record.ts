@@ -21,7 +21,7 @@ export interface RecordOptions {
 
 function runToExit(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, stdio: "ignore" });
+    const child = spawn(cmd, args, { env, stdio: "ignore", windowsHide: true });
     child.on("error", (error) => reject(new Error(`recorder ${cmd} failed to start: ${error.message}`)));
     child.on("close", (code) => {
       if (code === 0) resolve();
@@ -33,7 +33,7 @@ function runToExit(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise
 /** ffmpeg until ENTER; SIGINT lets ffmpeg finish the WAV header. */
 function recordUntilEnter(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("ffmpeg", args, { env, stdio: ["ignore", "ignore", "ignore"] });
+    const child = spawn("ffmpeg", args, { env, stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
     const input = createInterface({ input: process.stdin });
     input.once("line", () => child.kill("SIGINT"));
     child.on("error", (error) => {
