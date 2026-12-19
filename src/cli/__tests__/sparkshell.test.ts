@@ -135,8 +135,9 @@ describe('omc sparkshell', () => {
 
   it('does not wait for a background process that keeps the output pipes open', async () => {
     const dir = fakeClaudeDir();
+    // The background process is unref'ed, as a daemon start is: the command itself then exits while the pipes stay open.
     const script =
-      "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit' }); console.log('started');";
+      "const daemon = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'inherit' }); daemon.unref(); console.log('started');";
     const started = Date.now();
     const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'ok'));
 
