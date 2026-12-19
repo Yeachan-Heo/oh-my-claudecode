@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "attempt": 1,
+  "scope": ["src/upload.js"],
+  "files": [
+    {
+      "path": "src/upload.js",
+      "before": "// SPDX-License-Identifier: MIT\n// Uploads the report.\nconst text = '// not a comment';\n// Intentional fail-open: telemetry is optional and failure is logged.\nexport const upload = () => text;\n",
+      "after": "// SPDX-License-Identifier: MIT\nconst text = '// not a comment';\n// Intentional fail-open: telemetry is optional and failure is logged.\nexport const upload = () => text;\n"
+    }
+  ],
+  "comments": [
+    { "path": "src/upload.js", "line": 1, "text": "// SPDX-License-Identifier: MIT", "action": "keep", "reason": "legal", "evidence": "SPDX license identifier." },
+    { "path": "src/upload.js", "line": 2, "text": "// Uploads the report.", "action": "delete", "reason": "narration", "evidence": "Restates the adjacent upload name." },
+    { "path": "src/upload.js", "line": 4, "text": "// Intentional fail-open: telemetry is optional and failure is logged.", "action": "keep", "reason": "intentional-fail-open", "evidence": "Synthetic fixture: optional telemetry has a bounded call and logged failure." }
+  ],
+  "flags": [],
+  "open": []
+}

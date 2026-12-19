@@ -8,6 +8,7 @@
  * or Ultrawork process the stop, providing an early warning.
  *
  * Configurable via OMC_CONTEXT_GUARD_THRESHOLD env var (default: 75%).
+ * Set OMC_SKIP_HOOKS=context-guard-stop to disable this guard.
  *
  * Safety rules:
  *   - Never block context_limit stops (would cause compaction deadlock)
@@ -205,6 +206,11 @@ function buildStopRecoveryAdvice(contextPercent, blockCount) {
 
 async function main() {
   try {
+    if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
     const input = await readStdin();
     const data = JSON.parse(input);
 

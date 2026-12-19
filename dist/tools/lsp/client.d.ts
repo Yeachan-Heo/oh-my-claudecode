@@ -326,4 +326,3 @@ export declare const lspClientManager: LspClientManager;
  * Exported for use in session-end hooks.
  */
 export declare function disconnectAll(): Promise<void>;
-//# sourceMappingURL=client.d.ts.map

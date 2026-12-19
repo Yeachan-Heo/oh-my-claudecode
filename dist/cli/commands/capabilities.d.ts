@@ -91,4 +91,3 @@ export declare function __capabilitiesTestOnly(): {
     requiredArgTool?: string;
 };
 export {};
-//# sourceMappingURL=capabilities.d.ts.map

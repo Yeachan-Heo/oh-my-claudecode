@@ -20,4 +20,3 @@ export interface SessionSummaryState {
  * Returns null if no summary is available.
  */
 export declare function renderSessionSummary(summaryState: SessionSummaryState | null): string | null;
-//# sourceMappingURL=session-summary.d.ts.map

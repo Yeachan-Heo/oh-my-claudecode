@@ -1,0 +1,137 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "NativeDecide.lean",
+  "module": "NativeDecide",
+  "target": "NativeDecide.main",
+  "targetSpan": {
+    "line": 3,
+    "column": 0,
+    "endLine": 4,
+    "endColumn": 15
+  },
+  "axioms": [
+    "NativeDecide.main._native.native_decide.ax_1"
+  ],
+  "decls": [
+    {
+      "name": "NativeDecide.main",
+      "userName": "NativeDecide.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "NativeDecide",
+      "line": 3,
+      "statement": "2 + 2 = 4",
+      "group": [
+        "NativeDecide.main"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "instAddNat",
+        "instDecidableEqNat",
+        "instHAdd",
+        "instOfNatNat",
+        "of_decide_eq_true",
+        "HAdd.hAdd",
+        "OfNat.ofNat",
+        "NativeDecide.main._native.native_decide.ax_1"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "NativeDecide.main._native.native_decide.ax_1",
+      "userName": "NativeDecide.main._native.native_decide.ax_1",
+      "kind": "axiom",
+      "visible": true,
+      "isUserDef": false,
+      "module": "NativeDecide",
+      "line": 4,
+      "statement": "decide (2 + 2 = 4) = true",
+      "group": [
+        "NativeDecide.main._native.native_decide.ax_1"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "Nat",
+        "instAddNat",
+        "instDecidableEqNat",
+        "instHAdd",
+        "instOfNatNat",
+        "Bool.true",
+        "Decidable.decide",
+        "HAdd.hAdd",
+        "OfNat.ofNat"
+      ],
+      "sorries": []
+    }
+  ],
+  "outside": [
+    {
+      "name": "of_decide_eq_true",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    }
+  ],
+  "script": {
+    "bodyText": ":= by\n  native_decide",
+    "roots": [
+      {
+        "goal": 0,
+        "where": "body"
+      }
+    ],
+    "goals": [
+      {
+        "id": 0,
+        "hyps": [],
+        "target": "2 + 2 = 4",
+        "final": "assigned",
+        "closedBy": "proof"
+      }
+    ],
+    "hyps": [],
+    "steps": [
+      {
+        "id": 0,
+        "kind": "Lean.Parser.Tactic.nativeDecide",
+        "text": "native_decide",
+        "span": {
+          "line": 4,
+          "column": 2,
+          "endLine": 4,
+          "endColumn": 15
+        },
+        "names": [
+          "of_decide_eq_true",
+          "NativeDecide.main._native.native_decide.ax_1"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "step": 0,
+        "before": [
+          0
+        ],
+        "after": [],
+        "assigned": [
+          0
+        ],
+        "declared": [],
+        "reach": [
+          [
+            0,
+            []
+          ]
+        ],
+        "children": []
+      }
+    ],
+    "partial": false
+  },
+  "messages": []
+}

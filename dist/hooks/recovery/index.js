@@ -31,6 +31,7 @@ export { handleSessionRecovery, detectErrorType as detectSessionErrorType, isRec
  *
  * @param input Recovery input
  * @returns Recovery result
+ * @deprecated no replacement; removal in the next major
  */
 export async function handleRecovery(input) {
     const { sessionId, error, toolName, toolOutput, message, config } = input;
@@ -64,6 +65,7 @@ export async function handleRecovery(input) {
  * Detect if an error is recoverable
  *
  * Checks all recovery mechanisms to see if the error can be handled.
+ * @deprecated no replacement; removal in the next major
  */
 export function detectRecoverableError(error) {
     // Check context window limit
@@ -88,6 +90,7 @@ export function detectRecoverableError(error) {
 }
 /**
  * Detect if output contains an edit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectEditErrorInOutput(output) {
     return detectEditError(output);
@@ -96,6 +99,7 @@ export function detectEditErrorInOutput(output) {
  * Create unified recovery hook for Claude Code
  *
  * This hook provides a single entry point for all recovery mechanisms.
+ * @deprecated no replacement; removal in the next major
  */
 export function createRecoveryHook(config) {
     return {
@@ -141,26 +145,29 @@ export function createRecoveryHook(config) {
 }
 /**
  * Parse context limit error for detailed information
+ * @deprecated no replacement; removal in the next major
  */
 export function parseContextLimitError(error) {
     return parseTokenLimitError(error);
 }
 /**
  * Detect if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectContextLimitErrorInText(text) {
     return detectContextLimitError(text);
 }
 /**
  * Detect if text contains an edit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectEditErrorInText(text) {
     return detectEditError(text);
 }
 /**
  * Check if session error is recoverable
+ * @deprecated no replacement; removal in the next major
  */
 export function isSessionRecoverable(error) {
     return isRecoverableError(error);
 }
-//# sourceMappingURL=index.js.map

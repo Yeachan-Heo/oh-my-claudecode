@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "name": "pstack",
+    "version": "0.15.51",
+    "commit": "c6a1d764ee9eb0308ee099e17c04e566c76128b9",
+    "author": "Lauren Tan",
+    "license": "MIT"
+  },
+  "recipes": {
+    "investigation": { "owner": "research", "resource": "skills/map/playbooks/investigation.md", "source": "skills/poteto-mode/playbooks/investigation.md" },
+    "bug-fix": { "owner": "debug", "resource": "skills/map/playbooks/bug-fix.md", "source": "skills/poteto-mode/playbooks/bug-fix.md" },
+    "perf-issue": { "owner": "debug", "resource": "skills/map/playbooks/perf-issue.md", "source": "skills/poteto-mode/playbooks/perf-issue.md" },
+    "hillclimb": { "owner": "hillclimb", "resource": "skills/map/playbooks/hillclimb.md", "source": "skills/poteto-mode/playbooks/hillclimb.md" },
+    "runtime-forensics": { "owner": "debug", "resource": "skills/map/playbooks/runtime-forensics.md", "source": "skills/poteto-mode/playbooks/runtime-forensics.md" },
+    "trace-forensics": { "owner": "trace", "resource": "skills/map/playbooks/trace-forensics.md", "source": "skills/poteto-mode/playbooks/trace-forensics.md" },
+    "feature": { "owner": "execute", "resource": "skills/map/playbooks/feature.md", "source": "skills/poteto-mode/playbooks/feature.md" },
+    "refactoring": { "owner": "execute", "resource": "skills/map/playbooks/refactoring.md", "source": "skills/poteto-mode/playbooks/refactoring.md" },
+    "prototype": { "owner": "architect", "resource": "skills/map/playbooks/prototype.md", "source": "skills/poteto-mode/playbooks/prototype.md" },
+    "visual-parity": { "owner": "visual-verdict", "resource": "skills/map/playbooks/visual-parity.md", "source": "skills/poteto-mode/playbooks/visual-parity.md" },
+    "authoring-a-skill": { "owner": "skill", "resource": "skills/map/playbooks/authoring-a-skill.md", "source": "skills/poteto-mode/playbooks/authoring-a-skill.md" },
+    "eval": { "owner": "arena", "resource": "skills/map/playbooks/eval.md", "source": "skills/poteto-mode/playbooks/eval.md" },
+    "babysit": { "owner": "babysit", "resource": "skills/map/playbooks/babysit.md", "source": "skills/poteto-mode/playbooks/babysit.md" },
+    "shipping": { "owner": "stacked-delivery", "resource": "skills/map/playbooks/shipping.md", "source": "skills/poteto-mode/playbooks/shipping.md" },
+    "autonomous-run": { "owner": "ralph", "resource": "skills/map/playbooks/autonomous-run.md", "source": "skills/poteto-mode/playbooks/autonomous-run.md" },
+    "autopilot-full": { "owner": "autopilot", "resource": "skills/map/playbooks/autopilot-full.md", "source": "skills/poteto-mode/playbooks/autopilot-full.md" },
+    "autopilot-stack": { "owner": "stacked-delivery", "resource": "skills/map/playbooks/autopilot-stack.md", "source": "skills/poteto-mode/playbooks/autopilot-stack.md" },
+    "session-pickup": { "owner": "recall", "resource": "skills/map/playbooks/session-pickup.md", "source": "skills/poteto-mode/playbooks/session-pickup.md" },
+    "pause-safely": { "owner": "cancel", "resource": "skills/map/playbooks/pause-safely.md", "source": "skills/poteto-mode/playbooks/pause-safely.md" },
+    "multi-phase-plan": { "owner": "plan", "resource": "skills/map/playbooks/multi-phase-plan.md", "source": "skills/poteto-mode/playbooks/multi-phase-plan.md" },
+    "worktree-cleanup": { "owner": "project-session-manager", "resource": "skills/map/playbooks/worktree-cleanup.md", "source": "skills/poteto-mode/playbooks/worktree-cleanup.md" },
+    "opening-a-pr": { "owner": "pr", "resource": "skills/map/playbooks/opening-a-pr.md", "source": "skills/poteto-mode/playbooks/opening-a-pr.md" }
+  }
+}

@@ -42,4 +42,3 @@ export interface AliasRecord {
 export declare const ALIAS_REGISTRY: readonly AliasRecord[];
 export declare function getAliasRecord(alias: string): AliasRecord | undefined;
 export declare function assertAliasRegistryIntegrity(): string[];
-//# sourceMappingURL=registry.d.ts.map

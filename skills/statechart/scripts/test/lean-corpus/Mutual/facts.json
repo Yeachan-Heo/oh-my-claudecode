@@ -1,0 +1,547 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "Mutual.lean",
+  "module": "Mutual",
+  "target": "Mutual.main",
+  "targetSpan": {
+    "line": 19,
+    "column": 0,
+    "endLine": 21,
+    "endColumn": 29
+  },
+  "axioms": [
+    "propext",
+    "Quot.sound"
+  ],
+  "decls": [
+    {
+      "name": "Mutual.main",
+      "userName": "Mutual.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "Mutual",
+      "line": 20,
+      "doc": "Combines both mutual theorems.",
+      "statement": "∀ (n : Nat), n ≥ 0 ∧ n ≥ 0",
+      "group": [
+        "Mutual.main"
+      ],
+      "uses": [
+        "And",
+        "Nat",
+        "instLENat",
+        "instOfNatNat",
+        "And.intro",
+        "GE.ge",
+        "Mutual.even_ge",
+        "Mutual.odd_ge",
+        "OfNat.ofNat"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.even_ge",
+      "userName": "Mutual.even_ge",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "Mutual",
+      "line": 5,
+      "doc": "Every even step is reflexive.",
+      "statement": "∀ (n : Nat), n ≥ 0",
+      "group": [
+        "Mutual.even_ge",
+        "Mutual.odd_ge"
+      ],
+      "uses": [
+        "And",
+        "Nat",
+        "instLENat",
+        "instOfNatNat",
+        "And.intro",
+        "GE.ge",
+        "Nat.below",
+        "Nat.brecOn",
+        "OfNat.ofNat",
+        "Mutual.even_ge._f",
+        "Mutual.odd_ge._f"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.odd_ge",
+      "userName": "Mutual.odd_ge",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "Mutual",
+      "line": 12,
+      "doc": "Every odd step is reflexive.",
+      "statement": "∀ (n : Nat), n ≥ 0",
+      "group": [
+        "Mutual.even_ge",
+        "Mutual.odd_ge"
+      ],
+      "uses": [
+        "And",
+        "Nat",
+        "instLENat",
+        "instOfNatNat",
+        "And.intro",
+        "GE.ge",
+        "Nat.below",
+        "Nat.brecOn",
+        "OfNat.ofNat",
+        "Mutual.even_ge._f",
+        "Mutual.odd_ge._f"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.even_ge._f",
+      "userName": "Mutual.even_ge._f",
+      "kind": "def",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Mutual",
+      "statement": "",
+      "group": [
+        "Mutual.even_ge._f"
+      ],
+      "uses": [
+        "And",
+        "Nat",
+        "Not",
+        "PProd",
+        "Unit",
+        "instAddNat",
+        "instHAdd",
+        "instLENat",
+        "instOfNatNat",
+        "Decidable.byContradiction",
+        "GE.ge",
+        "HAdd.hAdd",
+        "Nat.below",
+        "Nat.decLe",
+        "Nat.succ",
+        "OfNat.ofNat",
+        "Mutual.even_ge._proof_1",
+        "Mutual.even_ge._proof_2",
+        "Mutual.even_ge.match_1"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.odd_ge._f",
+      "userName": "Mutual.odd_ge._f",
+      "kind": "def",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Mutual",
+      "statement": "",
+      "group": [
+        "Mutual.odd_ge._f"
+      ],
+      "uses": [
+        "And",
+        "Nat",
+        "Not",
+        "PProd",
+        "Unit",
+        "instAddNat",
+        "instHAdd",
+        "instLENat",
+        "instOfNatNat",
+        "Decidable.byContradiction",
+        "GE.ge",
+        "HAdd.hAdd",
+        "Nat.below",
+        "Nat.decLe",
+        "Nat.succ",
+        "OfNat.ofNat",
+        "Mutual.even_ge._proof_1",
+        "Mutual.even_ge._proof_2",
+        "Mutual.even_ge.match_1"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.even_ge._proof_1",
+      "userName": "Mutual.even_ge._proof_1",
+      "kind": "theorem",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Mutual",
+      "statement": "",
+      "group": [
+        "Mutual.even_ge._proof_1"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "False",
+        "Int",
+        "Nat",
+        "Not",
+        "id",
+        "instDecidableEqBool",
+        "instHAdd",
+        "instHSub",
+        "instLENat",
+        "instNatCastInt",
+        "instOfNat",
+        "instOfNatNat",
+        "le_of_le_of_eq",
+        "of_decide_eq_true",
+        "Bool.true",
+        "Decidable.decide",
+        "Eq.refl",
+        "GE.ge",
+        "HAdd.hAdd",
+        "HSub.hSub",
+        "Int.add_one_le_of_lt",
+        "Int.instAdd",
+        "Int.instLEInt",
+        "Int.instNegInt",
+        "Int.instSub",
+        "Int.sub_nonneg_of_le",
+        "List.nil",
+        "Nat.cast",
+        "Nat.lt_of_not_le",
+        "Neg.neg",
+        "OfNat.ofNat",
+        "Option.none",
+        "Option.some",
+        "Lean.Omega.tidy_sat",
+        "Lean.Omega.Coeffs.ofList",
+        "Lean.Omega.Constraint.addInequality_sat",
+        "Lean.Omega.Constraint.isImpossible",
+        "Lean.Omega.Constraint.mk",
+        "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+        "Lean.Omega.Int.ofNat_lt_of_lt",
+        "Lean.Omega.LinearCombo.eval",
+        "Lean.Omega.LinearCombo.mk"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.even_ge._proof_2",
+      "userName": "Mutual.even_ge._proof_2",
+      "kind": "theorem",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Mutual",
+      "statement": "",
+      "group": [
+        "Mutual.even_ge._proof_2"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "False",
+        "Int",
+        "Nat",
+        "Not",
+        "id",
+        "instAddNat",
+        "instDecidableEqBool",
+        "instHAdd",
+        "instHSub",
+        "instLENat",
+        "instNatCastInt",
+        "instOfNat",
+        "instOfNatNat",
+        "le_of_le_of_eq",
+        "of_decide_eq_true",
+        "Bool.true",
+        "Decidable.decide",
+        "Eq.refl",
+        "Eq.symm",
+        "Eq.trans",
+        "GE.ge",
+        "HAdd.hAdd",
+        "HSub.hSub",
+        "Int.add_one_le_of_lt",
+        "Int.instAdd",
+        "Int.instLEInt",
+        "Int.instNegInt",
+        "Int.instSub",
+        "Int.natCast_add",
+        "Int.sub_nonneg_of_le",
+        "List.cons",
+        "List.nil",
+        "Nat.cast",
+        "Nat.lt_of_not_le",
+        "Neg.neg",
+        "OfNat.ofNat",
+        "Option.none",
+        "Option.some",
+        "Lean.Omega.LinearCombo",
+        "Lean.Omega.tidy_sat",
+        "Lean.Omega.Coeffs.ofList",
+        "Lean.Omega.Constraint.addInequality_sat",
+        "Lean.Omega.Constraint.combine_sat'",
+        "Lean.Omega.Constraint.isImpossible",
+        "Lean.Omega.Constraint.mk",
+        "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+        "Lean.Omega.Int.add_congr",
+        "Lean.Omega.Int.ofNat_le_of_le",
+        "Lean.Omega.Int.ofNat_lt_of_lt",
+        "Lean.Omega.Int.sub_congr",
+        "Lean.Omega.LinearCombo.add_eval",
+        "Lean.Omega.LinearCombo.coordinate",
+        "Lean.Omega.LinearCombo.coordinate_eval_0",
+        "Lean.Omega.LinearCombo.eval",
+        "Lean.Omega.LinearCombo.instAdd",
+        "Lean.Omega.LinearCombo.instSub",
+        "Lean.Omega.LinearCombo.mk",
+        "Lean.Omega.LinearCombo.sub_eval"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Mutual.even_ge.match_1",
+      "userName": "Mutual.even_ge.match_1",
+      "kind": "def",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Mutual",
+      "statement": "",
+      "group": [
+        "Mutual.even_ge.match_1"
+      ],
+      "uses": [
+        "Nat",
+        "Unit",
+        "instOfNatNat",
+        "Nat.casesOn",
+        "Nat.succ",
+        "OfNat.ofNat",
+        "Unit.unit"
+      ],
+      "sorries": []
+    }
+  ],
+  "outside": [
+    {
+      "name": "Decidable.byContradiction",
+      "kind": "theorem",
+      "home": "Init.Core",
+      "axioms": []
+    },
+    {
+      "name": "le_of_le_of_eq",
+      "kind": "theorem",
+      "home": "Init.Core",
+      "axioms": []
+    },
+    {
+      "name": "of_decide_eq_true",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Int.add_one_le_of_lt",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Order",
+      "axioms": []
+    },
+    {
+      "name": "Int.sub_nonneg_of_le",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Order",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Nat.lt_of_not_le",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.tidy_sat",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.addInequality_sat",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.isImpossible",
+      "kind": "def",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.ofNat_lt_of_lt",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Eq.symm",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Eq.trans",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Int.natCast_add",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Lemmas",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.Constraint.combine_sat'",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.add_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.Int.ofNat_le_of_le",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.sub_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.add_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.coordinate_eval_0",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.sub_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    }
+  ],
+  "script": {
+    "bodyText": ":= by\n  exact ⟨even_ge n, odd_ge n⟩",
+    "roots": [
+      {
+        "goal": 0,
+        "where": "body"
+      }
+    ],
+    "goals": [
+      {
+        "id": 0,
+        "hyps": [
+          0
+        ],
+        "target": "n ≥ 0 ∧ n ≥ 0",
+        "final": "assigned",
+        "closedBy": "proof"
+      }
+    ],
+    "hyps": [
+      {
+        "name": "n",
+        "type": "Nat"
+      }
+    ],
+    "steps": [
+      {
+        "id": 0,
+        "kind": "Lean.Parser.Tactic.exact",
+        "text": "exact ⟨even_ge n, odd_ge n⟩",
+        "span": {
+          "line": 21,
+          "column": 2,
+          "endLine": 21,
+          "endColumn": 29
+        },
+        "names": [
+          "And.intro",
+          "Mutual.even_ge",
+          "Mutual.odd_ge"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "step": 0,
+        "before": [
+          0
+        ],
+        "after": [],
+        "assigned": [
+          0
+        ],
+        "declared": [],
+        "reach": [
+          [
+            0,
+            []
+          ]
+        ],
+        "children": []
+      }
+    ],
+    "partial": false
+  },
+  "messages": []
+}

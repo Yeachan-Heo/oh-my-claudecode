@@ -350,6 +350,8 @@ export const traceSummaryTool: ToolDefinition<{
         ...(summary.dirty_worktrees
           ? [`- **Dirty worktrees on stop:** ${summary.dirty_worktrees} agent(s) terminated leaving uncommitted work (issue #3663) — preserve before reset/cleanup; see subagent-tracking state`]
           : []),
+        ...(summary.agent_tokens ?? []).map((tokens) =>
+          `- **Tokens:** ${tokens.agent_type} ${tokens.agent}: ${tokens.total_tokens} tokens${tokens.partial ? ' (partial)' : ''}${tokens.token_limit_exceeded ? ' — over OMC_SUBAGENT_TOKEN_LIMIT' : ''}`),
         '',
       ];
 

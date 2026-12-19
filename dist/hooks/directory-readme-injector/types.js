@@ -6,4 +6,3 @@
  * Ported from oh-my-opencode's directory-readme-injector hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

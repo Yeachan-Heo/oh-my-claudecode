@@ -30,4 +30,3 @@ export declare function buildDefaultSkipInterviewPrdParams(task: string): {
  * Execute the ralphthon CLI command
  */
 export declare function ralphthonCommand(args: string[]): Promise<void>;
-//# sourceMappingURL=ralphthon.d.ts.map

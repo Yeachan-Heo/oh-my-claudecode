@@ -31,6 +31,86 @@ function normalizeSkillName(skillName: string): string {
   return skillName.trim().toLowerCase();
 }
 
+export function hasInvocationFlag(args: string, flag: string): boolean {
+  const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|\\s)${escaped}(?=\\s|$)`).test(args);
+}
+
+function countRun(text: string, index: number, character: string): number {
+  let end = index;
+  while (text[end] === character) end += 1;
+  return end - index;
+}
+
+// Backslash pairs are literal; an odd remainder escapes the next item.
+// Escaped backtick runs stay whole, so a suffix cannot close the scope.
+export function maskInvocationScope(args: string): string {
+  let result = '';
+  let index = 0;
+  while (index < args.length) {
+    const start = index;
+    const quote = args[index];
+    // Apostrophes inside words are task prose, not opening quote delimiters.
+    if (quote === "'" && /\w/.test(args[index - 1] ?? '') && /\w/.test(args[index + 1] ?? '')) {
+      result += args[index++];
+      continue;
+    }
+    if (quote === '\\') {
+      const backslashes = countRun(args, index, '\\');
+      index += backslashes;
+      if (index < args.length && backslashes % 2 === 1) {
+        index += args[index] === '`' ? countRun(args, index, '`') : 1;
+      }
+    } else if (quote === '"' || quote === "'" || quote === '`') {
+      const delimiterLength = quote === '`' ? countRun(args, index, '`') : 1;
+      index += delimiterLength;
+      let closed = false;
+      while (index < args.length) {
+        if (args[index] === '\\' && quote !== "'") {
+          const backslashes = countRun(args, index, '\\');
+          index += backslashes;
+          if (index < args.length && backslashes % 2 === 1) {
+            if (quote === '`' && args[index] === '`') index += countRun(args, index, '`');
+            else index += 1;
+          }
+        } else if (args[index] === quote) {
+          const runLength = quote === '`' ? countRun(args, index, '`') : 1;
+          if (runLength === delimiterLength) {
+            index += runLength;
+            closed = true;
+            break;
+          }
+          index += runLength;
+        } else {
+          index += 1;
+        }
+      }
+      if (!closed) index = args.length;
+    } else {
+      result += args[index++];
+      continue;
+    }
+    result += 'x'.repeat(index - start);
+  }
+  return result;
+}
+
+export function selectSkillInvocationMode(
+  skillName: string,
+  args: string,
+): 'comments' | 'agent-docs' | 'unslop' | undefined {
+  const supportedModes: Array<'comments' | 'agent-docs' | 'unslop'> =
+    normalizeSkillName(skillName) === 'ai-slop-cleaner' ? ['comments', 'agent-docs']
+      : normalizeSkillName(skillName) === 'technical-writing' ? ['unslop'] : [];
+  // Quoted/escaped scope is literal; only an unquoted -- ends option selection.
+  const optionArgs = maskInvocationScope(args).split(/(?:^|\s)--(?=\s|$)/, 1)[0] ?? '';
+  const selectedModes = supportedModes.filter((mode) => hasInvocationFlag(optionArgs, `--${mode}`));
+  if (selectedModes.length > 1) {
+    throw new Error(`Conflicting modes for "${skillName}": ${selectedModes.map((mode) => `--${mode}`).join(', ')}. Select only one.`);
+  }
+  return selectedModes[0];
+}
+
 function renderPlanRuntimeGuidance(availability: SkillRuntimeAvailability): string {
   if (!availability.codex) {
     return '';

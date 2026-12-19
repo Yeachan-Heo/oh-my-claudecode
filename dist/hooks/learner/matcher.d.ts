@@ -37,4 +37,3 @@ export declare function extractContext(prompt: string): MatchContext;
  */
 export declare function calculateConfidence(matches: number, total: number, matchType: string): number;
 export {};
-//# sourceMappingURL=matcher.d.ts.map

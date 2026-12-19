@@ -175,7 +175,8 @@ export class LspClient {
             this.process = spawn(command, args, {
                 cwd: this.workspaceRoot,
                 stdio: ['pipe', 'pipe', 'pipe'],
-                shell: !this.devContainerContext && process.platform === 'win32'
+                shell: !this.devContainerContext && process.platform === 'win32',
+                windowsHide: true
             });
             const child = this.process;
             child.stdout?.on('data', (data) => {
@@ -1441,4 +1442,3 @@ export const lspClientManager = globalWithLspClientManager[LSP_CLIENT_MANAGER_KE
 export async function disconnectAll() {
     return lspClientManager.disconnectAll();
 }
-//# sourceMappingURL=client.js.map

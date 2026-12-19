@@ -76,4 +76,3 @@ export interface ExecuteActionsOptions {
 }
 export declare function executePlanActions(plan: MapPlan, options: ExecuteActionsOptions): ActionOutcome[];
 export declare function renderActionOutcomes(outcomes: readonly ActionOutcome[]): string;
-//# sourceMappingURL=map-ingest.d.ts.map

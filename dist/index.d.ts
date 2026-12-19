@@ -30,8 +30,9 @@ export * from './hooks/index.js';
 export { recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome, readRecoverDeadWorkerV2Result, teamPublishTaskRecoveryCheckpoint, } from './team/index.js';
 export type { RecoverDeadWorkerV2Options, RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, RecoverDeadWorkerV2Success, RecoverDeadWorkerV2Failure, PublishTaskRecoveryCheckpointInput, PublishTaskRecoveryCheckpointResult, } from './team/index.js';
 export type { RecoveryDurableOutcome, RecoveryOutcomePending, RecoveryOutcomeFinal, } from './team/index.js';
-export { type BoulderState, type PlanProgress, type PlanSummary, BOULDER_DIR, BOULDER_FILE, BOULDER_STATE_PATH, NOTEPAD_DIR, NOTEPAD_BASE_PATH, PLANNER_PLANS_DIR, PLAN_EXTENSION, getBoulderFilePath, readBoulderState, writeBoulderState, appendSessionId, clearBoulderState, findPlannerPlans, getPlanProgress, getPlanName, createBoulderState, getPlanSummaries, hasBoulder, getActivePlanPath, ContextCollector, contextCollector, injectPendingContext, injectContextIntoText, createContextInjectorHook, type ContextSourceType, type ContextPriority, type ContextEntry, type RegisterContextOptions, type PendingContext, type MessageContext, type OutputPart, type InjectionStrategy, type InjectionResult } from './features/index.js';
-export { searchSessionHistory, parseSinceSpec, type SessionHistoryMatch, type SessionHistorySearchOptions, type SessionHistorySearchReport } from './features/index.js';
+export { type BoulderState, type PlanProgress, type PlanSummary, BOULDER_DIR, BOULDER_FILE, BOULDER_STATE_PATH, NOTEPAD_DIR, NOTEPAD_BASE_PATH, PLANNER_PLANS_DIR, PLAN_EXTENSION, getBoulderFilePath, readBoulderState, writeBoulderState, appendSessionId, clearBoulderState, findPlannerPlans, getPlanProgress, getPlanName, createBoulderState, getPlanSummaries, hasBoulder, getActivePlanPath, } from './features/boulder-state/index.js';
+export { ContextCollector, contextCollector, injectPendingContext, injectContextIntoText, createContextInjectorHook, type ContextSourceType, type ContextPriority, type ContextEntry, type RegisterContextOptions, type PendingContext, type MessageContext, type OutputPart, type InjectionStrategy, type InjectionResult } from './features/context-injector/index.js';
+export { searchSessionHistory, parseSinceSpec, type SessionHistoryMatch, type SessionHistorySearchOptions, type SessionHistorySearchReport } from './features/session-history-search/index.js';
 export { type ModelType, type AgentCost, type AgentCategory, type DelegationTrigger, type AgentPromptMetadata, type AgentConfig, type FullAgentConfig, type AgentOverrideConfig, type AgentOverrides, type AgentFactory, type AvailableAgent, isGptModel, isClaudeModel, getDefaultModelForCategory, createAgentToolRestrictions, mergeAgentConfig, buildDelegationTable, buildUseAvoidSection, createEnvContext, getAvailableAgents, buildKeyTriggersSection, validateAgentConfig, deepMerge, loadAgentPrompt, architectAgent, ARCHITECT_PROMPT_METADATA, exploreAgent, EXPLORE_PROMPT_METADATA, DOCUMENT_SPECIALIST_PROMPT_METADATA, tracerAgent, TRACER_PROMPT_METADATA, executorAgent, EXECUTOR_PROMPT_METADATA, designerAgent, FRONTEND_ENGINEER_PROMPT_METADATA, writerAgent, DOCUMENT_WRITER_PROMPT_METADATA, criticAgent, CRITIC_PROMPT_METADATA, analystAgent, ANALYST_PROMPT_METADATA, plannerAgent, PLANNER_PROMPT_METADATA, } from './agents/index.js';
 /** @deprecated Use documentSpecialistAgent instead */
 export { documentSpecialistAgent as researcherAgent } from './agents/document-specialist.js';
@@ -43,7 +44,7 @@ export { install, isInstalled, getInstallInfo, isClaudeInstalled, CLAUDE_CONFIG_
 export interface OmcOptions {
     /** Custom configuration (merged with loaded config) */
     config?: Partial<PluginConfig>;
-    /** Working directory (default: process.cwd()) */
+    /** Directory for project config, context, and SDK execution (default: process.cwd()) */
     workingDirectory?: string;
     /** Skip loading config files */
     skipConfigLoad?: boolean;
@@ -61,6 +62,7 @@ export interface OmcSession {
     /** The query options to pass to Claude Agent SDK */
     queryOptions: {
         options: {
+            cwd: string;
             systemPrompt: string;
             agents: Record<string, {
                 description: string;
@@ -113,6 +115,8 @@ export interface OmcSession {
  * ```
  */
 export declare function createOmcSession(options?: OmcOptions): OmcSession;
+/** Promise-based counterpart with the same ready in-process server. */
+export declare function createOmcSessionAsync(options?: OmcOptions): Promise<OmcSession>;
 /**
  * Quick helper to process a prompt with OMC enhancements
  */
@@ -124,4 +128,3 @@ export declare function getOmcSystemPrompt(options?: {
     includeContinuation?: boolean;
     customAddition?: string;
 }): string;
-//# sourceMappingURL=index.d.ts.map

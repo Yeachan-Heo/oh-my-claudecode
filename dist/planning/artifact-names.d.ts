@@ -10,4 +10,3 @@ export declare function planningArtifactSlug(fileNameOrPath: string, kind: Plann
 export declare function comparePlanningArtifactPaths(left: string, right: string): number;
 export declare function selectMatchingTestSpecsForPrd(prdPath: string | null, testSpecPaths: readonly string[]): string[];
 export declare function selectLatestPlanningArtifactPath(paths: readonly string[]): string | null;
-//# sourceMappingURL=artifact-names.d.ts.map

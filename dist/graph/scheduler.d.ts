@@ -46,4 +46,3 @@ export declare function listReadyJoinActivations(descriptor: SealedGraphDescript
  * completed, and every cohort is consumed.
  */
 export declare function isGraphSucceeded(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection): boolean;
-//# sourceMappingURL=scheduler.d.ts.map

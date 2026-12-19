@@ -57,4 +57,3 @@ export function shouldResumeBlockedPanesOnStatusChange(previousStatus, nextStatu
     const isNowLimited = shouldMonitorBlockedPanes(nextStatus);
     return wasLimited && nextStatus !== null && !isNowLimited && !isRateLimitStatusDegraded(nextStatus);
 }
-//# sourceMappingURL=daemon-state.js.map

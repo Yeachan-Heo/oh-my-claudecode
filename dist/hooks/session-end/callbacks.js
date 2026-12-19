@@ -197,4 +197,3 @@ export async function runSessionEndDeferredAction(action, context) {
         return { status: 'failed', detail: error instanceof Error ? error.message : 'Unknown action failure' };
     }
 }
-//# sourceMappingURL=callbacks.js.map

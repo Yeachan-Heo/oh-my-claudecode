@@ -50,4 +50,3 @@ export type GateVerdict = {
     signerFact: string;
 };
 export declare function gradeGate(gate: GateName, facts: GateFacts): GateVerdict;
-//# sourceMappingURL=routing.d.ts.map

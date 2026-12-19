@@ -115,4 +115,3 @@ export declare function teamWriteMonitorSnapshot(teamName: string, snapshot: Tea
  */
 export declare function teamMarkTaskCompleted(teamName: string, taskId: string, cwd: string): Promise<void>;
 export { writeAtomic };
-//# sourceMappingURL=team-ops.d.ts.map

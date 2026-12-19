@@ -20,4 +20,3 @@
 export declare function hardenWindowsExeSearch(): void;
 /** A copy of `env` that keeps the current-directory search off in the child (win32 only). */
 export declare function childEnv<T extends Record<string, string | undefined>>(env: T): T;
-//# sourceMappingURL=windows-search.d.ts.map

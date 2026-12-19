@@ -323,4 +323,3 @@ export function listNamespaces(worktreeRoot) {
         return [];
     }
 }
-//# sourceMappingURL=shared-memory.js.map

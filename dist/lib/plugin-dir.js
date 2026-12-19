@@ -18,4 +18,3 @@ export function resolvePluginDirArg(rawPath) {
     }
     return isCrossPlatformAbsolutePath(rawPath) ? rawPath : resolve(rawPath);
 }
-//# sourceMappingURL=plugin-dir.js.map

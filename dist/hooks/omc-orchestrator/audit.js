@@ -64,4 +64,3 @@ export function getAuditSummary(directory) {
         byExtension,
     };
 }
-//# sourceMappingURL=audit.js.map

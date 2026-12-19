@@ -40,6 +40,7 @@ export async function sessionSearchCommand(query, options, logger = console) {
         sessionId: options.session,
         since: options.since,
         project: options.project,
+        workspaceOnly: options.workspaceOnly,
         caseSensitive: options.caseSensitive,
         contextChars: options.context,
         workingDirectory: options.workingDirectory,
@@ -52,4 +53,3 @@ export async function sessionSearchCommand(query, options, logger = console) {
     logger.log(serialized);
     return report;
 }
-//# sourceMappingURL=session-search.js.map

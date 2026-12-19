@@ -24,4 +24,3 @@
  * - Auth comes from API key (email would not be present)
  */
 export declare function renderAccount(): string | null;
-//# sourceMappingURL=account.d.ts.map

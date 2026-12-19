@@ -28,4 +28,3 @@ export declare function getAuditSummary(directory?: string): {
     warned: number;
     byExtension: Record<string, number>;
 };
-//# sourceMappingURL=audit.d.ts.map

@@ -29,7 +29,7 @@ This enables:
 
 ### Config File
 
-Granular overrides via `.claude/omc.jsonc` (project) or `~/.config/claude-omc/config.jsonc` (user):
+Granular overrides via `~/.config/claude-omc/config.jsonc` (user) or `.claude/omc.jsonc` (project). A project file can only tighten user settings; it cannot switch off a protection the user enabled:
 
 ```jsonc
 {
@@ -47,7 +47,7 @@ Granular overrides via `.claude/omc.jsonc` (project) or `~/.config/claude-omc/co
 ### Precedence
 
 - **Strict mode**: Config file can only **tighten** security, never relax it. Boolean flags use `||` (true stays true), `hardMaxIterations` uses `Math.min` (only decreases).
-- **Non-strict mode**: Config file overrides defaults freely.
+- **Non-strict mode**: User config file overrides defaults freely. Project config file (`.claude/omc.jsonc`) can only tighten: a boolean flag applies only when `true`, and `hardMaxIterations` applies only when it is a positive value below the current cap.
 
 ## Security Features
 

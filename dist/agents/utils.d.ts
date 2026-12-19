@@ -6,17 +6,14 @@
  *
  * Ported from oh-my-opencode's agent utils.
  */
+import { stripFrontmatter } from './standing-principles.js';
 import type { AgentConfig, AgentPromptMetadata, AvailableAgent, AgentOverrideConfig } from './types.js';
+export { stripFrontmatter };
 /**
- * Strip YAML frontmatter from markdown content.
- */
-export declare function stripFrontmatter(content: string): string;
-/**
- * Load an agent prompt from /agents/{agentName}.md
- * Uses build-time embedded prompts when available (CJS bundles),
- * falls back to runtime file reads (dev/test environments).
- *
- * Security: Validates agent name to prevent path traversal attacks
+ * Load an agent prompt with its canonical lane and every-lane guidance.
+ * Embedded and filesystem prompts share the same composition boundary, and
+ * the marker-aware unwrap keeps the block exactly once whether the body is
+ * raw, projected, or injected by the bundler.
  */
 export declare function loadAgentPrompt(agentName: string): string;
 /**
@@ -58,6 +55,16 @@ export declare function validateAgentConfig(config: AgentConfig): string[];
  * Parse disallowedTools from agent markdown frontmatter
  */
 export declare function parseDisallowedTools(agentName: string): string[] | undefined;
+/**
+ * Parse the tools allowlist from agent markdown frontmatter for the SDK path.
+ * Plugin-session MCP names are dropped because SDK sessions do not recognise them;
+ * the SDK-form names remain in the list.
+ */
+export declare function parseTools(agentName: string): string[] | undefined;
+/**
+ * Read the comma-separated tools allowlist from agent frontmatter.
+ */
+export declare function extractTools(content: string): string[] | undefined;
 /**
  * Read the comma-separated disallowedTools list from agent frontmatter.
  */
@@ -124,4 +131,3 @@ export declare function formatOpenQuestions(topic: string, questions: Array<{
  * Deep merge utility for configurations
  */
 export declare function deepMerge<T extends Record<string, unknown>>(target: T, source: Partial<T>): T;
-//# sourceMappingURL=utils.d.ts.map

@@ -21,4 +21,3 @@ export declare function runClaudeMdCoordinator(input: unknown): {
     exitCode: number;
     response: ClaudeMdCoordinatorResponse;
 };
-//# sourceMappingURL=claude-md-coordinator.d.ts.map

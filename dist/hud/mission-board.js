@@ -547,4 +547,3 @@ export function renderMissionBoard(state, rawConfig = DEFAULT_CONFIG) {
     }
     return lines;
 }
-//# sourceMappingURL=mission-board.js.map

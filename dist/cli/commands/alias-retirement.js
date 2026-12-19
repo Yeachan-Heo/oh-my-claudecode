@@ -219,4 +219,3 @@ export async function aliasRetirementCommand(args) {
     }
     // Never exit nonzero on "extended" alone — extension is the expected steady state until thresholds are proven.
 }
-//# sourceMappingURL=alias-retirement.js.map

@@ -5,4 +5,3 @@
  * Adapted from oh-my-opencode's background-notification hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

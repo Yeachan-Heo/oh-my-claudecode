@@ -28,6 +28,6 @@ describe('bundled skill workflow contracts', () => {
   it('assigns the layered walkthrough to a read-only explainer without a fixed report format', () => {
     const prompt = workflow('how');
     expect(prompt).not.toContain('oh-my-claudecode:explore');
-    expect(prompt).toMatch(/one `general-purpose`.*read-only.*`file:line`.*one paragraph.*main path.*edge cases/i);
+    expect(prompt).toMatch(/one `oh-my-claudecode:architect` subagent in \*\*explanation mode\*\*.*read-only.*`file:line`.*one paragraph.*main path.*edge cases/i);
   });
 });

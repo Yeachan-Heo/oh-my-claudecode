@@ -46,4 +46,3 @@ export declare const notepadTools: (ToolDefinition<{
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>)[];
 export {};
-//# sourceMappingURL=notepad-tools.d.ts.map

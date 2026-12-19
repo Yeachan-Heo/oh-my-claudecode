@@ -11,4 +11,3 @@
  */
 export const PYTHON_REPL_SANDBOX_BOUNDARY = 'Sandboxed execution: imports, file I/O, and dynamic code execution are blocked; ' +
     'use built-in functions and persistent variables for calculation and in-memory data analysis.';
-//# sourceMappingURL=sandbox.js.map

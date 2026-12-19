@@ -211,4 +211,3 @@ export declare function postLaunch(_cwd: string, _sessionId: string): Promise<vo
  */
 export declare function parsePluginDirArg(args: string[]): string | null;
 export declare function launchCommand(args: string[]): Promise<void>;
-//# sourceMappingURL=launch.d.ts.map

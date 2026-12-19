@@ -198,4 +198,3 @@ export function isCliWorkerOutputFilePath(teamStateRootAbs, workerName, outputFi
         && (normalized === `${root}verdict.json`
             || /^verdict-[^/]+-[^/]+\.json$/.test(normalized.slice(root.length)));
 }
-//# sourceMappingURL=cli-worker-contract.js.map

@@ -11,6 +11,7 @@
  * (hooks/jev/points.ts); this module keeps the call-specific state shape.
  */
 import { getJudgmentPoint, recordJudgment } from '../jev/index.js';
+import { choiceOf, scoreOf } from '../../../scripts/lib/jev-answers.mjs';
 export const CONTEXT_PRUNING_POINT = 'context-pruning';
 /** Staleness labels in the order of the point's score criteria (low to high). */
 function readStalenessLabels() {
@@ -29,15 +30,11 @@ const STALENESS_LABELS = readStalenessLabels();
 export function stalenessLabelOf(answer) {
     if (answer.type !== 'score')
         return undefined;
-    const choice = typeof answer.choice === 'string' ? answer.choice.toLowerCase() : undefined;
+    const choice = choiceOf(answer);
     if (choice !== undefined && STALENESS_LABELS.includes(choice))
         return choice;
-    const { score } = answer;
-    if (typeof score !== 'number' || !Number.isFinite(score))
-        return undefined;
-    if (score < 0 || score > STALENESS_LABELS.length - 1)
-        return undefined;
-    return STALENESS_LABELS[Math.round(score)];
+    const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
+    return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
 }
 /**
  * Record one shadow comparison for the context-pruning point.
@@ -77,4 +74,3 @@ export function recordContextPruningShadow(args) {
         fetchFn: args.fetchFn,
     });
 }
-//# sourceMappingURL=jev-shadow.js.map

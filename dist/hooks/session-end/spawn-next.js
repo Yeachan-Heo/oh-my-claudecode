@@ -249,4 +249,3 @@ export function defaultSpawnFn(command, args, ctx) {
     child.unref();
     return child;
 }
-//# sourceMappingURL=spawn-next.js.map

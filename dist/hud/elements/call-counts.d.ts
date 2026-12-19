@@ -19,4 +19,3 @@ import type { CallCountsFormat, HudLabels } from '../types.js';
  * @param skillUsages - Total Skill/proxy_Skill calls seen in transcript
  */
 export declare function renderCallCounts(toolCalls: number, agentInvocations: number, skillUsages: number, format?: CallCountsFormat, labels?: Pick<HudLabels, 'tool' | 'agent' | 'skill'>): string | null;
-//# sourceMappingURL=call-counts.d.ts.map

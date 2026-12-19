@@ -36,4 +36,3 @@ export declare function getPhasePrompt(phase: string, context: {
     planPath?: string;
     openQuestionsPath?: string;
 }): string;
-//# sourceMappingURL=prompts.d.ts.map

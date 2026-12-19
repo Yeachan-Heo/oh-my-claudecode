@@ -29,4 +29,3 @@ export function renderThinking(state, format = 'text', labels = DEFAULT_HUD_LABE
             return '💭';
     }
 }
-//# sourceMappingURL=thinking.js.map

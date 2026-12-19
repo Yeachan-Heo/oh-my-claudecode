@@ -124,4 +124,3 @@ export function getNewPaneTail(paneId, stateDir, maxLines = DEFAULT_MAX_LINES) {
     // Emit only the delta, capped at maxLines to bound payload size.
     return capturePaneLines(paneId, Math.min(newLines, maxLines));
 }
-//# sourceMappingURL=pane-fresh-capture.js.map

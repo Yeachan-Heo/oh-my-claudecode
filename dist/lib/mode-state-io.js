@@ -9,7 +9,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openS
 import { basename, dirname, join, resolve } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { createRequire } from 'module';
-import { getOmcRoot, probeGitTopLevel, resolveStatePath, resolveSessionStatePath, ensureSessionStateDir, ensureOmcDir, listSessionIds, } from './worktree-paths.js';
+import { getOmcRoot, probeGitTopLevel, resolveSessionStatePaths, ensureSessionStateDir, ensureOmcDir, listSessionIds, validateSessionId, } from './worktree-paths.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { atomicWriteJsonSync, sameFileIdentity } from './atomic-write.js';
 import { observeModeStateActivation, observeModeStateClear, observeModeStateWrite } from './runs-ledger.js';
@@ -1787,17 +1787,14 @@ function resolveStateRoot(directory) {
  * Otherwise returns the legacy (global) path.
  */
 function resolveFile(mode, directory, sessionId) {
-    const baseDir = resolveStateRoot(directory);
-    if (sessionId) {
-        return resolveSessionStatePath(mode, sessionId, baseDir);
-    }
-    return resolveStatePath(mode, baseDir);
+    const paths = resolveSessionStatePaths(mode, sessionId, resolveStateRoot(directory));
+    return paths.sessionScoped || paths.legacy;
 }
 function getLegacyStateCandidates(mode, directory) {
     const baseDir = resolveStateRoot(directory);
     const normalizedName = mode.endsWith('-state') ? mode : `${mode}-state`;
     return [
-        resolveStatePath(mode, baseDir),
+        resolveSessionStatePaths(mode, undefined, baseDir).legacy,
         join(getOmcRoot(baseDir), `${normalizedName}.json`),
     ];
 }
@@ -1869,18 +1866,88 @@ function hasAuthenticatedCompletionEvidence(path, sessionId) {
 export function findSessionOwnedStateCandidates(mode, sessionId, directory) {
     const matches = new Map();
     const baseDir = resolveStateRoot(directory);
-    const expectedPath = resolveSessionStatePath(mode, sessionId, baseDir);
+    validateSessionId(sessionId);
+    const expectedPath = resolveSessionStatePaths(mode, sessionId, baseDir).sessionScoped;
     const expected = discoverStateFile(expectedPath);
     if (expected && canClearStateForSession(expected.state, sessionId)) {
         matches.set(expectedPath, expected);
     }
     for (const sid of listSessionIds(baseDir)) {
-        const candidatePath = resolveSessionStatePath(mode, sid, baseDir);
+        const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
         const candidate = discoverStateFile(candidatePath);
         if (candidate?.ownerSessionId === sessionId)
             matches.set(candidatePath, candidate);
     }
     return [...matches.values()];
+}
+/**
+ * Batched form of findSessionOwnedStateCandidates for every id in sessionIds.
+ * Returns the same candidates in the same order as
+ * sessionIds.flatMap((sid) => findSessionOwnedStateCandidates(mode, sid, directory)),
+ * but resolves each session path and reads each state file once per call
+ * instead of once per requested session (N x N for a broad clear).
+ */
+export function findSessionOwnedStateCandidatesForSessions(mode, sessionIds, directory) {
+    const baseDir = resolveStateRoot(directory);
+    const discoveries = new Map();
+    const discover = (path) => {
+        if (!discoveries.has(path))
+            discoveries.set(path, discoverStateFile(path));
+        return discoveries.get(path) ?? null;
+    };
+    // Build an index from ownerSessionId to list of discoveries in a single pass.
+    // This eliminates the O(N^2) nested loop from the original flatMap approach.
+    const indexByOwnerSessionId = new Map();
+    const allListedSessionIds = listSessionIds(baseDir);
+    for (const listedSid of allListedSessionIds) {
+        // Use resolveSessionStatePaths branded path; validate gracefully.
+        let sessionPath;
+        try {
+            sessionPath = resolveSessionStatePaths(mode, listedSid, baseDir).sessionScoped;
+        }
+        catch {
+            // Invalid session id from listSessionIds (should not happen, but be defensive).
+            continue;
+        }
+        const candidate = discover(sessionPath);
+        if (candidate?.ownerSessionId) {
+            if (!indexByOwnerSessionId.has(candidate.ownerSessionId)) {
+                indexByOwnerSessionId.set(candidate.ownerSessionId, []);
+            }
+            indexByOwnerSessionId.get(candidate.ownerSessionId).push(candidate);
+        }
+    }
+    // For each requested sessionId, emit its own expected path match, then the indexed owner matches.
+    const results = [];
+    const seenPaths = new Set();
+    for (const sessionId of sessionIds) {
+        // Use resolveSessionStatePaths branded path; validate gracefully.
+        let expectedPath;
+        try {
+            expectedPath = resolveSessionStatePaths(mode, sessionId, baseDir).sessionScoped;
+        }
+        catch {
+            // Invalid session id: skip this one.
+            continue;
+        }
+        const matches = new Map();
+        const expected = discover(expectedPath);
+        if (expected && canClearStateForSession(expected.state, sessionId)) {
+            matches.set(expectedPath, expected);
+        }
+        // Add indexed owner matches, maintaining dedup.
+        for (const candidate of indexByOwnerSessionId.get(sessionId) ?? []) {
+            matches.set(candidate.path, candidate);
+        }
+        // Emit in order, skip duplicates.
+        for (const [path, discovery] of matches) {
+            if (!seenPaths.has(path)) {
+                results.push(discovery);
+                seenPaths.add(path);
+            }
+        }
+    }
+    return results;
 }
 export function findSessionOwnedStateFiles(mode, sessionId, directory) {
     return findSessionOwnedStateCandidates(mode, sessionId, directory).map((candidate) => candidate.path);
@@ -1904,7 +1971,7 @@ export function findCompletedSessionStateCandidates(mode, directory, requesterSe
         const completionEvidencePath = join(getOmcRoot(baseDir), 'sessions', `${sid}.json`);
         if (!hasAuthenticatedCompletionEvidence(completionEvidencePath, sid))
             continue;
-        const candidatePath = resolveSessionStatePath(mode, sid, baseDir);
+        const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
         const candidate = discoverStateFile(candidatePath, { completedSessionId: sid, completionEvidencePath });
         if (candidate?.state.active === true && candidate.ownerSessionId === sid)
             matches.push(candidate);
@@ -1983,12 +2050,13 @@ export function writeModeStateIfAbsent(mode, state, directory, sessionId) {
  *
  * Strips the `_meta` envelope so callers get the original state shape.
  * Handles files written before _meta was introduced (no-op strip).
+ * Callers can report read or parse errors via onReadError. Missing files are silent.
  *
  * @returns The parsed state (without _meta) or null if not found / unreadable.
  */
-export function readModeState(mode, directory, sessionId) {
+export function readModeState(mode, directory, sessionId, onReadError) {
     const filePath = resolveFile(mode, directory, sessionId);
-    if (!existsSync(filePath)) {
+    if (!onReadError && !existsSync(filePath)) {
         return null;
     }
     try {
@@ -2004,7 +2072,10 @@ export function readModeState(mode, directory, sessionId) {
         }
         return parsed;
     }
-    catch {
+    catch (error) {
+        if (onReadError && error.code !== 'ENOENT') {
+            onReadError(error);
+        }
         return null;
     }
 }
@@ -2137,7 +2208,7 @@ export function clearModeStateFile(mode, directory, sessionId, expectedState, cl
         for (const legacyPath of getLegacyStateCandidates(mode, baseDir))
             unlinkIfPresent(legacyPath);
         for (const sid of listSessionIds(baseDir))
-            unlinkIfPresent(resolveSessionStatePath(mode, sid, baseDir));
+            unlinkIfPresent(resolveSessionStatePaths(mode, sid, baseDir).sessionScoped);
         for (const artifactPath of getRuntimeArtifactCandidates(mode, baseDir))
             unlinkIfPresent(artifactPath);
     }
@@ -2165,4 +2236,3 @@ export function clearModeStateFile(mode, directory, sessionId, expectedState, cl
     }
     return success;
 }
-//# sourceMappingURL=mode-state-io.js.map

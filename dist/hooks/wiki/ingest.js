@@ -5,11 +5,11 @@
  * or merge into an existing one (append strategy — never replaces content).
  */
 import { WIKI_SCHEMA_VERSION, } from './types.js';
-import { withWikiLock, readPage, writePageUnsafe, updateIndexUnsafe, appendLogUnsafe, titleToSlug, } from './storage.js';
+import { withWikiLock, readPage, writePageUnsafe, updateIndexUnsafe, appendLogUnsafe, resolvePageFilename, extractWikiLinkNames, } from './storage.js';
 /**
  * Ingest knowledge into the wiki.
  *
- * If a page with the same slug exists, merges content (append strategy):
+ * If the title already has a page, merges content (append strategy):
  * - Frontmatter: union tags, append sources, update timestamp, keep higher confidence
  * - Content: append new content as a timestamped section (never replace)
  *
@@ -18,20 +18,21 @@ import { withWikiLock, readPage, writePageUnsafe, updateIndexUnsafe, appendLogUn
  * @returns Result with created/updated page lists
  */
 export function ingestKnowledge(root, input) {
-    const slug = titleToSlug(input.title);
     const now = new Date().toISOString();
     const result = { created: [], updated: [], totalAffected: 0 };
     withWikiLock(root, () => {
+        const slug = resolvePageFilename(root, input.title);
+        const links = extractWikiLinks(root, input.content);
         const existing = readPage(root, slug);
         if (existing) {
             // Merge into existing page
-            const merged = mergePage(existing, input, now);
+            const merged = mergePage(existing, input, links, now);
             writePageUnsafe(root, merged);
             result.updated.push(slug);
         }
         else {
             // Create new page
-            const page = createPage(slug, input, now);
+            const page = createPage(slug, input, links, now);
             writePageUnsafe(root, page);
             result.created.push(slug);
         }
@@ -49,14 +50,14 @@ export function ingestKnowledge(root, input) {
     return result;
 }
 /** Create a new wiki page from ingest input. */
-function createPage(slug, input, now) {
+function createPage(slug, input, links, now) {
     const frontmatter = {
         title: input.title,
         tags: [...new Set(input.tags)],
         created: now,
         updated: now,
         sources: input.sources || [],
-        links: extractWikiLinks(input.content),
+        links,
         category: input.category,
         confidence: input.confidence || 'medium',
         schemaVersion: WIKI_SCHEMA_VERSION,
@@ -74,13 +75,10 @@ function createPage(slug, input, now) {
  * - Confidence: keep higher level
  * - Content: append as new timestamped section
  */
-function mergePage(existing, input, now) {
+function mergePage(existing, input, links, now) {
     const mergedTags = [...new Set([...existing.frontmatter.tags, ...input.tags])];
     const mergedSources = [...new Set([...existing.frontmatter.sources, ...(input.sources || [])])];
-    const mergedLinks = [...new Set([
-            ...existing.frontmatter.links,
-            ...extractWikiLinks(input.content),
-        ])];
+    const mergedLinks = [...new Set([...existing.frontmatter.links, ...links])];
     const confidenceRank = { high: 3, medium: 2, low: 1 };
     const existingRank = confidenceRank[existing.frontmatter.confidence] || 2;
     const newRank = confidenceRank[input.confidence || 'medium'] || 2;
@@ -102,14 +100,7 @@ function mergePage(existing, input, now) {
         content: appendedContent,
     };
 }
-/** Extract [[wiki-link]] references from content. */
-function extractWikiLinks(content) {
-    const matches = content.match(/\[\[([^\]]+)\]\]/g);
-    if (!matches)
-        return [];
-    return [...new Set(matches.map(m => {
-            const name = m.slice(2, -2).trim();
-            return titleToSlug(name);
-        }))];
+/** Get the filenames of the [[wiki-link]] references in content. */
+function extractWikiLinks(root, content) {
+    return [...new Set(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name)))];
 }
-//# sourceMappingURL=ingest.js.map

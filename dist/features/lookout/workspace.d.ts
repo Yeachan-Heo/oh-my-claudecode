@@ -4,4 +4,3 @@ export declare function scanWorkspace(root: string, advice: {
     gate: string;
     checkpoint: string;
 }): LookoutFinding[];
-//# sourceMappingURL=workspace.d.ts.map

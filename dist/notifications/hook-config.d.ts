@@ -33,4 +33,3 @@ export declare function resolveEventTemplate(hookConfig: HookNotificationConfig 
  * - Platform credentials are NOT affected (they stay in .omc-config.json)
  */
 export declare function mergeHookConfigIntoNotificationConfig(hookConfig: HookNotificationConfig, notifConfig: NotificationConfig): NotificationConfig;
-//# sourceMappingURL=hook-config.d.ts.map

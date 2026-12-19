@@ -51,4 +51,3 @@ export declare function coloredBar(percent: number, width?: number): string;
  * Create a simple numeric display with color.
  */
 export declare function coloredValue(value: number, total: number, getColor: (value: number, total: number) => string): string;
-//# sourceMappingURL=colors.d.ts.map

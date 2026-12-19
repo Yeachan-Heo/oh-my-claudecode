@@ -114,4 +114,3 @@ export interface HookContext {
     directory: string;
     prompt?: string;
 }
-//# sourceMappingURL=types.d.ts.map

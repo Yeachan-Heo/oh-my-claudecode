@@ -7,6 +7,8 @@
  */
 /**
  * State tracking for think mode in a session
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface ThinkModeState {
     /** Whether think mode was requested via keyword */
@@ -22,6 +24,8 @@ export interface ThinkModeState {
 }
 /**
  * Model reference with provider and model ID
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface ModelRef {
     providerId: string;
@@ -29,12 +33,16 @@ export interface ModelRef {
 }
 /**
  * Message with optional model reference
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface MessageWithModel {
     model?: ModelRef;
 }
 /**
  * Input for think mode hook processing
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface ThinkModeInput {
     parts: Array<{
@@ -45,6 +53,8 @@ export interface ThinkModeInput {
 }
 /**
  * Thinking configuration for Claude models
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface ClaudeThinkingConfig {
     thinking: {
@@ -55,6 +65,7 @@ export interface ClaudeThinkingConfig {
 }
 /**
  * Provider-specific thinking configurations
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export type ThinkingConfig = Record<string, unknown>;
-//# sourceMappingURL=types.d.ts.map

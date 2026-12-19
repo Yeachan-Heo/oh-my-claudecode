@@ -29,4 +29,3 @@ export const ALL_ADAPTERS = [
 export function getAdapterById(id) {
     return ALL_ADAPTERS.find(a => a.id === id);
 }
-//# sourceMappingURL=index.js.map

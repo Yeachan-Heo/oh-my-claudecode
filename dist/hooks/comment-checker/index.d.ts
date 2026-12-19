@@ -11,6 +11,7 @@
 import type { CommentCheckResult } from './types.js';
 /**
  * Check content for comments
+ * @deprecated no replacement; removal in the next major
  */
 export declare function checkForComments(filePath: string, content?: string, oldString?: string, newString?: string, edits?: Array<{
     old_string: string;
@@ -18,6 +19,7 @@ export declare function checkForComments(filePath: string, content?: string, old
 }>): CommentCheckResult;
 /**
  * Configuration for comment checker hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface CommentCheckerConfig {
     /** Custom prompt to append instead of default */
@@ -30,6 +32,7 @@ export interface CommentCheckerConfig {
  *
  * This hook checks for comments in Write/Edit operations and injects
  * a message prompting Claude to justify or remove unnecessary comments.
+ * @deprecated no replacement; removal in the next major
  */
 export declare function createCommentCheckerHook(config?: CommentCheckerConfig): {
     /**
@@ -55,4 +58,3 @@ export declare function createCommentCheckerHook(config?: CommentCheckerConfig):
 export type { CommentInfo, CommentCheckResult, PendingCall } from './types.js';
 export { applyFilters } from './filters.js';
 export { BDD_KEYWORDS, TYPE_CHECKER_PREFIXES, HOOK_MESSAGE_HEADER, LINE_COMMENT_PATTERNS, EXTENSION_TO_LANGUAGE, } from './constants.js';
-//# sourceMappingURL=index.d.ts.map

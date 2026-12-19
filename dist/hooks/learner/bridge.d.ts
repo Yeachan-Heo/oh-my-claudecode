@@ -84,4 +84,3 @@ export declare function matchSkillsForInjection(prompt: string, projectRoot: str
     fuzzyThreshold?: number;
     maxResults?: number;
 }): MatchedSkill[];
-//# sourceMappingURL=bridge.d.ts.map

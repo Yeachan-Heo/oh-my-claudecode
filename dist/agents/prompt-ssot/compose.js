@@ -87,4 +87,3 @@ export function composeProjection(manifest, sections, projectionId, overlay = {}
 export function composeAll(manifest, sections, overlay = {}) {
     return manifest.projections.map((p) => composeProjection(manifest, sections, p.id, overlay));
 }
-//# sourceMappingURL=compose.js.map

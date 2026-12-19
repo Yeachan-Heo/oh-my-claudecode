@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 // The statechart skill ships its own node:test suite (see
@@ -21,43 +22,46 @@ function nodeArgs(file: string): string[] {
   return nodeSupportsTypeStripping() ? base : ['--disable-warning=ExperimentalWarning', '--import', 'tsx', '--test', file];
 }
 
-// pipeline.test.ts's module-graph case spawns a node -e snippet using
-// `module.registerHooks`, an API Node 20 lacks — skip that file where the
-// API is missing (the release job's Node 24 still runs it).
-function nodeHasRegisterHooks(): boolean {
-  const probe = spawnSync(
-    process.execPath,
-    ['-e', 'require("node:module").registerHooks'],
-    { encoding: 'utf8' },
-  );
-  return probe.status === 0;
+const scriptsDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'statechart', 'scripts');
+const availableTests = readdirSync(join(scriptsDir, 'test'));
+const leanDeterministicTests = [
+  'lean-attribute.test.ts',
+  'lean-cli.test.ts',
+  'lean-deps.test.ts',
+  'lean-render.test.ts',
+  'lean-steps.test.ts',
+  'lean-view.test.ts',
+];
+const leanLiveTest = 'lean-live.test.ts';
+for (const file of [...leanDeterministicTests, leanLiveTest]) {
+  if (!availableTests.includes(file)) throw new Error(`Missing required statechart suite ${file}`);
 }
-
-const scriptsDir = join(import.meta.dirname, '..', '..', 'skills', 'statechart', 'scripts');
-const registerHooks = nodeHasRegisterHooks();
-const testFiles = readdirSync(join(scriptsDir, 'test'))
-  .filter((f) => f.endsWith('.test.ts'))
+// Live extraction is a separate strict acceptance target, never a skipped
+// fixture test. It must fail if the approved LEAN_SYSROOT is absent.
+const selectedTests = process.env.STATECHART_LEAN_LIVE === '1'
+  ? [leanLiveTest]
+  : [
+      ...availableTests.filter((f) => f.endsWith('.test.ts') && !f.startsWith('lean-')),
+      ...leanDeterministicTests,
+    ];
+const testFiles = selectedTests
   .filter((f) => {
-    // Platform policy mirrors upstream's CI layout: render.test.ts installs
-    // the Pele renderer via `npm` per run, which spawnSync cannot exec on
-    // win32 (npm.cmd) and which needs the network anyway; cli.test.ts never
-    // runs on Windows upstream (their Windows job is a single smoke run) —
-    // its symlink and CRLF-sensitive cases assume a POSIX host.
-    if (process.platform === 'win32' && (f === 'render.test.ts' || f === 'cli.test.ts')) {
-      return false;
-    }
+    // This target is offline. The unchanged upstream renderer installs npm
+    // packages and belongs only in a separately provisioned rendering job.
+    if (f === 'render.test.ts') return false;
+    // The upstream CLI suite assumes POSIX symlinks, fifos and signals.
+    // tests/native-fusion/lean-host.test.mts exercises native host behavior.
+    if (process.platform === 'win32' && f === 'cli.test.ts') return false;
     return true;
   })
-  .filter((f) => !(f === 'pipeline.test.ts' && !registerHooks))
-  // cli.test drives the full CLI once per corpus case — 126 subprocess
-  // chains of CLI + worker + shim. On a node without type stripping each
-  // process pays the tsx transform from scratch (~40s per case, measured),
-  // which no sane budget covers; the dedicated Node 24 CI job runs the file
+  // cli.test drives the full CLI once per corpus case. The dedicated Node 24 CI job runs the file
   // there in ~2 minutes instead. Every other file is in-process and keeps
   // its Node 20 coverage.
   .filter((f) => !(f === 'cli.test.ts' && !nodeSupportsTypeStripping()))
   .sort()
   .map((f) => join('test', f));
+if (process.env.STATECHART_LEAN_LIVE === '1')
+  testFiles.push(join('..', '..', '..', 'tests', 'native-fusion', 'lean-host.test.mts'));
 
 // Per-file budgets: cli.test.ts drives the full CLI once per corpus case
 // (hundreds of node startups — upstream gives it its own 20-minute runner),

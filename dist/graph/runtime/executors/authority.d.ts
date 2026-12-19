@@ -7,4 +7,3 @@ export declare function buildCommandEnv(idempotencyKey?: string): NodeJS.Process
 export declare function buildAgentEnv(idempotencyKey?: string): NodeJS.ProcessEnv;
 /** Resolve an idempotency key before an external effect starts. */
 export declare function idempotencyKeyFor(context: NodeExecutionContext): string | undefined;
-//# sourceMappingURL=authority.d.ts.map

@@ -13,4 +13,3 @@ export declare function formatModelName(modelId: string | null | undefined, form
  * Render model element.
  */
 export declare function renderModel(modelId: string | null | undefined, format?: ModelFormat, labels?: Pick<HudLabels, 'model'>): string | null;
-//# sourceMappingURL=model.d.ts.map

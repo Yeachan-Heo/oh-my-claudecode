@@ -31,4 +31,3 @@ export declare function getPaneHistorySize(paneId: string): number | null;
  * @param maxLines maximum new lines to surface (default 15)
  */
 export declare function getNewPaneTail(paneId: string, stateDir: string, maxLines?: number): string;
-//# sourceMappingURL=pane-fresh-capture.d.ts.map

@@ -191,4 +191,3 @@ export async function sendSocketRequest(socketPath, method, params, timeout = 60
         });
     });
 }
-//# sourceMappingURL=socket-client.js.map

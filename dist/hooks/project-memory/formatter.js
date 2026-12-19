@@ -280,4 +280,3 @@ function getPrimaryFramework(frameworks) {
     }
     return frameworks[0];
 }
-//# sourceMappingURL=formatter.js.map

@@ -6,4 +6,3 @@
  * Adapted from oh-my-opencode's comment-checker hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

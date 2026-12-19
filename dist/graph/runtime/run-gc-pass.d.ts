@@ -43,4 +43,3 @@ export interface GcRunOptions {
     remove?: (realRoot: string, id: string, scanned?: ScannedRun) => void;
 }
 export declare function runGc(options: GcRunOptions): GcResult;
-//# sourceMappingURL=run-gc-pass.d.ts.map

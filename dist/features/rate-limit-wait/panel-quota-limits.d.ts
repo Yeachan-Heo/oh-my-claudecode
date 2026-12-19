@@ -25,4 +25,3 @@ export type QuotaLimit = z.infer<typeof QuotaLimitSchema>;
  */
 export declare function parseQuotaLimits(body: unknown): QuotaLimit[] | null;
 export {};
-//# sourceMappingURL=panel-quota-limits.d.ts.map

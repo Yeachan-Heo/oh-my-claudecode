@@ -257,4 +257,3 @@ export interface SchedulerApplyResult {
 /** Closed scheduler error-code union; every scheduler throw uses exactly one code. */
 export type GraphSchedulerErrorCode = "activation_not_found" | "activation_not_ready" | "max_attempts_exceeded" | "attempt_fenced" | "transition_fenced" | "duplicate_identity" | "missing_identity" | "unexpected_identity" | "undeclared_identity_key" | "invalid_input" | "descriptor_mismatch" | "route_required" | "undeclared_route" | "traversal_bound_exceeded" | "branch_token_fenced" | "join_owner_missing" | "join_owner_mismatch" | "join_not_found" | "join_not_ready" | "join_already_consumed" | "join_is_automatic" | "invalid_join_edge" | "node_not_found" | "terminal_evidence_required" | "approval_requires_dedicated_transition" | "unsupported_node_kind";
 export {};
-//# sourceMappingURL=types.d.ts.map

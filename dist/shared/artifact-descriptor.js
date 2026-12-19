@@ -50,4 +50,3 @@ export function createArtifactHandoff(options) {
         thresholdBytes,
     };
 }
-//# sourceMappingURL=artifact-descriptor.js.map

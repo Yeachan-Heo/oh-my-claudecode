@@ -109,4 +109,3 @@ export declare function orchestratorTick(directory: string, sessionId?: string, 
 export declare function startOrchestratorLoop(directory: string, sessionId?: string, onEvent?: OrchestratorEventHandler): {
     stop: () => void;
 };
-//# sourceMappingURL=orchestrator.d.ts.map

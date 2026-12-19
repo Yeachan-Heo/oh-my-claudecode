@@ -1,12 +1,41 @@
 ---
 name: ai-slop-cleaner
-description: Clean AI-generated code slop with a regression-safe, deletion-first workflow and optional reviewer-only mode
+description: Clean AI-generated code slop with a regression-safe, deletion-first workflow; --comments audits comments, --agent-docs audits agent instructions, and --review is read-only
 level: 3
+metadata:
+  credits:
+    no-comments: pstack
+    no-prose: pstack
+    comment-sicko: pstack
+    eval-playbook: pstack
+    author: Lauren Tan
+    url: "https://github.com/cursor/plugins/tree/main/pstack"
 ---
 
 # AI Slop Cleaner
 
 Use this skill to clean AI-generated code slop without drifting scope or changing intended behavior. In OMC, this is the bounded cleanup workflow for code that works but feels bloated, repetitive, weakly tested, or over-abstracted.
+
+## Explicit audit modes
+
+Select at most one of these modes. With neither flag, use the existing code-cleanup workflow below. `--review` makes either audit read-only and keeps writer/reviewer separation.
+
+- **`--comments`**: audit the caller's files or diff, otherwise the branch delta including the working tree. Read [the comment audit contract](references/quality-audit.md#comment-audit) before inventorying comments. Preserve legal/public API contracts, external constraints, style-only directives, issue/RFC links, and the reason for intentional fail-open behavior. Keep uncertain cases open rather than blindly deleting them. Accept only scoped, comment-only proposals; root-cause application-code fixes belong in a separate authorized writer pass.
+- **`--agent-docs`**: audit individual claims in the caller's files/directories, otherwise repository-root agent-facing documents. Read [the agent-document audit contract](references/quality-audit.md#agent-document-audit) before editing. Inspect existing enforcement first. An enforceable rule can leave only after its real replacement passes and the same check fails on an actual violation. Keep operational, runtime, risk, security and policy guardrails without real enforcement. Surviving judgment prose uses the full blinded A/B/C ablation protocol in the reference, not an invented scorecard.
+
+These are native OMC instruction modes, using the existing reviewer/executor/verifier lanes, not a new scheduler or agent. No pstack installation, external model, network call or paid evaluation is required to load or run the local checker. An evaluation is separate work and requires authorization for its resources.
+
+Validate a proposed report with the read-only stdlib checker. From the OMC product root (not necessarily the audited project root), use these relative product paths. Replace `report.json` with the report's path; `-` reads stdin.
+
+```sh
+node scripts/quality-audit.mjs --comments report.json
+node scripts/quality-audit.mjs --agent-docs report.json
+node scripts/quality-audit.mjs --help
+```
+
+For an installed plugin, resolve `scripts/quality-audit.mjs` relative to this skill's product root (`../../scripts/quality-audit.mjs` from the skill directory). Keep the audited repository and explicit report paths separate; do not search another workspace or a plugin cache for pstack.
+
+Exit **0** means structurally valid evidence declarations, **1** means a rejected report, and **2** means invalid input or invocation. The checker reads supplied snapshots and run records; it does not authenticate them, execute commands, alter files, judge semantics, or finish an audit. All outputs say `semanticAuditComplete: false`. On rejection, retain the original protections, name the failure and allow at most one corrected report (`attempt: 2`); a second rejection fails the audit and reports it open. The terminal result is `next: fail-and-report-open`: preserve source and report failure, never silently approve it. The caller tracks attempts; the stateless checker does not persist a retry budget.
 
 ## When to Use
 
@@ -153,6 +182,8 @@ During any pass, keep a separate inventory of code that masks an error instead o
 
 - `/oh-my-claudecode:ai-slop-cleaner <target>`
 - `/oh-my-claudecode:ai-slop-cleaner <target> --review`
+- `/oh-my-claudecode:ai-slop-cleaner <target> --comments [--review]`
+- `/oh-my-claudecode:ai-slop-cleaner <target> --agent-docs [--review]`
 - `/oh-my-claudecode:ai-slop-cleaner <file-a> <file-b> <file-c>`
 - From Ralph: run the cleaner on the Ralph session's changed files only, then return to Ralph for post-cleanup regression verification
 

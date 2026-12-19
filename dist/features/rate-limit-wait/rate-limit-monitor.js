@@ -46,6 +46,7 @@ export async function checkRateLimitStatus() {
         const result = await getUsage({
             clientVersion: readCachedClientVersion(),
             skipWarmCache: true,
+            refreshExpiredToken: true,
         });
         if (!result.rateLimits) {
             // No OAuth credentials or API unavailable
@@ -185,4 +186,3 @@ export function isRateLimitStatusDegraded(status) {
 export function shouldMonitorBlockedPanes(status) {
     return !!status?.isLimited;
 }
-//# sourceMappingURL=rate-limit-monitor.js.map

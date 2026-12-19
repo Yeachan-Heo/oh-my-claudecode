@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { ClaudeGoalSnapshotError, formatClaudeGoalReconciliation, readClaudeGoalSnapshotInput, reconcileClaudeGoalSnapshot, } from '../../goal-workflows/claude-goal-snapshot.js';
-import { addUltragoalGoal, buildClaudeGoalInstruction, checkpointUltragoal, createUltragoalPlan, listUltragoalPlanIds, readUltragoalPlan, recordFinalReviewBlockers, resolveActivePlanId, startNextUltragoal, summarizeUltragoalPlan, UltragoalError, } from '../../ultragoal/artifacts.js';
+import { addUltragoalGoal, buildClaudeGoalInstruction, checkpointUltragoal, createUltragoalPlan, isUltragoalDone, listUltragoalPlanIds, readUltragoalPlan, recordFinalReviewBlockers, recordUserBlocker, resolveActivePlanId, startNextUltragoal, summarizeUltragoalPlan, ULTRAGOAL_DONE_LINE, UltragoalError, } from '../../ultragoal/artifacts.js';
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
 
 Plugin-only installs where omc is not on PATH can use oh-my-claudecode.js or node <plugin-root>/bin/oh-my-claudecode.js instead.
@@ -10,7 +10,8 @@ Usage:
   omc ultragoal complete-goals [<goal-id>] [--retry-failed] [--plan-id <id>] [--json]
   omc ultragoal add-goal --title <title> --objective <text> [--evidence <text>] [--plan-id <id>] [--json]
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
-  omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--plan-id <id>] [--json]
+  omc ultragoal record-user-blocker --goal-id <id> --evidence <text> [--plan-id <id>] [--json]
+  omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
 
@@ -42,8 +43,16 @@ Claude /goal integration:
   New plans default to aggregate mode: one Claude /goal covers the whole ultragoal run
   while OMC checkpoints G001/G002 stories in the durable ledger.
   Final completion is mandatory-gated: run ai-slop-cleaner, rerun verification,
-  run $code-review, and pass --quality-gate-json with APPROVE + CLEAR evidence.
+  run the code-reviewer and architect agents, and pass --quality-gate-json with APPROVE + CLEAR evidence.
   Non-clean final review must use record-review-blockers before clearing the /goal.
+
+Environment:
+  OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
+    list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_STRICT_GATE=1       the final checkpoint (and complete-goals handoff) requires code-reviewer
+    APPROVE and architect CLEAR records bound to the committed tree; same as checkpoint --strict.
+  OMC_ULTRAGOAL_GOAL_MAX_TURNS=<n>  positive <n> adds "or stop after <n> turns" to the aggregate /goal
+    condition of new plans (unset or 0: no turn clause).
 `;
 function hasFlag(args, flag) {
     return args.includes(flag);
@@ -124,6 +133,8 @@ function printStatus(plan) {
         const marker = goal.id === plan.activeGoalId ? '*' : '-';
         console.log(`${marker} ${goal.id} [${goal.status}] ${goal.title}`);
     }
+    if (isUltragoalDone(plan))
+        console.log(ULTRAGOAL_DONE_LINE);
 }
 async function parseClaudeGoalJson(raw) {
     if (!raw)
@@ -265,6 +276,23 @@ export async function ultragoalCommand(args) {
             }
             return;
         }
+        if (command === 'record-user-blocker') {
+            const goalId = readValue(rest, '--goal-id');
+            const evidence = readValue(rest, '--evidence');
+            if (!goalId)
+                throw new UltragoalError('Missing --goal-id.');
+            if (!evidence?.trim())
+                throw new UltragoalError('Missing --evidence.');
+            const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
+            const result = await recordUserBlocker(cwd, { goalId, evidence, planId });
+            if (json)
+                printJson({ ok: true, plan: result.plan, blockedGoal: result.goal, summary: summarizeUltragoalPlan(result.plan) });
+            else {
+                console.log(`ultragoal user blocker recorded: ${result.goal.id} stays ${result.goal.status}`);
+                printStatus(result.plan);
+            }
+            return;
+        }
         if (command === 'complete' || command === 'complete-goals' || command === 'next' || command === 'start-next') {
             const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
             const goalId = positionalText(rest);
@@ -296,7 +324,8 @@ export async function ultragoalCommand(args) {
             const claudeGoal = await parseClaudeGoalJson(readValue(rest, '--claude-goal-json'));
             const qualityGate = await readJsonInput(readValue(rest, '--quality-gate-json'));
             const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
-            const plan = await checkpointUltragoal(cwd, { goalId, status, evidence, claudeGoal, qualityGate, planId });
+            const strict = hasFlag(rest, '--strict');
+            const plan = await checkpointUltragoal(cwd, { goalId, status, evidence, claudeGoal, qualityGate, planId, strict });
             if (json)
                 printJson({ ok: true, plan, summary: summarizeUltragoalPlan(plan) });
             else {
@@ -317,4 +346,3 @@ export async function ultragoalCommand(args) {
         throw error;
     }
 }
-//# sourceMappingURL=ultragoal.js.map

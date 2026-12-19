@@ -15,7 +15,11 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { optInInstructions } from '../tools/opt-in-tools.js';
+import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 hardenWindowsExeSearch();
+// Opt-in groups add one instructions line each; the default server sends no instructions.
+const instructions = optInInstructions(process.env);
 // Create the MCP server
 const server = new Server({
     name: 't',
@@ -24,6 +28,7 @@ const server = new Server({
     capabilities: {
         tools: {},
     },
+    ...(instructions ? { instructions } : {}),
 });
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
@@ -87,6 +92,10 @@ registerStandaloneShutdownHandlers({
 });
 // Start the server
 async function main() {
+    const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
+    if (unknownGroups.length > 0) {
+        console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
+    }
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error('OMC Tools MCP Server running on stdio');
@@ -95,4 +104,3 @@ main().catch((error) => {
     console.error('Failed to start server:', error);
     process.exit(1);
 });
-//# sourceMappingURL=standalone-server.js.map

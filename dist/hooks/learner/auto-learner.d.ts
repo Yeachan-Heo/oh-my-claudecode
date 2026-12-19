@@ -52,4 +52,3 @@ export declare function getSuggestedSkills(state: AutoLearnerState, threshold?: 
  * Convert pattern to skill metadata (partial).
  */
 export declare function patternToSkillMetadata(pattern: PatternDetection): Partial<SkillMetadata>;
-//# sourceMappingURL=auto-learner.d.ts.map

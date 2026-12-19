@@ -262,4 +262,3 @@ export declare function formatTodoStatus(result: IncompleteTodosResult): string;
  * Get the next pending todo
  */
 export declare function getNextPendingTodo(result: IncompleteTodosResult): Todo | null;
-//# sourceMappingURL=index.d.ts.map

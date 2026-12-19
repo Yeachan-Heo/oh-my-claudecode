@@ -74,4 +74,3 @@ export function directoryOperations(fd, platform = process.platform) {
 export function directoryOperationsIfSupported(fd, platform = process.platform) {
     return containedFsPlatformSupported(platform) ? directoryOperations(fd, platform) : null;
 }
-//# sourceMappingURL=contained-fd.js.map

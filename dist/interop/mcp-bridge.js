@@ -510,4 +510,3 @@ export function getInteropTools() {
         interopReadOmxTasksTool,
     ];
 }
-//# sourceMappingURL=mcp-bridge.js.map

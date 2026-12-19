@@ -27,4 +27,3 @@
  * @returns expanded array including Korean equivalents
  */
 export declare function expandTriggers(triggersLower: string[]): string[];
-//# sourceMappingURL=transliteration-map.d.ts.map

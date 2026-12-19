@@ -90,4 +90,3 @@ export function readCanonicalTeamStateCandidate(directory, sessionId) {
 export function canonicalTeamStateIsTerminal(candidate) {
     return !candidate ? false : isTerminalCanonicalPhase(candidate.stage);
 }
-//# sourceMappingURL=team-canonical-state.js.map

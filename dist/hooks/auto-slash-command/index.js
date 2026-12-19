@@ -21,6 +21,8 @@ export { executeSlashCommand, findCommand, discoverAllCommands, listAvailableCom
 const sessionProcessedCommands = new Set();
 /**
  * Create auto slash command hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createAutoSlashCommandHook() {
     return {
@@ -97,9 +99,10 @@ export function createAutoSlashCommandHook() {
 }
 /**
  * Process a prompt for slash command expansion (simple utility function)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processSlashCommand(prompt) {
     const hook = createAutoSlashCommandHook();
     return hook.processMessage({}, [{ type: 'text', text: prompt }]);
 }
-//# sourceMappingURL=index.js.map

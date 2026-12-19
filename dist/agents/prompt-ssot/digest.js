@@ -27,4 +27,3 @@ export function digestSection(id, version, body) {
 export function digestProjection(body) {
     return sha256Hex(normalizePromptText(body));
 }
-//# sourceMappingURL=digest.js.map

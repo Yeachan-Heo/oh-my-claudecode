@@ -1,0 +1,897 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "Clean.lean",
+  "module": "Clean",
+  "target": "Clean.main",
+  "targetSpan": {
+    "line": 13,
+    "column": 0,
+    "endLine": 23,
+    "endColumn": 9
+  },
+  "axioms": [
+    "propext",
+    "Quot.sound"
+  ],
+  "decls": [
+    {
+      "name": "Clean.main",
+      "userName": "Clean.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "Clean",
+      "line": 14,
+      "doc": "Every natural number has an even double.",
+      "statement": "∀ (n : Nat), ∃ k, Clean.double n = 2 * k",
+      "group": [
+        "Clean.main"
+      ],
+      "uses": [
+        "Eq",
+        "Exists",
+        "Nat",
+        "Not",
+        "congrArg",
+        "id",
+        "instAddNat",
+        "instDecidableEqNat",
+        "instHAdd",
+        "instHMul",
+        "instMulNat",
+        "instOfNatNat",
+        "Clean.double",
+        "Clean.double_succ",
+        "Clean.double_zero",
+        "Decidable.byContradiction",
+        "Eq.mpr",
+        "Exists.casesOn",
+        "Exists.intro",
+        "HAdd.hAdd",
+        "HMul.hMul",
+        "Nat.recAux",
+        "OfNat.ofNat",
+        "Clean.main._proof_1"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Clean.double",
+      "userName": "Clean.double",
+      "kind": "def",
+      "visible": false,
+      "isUserDef": true,
+      "module": "Clean",
+      "line": 6,
+      "statement": "",
+      "group": [
+        "Clean.double"
+      ],
+      "uses": [
+        "Nat",
+        "instAddNat",
+        "instHAdd",
+        "HAdd.hAdd"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Clean.double_succ",
+      "userName": "Clean.double_succ",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "Clean",
+      "line": 9,
+      "doc": "Helper for successor doubling.",
+      "statement": "∀ (n : Nat), Clean.double (n + 1) = Clean.double n + 2",
+      "group": [
+        "Clean.double_succ"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "Not",
+        "id",
+        "instAddNat",
+        "instDecidableEqNat",
+        "instHAdd",
+        "instOfNatNat",
+        "Clean.double",
+        "Decidable.byContradiction",
+        "HAdd.hAdd",
+        "OfNat.ofNat",
+        "Clean.double_succ._proof_2"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Clean.double_zero",
+      "userName": "Clean.double_zero",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "Clean",
+      "line": 4,
+      "doc": "Doubling a natural number preserves zero.",
+      "statement": "0 + 0 = 0",
+      "group": [
+        "Clean.double_zero"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "instAddNat",
+        "instHAdd",
+        "instOfNatNat",
+        "rfl",
+        "HAdd.hAdd",
+        "OfNat.ofNat"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Clean.main._proof_1",
+      "userName": "Clean.main._proof_1",
+      "kind": "theorem",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Clean",
+      "statement": "",
+      "group": [
+        "Clean.main._proof_1"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "False",
+        "Int",
+        "Nat",
+        "Not",
+        "Or",
+        "id",
+        "instAddNat",
+        "instDecidableEqBool",
+        "instDecidableOr",
+        "instHAdd",
+        "instHMul",
+        "instHSub",
+        "instLTNat",
+        "instMulNat",
+        "instNatCastInt",
+        "instOfNat",
+        "instOfNatNat",
+        "le_of_le_of_eq",
+        "of_decide_eq_true",
+        "Bool.true",
+        "Clean.double",
+        "Decidable.decide",
+        "Eq.refl",
+        "Eq.symm",
+        "Eq.trans",
+        "GT.gt",
+        "HAdd.hAdd",
+        "HMul.hMul",
+        "HSub.hSub",
+        "Int.add_one_le_of_lt",
+        "Int.instAdd",
+        "Int.instDecidableEq",
+        "Int.instLEInt",
+        "Int.instMul",
+        "Int.instNegInt",
+        "Int.instSub",
+        "Int.natCast_add",
+        "Int.natCast_mul",
+        "Int.sub_nonneg_of_le",
+        "LT.lt",
+        "List.cons",
+        "List.decidableBAll",
+        "List.nil",
+        "Nat.cast",
+        "Nat.lt_or_gt_of_ne",
+        "Neg.neg",
+        "OfNat.ofNat",
+        "Option.none",
+        "Option.some",
+        "Or.elim",
+        "Lean.Omega.LinearCombo",
+        "Lean.Omega.tidy_sat",
+        "Lean.Omega.Coeffs.isZero",
+        "Lean.Omega.Coeffs.ofList",
+        "Lean.Omega.Constraint.addInequality_sat",
+        "Lean.Omega.Constraint.isImpossible",
+        "Lean.Omega.Constraint.mk",
+        "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+        "Lean.Omega.Int.add_congr",
+        "Lean.Omega.Int.mul_congr",
+        "Lean.Omega.Int.ofNat_lt_of_lt",
+        "Lean.Omega.Int.sub_congr",
+        "Lean.Omega.LinearCombo.add_eval",
+        "Lean.Omega.LinearCombo.coordinate",
+        "Lean.Omega.LinearCombo.coordinate_eval_1",
+        "Lean.Omega.LinearCombo.eval",
+        "Lean.Omega.LinearCombo.instAdd",
+        "Lean.Omega.LinearCombo.instSub",
+        "Lean.Omega.LinearCombo.mk",
+        "Lean.Omega.LinearCombo.mul",
+        "Lean.Omega.LinearCombo.mul_eval",
+        "Lean.Omega.LinearCombo.sub_eval"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "Clean.double_succ._proof_2",
+      "userName": "Clean.double_succ._proof_2",
+      "kind": "theorem",
+      "visible": false,
+      "isUserDef": false,
+      "module": "Clean",
+      "statement": "",
+      "group": [
+        "Clean.double_succ._proof_2"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "False",
+        "Int",
+        "Nat",
+        "Not",
+        "id",
+        "instAddNat",
+        "instDecidableEqBool",
+        "instHAdd",
+        "instHSub",
+        "instLTNat",
+        "instNatCastInt",
+        "instOfNat",
+        "instOfNatNat",
+        "le_of_le_of_eq",
+        "of_decide_eq_true",
+        "Bool.true",
+        "Decidable.decide",
+        "Eq.refl",
+        "Eq.symm",
+        "Eq.trans",
+        "GT.gt",
+        "HAdd.hAdd",
+        "HSub.hSub",
+        "Int.add_one_le_of_lt",
+        "Int.instAdd",
+        "Int.instLEInt",
+        "Int.instNegInt",
+        "Int.instSub",
+        "Int.natCast_add",
+        "Int.sub_nonneg_of_le",
+        "LT.lt",
+        "List.cons",
+        "List.nil",
+        "Nat.cast",
+        "Nat.lt_or_gt_of_ne",
+        "Neg.neg",
+        "OfNat.ofNat",
+        "Option.none",
+        "Option.some",
+        "Or.elim",
+        "Lean.Omega.LinearCombo",
+        "Lean.Omega.tidy_sat",
+        "Lean.Omega.Coeffs.ofList",
+        "Lean.Omega.Constraint.addInequality_sat",
+        "Lean.Omega.Constraint.isImpossible",
+        "Lean.Omega.Constraint.mk",
+        "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+        "Lean.Omega.Int.add_congr",
+        "Lean.Omega.Int.ofNat_lt_of_lt",
+        "Lean.Omega.Int.sub_congr",
+        "Lean.Omega.LinearCombo.add_eval",
+        "Lean.Omega.LinearCombo.coordinate",
+        "Lean.Omega.LinearCombo.coordinate_eval_0",
+        "Lean.Omega.LinearCombo.eval",
+        "Lean.Omega.LinearCombo.instAdd",
+        "Lean.Omega.LinearCombo.instSub",
+        "Lean.Omega.LinearCombo.mk",
+        "Lean.Omega.LinearCombo.sub_eval"
+      ],
+      "sorries": []
+    }
+  ],
+  "outside": [
+    {
+      "name": "congrArg",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Decidable.byContradiction",
+      "kind": "theorem",
+      "home": "Init.Core",
+      "axioms": []
+    },
+    {
+      "name": "le_of_le_of_eq",
+      "kind": "theorem",
+      "home": "Init.Core",
+      "axioms": []
+    },
+    {
+      "name": "of_decide_eq_true",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Eq.symm",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Eq.trans",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Int.add_one_le_of_lt",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Order",
+      "axioms": []
+    },
+    {
+      "name": "Int.natCast_add",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Lemmas",
+      "axioms": []
+    },
+    {
+      "name": "Int.natCast_mul",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Lemmas",
+      "axioms": []
+    },
+    {
+      "name": "Int.sub_nonneg_of_le",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Order",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Nat.lt_or_gt_of_ne",
+      "kind": "theorem",
+      "home": "Init.Data.Nat.Basic",
+      "axioms": []
+    },
+    {
+      "name": "Or.elim",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.tidy_sat",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.addInequality_sat",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.isImpossible",
+      "kind": "def",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.add_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.Int.mul_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.Int.ofNat_lt_of_lt",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.sub_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.add_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.coordinate_eval_1",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.mul_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.sub_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.coordinate_eval_0",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    }
+  ],
+  "script": {
+    "bodyText": ":= by\n  induction n with\n  | zero =>\n    refine ⟨0, ?_⟩\n    exact double_zero\n  | succ m ih =>\n    obtain ⟨k, hk⟩ := ih\n    refine ⟨k + 1, ?_⟩\n    rw [double_succ, hk]\n    omega",
+    "roots": [
+      {
+        "goal": 0,
+        "where": "body"
+      }
+    ],
+    "goals": [
+      {
+        "id": 0,
+        "hyps": [
+          0
+        ],
+        "target": "∃ k, double n = 2 * k",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 1,
+        "tag": "zero",
+        "hyps": [],
+        "target": "∃ k, double 0 = 2 * k",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 2,
+        "tag": "zero",
+        "hyps": [],
+        "target": "double 0 = 2 * 0",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 3,
+        "tag": "succ",
+        "hyps": [
+          1,
+          2
+        ],
+        "target": "∃ k, double (m + 1) = 2 * k",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 4,
+        "tag": "succ",
+        "hyps": [
+          1,
+          3,
+          4
+        ],
+        "target": "∃ k, double (m + 1) = 2 * k",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 5,
+        "tag": "succ",
+        "hyps": [
+          1,
+          3,
+          4
+        ],
+        "target": "double (m + 1) = 2 * (k + 1)",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 6,
+        "tag": "succ",
+        "hyps": [
+          1,
+          3,
+          4
+        ],
+        "target": "2 * k + 2 = 2 * (k + 1)",
+        "final": "assigned",
+        "closedBy": "proof"
+      }
+    ],
+    "hyps": [
+      {
+        "name": "n",
+        "type": "Nat"
+      },
+      {
+        "name": "m",
+        "type": "Nat"
+      },
+      {
+        "name": "ih",
+        "type": "∃ k, double m = 2 * k"
+      },
+      {
+        "name": "k",
+        "type": "Nat"
+      },
+      {
+        "name": "hk",
+        "type": "double m = 2 * k"
+      }
+    ],
+    "steps": [
+      {
+        "id": 0,
+        "kind": "Lean.Parser.Tactic.induction",
+        "text": "induction n with",
+        "span": {
+          "line": 15,
+          "column": 2,
+          "endLine": 23,
+          "endColumn": 9
+        },
+        "names": [
+          "Clean.double",
+          "Nat.succ",
+          "Nat.zero"
+        ]
+      },
+      {
+        "id": 1,
+        "kind": "Lean.Parser.Tactic.refine",
+        "text": "refine ⟨0, ?_⟩",
+        "span": {
+          "line": 17,
+          "column": 4,
+          "endLine": 17,
+          "endColumn": 18
+        },
+        "names": [
+          "Clean.double",
+          "Exists.intro",
+          "OfNat.ofNat"
+        ]
+      },
+      {
+        "id": 2,
+        "kind": "Lean.Parser.Tactic.exact",
+        "text": "exact double_zero",
+        "span": {
+          "line": 18,
+          "column": 4,
+          "endLine": 18,
+          "endColumn": 21
+        },
+        "names": [
+          "Clean.double_zero"
+        ]
+      },
+      {
+        "id": 3,
+        "kind": "Lean.Parser.Tactic.obtain",
+        "text": "obtain ⟨k, hk⟩ := ih",
+        "span": {
+          "line": 20,
+          "column": 4,
+          "endLine": 20,
+          "endColumn": 24
+        },
+        "names": [
+          "Clean.double"
+        ]
+      },
+      {
+        "id": 4,
+        "kind": "Lean.Parser.Tactic.refine",
+        "text": "refine ⟨k + 1, ?_⟩",
+        "span": {
+          "line": 21,
+          "column": 4,
+          "endLine": 21,
+          "endColumn": 22
+        },
+        "names": [
+          "Clean.double",
+          "Exists.intro",
+          "HAdd.hAdd",
+          "OfNat.ofNat"
+        ]
+      },
+      {
+        "id": 5,
+        "kind": "Lean.Parser.Tactic.rwSeq",
+        "text": "rw [double_succ, hk]",
+        "span": {
+          "line": 22,
+          "column": 4,
+          "endLine": 22,
+          "endColumn": 24
+        },
+        "names": [
+          "congrArg",
+          "Clean.double",
+          "Clean.double_succ"
+        ]
+      },
+      {
+        "id": 6,
+        "kind": "Lean.Parser.Tactic.omega",
+        "text": "omega",
+        "span": {
+          "line": 23,
+          "column": 4,
+          "endLine": 23,
+          "endColumn": 9
+        },
+        "names": [
+          "Decidable.byContradiction",
+          "Clean.main._proof_1"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "step": 0,
+        "before": [
+          0
+        ],
+        "after": [],
+        "assigned": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "declared": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "reach": [
+          [
+            0,
+            [
+              1,
+              3
+            ]
+          ],
+          [
+            1,
+            [
+              2
+            ]
+          ],
+          [
+            2,
+            []
+          ],
+          [
+            3,
+            [
+              4
+            ]
+          ],
+          [
+            4,
+            [
+              5
+            ]
+          ],
+          [
+            5,
+            [
+              6
+            ]
+          ],
+          [
+            6,
+            []
+          ]
+        ],
+        "children": [
+          {
+            "step": 1,
+            "before": [
+              1
+            ],
+            "after": [
+              2
+            ],
+            "assigned": [
+              1
+            ],
+            "declared": [
+              2
+            ],
+            "reach": [
+              [
+                1,
+                [
+                  2
+                ]
+              ]
+            ],
+            "children": []
+          },
+          {
+            "step": 2,
+            "before": [
+              2
+            ],
+            "after": [],
+            "assigned": [
+              2
+            ],
+            "declared": [],
+            "reach": [
+              [
+                2,
+                []
+              ]
+            ],
+            "children": []
+          },
+          {
+            "step": 3,
+            "before": [
+              3
+            ],
+            "after": [
+              4
+            ],
+            "assigned": [
+              3
+            ],
+            "declared": [
+              4
+            ],
+            "reach": [
+              [
+                3,
+                [
+                  4
+                ]
+              ]
+            ],
+            "children": []
+          },
+          {
+            "step": 4,
+            "before": [
+              4
+            ],
+            "after": [
+              5
+            ],
+            "assigned": [
+              4
+            ],
+            "declared": [
+              5
+            ],
+            "reach": [
+              [
+                4,
+                [
+                  5
+                ]
+              ]
+            ],
+            "children": []
+          },
+          {
+            "step": 5,
+            "before": [
+              5
+            ],
+            "after": [
+              6
+            ],
+            "assigned": [
+              5
+            ],
+            "declared": [
+              6
+            ],
+            "reach": [
+              [
+                5,
+                [
+                  6
+                ]
+              ]
+            ],
+            "children": []
+          },
+          {
+            "step": 6,
+            "before": [
+              6
+            ],
+            "after": [],
+            "assigned": [
+              6
+            ],
+            "declared": [],
+            "reach": [
+              [
+                6,
+                []
+              ]
+            ],
+            "children": []
+          }
+        ]
+      }
+    ],
+    "partial": false
+  },
+  "messages": []
+}

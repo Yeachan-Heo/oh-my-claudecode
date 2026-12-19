@@ -119,4 +119,3 @@ export class ContextCollector {
 }
 /** Global singleton context collector instance */
 export const contextCollector = new ContextCollector();
-//# sourceMappingURL=collector.js.map

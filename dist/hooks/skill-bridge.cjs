@@ -34,9 +34,9 @@ __export(bridge_exports, {
   parseSkillFile: () => parseSkillFile
 });
 module.exports = __toCommonJS(bridge_exports);
-var import_fs2 = require("fs");
-var import_path3 = require("path");
-var import_os3 = require("os");
+var import_fs5 = require("fs");
+var import_path6 = require("path");
+var import_os5 = require("os");
 
 // src/lib/worktree-paths.ts
 var import_crypto = require("crypto");
@@ -46,6 +46,48 @@ var import_fs = require("fs");
 var import_os2 = require("os");
 var import_path2 = require("path");
 var import_url = require("url");
+
+// scripts/lib/regular-file.mjs
+var import_node_fs = require("node:fs");
+function readFlags() {
+  return import_node_fs.constants.O_RDONLY | (import_node_fs.constants.O_NONBLOCK ?? 0) | (import_node_fs.constants.O_NOCTTY ?? 0);
+}
+function notRegular(path) {
+  const error = new Error(`${path} is not a regular file`);
+  error.code = "ENOTREG";
+  return error;
+}
+function openRegularFile(path) {
+  let fd;
+  try {
+    fd = (0, import_node_fs.openSync)(path, readFlags());
+  } catch (error) {
+    if (error?.code !== "ENOENT" && namesOtherThanRegularFile(path)) throw notRegular(path);
+    throw error;
+  }
+  try {
+    if (!(0, import_node_fs.fstatSync)(fd).isFile()) throw notRegular(path);
+    return fd;
+  } catch (error) {
+    (0, import_node_fs.closeSync)(fd);
+    throw error;
+  }
+}
+function namesOtherThanRegularFile(path) {
+  try {
+    return !(0, import_node_fs.statSync)(path).isFile();
+  } catch {
+    return false;
+  }
+}
+function readRegularFile(path) {
+  const fd = openRegularFile(path);
+  try {
+    return (0, import_node_fs.readFileSync)(fd, "utf8");
+  } finally {
+    (0, import_node_fs.closeSync)(fd);
+  }
+}
 
 // src/utils/config-dir.ts
 var import_path = require("path");
@@ -76,19 +118,9 @@ var WORKSPACE_MARKER = ".omc-workspace";
 var OmcPaths = {
   ROOT: ".omc",
   STATE: ".omc/state",
-  SESSIONS: ".omc/state/sessions",
   PLANS: ".omc/plans",
-  RESEARCH: ".omc/research",
-  NOTEPAD: ".omc/notepad.md",
-  PROJECT_MEMORY: ".omc/project-memory.json",
-  DRAFTS: ".omc/drafts",
-  NOTEPADS: ".omc/notepads",
   LOGS: ".omc/logs",
-  SCIENTIST: ".omc/scientist",
-  AUTOPILOT: ".omc/autopilot",
-  SKILLS: ".omc/skills",
-  SHARED_MEMORY: ".omc/state/shared-memory",
-  DEEPINIT_MANIFEST: ".omc/deepinit-manifest.json"
+  SKILLS: ".omc/skills"
 };
 var MAX_WORKTREE_CACHE_SIZE = 8;
 var worktreeCacheMap = /* @__PURE__ */ new Map();
@@ -119,8 +151,8 @@ function gitProbeEnvironmentSignature() {
   return [...fixedEntries, ...dynamicEntries].join("\0");
 }
 var workspaceCacheMap = /* @__PURE__ */ new Map();
-function findWorkspaceRoot(startDir) {
-  if (process.env.OMC_DISABLE_MULTIREPO === "1") return null;
+function findWorkspaceRoot(startDir, env = process.env) {
+  if (env.OMC_DISABLE_MULTIREPO === "1") return null;
   const effectiveStart = startDir || process.cwd();
   let current;
   try {
@@ -162,7 +194,7 @@ function findWorkspaceRoot(startDir) {
 }
 function readWorkspaceMarkerConfig(workspaceRoot) {
   try {
-    const raw = (0, import_fs.readFileSync)((0, import_path2.join)(workspaceRoot, WORKSPACE_MARKER), "utf-8").trim();
+    const raw = readRegularFile((0, import_path2.join)(workspaceRoot, WORKSPACE_MARKER)).trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -346,10 +378,10 @@ function resolveNonGitFallbackRoot() {
   }
   return home;
 }
-function resolveNonGitStateAnchor(startDir) {
+function resolveNonGitStateAnchor(startDir, env = process.env) {
   try {
     const current = (0, import_path2.resolve)(startDir || process.cwd());
-    const workspaceRoot = findWorkspaceRoot(current);
+    const workspaceRoot = findWorkspaceRoot(current, env);
     if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return workspaceRoot;
     if (isSensitiveStateLocation(current)) return resolveNonGitFallbackRoot();
     return resolveNonGitFallbackRoot();
@@ -357,9 +389,9 @@ function resolveNonGitStateAnchor(startDir) {
     return resolveNonGitFallbackRoot();
   }
 }
-function resolveStateAnchorRoot(worktreeRoot) {
+function resolveStateAnchorRoot(worktreeRoot, env = process.env) {
   if (worktreeRoot) return resolveSuperprojectRoot(worktreeRoot) || worktreeRoot;
-  return getWorktreeRoot() || resolveNonGitStateAnchor();
+  return getWorktreeRoot() || resolveNonGitStateAnchor(void 0, env);
 }
 var worktreePathRenderScope = new import_node_async_hooks.AsyncLocalStorage();
 var projectIdentifierOperationScope = new import_node_async_hooks.AsyncLocalStorage();
@@ -592,7 +624,7 @@ function readGitMarker(path) {
   let descriptor;
   try {
     if (!(0, import_fs.lstatSync)(path).isFile()) return null;
-    descriptor = (0, import_fs.openSync)(path, "r");
+    descriptor = openRegularFile(path);
     const buffer = Buffer.alloc(MAX_GIT_MARKER_BYTES);
     const bytesRead = (0, import_fs.readSync)(descriptor, buffer, 0, buffer.length, 0);
     return buffer.toString("utf8", 0, bytesRead);
@@ -798,7 +830,7 @@ function discoverCentralizedDirFromSettings() {
   }
   for (const p of candidates) {
     try {
-      const raw = (0, import_fs.readFileSync)(p, "utf-8");
+      const raw = readRegularFile(p);
       const parsed = JSON.parse(raw);
       const env = parsed?.env;
       const val = env?.OMC_STATE_DIR;
@@ -808,7 +840,7 @@ function discoverCentralizedDirFromSettings() {
   }
   return null;
 }
-function getProjectIdentifier(worktreeRoot) {
+function getProjectIdentifier(worktreeRoot, env = process.env) {
   const root = worktreeRoot || getGitTopLevel() || process.cwd();
   const operationScope = projectIdentifierOperationScope.getStore();
   const operationScopeKey = operationScope ? canonicalizeExistingPath(root) ?? (0, import_path2.resolve)(root) : null;
@@ -822,7 +854,7 @@ function getProjectIdentifier(worktreeRoot) {
     const cached = scope.projectIdentifiers.get(scopeKey);
     if (cached !== void 0) return cached;
   }
-  const workspaceRoot = findWorkspaceRoot(root);
+  const workspaceRoot = findWorkspaceRoot(root, env);
   if (workspaceRoot) {
     const cfg = readWorkspaceMarkerConfig(workspaceRoot);
     if (cfg.id && typeof cfg.id === "string" && cfg.id.trim()) {
@@ -878,25 +910,25 @@ function getProjectIdentifier(worktreeRoot) {
   if (scope && scopeKey) scope.projectIdentifiers.set(scopeKey, identifier);
   return identifier;
 }
-function getOmcRoot(worktreeRoot) {
-  const customDir = process.env.OMC_STATE_DIR;
+function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn) {
+  const customDir = env.OMC_STATE_DIR;
   if (customDir) {
     const root2 = worktreeRoot || getGitTopLevel() || process.cwd();
-    const workspaceRoot = findWorkspaceRoot(root2);
+    const workspaceRoot = findWorkspaceRoot(root2, env);
     const gitTopLevel = getGitTopLevel(root2);
-    const projectId = !gitTopLevel && !workspaceRoot ? "non-git" : getProjectIdentifier(root2);
+    const projectId = !gitTopLevel && !workspaceRoot ? "non-git" : getProjectIdentifier(root2, env);
     const centralizedPath = (0, import_path2.join)(customDir, projectId);
     const legacyPath = (0, import_path2.join)(root2, OmcPaths.ROOT);
     const warningKey = `${legacyPath}:${centralizedPath}`;
     if (!dualDirWarnings.has(warningKey) && (0, import_fs.existsSync)(legacyPath) && (0, import_fs.existsSync)(centralizedPath)) {
       dualDirWarnings.add(warningKey);
-      console.warn(
+      warn(
         `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. Using centralized dir. Consider migrating data from the legacy dir and removing it.`
       );
     }
     return centralizedPath;
   }
-  const workspaceAnchor = findWorkspaceRoot(worktreeRoot);
+  const workspaceAnchor = findWorkspaceRoot(worktreeRoot, env);
   if (workspaceAnchor && !isSensitiveStateLocation(workspaceAnchor)) {
     try {
       const legacyPathW = (0, import_path2.join)(workspaceAnchor, OmcPaths.ROOT);
@@ -914,7 +946,7 @@ function getOmcRoot(worktreeRoot) {
         const warningKeyW = `${legacyPathW}:${centralizedPathW}`;
         if (!dualDirWarnings.has(warningKeyW) && (0, import_fs.existsSync)(legacyPathW) && (0, import_fs.existsSync)(centralizedPathW)) {
           dualDirWarnings.add(warningKeyW);
-          console.warn(
+          warn(
             `[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
           );
         }
@@ -923,20 +955,20 @@ function getOmcRoot(worktreeRoot) {
     }
     return (0, import_path2.join)(workspaceAnchor, OmcPaths.ROOT);
   }
-  const root = resolveStateAnchorRoot(worktreeRoot);
+  const root = resolveStateAnchorRoot(worktreeRoot, env);
   if (!getGitTopLevel(root)) {
-    return (0, import_path2.join)(resolveNonGitStateAnchor(root), OmcPaths.ROOT);
+    return (0, import_path2.join)(resolveNonGitStateAnchor(root, env), OmcPaths.ROOT);
   }
   try {
     const legacyPath = (0, import_path2.join)(root, OmcPaths.ROOT);
     const discoveredCentral = discoverCentralizedDirFromSettings();
     if (discoveredCentral) {
-      const projectId = getProjectIdentifier(root);
+      const projectId = getProjectIdentifier(root, env);
       const centralizedPath = (0, import_path2.join)(discoveredCentral, projectId);
       const warningKey = `${legacyPath}:${centralizedPath}`;
       if (!dualDirWarnings.has(warningKey) && (0, import_fs.existsSync)(legacyPath) && (0, import_fs.existsSync)(centralizedPath)) {
         dualDirWarnings.add(warningKey);
-        console.warn(
+        warn(
           `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
         );
       }
@@ -1186,16 +1218,85 @@ function expandTriggers(triggersLower) {
   return Array.from(expanded);
 }
 
+// src/utils/paths.ts
+var import_path5 = require("path");
+var import_fs4 = require("fs");
+var import_os4 = require("os");
+
+// src/utils/cache-occupancy.ts
+var import_fs2 = require("fs");
+var import_os3 = require("os");
+var import_promises = require("fs/promises");
+var import_crypto2 = require("crypto");
+var import_path3 = require("path");
+
+// src/utils/plugin-cache-validation.ts
+var import_path4 = require("path");
+var import_fs3 = require("fs");
+var PLUGIN_ROOT_REQUIREMENTS = [(0, import_path4.join)("hooks", "hooks.json"), (0, import_path4.join)("scripts", "run.cjs"), "scripts"];
+
+// src/utils/paths.ts
+function getConfigDir() {
+  if (process.platform === "win32") {
+    return process.env.APPDATA || (0, import_path5.join)((0, import_os4.homedir)(), "AppData", "Roaming");
+  }
+  return process.env.XDG_CONFIG_HOME || (0, import_path5.join)((0, import_os4.homedir)(), ".config");
+}
+function prefersXdgOmcDirs() {
+  return process.platform !== "win32" && process.platform !== "darwin";
+}
+function getUserHomeDir() {
+  if (process.platform === "win32") {
+    return process.env.USERPROFILE || process.env.HOME || (0, import_os4.homedir)();
+  }
+  return process.env.HOME || (0, import_os4.homedir)();
+}
+function getLegacyOmcDir() {
+  return (0, import_path5.join)(getUserHomeDir(), ".omc");
+}
+function getGlobalOmcConfigRoot() {
+  const explicitRoot = process.env.OMC_HOME?.trim();
+  if (explicitRoot) {
+    return explicitRoot;
+  }
+  if (prefersXdgOmcDirs()) {
+    return (0, import_path5.join)(getConfigDir(), "omc");
+  }
+  return getLegacyOmcDir();
+}
+function getGlobalOmcConfigPath(...segments) {
+  return (0, import_path5.join)(getGlobalOmcConfigRoot(), ...segments);
+}
+function getLegacyOmcPath(...segments) {
+  return (0, import_path5.join)(getLegacyOmcDir(), ...segments);
+}
+function dedupePaths(paths) {
+  return [...new Set(paths)];
+}
+function getGlobalOmcConfigCandidates(...segments) {
+  if (process.env.OMC_HOME?.trim()) {
+    return [getGlobalOmcConfigPath(...segments)];
+  }
+  return dedupePaths([
+    getGlobalOmcConfigPath(...segments),
+    getLegacyOmcPath(...segments)
+  ]);
+}
+var OCCUPIED_CODES = new Set(
+  process.platform === "win32" ? ["EEXIST", "ENOTEMPTY", "ENOTDIR", "EISDIR", "EPERM", "EACCES"] : ["EEXIST", "ENOTEMPTY", "ENOTDIR", "EISDIR"]
+);
+var STALE_THRESHOLD_MS = 10 * 60 * 1e3;
+
 // src/hooks/learner/bridge.ts
-var USER_SKILLS_DIR = (0, import_path3.join)(
-  (0, import_os3.homedir)(),
+var USER_SKILLS_DIR = (0, import_path6.join)(
+  (0, import_os5.homedir)(),
   ".claude",
   "skills",
   "omc-learned"
 );
-var GLOBAL_SKILLS_DIR = (0, import_path3.join)((0, import_os3.homedir)(), ".omc", "skills");
+var GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath("skills");
 var PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
-var PROJECT_AGENT_SKILLS_SUBDIR = (0, import_path3.join)(".agents", "skills");
+var PROJECT_AGENT_SKILLS_SUBDIR = (0, import_path6.join)(".agents", "skills");
 var SKILL_EXTENSION = ".md";
 var SESSION_TTL_MS = 60 * 60 * 1e3;
 var MAX_RECURSION_DEPTH = 10;
@@ -1235,12 +1336,12 @@ function getSkillMetadataCache(projectRoot) {
   const skills = [];
   for (const candidate of candidates) {
     try {
-      const content = (0, import_fs2.readFileSync)(candidate.path, "utf-8");
+      const content = (0, import_fs5.readFileSync)(candidate.path, "utf-8");
       const parsed = parseSkillFile(content);
       if (!parsed) continue;
       const triggers = (parsed.metadata.triggers ?? []).map((trigger) => trigger.trim()).filter(Boolean);
       if (triggers.length === 0) continue;
-      const name = parsed.metadata.name || (0, import_path3.basename)(candidate.path, SKILL_EXTENSION);
+      const name = parsed.metadata.name || (0, import_path6.basename)(candidate.path, SKILL_EXTENSION);
       skills.push({
         path: candidate.path,
         name,
@@ -1273,30 +1374,34 @@ function summarizeSkillContent(content) {
   return (firstUsefulLine || content.replace(/\s+/g, " ").trim()).slice(0, 240);
 }
 function getStateFilePath(projectRoot) {
-  return (0, import_path3.join)(getOmcRoot(projectRoot), "state", "skill-sessions.json");
+  return (0, import_path6.join)(getOmcRoot(projectRoot), "state", "skill-sessions.json");
 }
 function readSessionState(projectRoot) {
   const stateFile = getStateFilePath(projectRoot);
   try {
-    if ((0, import_fs2.existsSync)(stateFile)) {
-      const content = (0, import_fs2.readFileSync)(stateFile, "utf-8");
-      return JSON.parse(content);
+    if ((0, import_fs5.existsSync)(stateFile)) {
+      const state = JSON.parse((0, import_fs5.readFileSync)(stateFile, "utf-8"));
+      const sessions = Object.assign(
+        /* @__PURE__ */ Object.create(null),
+        state.sessions && typeof state.sessions === "object" && !Array.isArray(state.sessions) ? state.sessions : {}
+      );
+      return { ...state, sessions };
     }
   } catch {
   }
-  return { sessions: {} };
+  return { sessions: /* @__PURE__ */ Object.create(null) };
 }
 function writeSessionState(projectRoot, state) {
   const stateFile = getStateFilePath(projectRoot);
   try {
-    (0, import_fs2.mkdirSync)((0, import_path3.dirname)(stateFile), { recursive: true });
-    (0, import_fs2.writeFileSync)(stateFile, JSON.stringify(state, null, 2), "utf-8");
+    (0, import_fs5.mkdirSync)((0, import_path6.dirname)(stateFile), { recursive: true });
+    (0, import_fs5.writeFileSync)(stateFile, JSON.stringify(state, null, 2), "utf-8");
   } catch {
   }
 }
 function getInjectedSkillPaths(sessionId, projectRoot) {
   const state = readSessionState(projectRoot);
-  const session = state.sessions[sessionId];
+  const session = Object.hasOwn(state.sessions, sessionId) ? state.sessions[sessionId] : void 0;
   if (!session) return [];
   if (Date.now() - session.timestamp > SESSION_TTL_MS) {
     return [];
@@ -1311,7 +1416,7 @@ function markSkillsInjected(sessionId, paths, projectRoot) {
       delete state.sessions[id];
     }
   }
-  const existing = state.sessions[sessionId]?.injectedPaths ?? [];
+  const existing = Object.hasOwn(state.sessions, sessionId) ? state.sessions[sessionId]?.injectedPaths ?? [] : [];
   state.sessions[sessionId] = {
     injectedPaths: [.../* @__PURE__ */ new Set([...existing, ...paths])],
     timestamp: now
@@ -1319,12 +1424,12 @@ function markSkillsInjected(sessionId, paths, projectRoot) {
   writeSessionState(projectRoot, state);
 }
 function findSkillFilesRecursive(dir, results, depth = 0) {
-  if (!(0, import_fs2.existsSync)(dir)) return;
+  if (!(0, import_fs5.existsSync)(dir)) return;
   if (depth > MAX_RECURSION_DEPTH) return;
   try {
-    const entries = (0, import_fs2.readdirSync)(dir, { withFileTypes: true });
+    const entries = (0, import_fs5.readdirSync)(dir, { withFileTypes: true });
     for (const entry of entries) {
-      const fullPath = (0, import_path3.join)(dir, entry.name);
+      const fullPath = (0, import_path6.join)(dir, entry.name);
       if (entry.isDirectory()) {
         findSkillFilesRecursive(fullPath, results, depth + 1);
       } else if (entry.isFile() && entry.name.endsWith(SKILL_EXTENSION)) {
@@ -1336,7 +1441,7 @@ function findSkillFilesRecursive(dir, results, depth = 0) {
 }
 function safeRealpathSync(filePath) {
   try {
-    return (0, import_fs2.realpathSync)(filePath);
+    return (0, import_fs5.realpathSync)(filePath);
   } catch {
     return filePath;
   }
@@ -1352,8 +1457,8 @@ function findSkillFiles(projectRoot, options) {
   const scope = options?.scope ?? "all";
   if (scope === "project" || scope === "all") {
     const projectSkillDirs = [
-      (0, import_path3.join)(projectRoot, PROJECT_SKILLS_SUBDIR),
-      (0, import_path3.join)(projectRoot, PROJECT_AGENT_SKILLS_SUBDIR)
+      (0, import_path6.join)(projectRoot, PROJECT_SKILLS_SUBDIR),
+      (0, import_path6.join)(projectRoot, PROJECT_AGENT_SKILLS_SUBDIR)
     ];
     for (const projectSkillsDir of projectSkillDirs) {
       const projectFiles = [];
@@ -1373,7 +1478,8 @@ function findSkillFiles(projectRoot, options) {
     }
   }
   if (scope === "user" || scope === "all") {
-    const userDirs = [GLOBAL_SKILLS_DIR, USER_SKILLS_DIR];
+    const globalSkillsCandidates = getGlobalOmcConfigCandidates("skills");
+    const userDirs = [...globalSkillsCandidates, USER_SKILLS_DIR];
     for (const userDir of userDirs) {
       const userFiles = [];
       findSkillFilesRecursive(userDir, userFiles);

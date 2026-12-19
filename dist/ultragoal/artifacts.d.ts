@@ -1,8 +1,11 @@
+import { type TreeBinding } from '../lib/tree-binding.js';
 export declare const ULTRAGOAL_DIR = ".omc/ultragoal";
 export declare const ULTRAGOAL_BRIEF = "brief.md";
 export declare const ULTRAGOAL_GOALS = "goals.json";
 export declare const ULTRAGOAL_LEDGER = "ledger.jsonl";
 export declare const ULTRAGOAL_PLANS_SUBDIR = "plans";
+/** Line printed by `omc ultragoal status` once every story is resolved; the aggregate /goal condition quotes it. */
+export declare const ULTRAGOAL_DONE_LINE = "ultragoal: DONE (all stories resolved)";
 /**
  * Multi-plan support (Wave 2 — multi-repo workspace parallelism).
  *
@@ -59,19 +62,23 @@ export interface UltragoalPlan {
     ledgerPath: string;
     claudeGoalMode?: UltragoalClaudeGoalMode;
     claudeObjective?: string;
+    /** Set on plans whose stored claudeObjective ends with the status-output proof clause. */
+    claudeObjectiveProof?: 'status-output';
     aggregateCompletion?: UltragoalAggregateCompletion;
     activeGoalId?: string;
     goals: UltragoalItem[];
 }
 export interface UltragoalLedgerEntry {
     ts: string;
-    event: 'plan_created' | 'goal_started' | 'goal_resumed' | 'goal_completed' | 'goal_blocked' | 'goal_failed' | 'goal_retried' | 'aggregate_completed' | 'goal_added' | 'final_review_failed' | 'goal_review_blocked';
+    event: 'plan_created' | 'goal_started' | 'goal_resumed' | 'goal_completed' | 'goal_blocked' | 'goal_failed' | 'goal_retried' | 'aggregate_completed' | 'goal_added' | 'final_review_failed' | 'goal_review_blocked' | 'goal_user_blocked';
     goalId?: string;
     status?: UltragoalStatus;
     message?: string;
     claudeGoal?: unknown;
     evidence?: string;
     qualityGate?: UltragoalQualityGate;
+    /** Tree the final gate or the review blockers were judged on. */
+    boundTo?: TreeBinding;
 }
 export interface CreateUltragoalOptions {
     brief: string;
@@ -108,6 +115,8 @@ export interface CheckpointOptions {
     claudeGoal?: unknown;
     qualityGate?: unknown;
     allowActiveFinalClaudeGoal?: boolean;
+    /** Strict final gate (also OMC_ULTRAGOAL_STRICT_GATE=1): refuse without review records bound to the tree. */
+    strict?: boolean;
     now?: Date;
     planId?: string;
 }
@@ -121,6 +130,11 @@ export interface AddUltragoalGoalOptions {
 export interface RecordFinalReviewBlockersOptions extends AddUltragoalGoalOptions {
     goalId: string;
     claudeGoal?: unknown;
+}
+export interface RecordUserBlockerOptions {
+    goalId: string;
+    evidence: string;
+    planId?: string;
 }
 export interface UltragoalQualityGate {
     aiSlopCleaner: {
@@ -186,11 +200,19 @@ export declare function startNextUltragoal(cwd: string, options?: StartNextOptio
     resumed: boolean;
     done: boolean;
 }>;
+export declare function strictGateFromEnv(): boolean;
 export declare function checkpointUltragoal(cwd: string, options: CheckpointOptions): Promise<UltragoalPlan>;
 export declare function recordFinalReviewBlockers(cwd: string, options: RecordFinalReviewBlockersOptions): Promise<{
     plan: UltragoalPlan;
     blockedGoal: UltragoalItem;
     addedGoal: UltragoalItem;
 }>;
+/**
+ * Records in the ledger that only the user can unblock the goal, before the agent asks one question. The goal status is
+ * not changed, so the run stays in progress and the row stays visible to the final review.
+ */
+export declare function recordUserBlocker(cwd: string, options: RecordUserBlockerOptions): Promise<{
+    plan: UltragoalPlan;
+    goal: UltragoalItem;
+}>;
 export declare function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string;
-//# sourceMappingURL=artifacts.d.ts.map

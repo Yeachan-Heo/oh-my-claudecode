@@ -227,3 +227,43 @@ describe('Consensus Plan Contract', () => {
     });
   });
 });
+
+describe('Re-review round rules', () => {
+  const ROUND_RULE_LITERALS = [
+    'include these four rules verbatim',
+    'review only the delta',
+    'why this was not visible',
+    'must not worsen',
+    'carryover blockers',
+  ];
+
+  for (const skill of ['ralplan', 'plan']) {
+    it(`${skill}/SKILL.md carries the four round rules and the no-pass rule`, () => {
+      const content = readFileSync(join(root, 'skills', skill, 'SKILL.md'), 'utf-8');
+      for (const literal of ROUND_RULE_LITERALS) {
+        expect(content).toContain(literal);
+      }
+      expect(content).toContain('Architect output MUST NOT be passed to Critic');
+    });
+  }
+
+  it('ultragoal/SKILL.md has the round rules, evidence source and blocker cap', () => {
+    const content = readFileSync(join(root, 'skills', 'ultragoal', 'SKILL.md'), 'utf-8');
+    for (const literal of [
+      'prior findings with their disposition',
+      'cites a criterion or evidence',
+      'final_review_failed',
+      'boundTo',
+      'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS',
+    ]) {
+      expect(content).toContain(literal);
+    }
+  });
+
+  it('plan/SKILL.md step 5 ends within the 19 000 byte stop-rule limit', () => {
+    const content = readFileSync(join(root, 'skills', 'plan', 'SKILL.md'), 'utf-8');
+    const step6 = content.indexOf('\n6. **Apply improvements**');
+    expect(step6).toBeGreaterThan(0);
+    expect(Buffer.byteLength(content.slice(0, step6), 'utf-8')).toBeLessThanOrEqual(19_000);
+  });
+});

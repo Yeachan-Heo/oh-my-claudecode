@@ -77,8 +77,3 @@ export function resolveLifecycleProfile(config, manifest) {
         return config.lifecycle_profile;
     return 'default';
 }
-/** Returns true when the effective lifecycle profile is 'linked_ralph' */
-export function isLinkedRalphProfile(config, manifest) {
-    return resolveLifecycleProfile(config, manifest) === 'linked_ralph';
-}
-//# sourceMappingURL=governance.js.map

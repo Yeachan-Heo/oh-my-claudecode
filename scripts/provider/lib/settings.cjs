@@ -9,7 +9,7 @@
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
-const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
+const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
@@ -559,7 +559,7 @@ const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$
 // covered too; a key file with a very generic name also blocks commands that merely contain that name), followed by the configured patterns.
 function guardEnv(profile) {
   const derived = [];
-  for (const file of [profile.apiKey && profile.apiKey.file, profile.file]) {
+  for (const file of [...accountsOf(profile).map((entry) => entry.key.file), profile.file]) {
     if (typeof file === 'string' && file) derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
   }
   derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)

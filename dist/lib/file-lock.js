@@ -261,4 +261,3 @@ export async function withFileLock(lockPath, fn, opts) {
         releaseFileLock(handle);
     }
 }
-//# sourceMappingURL=file-lock.js.map

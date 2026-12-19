@@ -377,4 +377,3 @@ export const LEGACY_CLAUDE_MD_VARIANTS = [
         "normalizedSha256": "81bbc6ca37b886205e4d0648654fefeed28684d8671ad527c45905cb703974be"
     }
 ];
-//# sourceMappingURL=legacy-claude-md-corpus.js.map

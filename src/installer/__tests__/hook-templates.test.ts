@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { readdirSync } from 'fs';
@@ -11,6 +11,14 @@ import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const packageRoot = join(__dirname, '..', '..', '..');
+
+// Hooks with no project in their payload write state relative to cwd.
+let hookProject: string;
+beforeAll(() => {
+  hookProject = mkdtempSync(join(tmpdir(), 'omc-hook-project-'));
+  return () => rmSync(hookProject, { recursive: true, force: true });
+});
+
 const provisionedTemplatePaths = new Map<string, string>();
 function provisionedTemplatePath(scriptPath: string): string {
   if (!scriptPath.includes('/templates/hooks/')) return scriptPath;
@@ -37,7 +45,7 @@ const STALE_PIPELINE_SNIPPETS = [
 function runKeywordHook(scriptPath: string, prompt: string) {
   return JSON.parse(
     execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-      cwd: packageRoot,
+      cwd: hookProject,
       input: JSON.stringify({ prompt }),
       encoding: 'utf-8',
     }),
@@ -46,7 +54,7 @@ function runKeywordHook(scriptPath: string, prompt: string) {
 
 function runPersistentModeHook(scriptPath: string, payload: Record<string, unknown>) {
   const output = execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-    cwd: packageRoot,
+    cwd: hookProject,
     input: JSON.stringify(payload),
     encoding: 'utf-8',
   }).trim();
@@ -68,7 +76,7 @@ function runPreToolPayload(
 ) {
   return JSON.parse(
     execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-      cwd: packageRoot,
+      cwd: hookProject,
       input: JSON.stringify(payload),
       encoding: 'utf-8',
       env: { ...process.env, ...env },
@@ -82,7 +90,7 @@ function runPreToolPayloadRaw(
   env: Record<string, string | undefined> = {},
 ): string {
   return execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-    cwd: packageRoot,
+    cwd: hookProject,
     input: JSON.stringify(payload),
     encoding: 'utf-8',
     env: { ...process.env, ...env },

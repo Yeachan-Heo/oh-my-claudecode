@@ -7,7 +7,6 @@
  * In Claude Code, background execution is controlled via:
  * - Bash tool's `run_in_background` parameter
  * - Task tool's `run_in_background` parameter
- * - TaskOutput tool for retrieving results
  *
  * This module provides:
  * - Decision heuristics for when to use background execution
@@ -96,4 +95,3 @@ export declare function createBackgroundTaskManager(state: SessionState, config:
  * on when and how to use background execution.
  */
 export declare function getBackgroundTaskGuidance(maxBackgroundTasks?: number): string;
-//# sourceMappingURL=background-tasks.d.ts.map

@@ -32,4 +32,3 @@ export interface DispatcherOptions {
     now?: () => number;
 }
 export declare function createHookDispatcher(registry: readonly HookRegistryEntry[], options?: DispatcherOptions): HookDispatcher;
-//# sourceMappingURL=dispatcher.d.ts.map

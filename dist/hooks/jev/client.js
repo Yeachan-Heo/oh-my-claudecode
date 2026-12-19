@@ -1,10 +1,14 @@
 /**
  * Zero-dependency Jev client (TypeSafe System One).
  *
- * POSTs {state, questions, model:"jev-latest"} with bearer auth and an
+ * POSTs {state, questions, model} - the model from options.model, else the
+ * "jev-latest" alias - with bearer auth and an
  * AbortController timeout. No retry — the interactive path degrades instead.
  * Throws JevClientError on any failure; the resolver catches and degrades.
  */
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { NOUL_YES_THRESHOLD, noulIsYes } from '../../../scripts/lib/jev-answers.mjs';
+export { NOUL_YES_THRESHOLD };
 export class JevClientError extends Error {
     status;
     retryAfter;
@@ -35,9 +39,11 @@ export async function queryJev(state, questions, options) {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    Authorization: `Bearer ${options.apiKey}`,
+                    ...(options.apiKey !== null && !isLoopbackJevEndpoint(options.endpoint) ? { Authorization: `Bearer ${options.apiKey}` } : {}),
                 },
-                body: JSON.stringify({ state, questions: serializeQuestions(questions), model: JEV_MODEL }),
+                body: JSON.stringify({ state, questions: serializeQuestions(questions), model: options.model ?? JEV_MODEL }),
+                // 'manual' hands back a 3xx reply, which is not ok: it fails the request (HTTP <status>) and is never followed to another address.
+                redirect: 'manual',
                 signal: controller.signal,
             }), timeoutPromise]);
         responded = true;
@@ -118,7 +124,8 @@ export const JEV_MODEL = 'jev-latest';
  * index. `choice` and `noul` take the map unchanged.
  */
 export function serializeQuestions(questions) {
-    const out = {};
+    // Question names are keys from data: no prototype, so a name such as __proto__ is an entry of its own.
+    const out = Object.create(null);
     for (const [name, question] of Object.entries(questions)) {
         out[name] = question.type === 'score'
             ? { ...question, criteria: Object.values(question.criteria) }
@@ -149,18 +156,12 @@ export function validateJevResponse(body) {
     }
     return body;
 }
-/** A Noul probability at or above this value reads as "yes". */
-export const NOUL_YES_THRESHOLD = 0.5;
 /**
  * Read a Noul answer as yes/no. The API returns `noul` as the probability of
  * "yes" (0-1), not as a boolean, so `noul === true` never matches a real
- * answer. A boolean is still accepted; a missing or non-finite value reads as
- * "no". Same rule as jevSaysTaskComplete() in scripts/persistent-mode.mjs.
+ * answer. A boolean is still accepted; a missing, non-finite or out-of-range
+ * (outside 0-1) value reads as "no". The rule lives in scripts/lib/jev-answers.mjs.
  */
 export function noulAnswerIsYes(answer) {
-    const noul = answer?.noul;
-    if (typeof noul === 'boolean')
-        return noul;
-    return typeof noul === 'number' && Number.isFinite(noul) && noul >= NOUL_YES_THRESHOLD;
+    return noulIsYes(answer);
 }
-//# sourceMappingURL=client.js.map

@@ -28,4 +28,3 @@ export declare function applyPluginDirOption(rawPath: string | undefined): void;
  * singleton.
  */
 export declare function buildProgram(): Command;
-//# sourceMappingURL=index.d.ts.map

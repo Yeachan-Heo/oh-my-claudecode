@@ -96,4 +96,3 @@ export declare function cleanupOwnedBridgeSessions(): Promise<BridgeSessionClean
  * "Stale" means metadata is invalid OR process is no longer alive.
  */
 export declare function cleanupStaleBridges(): Promise<StaleBridgeCleanupResult>;
-//# sourceMappingURL=bridge-manager.d.ts.map

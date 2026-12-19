@@ -109,4 +109,3 @@ export function findMatchingSkills(message, projectRoot, limit = 5) {
         .slice(0, limit)
         .map(s => s.skill);
 }
-//# sourceMappingURL=loader.js.map

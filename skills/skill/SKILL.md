@@ -468,7 +468,7 @@ Analyze the current conversation context to identify potential skill-worthy patt
 - Codebase-specific workarounds discovered
 - Error patterns that took time to resolve
 
-Report findings and ask if user wants to extract any as skills (invoke `/skillify`; `/learner` is deprecated compatibility).
+Report findings and ask if user wants to extract any as skills (invoke `/skillify`).
 
 **Option 4: Import Skill**
 
@@ -759,8 +759,8 @@ Good skills are:
 
 ## Related Skills
 
-- `/oh-my-claudecode:skillify` - Extract a skill from current conversation (`/oh-my-claudecode:learner` is a deprecated alias)
-- `/oh-my-claudecode:note` - Save quick notes (less formal than skills)
+- `/oh-my-claudecode:skillify` - Extract a skill from current conversation
+- `/oh-my-claudecode:remember` - Save quick notes (less formal than skills)
 - `/oh-my-claudecode:deepinit` - Generate AGENTS.md codebase hierarchy
 
 ---
@@ -832,8 +832,8 @@ What would you like to do?
 
 ## Related Skills
 
-- `/oh-my-claudecode:skillify` - Extract a skill from current conversation (`/oh-my-claudecode:learner` is a deprecated alias)
-- `/oh-my-claudecode:note` - Save quick notes (less formal than skills)
+- `/oh-my-claudecode:skillify` - Extract a skill from current conversation
+- `/oh-my-claudecode:remember` - Save quick notes (less formal than skills)
 - `/oh-my-claudecode:deepinit` - Generate AGENTS.md codebase hierarchy
 
 ---
@@ -845,3 +845,12 @@ What would you like to do?
 - `/skill stats` - Show usage statistics across all skills
 - `/skill validate` - Check all skills for format errors
 - `/skill template <type>` - Create from predefined templates
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook authoring-a-skill`: read `../map/playbooks/authoring-a-skill.md` (native owner `skill`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

@@ -22,4 +22,3 @@ export declare function loadGuardsConfig(workspace?: string): GuardsConfig;
  * Uses simple glob-style matching (supports * wildcard).
  */
 export declare function shouldUseStrictMode(projectName: string, patterns: string[]): boolean;
-//# sourceMappingURL=config.d.ts.map

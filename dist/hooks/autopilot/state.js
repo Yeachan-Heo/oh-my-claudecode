@@ -9,7 +9,7 @@
 import { mkdirSync, statSync } from "fs";
 import { join } from "path";
 import { writeModeState, readModeState, clearModeStateFile, emergencyMutateStateFileIf, recoverEmergencyStateFile, writeStateFileLockedIf, } from "../../lib/mode-state-io.js";
-import { resolveStatePath, resolveSessionStatePath, getOmcRoot, } from "../../lib/worktree-paths.js";
+import { resolveSessionStatePaths, getOmcRoot, } from "../../lib/worktree-paths.js";
 import { DEFAULT_CONFIG } from "./types.js";
 import { loadConfig } from "../../config/loader.js";
 import { resolvePlanOutputAbsolutePath } from "../../config/plan-output.js";
@@ -33,8 +33,8 @@ export function ensureAutopilotDir(directory) {
  */
 export function readAutopilotState(directory, sessionId) {
     const stateFile = sessionId
-        ? resolveSessionStatePath("autopilot", sessionId, directory)
-        : resolveStatePath("autopilot", directory);
+        ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+        : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
     if (!recoverEmergencyStateFile(stateFile)) {
         return null;
     }
@@ -83,8 +83,8 @@ export function clearAutopilotState(directory, sessionId, expectedState) {
             return false;
         if (!namedWorkflowRuntimeSupported()) {
             const stateFile = sessionId
-                ? resolveSessionStatePath("autopilot", sessionId, directory)
-                : resolveStatePath("autopilot", directory);
+                ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+                : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
             const expectedSnapshot = canonicalStateJson(Object.fromEntries(Object.entries(expectedState).filter(([key]) => key !== "_meta")));
             return emergencyMutateStateFileIf(stateFile, (current) => canonicalStateJson(Object.fromEntries(Object.entries(current).filter(([key]) => key !== "_meta"))) === expectedSnapshot, null);
         }
@@ -101,8 +101,8 @@ function sameAutopilotRun(current, observed) {
 }
 export function updateAutopilotStateIfCurrent(directory, observed, update, sessionId) {
     const stateFile = sessionId
-        ? resolveSessionStatePath("autopilot", sessionId, directory)
-        : resolveStatePath("autopilot", directory);
+        ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+        : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
     if (hasNamedWorkflowMarkers(observed)) {
         const valid = namedWorkflowRuntimeSupported()
             ? validateNamedWorkflowState(observed, sessionId)
@@ -144,8 +144,8 @@ function namedResumeIdentity(state) {
 }
 export function updateAutopilotStateIfExact(directory, observed, update, sessionId, validateCurrent) {
     const stateFile = sessionId
-        ? resolveSessionStatePath("autopilot", sessionId, directory)
-        : resolveStatePath("autopilot", directory);
+        ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+        : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
     const observedSnapshot = canonicalStateJson(Object.fromEntries(Object.entries(observed).filter(([key]) => key !== "_meta")));
     if (!namedWorkflowRuntimeSupported()) {
         return emergencyMutateStateFileIf(stateFile, (current) => current.workflowRunId === observed.workflowRunId &&
@@ -166,8 +166,8 @@ export function updateAutopilotStateIfExact(directory, observed, update, session
  */
 export function getAutopilotStateAge(directory, sessionId) {
     const stateFile = sessionId
-        ? resolveSessionStatePath("autopilot", sessionId, directory)
-        : resolveStatePath("autopilot", directory);
+        ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+        : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
     if (!recoverEmergencyStateFile(stateFile))
         return null;
     try {
@@ -536,4 +536,3 @@ Signal when all tasks complete: EXECUTION_COMPLETE
     }
     return "";
 }
-//# sourceMappingURL=state.js.map

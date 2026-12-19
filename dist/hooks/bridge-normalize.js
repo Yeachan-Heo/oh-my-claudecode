@@ -59,6 +59,7 @@ const KNOWN_FIELDS = new Set([
     'prompt', 'message', 'parts', 'hookEventName',
     // Stop hook fields
     'stop_reason', 'stopReason', 'user_requested', 'userRequested',
+    'stop_hook_active', 'last_assistant_message',
     // Permission hook fields
     'permission_mode', 'tool_use_id', 'transcript_path',
     // Subagent fields
@@ -196,4 +197,3 @@ function filterPassthrough(input, hookType) {
 }
 // --- Test helpers (exported for testing only) ---
 export { SENSITIVE_HOOKS, KNOWN_FIELDS, isAlreadyCamelCase, HookInputSchema };
-//# sourceMappingURL=bridge-normalize.js.map

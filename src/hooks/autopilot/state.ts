@@ -18,8 +18,7 @@ import {
   writeStateFileLockedIf,
 } from "../../lib/mode-state-io.js";
 import {
-  resolveStatePath,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
   getOmcRoot,
 } from "../../lib/worktree-paths.js";
 import type {
@@ -66,8 +65,8 @@ export function readAutopilotState(
   sessionId?: string,
 ): AutopilotState | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   if (!recoverEmergencyStateFile(stateFile)) {
     return null;
   }
@@ -145,8 +144,8 @@ export function clearAutopilotState(
     if (!valid) return false;
     if (!namedWorkflowRuntimeSupported()) {
       const stateFile = sessionId
-        ? resolveSessionStatePath("autopilot", sessionId, directory)
-        : resolveStatePath("autopilot", directory);
+        ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+        : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
       const expectedSnapshot = canonicalStateJson(Object.fromEntries(Object.entries(expectedState as unknown as Record<string, unknown>).filter(([key]) => key !== "_meta")));
       return emergencyMutateStateFileIf(
         stateFile,
@@ -174,8 +173,8 @@ export function updateAutopilotStateIfCurrent(
   sessionId?: string,
 ): AutopilotState | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   if (hasNamedWorkflowMarkers(observed)) {
     const valid = namedWorkflowRuntimeSupported()
       ? validateNamedWorkflowState(observed, sessionId)
@@ -232,8 +231,8 @@ export function updateAutopilotStateIfExact(
   validateCurrent: (current: AutopilotState) => boolean,
 ): AutopilotState | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   const observedSnapshot = canonicalStateJson(Object.fromEntries(Object.entries(observed as unknown as Record<string, unknown>).filter(([key]) => key !== "_meta")));
   if (!namedWorkflowRuntimeSupported()) {
     return emergencyMutateStateFileIf(
@@ -267,8 +266,8 @@ export function getAutopilotStateAge(
   sessionId?: string,
 ): number | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   if (!recoverEmergencyStateFile(stateFile)) return null;
   try {
     const stats = statSync(stateFile);

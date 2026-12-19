@@ -13,4 +13,3 @@ export declare function sha256Hex(text: string): string;
 export declare function digestSection(id: string, version: number, body: string): string;
 /** Digest of a whole projection body (already normalized by the composer). */
 export declare function digestProjection(body: string): string;
-//# sourceMappingURL=digest.d.ts.map

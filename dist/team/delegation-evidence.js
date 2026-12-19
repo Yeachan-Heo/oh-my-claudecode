@@ -26,4 +26,3 @@ export function isBroadTeamTaskText(text) {
 export function inferDelegationPlanForTeamTask(text) {
     return isBroadTeamTaskText(text) ? { ...BROAD_TASK_DELEGATION_PLAN } : undefined;
 }
-//# sourceMappingURL=delegation-evidence.js.map

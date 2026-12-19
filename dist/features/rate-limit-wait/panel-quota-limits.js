@@ -22,4 +22,3 @@ export function parseQuotaLimits(body) {
     const checked = QuotaLimitsSchema.safeParse(limits);
     return checked.success ? checked.data : null;
 }
-//# sourceMappingURL=panel-quota-limits.js.map

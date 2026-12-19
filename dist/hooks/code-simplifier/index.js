@@ -156,4 +156,3 @@ export function processCodeSimplifier(cwd, stateDir) {
         message: buildSimplifierMessage(files),
     };
 }
-//# sourceMappingURL=index.js.map

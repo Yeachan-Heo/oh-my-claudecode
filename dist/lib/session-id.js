@@ -41,4 +41,3 @@ export function resolveSessionId(input) {
     // hook
     return payload ?? env;
 }
-//# sourceMappingURL=session-id.js.map

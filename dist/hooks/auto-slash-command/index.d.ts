@@ -16,6 +16,8 @@ export { detectSlashCommand, extractPromptText, parseSlashCommand, removeCodeBlo
 export { executeSlashCommand, findCommand, discoverAllCommands, listAvailableCommands, } from './executor.js';
 /**
  * Create auto slash command hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function createAutoSlashCommandHook(): {
     /**
@@ -48,6 +50,7 @@ export declare function createAutoSlashCommandHook(): {
 };
 /**
  * Process a prompt for slash command expansion (simple utility function)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function processSlashCommand(prompt: string): AutoSlashCommandResult;
-//# sourceMappingURL=index.d.ts.map

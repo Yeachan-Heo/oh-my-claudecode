@@ -49,4 +49,3 @@ export function renderPrdWithProgress(state) {
     // No current story but PRD exists
     return `${DIM}PRD:${completed}/${total}${RESET}`;
 }
-//# sourceMappingURL=prd.js.map

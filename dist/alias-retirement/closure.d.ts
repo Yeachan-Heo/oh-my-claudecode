@@ -46,4 +46,3 @@ export declare function buildClosureReport(receipts: AliasRetirementReceipt[], o
     exists?: (p: string) => boolean;
 }): ClosureReport;
 export declare function summarizeClosureForEvidence(report: ClosureReport): string;
-//# sourceMappingURL=closure.d.ts.map

@@ -50,4 +50,3 @@ export declare function getRemainingPromptPrerequisites(state: PromptPrerequisit
     remainingFilePaths: string[];
 };
 export declare function buildPromptPrerequisiteDenyReason(state: PromptPrerequisiteState, toolName: string | undefined): string;
-//# sourceMappingURL=index.d.ts.map

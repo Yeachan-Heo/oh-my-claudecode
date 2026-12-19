@@ -5,4 +5,3 @@
  * (judgment point, heuristic twin, shadow mode, degraded mode).
  */
 export {};
-//# sourceMappingURL=types.js.map

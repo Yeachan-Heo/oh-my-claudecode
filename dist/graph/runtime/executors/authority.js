@@ -76,4 +76,3 @@ export function idempotencyKeyFor(context) {
     };
     return context.node.effect_policy.idempotency_key_template.replace(TOKEN_PATTERN, (match, token) => Object.prototype.hasOwnProperty.call(tokens, token) ? tokens[token] : match);
 }
-//# sourceMappingURL=authority.js.map

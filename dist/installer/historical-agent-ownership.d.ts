@@ -16,4 +16,3 @@ export interface HistoricalAgentOwnership {
     lastReleaseTag: string;
 }
 export declare const HISTORICAL_AGENT_OWNERSHIP: readonly HistoricalAgentOwnership[];
-//# sourceMappingURL=historical-agent-ownership.d.ts.map

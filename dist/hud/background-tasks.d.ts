@@ -30,4 +30,3 @@ export declare function getRunningTaskCount(directory?: string, sessionId?: stri
  * Useful for cleanup or reset.
  */
 export declare function clearBackgroundTasks(directory?: string, sessionId?: string): boolean;
-//# sourceMappingURL=background-tasks.d.ts.map

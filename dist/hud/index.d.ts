@@ -11,4 +11,3 @@ export declare function _resetSummarySpawnTimestamp(): void;
 export declare function _getSummaryProcessPid(): number | null;
 declare function main(watchMode?: boolean, skipInit?: boolean): Promise<void>;
 export { main };
-//# sourceMappingURL=index.d.ts.map

@@ -33,4 +33,3 @@ export declare function taskRecoveryClaimTokenHash(claimToken: string): string;
 export declare function publishTaskRecoveryCheckpoint(input: PublishTaskRecoveryCheckpointInput, cwd: string, access: TaskRecoveryCheckpointTaskAccess): Promise<PublishTaskRecoveryCheckpointResult>;
 export declare function selectTaskRecoveryCheckpoint(teamName: string, task: TeamTaskV2, cwd: string): Promise<TaskRecoveryCheckpointValidation>;
 export declare function readTaskRecoveryCheckpoint(path: string): Promise<TaskRecoveryCheckpointValidation>;
-//# sourceMappingURL=task-recovery-checkpoint.d.ts.map

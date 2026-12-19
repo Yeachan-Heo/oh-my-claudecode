@@ -65,4 +65,3 @@ export interface ProjectionDrift {
  *   legacy alias names without files.
  */
 export declare function checkProjectionDrift(installed: InstalledSurfaces, entries?: readonly WorkflowEntry[]): ProjectionDrift;
-//# sourceMappingURL=projections.d.ts.map

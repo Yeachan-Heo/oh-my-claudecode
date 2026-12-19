@@ -5,4 +5,3 @@
  * Follows patterns from rules-injector/types.ts
  */
 export {};
-//# sourceMappingURL=types.js.map

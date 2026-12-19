@@ -76,4 +76,3 @@ export function checkpointCommand() {
     });
     return command;
 }
-//# sourceMappingURL=checkpoint.js.map

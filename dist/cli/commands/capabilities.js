@@ -354,4 +354,3 @@ export async function capabilitiesCheckCommand(options) {
 export function __capabilitiesTestOnly() {
     return { requiredArgTool: findRequiredArgTool()?.name };
 }
-//# sourceMappingURL=capabilities.js.map

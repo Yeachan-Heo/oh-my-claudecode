@@ -153,4 +153,3 @@ export function coloredValue(value, total, getColor) {
     const color = getColor(value, total);
     return `${color}${value}/${total}${RESET}`;
 }
-//# sourceMappingURL=colors.js.map

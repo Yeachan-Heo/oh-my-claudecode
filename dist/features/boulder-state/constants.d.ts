@@ -17,4 +17,3 @@ export declare const NOTEPAD_BASE_PATH: string;
 export declare const PLANNER_PLANS_DIR: ".omc/plans";
 /** Plan file extension */
 export declare const PLAN_EXTENSION = ".md";
-//# sourceMappingURL=constants.d.ts.map

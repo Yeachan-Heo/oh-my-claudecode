@@ -218,4 +218,3 @@ export function extractPromptText(parts) {
         .map(p => p.text ?? '')
         .join('\n');
 }
-//# sourceMappingURL=magic-keywords.js.map

@@ -37,4 +37,3 @@ export const DEPRECATED_MODE_ALIASES = {
         message: 'ultrapilot is deprecated. Use /autopilot with execution: "team" instead.',
     },
 };
-//# sourceMappingURL=pipeline-types.js.map

@@ -23,4 +23,3 @@ export function createSwallowedErrorLogger(context) {
         logSwallowedError(context, error);
     };
 }
-//# sourceMappingURL=swallowed-error.js.map

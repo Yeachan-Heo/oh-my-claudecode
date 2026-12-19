@@ -51,4 +51,3 @@ export function renderSkillResourcesGuidance(skillFilePath) {
     ];
     return lines.join('\n');
 }
-//# sourceMappingURL=skill-resources.js.map

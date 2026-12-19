@@ -16,4 +16,3 @@ export interface WorktreeRemovalSafetyResult {
  * accidents before any recursive removal can run.
  */
 export declare function validateWorktreeRemovalTarget(options: WorktreeRemovalSafetyOptions): WorktreeRemovalSafetyResult;
-//# sourceMappingURL=worktree-cleanup-safety.d.ts.map

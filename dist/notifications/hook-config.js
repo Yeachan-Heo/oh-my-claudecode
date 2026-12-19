@@ -92,4 +92,3 @@ export function mergeHookConfigIntoNotificationConfig(hookConfig, notifConfig) {
     merged.events = events;
     return merged;
 }
-//# sourceMappingURL=hook-config.js.map

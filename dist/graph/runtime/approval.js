@@ -103,4 +103,3 @@ export function createStdinApprovalGate(input) {
         },
     };
 }
-//# sourceMappingURL=approval.js.map

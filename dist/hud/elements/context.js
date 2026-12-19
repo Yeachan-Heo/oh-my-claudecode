@@ -113,4 +113,3 @@ export function renderContextWithBar(percent, thresholds, barWidth = 10, display
     const bar = `${color}${'█'.repeat(filled)}${DIM}${'░'.repeat(empty)}${RESET}`;
     return `${labels.context}:[${bar}]${color}${safePercent}%${suffix}${RESET}`;
 }
-//# sourceMappingURL=context.js.map

@@ -34,4 +34,3 @@ export declare function refreshNamedWorkflowBoundaryForCommit(advance: PreparedN
  */
 export declare function prepareNamedWorkflowAdvance(state: AutopilotState, sessionId: string | undefined): PreparedNamedWorkflowAdvance | null;
 export {};
-//# sourceMappingURL=named-workflow-resume-validator.d.ts.map

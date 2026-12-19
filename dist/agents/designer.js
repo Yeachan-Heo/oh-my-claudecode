@@ -41,4 +41,3 @@ export const designerAgent = {
     defaultModel: 'sonnet',
     metadata: FRONTEND_ENGINEER_PROMPT_METADATA,
 };
-//# sourceMappingURL=designer.js.map

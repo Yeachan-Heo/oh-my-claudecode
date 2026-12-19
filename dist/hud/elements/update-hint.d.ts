@@ -39,4 +39,3 @@ export interface UpdateHintInput {
  * update check: marketplace installs cannot be updated through npm.
  */
 export declare function renderUpdateHints(input: UpdateHintInput): string[];
-//# sourceMappingURL=update-hint.d.ts.map

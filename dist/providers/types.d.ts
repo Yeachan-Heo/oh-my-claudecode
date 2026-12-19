@@ -63,4 +63,3 @@ export interface GitProvider {
     /** Return the required CLI tool name, or null if API-only */
     getRequiredCLI(): string | null;
 }
-//# sourceMappingURL=types.d.ts.map

@@ -43,4 +43,3 @@ export interface WatchdogDeps {
 export declare function stallAlertComment(stall: StalledLink): string;
 /** One-shot alert for a stalled link: tracker issue gets the harbor:need-info label + comment, otherwise audit trail. */
 export declare function flagStall(stall: StalledLink, deps: WatchdogDeps): void;
-//# sourceMappingURL=watchdog.d.ts.map

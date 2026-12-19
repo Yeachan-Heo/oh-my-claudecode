@@ -812,4 +812,3 @@ export function collectProtectedPushDests(line, depth = 0) {
     }
     return hits;
 }
-//# sourceMappingURL=command-parser.js.map

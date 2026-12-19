@@ -51,4 +51,3 @@ export declare function replaceUnicodeBlocks(text: string): string;
  * @returns Sanitized output safe for concurrent terminal rendering
  */
 export declare function sanitizeOutput(output: string): string;
-//# sourceMappingURL=sanitize.d.ts.map

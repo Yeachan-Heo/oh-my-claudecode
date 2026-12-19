@@ -97,4 +97,3 @@ export declare function resetExecutionCounter(sessionId: string): void;
  * Get the current execution count for a session without incrementing.
  */
 export declare function getExecutionCount(sessionId: string): number;
-//# sourceMappingURL=tool.d.ts.map

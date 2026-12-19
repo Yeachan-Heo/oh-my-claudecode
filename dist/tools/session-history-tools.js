@@ -38,4 +38,3 @@ export const sessionSearchTool = {
     },
 };
 export const sessionHistoryTools = [sessionSearchTool];
-//# sourceMappingURL=session-history-tools.js.map

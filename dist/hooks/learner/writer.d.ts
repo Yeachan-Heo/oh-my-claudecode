@@ -24,4 +24,3 @@ export declare function checkDuplicateTriggers(triggers: string[], projectRoot: 
     isDuplicate: boolean;
     existingSkillId?: string;
 };
-//# sourceMappingURL=writer.d.ts.map

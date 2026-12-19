@@ -603,4 +603,3 @@ export async function replySlackThread(botToken, channel, threadTs, text) {
         signal: AbortSignal.timeout(REACTION_TIMEOUT_MS),
     });
 }
-//# sourceMappingURL=slack-socket.js.map

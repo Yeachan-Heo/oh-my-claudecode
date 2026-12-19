@@ -92,4 +92,3 @@ export interface JsonRpcResponse {
         data?: unknown;
     };
 }
-//# sourceMappingURL=types.d.ts.map

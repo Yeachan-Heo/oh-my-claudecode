@@ -14,4 +14,3 @@ export type BackgroundNotificationData = Partial<NotificationPayload> & {
  * isolated while the foreground hook can return its protocol payload promptly.
  */
 export declare function dispatchNotificationInBackground(event: NotificationEvent, data: BackgroundNotificationData): void;
-//# sourceMappingURL=background-notifications.d.ts.map

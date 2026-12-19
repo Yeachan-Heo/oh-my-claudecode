@@ -35,6 +35,7 @@ export function getMessageDir(sessionID) {
 }
 /**
  * Read all messages for a session
+ * @deprecated no replacement; removal in the next major
  */
 export function readMessages(sessionID) {
     const messageDir = getMessageDir(sessionID);
@@ -62,6 +63,7 @@ export function readMessages(sessionID) {
 }
 /**
  * Read all parts for a message
+ * @deprecated no replacement; removal in the next major
  */
 export function readParts(messageID) {
     const partDir = join(PART_STORAGE, messageID);
@@ -110,6 +112,7 @@ export function messageHasContent(messageID) {
 }
 /**
  * Inject a text part into a message
+ * @deprecated no replacement; removal in the next major
  */
 export function injectTextPart(sessionID, messageID, text) {
     const partDir = join(PART_STORAGE, messageID);
@@ -135,6 +138,7 @@ export function injectTextPart(sessionID, messageID, text) {
 }
 /**
  * Find all messages with empty content
+ * @deprecated no replacement; removal in the next major
  */
 export function findEmptyMessages(sessionID) {
     const messages = readMessages(sessionID);
@@ -174,6 +178,7 @@ export function findEmptyMessageByIndex(sessionID, targetIndex) {
 }
 /**
  * Find messages that have thinking blocks
+ * @deprecated no replacement; removal in the next major
  */
 export function findMessagesWithThinkingBlocks(sessionID) {
     const messages = readMessages(sessionID);
@@ -211,6 +216,7 @@ export function findMessagesWithThinkingOnly(sessionID) {
 }
 /**
  * Find messages with orphan thinking (thinking not first)
+ * @deprecated no replacement; removal in the next major
  */
 export function findMessagesWithOrphanThinking(sessionID) {
     const messages = readMessages(sessionID);
@@ -236,6 +242,7 @@ export function findMessagesWithOrphanThinking(sessionID) {
  * Never copy prior assistant thinking into a later message: doing so can leak
  * stale task context into a newer turn and make the model appear to answer an
  * old request instead of the latest user input (issue #1386).
+ * @deprecated no replacement; removal in the next major
  */
 export function prependThinkingPart(sessionID, messageID) {
     const partDir = join(PART_STORAGE, messageID);
@@ -261,6 +268,7 @@ export function prependThinkingPart(sessionID, messageID) {
 }
 /**
  * Strip all thinking parts from a message
+ * @deprecated no replacement; removal in the next major
  */
 export function stripThinkingParts(messageID) {
     const partDir = join(PART_STORAGE, messageID);
@@ -287,6 +295,7 @@ export function stripThinkingParts(messageID) {
 }
 /**
  * Replace empty text parts with placeholder text
+ * @deprecated no replacement; removal in the next major
  */
 export function replaceEmptyTextParts(messageID, replacementText = PLACEHOLDER_TEXT) {
     const partDir = join(PART_STORAGE, messageID);
@@ -357,4 +366,3 @@ export function findMessageByIndexNeedingThinking(sessionID, targetIndex) {
     }
     return null;
 }
-//# sourceMappingURL=storage.js.map

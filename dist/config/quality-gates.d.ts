@@ -50,4 +50,3 @@ export declare function resolveQualityGateSkillPath(skillName: string, options?:
 export declare function getGatesForStage(stage: QualityGateStage, config?: PluginConfig): NormalizedGate[];
 export declare function getAdvisoryGatesForStage(stage: QualityGateStage, config?: PluginConfig): NormalizedGate[];
 export declare function getBlockingGatesForStage(stage: QualityGateStage, config?: PluginConfig): NormalizedGate[];
-//# sourceMappingURL=quality-gates.d.ts.map

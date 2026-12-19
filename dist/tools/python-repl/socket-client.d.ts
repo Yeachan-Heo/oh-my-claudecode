@@ -39,4 +39,3 @@ export declare class JsonRpcError extends Error {
  * ```
  */
 export declare function sendSocketRequest<T>(socketPath: string, method: string, params?: Record<string, unknown>, timeout?: number): Promise<T>;
-//# sourceMappingURL=socket-client.d.ts.map

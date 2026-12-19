@@ -6,4 +6,3 @@
  * (see docs/CREDITS.md).
  */
 export { decideWatchVerdict, NO_CHECKS_FIRST_SIGHTING_REASON, } from './policy.js';
-//# sourceMappingURL=index.js.map

@@ -116,4 +116,3 @@ export function createHookDispatcher(registry, options = {}) {
     }
     return { dispatch, registry };
 }
-//# sourceMappingURL=dispatcher.js.map

@@ -31,9 +31,10 @@ const RECOVERY_ERROR_CODES = new Set([
     'recovery_checkpoint_ambiguous', 'recovery_checkpoint_stale', 'task_requeue_failed',
     'launch_metadata_incomplete', 'launch_descriptor_unresolvable', 'spawn_failed',
     'startup_ack_timeout', 'worker_activation_failed', 'auto_merge_unavailable',
-    'worker_cleanup_incomplete',
+    'worker_cleanup_incomplete', 'worker_startup_not_ready',
     'stale_state_revision', 'config_commit_failed',
 ]);
+/** @deprecated use `omc team api` operations instead; removal in the next major */
 export const LEGACY_TEAM_MCP_TOOLS = [
     'team_send_message',
     'team_broadcast',
@@ -409,6 +410,7 @@ export function resolveTeamApiOperation(name) {
     const normalized = normalizeTeamName(name);
     return TEAM_API_OPERATIONS.includes(normalized) ? normalized : null;
 }
+/** @deprecated No replacement; removal in the next major. */
 export function buildLegacyTeamDeprecationHint(legacyName, originalArgs, env = process.env) {
     const operation = resolveTeamApiOperation(legacyName);
     const payload = JSON.stringify(originalArgs ?? {});
@@ -1129,4 +1131,3 @@ export async function executeTeamApiOperation(operation, args, fallbackCwd) {
         };
     }
 }
-//# sourceMappingURL=api-interop.js.map

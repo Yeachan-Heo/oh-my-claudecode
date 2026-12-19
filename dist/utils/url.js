@@ -2,4 +2,3 @@
 export function stripTrailingSlashes(value) {
     return value.replace(/\/+$/, '');
 }
-//# sourceMappingURL=url.js.map

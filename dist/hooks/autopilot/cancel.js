@@ -264,4 +264,3 @@ export function formatCancelMessage(result) {
     }
     return lines.join('\n');
 }
-//# sourceMappingURL=cancel.js.map

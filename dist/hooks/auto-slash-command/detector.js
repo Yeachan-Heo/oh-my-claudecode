@@ -10,12 +10,16 @@ import { SLASH_COMMAND_PATTERN, EXCLUDED_COMMANDS, } from './constants.js';
 const CODE_BLOCK_PATTERN = /```[\s\S]*?```/g;
 /**
  * Remove code blocks from text to prevent false positives
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function removeCodeBlocks(text) {
     return text.replace(CODE_BLOCK_PATTERN, '');
 }
 /**
  * Parse a slash command from text
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function parseSlashCommand(text) {
     const trimmed = text.trim();
@@ -35,6 +39,8 @@ export function parseSlashCommand(text) {
 }
 /**
  * Check if a command should be excluded from auto-expansion
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function isExcludedCommand(command) {
     return EXCLUDED_COMMANDS.has(command.toLowerCase());
@@ -42,6 +48,8 @@ export function isExcludedCommand(command) {
 /**
  * Detect a slash command in user input text
  * Returns null if no command detected or if command is excluded
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function detectSlashCommand(text) {
     // Remove code blocks first
@@ -63,6 +71,8 @@ export function detectSlashCommand(text) {
 }
 /**
  * Extract text content from message parts array
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function extractPromptText(parts) {
     return parts
@@ -70,4 +80,3 @@ export function extractPromptText(parts) {
         .map((p) => p.text || '')
         .join(' ');
 }
-//# sourceMappingURL=detector.js.map

@@ -35,7 +35,8 @@ function buildLoopContinuationState(result, sessionId) {
 /**
  * Record the shadow comparison for one loop-continuation decision and return
  * the result (twin in shadow/off mode, Jev-modified in active mode). With no
- * TYPESAFE_API_KEY (or OMC_JEV=off / grayscale exclusion) the resolver
+ * TYPESAFE_API_KEY and no literal loopback endpoint (or OMC_JEV=off /
+ * grayscale exclusion) the resolver
  * short-circuits: zero HTTP calls, no logging, and the result is returned
  * as-is. Jev errors degrade inside the resolver and fall back to the twin.
  *
@@ -103,4 +104,3 @@ export async function applyLoopContinuationShadow(args) {
     // Shadow/off/degraded: return unchanged
     return result;
 }
-//# sourceMappingURL=jev-shadow.js.map

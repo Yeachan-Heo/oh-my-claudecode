@@ -26,4 +26,3 @@ export declare function checkEvidencePath(stateRoot: string, sessionId: string):
  * sessionId mismatch returns false — an unverifiable claim is not a pass.
  */
 export declare function verifyCheckEvidence(stateRoot: string, sessionId: string): boolean;
-//# sourceMappingURL=check-evidence.d.ts.map

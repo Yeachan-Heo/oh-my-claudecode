@@ -19,4 +19,3 @@ export interface TransitionResult {
  * If any step fails, all previously completed steps are rolled back in reverse order.
  */
 export declare function executeTransition(steps: TransitionStep[]): Promise<TransitionResult>;
-//# sourceMappingURL=transition-helper.d.ts.map

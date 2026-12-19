@@ -6,4 +6,3 @@ import type { PanelEnv, QuotaReading } from './panel-quota-wait.js';
  * errors are not logged here.
  */
 export declare function readProviderQuota(env?: PanelEnv): Promise<QuotaReading | null>;
-//# sourceMappingURL=panel-quota-reading.d.ts.map

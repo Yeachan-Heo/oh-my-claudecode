@@ -108,4 +108,3 @@ export declare function formatHardeningGenerationPrompt(wave: number, prd: Ralph
  * Format PRD status summary for display
  */
 export declare function formatRalphthonStatus(prd: RalphthonPRD): string;
-//# sourceMappingURL=prd.d.ts.map

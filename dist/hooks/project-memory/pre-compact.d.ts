@@ -20,4 +20,3 @@ export interface PreCompactOutput {
  * This ensures user directives and project context survive compaction
  */
 export declare function processPreCompact(input: PreCompactInput): Promise<PreCompactOutput>;
-//# sourceMappingURL=pre-compact.d.ts.map

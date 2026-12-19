@@ -42,4 +42,3 @@ export declare const PASTED_ECHO_PROMPT_SENTINEL = "(prompt omitted: pasted syst
  * This is the main enforcement function called by persistent-mode hook
  */
 export declare function checkAutopilot(sessionId?: string, directory?: string): Promise<AutopilotEnforcementResult | null>;
-//# sourceMappingURL=enforcement.d.ts.map

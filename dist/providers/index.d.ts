@@ -38,4 +38,3 @@ export declare function getProvider(name: ProviderName): GitProvider | null;
  */
 export declare function getProviderFromCwd(cwd?: string): GitProvider | null;
 export type { ProviderName, RemoteUrlInfo, GitProvider, PRInfo, IssueInfo } from './types.js';
-//# sourceMappingURL=index.d.ts.map

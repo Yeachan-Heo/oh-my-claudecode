@@ -127,4 +127,3 @@ export function flagStall(stall, deps) {
     const audit = deps.audit ?? defaultAudit(deps.cwd);
     audit({ kind: 'stalled', intentId: stall.intentId, session: stall.session, stage: stall.stage, stalledForMs: stall.stalledForMs });
 }
-//# sourceMappingURL=watchdog.js.map

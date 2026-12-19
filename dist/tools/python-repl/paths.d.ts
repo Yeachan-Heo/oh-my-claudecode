@@ -89,4 +89,3 @@ export declare function getSessionLockPath(sessionId: string): string;
  * validatePathSegment("../evil", "sessionId"); // throws Error
  */
 export declare function validatePathSegment(segment: string, name: string): void;
-//# sourceMappingURL=paths.d.ts.map

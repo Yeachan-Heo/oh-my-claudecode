@@ -227,4 +227,3 @@ export async function interopCommand(options = {}) {
     const cwd = options.cwd || process.cwd();
     await launchInteropSession(cwd);
 }
-//# sourceMappingURL=interop.js.map

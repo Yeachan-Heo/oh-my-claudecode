@@ -211,4 +211,3 @@ export function generateSkillFrontmatter(metadata) {
     lines.push('---');
     return lines.join('\n');
 }
-//# sourceMappingURL=parser.js.map

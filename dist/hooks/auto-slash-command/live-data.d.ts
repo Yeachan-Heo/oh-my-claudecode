@@ -30,4 +30,3 @@ export declare function introducesLiveDataDirective(templateContent: string, res
  * Lines inside fenced code blocks are skipped.
  */
 export declare function resolveLiveData(content: string): string;
-//# sourceMappingURL=live-data.d.ts.map

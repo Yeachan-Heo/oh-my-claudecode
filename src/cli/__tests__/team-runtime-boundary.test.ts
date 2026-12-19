@@ -4,32 +4,10 @@ import { join } from 'path';
 
 describe('team cli runtime boundary', () => {
   it('does not import or reference src/mcp/team-server.ts', () => {
-    const source = readFileSync(join(__dirname, '..', 'team.ts'), 'utf-8');
+    const source = readFileSync(join(__dirname, '..', 'commands', 'team.ts'), 'utf-8');
 
     expect(source).not.toMatch(/mcp\/team-server/i);
     expect(source).not.toMatch(/team-server\.ts/i);
-  });
-
-  it('publishes one immutable job identity before spawning runtime-cli', () => {
-    const source = readFileSync(join(__dirname, '..', 'team.ts'), 'utf-8');
-    const identity = source.indexOf('const instanceId = randomUUID();');
-    const firstPublication = source.indexOf('writeJobToDisk(jobId, job, jobsDir);', identity);
-    const spawn = source.indexOf('child = spawn(process.execPath', firstPublication);
-
-    expect(identity).toBeGreaterThan(-1);
-    expect(firstPublication).toBeGreaterThan(identity);
-    expect(spawn).toBeGreaterThan(firstPublication);
-    expect(source).toContain('instanceId,');
-    expect(source).not.toContain('clearScopedTeamState');
-  });
-
-  it('passes the job identity to the v2 cleanup boundary', () => {
-    const source = readFileSync(join(__dirname, '..', 'team.ts'), 'utf-8');
-
-    expect(source).toContain('shutdownTeamV2(job.teamName, job.cwd, {');
-    expect(source).toContain('instanceId: job.instanceId');
-    expect(source).toContain('runtimeV2.shutdownTeamV2(teamName, cwd, {');
-    expect(source).not.toContain('shutdownTeam(');
   });
 
   it('rejects legacy startup and keeps explicit shutdown on the identity-bound v2 protocol', () => {

@@ -1427,8 +1427,18 @@ export function getWorktreeNotepadPath(worktreeRoot?: string): string {
 
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot?: string): string {
+  if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
+    const realRoot = canonicalizeExistingPath(worktreeRoot) ?? resolve(worktreeRoot);
+    const hash = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+    const name = basename(realRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
+    return join(getOmcRoot(worktreeRoot), 'project-memory', `${name}-${hash}.json`);
+  }
   return join(getOmcRoot(worktreeRoot), 'project-memory.json');
 }
 

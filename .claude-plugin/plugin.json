@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.8.9",
+  "version": "5.20.0",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -16,6 +16,7 @@
     "automation"
   ],
   "skills": [
+    "./skills/accounts/",
     "./skills/agent-doc-discipline/",
     "./skills/ai-slop-cleaner/",
     "./skills/architect/",
@@ -28,8 +29,10 @@
     "./skills/babysit/",
     "./skills/benchmark-checklist/",
     "./skills/blast-radius/",
+    "./skills/blue-green-deploy/",
     "./skills/bro/",
     "./skills/cancel/",
+    "./skills/co-change/",
     "./skills/configure-notifications/",
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
@@ -46,6 +49,7 @@
     "./skills/fix-merge-conflicts/",
     "./skills/get-pr-comments/",
     "./skills/graph/",
+    "./skills/handoff/",
     "./skills/harbor/",
     "./skills/hillclimb/",
     "./skills/how/",
@@ -68,6 +72,7 @@
     "./skills/personal-mode/",
     "./skills/plan/",
     "./skills/pr/",
+    "./skills/pr-program/",
     "./skills/principles/",
     "./skills/project-session-manager/",
     "./skills/ralph/",
@@ -89,6 +94,7 @@
     "./skills/skillify/",
     "./skills/stacked-delivery/",
     "./skills/statechart/",
+    "./skills/task-list/",
     "./skills/tdd/",
     "./skills/teach/",
     "./skills/team/",

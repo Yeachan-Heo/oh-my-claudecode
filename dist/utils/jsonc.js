@@ -127,4 +127,3 @@ function stripTrailingCommas(content) {
     }
     return result;
 }
-//# sourceMappingURL=jsonc.js.map

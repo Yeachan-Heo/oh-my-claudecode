@@ -28,4 +28,3 @@ export declare function recordSkillInvoked(directory: string, sessionId: string,
  * Record a mode change event
  */
 export declare function recordModeChange(directory: string, sessionId: string, fromMode: string, toMode: string): void;
-//# sourceMappingURL=flow-tracer.d.ts.map

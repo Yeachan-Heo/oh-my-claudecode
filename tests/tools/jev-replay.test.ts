@@ -532,6 +532,48 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     }
   });
 
+  it('reads a reply without the first answer on the scale of the question it answers', async () => {
+    // The first question has three criteria (scores 0 to 2), the second five (scores 0 to 4): the effort score 3 is in range.
+    const TWO_SCORES = {
+      tier: { type: 'score', instructions: 'Which tier?', criteria: { low: 'low', mid: 'mid', high: 'high' } },
+      effort: { type: 'score', instructions: 'How much effort?', criteria: { a: 'a', b: 'b', c: 'c', d: 'd', e: 'e' } },
+    };
+    const effortOnly = (): Reply => ({ body: { answers: { effort: { type: 'score', score: 3, confidence: 0.8 } }, model: 'stub-a-1' } });
+    const a = await startStub(effortOnly);
+    const b = await startStub(effortOnly);
+    try {
+      const questions = scratch('two-scores.json', JSON.stringify(TWO_SCORES));
+      const log = logFile([row({ n: 1 }, { answers: { tier: { type: 'score', score: 1, confidence: 0.9 } } })]);
+      const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-a-1', ''].join('\n'));
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('does not agree two answers to different questions, when one of them is the first answer of the reply', async () => {
+    const TWO_SCORES = {
+      tier: { type: 'score', instructions: 'Which tier?', criteria: { low: 'low', mid: 'mid', high: 'high' } },
+      effort: { type: 'score', instructions: 'How much effort?', criteria: { a: 'a', b: 'b', c: 'c', d: 'd', e: 'e' } },
+    };
+    const tierOnly = (): Reply => ({ body: { answers: { tier: { type: 'score', score: 1, confidence: 0.9 } }, model: 'stub-a-1' } });
+    const effortOnly = (): Reply => ({ body: { answers: { effort: { type: 'score', score: 1, confidence: 0.7 } }, model: 'stub-b-1' } });
+    const a = await startStub(tierOnly);
+    const b = await startStub(effortOnly);
+    try {
+      const questions = scratch('two-scores-disagree.json', JSON.stringify(TWO_SCORES));
+      const log = logFile([row({ n: 1 }, { answers: { tier: { type: 'score', score: 1, confidence: 0.9 } } })]);
+      const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '\t0.700000\tmodel-routing\tstub-b-1', ''].join('\n'));
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
   it('replays only the rows of --point, and needs no key when no row is sent', async () => {
     const log = logFile([row({ n: 1 })]);
     const r = await replay(runArgs(log, 'https://reference.example/', 'https://candidate.example/', ['--point', 'compaction']), {});

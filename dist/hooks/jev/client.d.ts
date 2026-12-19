@@ -1,11 +1,14 @@
 /**
  * Zero-dependency Jev client (TypeSafe System One).
  *
- * POSTs {state, questions, model:"jev-latest"} with bearer auth and an
+ * POSTs {state, questions, model} - the model from options.model, else the
+ * "jev-latest" alias - with bearer auth and an
  * AbortController timeout. No retry — the interactive path degrades instead.
  * Throws JevClientError on any failure; the resolver catches and degrades.
  */
 import type { JevAnswer, JevQuestionDef, JevQuestions, JevResponse } from './types.js';
+import { NOUL_YES_THRESHOLD } from '../../../scripts/lib/jev-answers.mjs';
+export { NOUL_YES_THRESHOLD };
 /** What a failed request tells about the endpoint (read by the opt-in shared breaker). */
 export interface JevFailureDetails {
     /** HTTP status of a non-2xx response. */
@@ -26,7 +29,8 @@ export declare class JevClientError extends Error {
 }
 export interface JevClientOptions {
     endpoint: string;
-    apiKey: string;
+    /** Null only for a literal loopback endpoint, which takes no key; the key is never sent to one. */
+    apiKey: string | null;
     timeoutMs: number;
     /**
      * Opt-in shared breaker: for a 429, called with the Retry-After header; when it
@@ -38,6 +42,11 @@ export interface JevClientOptions {
     } | undefined;
     /** Test hook: injected transport. Defaults to globalThis.fetch. */
     fetchFn?: typeof fetch;
+    /**
+     * Model named in the request body. Defaults to the JEV_MODEL alias; a
+     * pinned version keeps thresholds tuned on it valid (OMC_JEV_MODEL).
+     */
+    model?: string;
 }
 export declare function queryJev(state: unknown, questions: JevQuestions, options: JevClientOptions): Promise<JevResponse>;
 export declare const JEV_MODEL = "jev-latest";
@@ -58,14 +67,10 @@ export declare function serializeQuestions(questions: JevQuestions): Record<stri
  * entries are objects with a string `type`. Throws JevClientError otherwise.
  */
 export declare function validateJevResponse(body: unknown): JevResponse;
-/** A Noul probability at or above this value reads as "yes". */
-export declare const NOUL_YES_THRESHOLD = 0.5;
 /**
  * Read a Noul answer as yes/no. The API returns `noul` as the probability of
  * "yes" (0-1), not as a boolean, so `noul === true` never matches a real
- * answer. A boolean is still accepted; a missing or non-finite value reads as
- * "no". Same rule as jevSaysTaskComplete() in scripts/persistent-mode.mjs.
+ * answer. A boolean is still accepted; a missing, non-finite or out-of-range
+ * (outside 0-1) value reads as "no". The rule lives in scripts/lib/jev-answers.mjs.
  */
 export declare function noulAnswerIsYes(answer: JevAnswer | undefined): boolean;
-export {};
-//# sourceMappingURL=client.d.ts.map

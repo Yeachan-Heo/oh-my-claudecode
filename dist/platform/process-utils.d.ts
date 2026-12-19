@@ -73,4 +73,3 @@ export interface TerminateOwnedProcessTreeOptions {
  * exact process-group API on POSIX and refuse unsupported Windows reconnects.
  */
 export declare function terminateOwnedProcessTree(options: TerminateOwnedProcessTreeOptions): Promise<'terminated' | 'already-dead' | 'identity-mismatch' | 'unknown' | 'deadline-exceeded'>;
-//# sourceMappingURL=process-utils.d.ts.map

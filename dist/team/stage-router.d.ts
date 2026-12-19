@@ -44,4 +44,3 @@ export declare function buildResolvedRoutingSnapshot(cfg: PluginConfig): Record<
     primary: RoleAssignment;
     fallback: RoleAssignment;
 }>;
-//# sourceMappingURL=stage-router.d.ts.map

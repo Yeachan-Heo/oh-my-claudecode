@@ -5,4 +5,3 @@
  * Providers: GitHub, GitLab, Bitbucket, Azure DevOps, Gitea/Forgejo.
  */
 export {};
-//# sourceMappingURL=types.js.map

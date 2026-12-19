@@ -30,4 +30,3 @@ export interface ResolveSessionIdInput {
  * should fall back to global state path).
  */
 export declare function resolveSessionId(input: ResolveSessionIdInput): string | undefined;
-//# sourceMappingURL=session-id.d.ts.map

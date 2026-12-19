@@ -41,4 +41,3 @@ export function childEnv(env) {
         out[VARIABLE] = '1';
     return out;
 }
-//# sourceMappingURL=windows-search.js.map

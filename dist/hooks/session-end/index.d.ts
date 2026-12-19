@@ -115,4 +115,3 @@ export declare function processSessionEnd(input: SessionEndInput): Promise<HookO
 /** Wiki producer has no foreground lock or write; it only seals a durable capture/no-op intent. */
 export { publishWikiSessionEndBootstrap as processWikiSessionEnd } from './wiki-foreground-bootstrap.js';
 export declare function handleSessionEnd(input: SessionEndInput): Promise<HookOutput>;
-//# sourceMappingURL=index.d.ts.map

@@ -19,14 +19,16 @@ export declare function keyShapesEnabled(): boolean;
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
  * - Bearer and Bot authorization values
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
- *   (see keyShapeRanges)
+ *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
  *
  * Without the switch the regex rules run one after the other on the text, as they always did. With it, the
  * rules and the key-shape scan all look at the ORIGINAL text: a rule that has masked a part of it cannot
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export declare function redactTokens(input: string): string;
+export declare function redactTokens(input: string, options?: {
+    keyShapes?: boolean;
+}): string;
 /**
  * The first `max` characters of `text` for a log line or an error message.
  *
@@ -45,4 +47,3 @@ export declare function redactedPrefix(text: string, max: number, finish?: (reda
  * into a pane); the rest is ignored. `finish` is the one of redactedPrefix.
  */
 export declare function redactedPreview(text: string, max: number, cut?: number, finish?: (redacted: string) => string): string;
-//# sourceMappingURL=redact.d.ts.map

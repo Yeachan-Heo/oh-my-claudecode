@@ -38,4 +38,3 @@ export declare function readMatchingTerminalArtifact(job: Pick<OmcTeamJob, 'inst
 export declare function isJobTerminal(job: OmcTeamJob): boolean;
 export declare function isValidOmcTeamJob(value: unknown): value is OmcTeamJob;
 export declare function isValidTeamPaneArtifact(value: unknown, instanceId: string): value is TeamPaneArtifact;
-//# sourceMappingURL=team-job-convergence.d.ts.map

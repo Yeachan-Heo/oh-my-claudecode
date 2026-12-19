@@ -144,4 +144,3 @@ export function enumerateFrontier(mapNumber, records) {
     human.sort(byOrder);
     return { mapNumber, auto, human, malformedEdges };
 }
-//# sourceMappingURL=map-frontier.js.map

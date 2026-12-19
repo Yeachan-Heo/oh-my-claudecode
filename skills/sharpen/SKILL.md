@@ -42,6 +42,11 @@ itself should decide.
    one question, with the options and what each would cost. Otherwise
    proceed and report the interpretation you took (`principles` skill,
    Never block on the human).
+6. **Keep experiment-settleable choices executable**: the rewritten brief
+   asks the next agent to prototype any choice an experiment can settle,
+   within existing scope and permissions, and to recommend an option based
+   on what it observed. Only product or preference choices no experiment
+   can settle stay with the user.
 
 The deliverable is the rewritten brief, deeper not bigger. The brief asks
 the agent to prototype any choice an experiment can settle and recommend an

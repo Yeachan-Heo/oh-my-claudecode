@@ -97,4 +97,3 @@ export declare function executeSpawnNext(chain: SpawnNextChain, directory: strin
 export declare function defaultSpawnFn(command: string, args: string[], ctx?: SpawnContext): {
     unref(): void;
 };
-//# sourceMappingURL=spawn-next.d.ts.map

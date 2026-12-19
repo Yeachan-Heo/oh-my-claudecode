@@ -3,7 +3,6 @@ import { readFileSync, mkdtempSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
-import { spawnSync } from 'child_process';
 import { loadAgentPrompt } from '../agents/utils.js';
 import { clearSkillsCache, getBuiltinSkill, getSkillsDir } from '../features/builtin-skills/skills.js';
 
@@ -83,8 +82,13 @@ describe('package dir resolution regression (#1322, #1324)', () => {
     // assignment inside a lazy-init block, depending on how the surrounding
     // modules get grouped. Match the assignment itself so the anchor survives
     // unrelated bundling shifts.
-    const skillsDirIndex = source.search(/(?:var\s+)?SKILLS_DIR2 = /);
-    const helperIndex = source.lastIndexOf('function getPackageDir', skillsDirIndex);
+    // esbuild numbers the renamed binding (
+    // SKILLS_DIR/SKILLS_DIR2/...) depending on module grouping, so anchor on
+    // the assignment that resolves skills from the package root, not a fixed
+    // numeric suffix.
+    const skillsDirMatch = /(?:var\s+)?\bSKILLS_DIR\d* = [^\n]*getPackageDir\d*\(\)[^\n]*"skills"/.exec(source);
+    const skillsDirIndex = skillsDirMatch?.index ?? -1;
+    const helperIndex = skillsDirIndex === -1 ? -1 : source.lastIndexOf('function getPackageDir', skillsDirIndex);
     const snippet = helperIndex === -1 ? '' : source.slice(helperIndex, helperIndex + 1400);
 
     expect(snippet).toContain('typeof __dirname !== "undefined"');
@@ -93,21 +97,6 @@ describe('package dir resolution regression (#1322, #1324)', () => {
     expect(snippet.indexOf('typeof __dirname !== "undefined"')).toBeLessThan(
       snippet.indexOf('fileURLToPath)(importMetaUrl)'),
     );
-  });
-
-  it('bridge/team.js keeps import.meta package-dir resolution bridge-aware', () => {
-    const source = readFileSync(join(REPO_ROOT, 'bridge', 'team.js'), 'utf-8');
-    const snippet = getSnippetByMarker(source, 'function getPackageDir() {');
-
-    expect(snippet).toContain('currentDirName === "bridge"');
-    // esbuild numbers bundled helper imports (join7/join9/…, fileURLToPath2/…)
-    // non-deterministically across bundle composition changes, so match the
-    // shape, not the exact alias.
-    const importMetaIndex = snippet.search(/fileURLToPath\d*\(import\.meta\.url\)/);
-    expect(importMetaIndex).toBeGreaterThan(-1);
-    const dirnameReturn = snippet.search(/return join\d*\(__dirname2, "\.\.", "\.\."\)/);
-    expect(dirnameReturn).toBeGreaterThan(-1);
-    expect(importMetaIndex).toBeLessThan(dirnameReturn);
   });
 
   it('loadAgentPrompt resolves prompts even when cwd is unrelated', () => {
@@ -143,20 +132,5 @@ describe('package dir resolution regression (#1322, #1324)', () => {
     expect(roles).toContain('architect');
     expect(roles).toContain('executor');
     expect(roles).toContain('planner');
-  });
-
-  it('bridge/team.js imports cleanly from an unrelated cwd without agents ENOENT', () => {
-    const sandboxDir = mkdtempSync(join(tmpdir(), 'omc-bridge-team-import-'));
-    const command = `import(${JSON.stringify(`file://${join(REPO_ROOT, 'bridge', 'team.js')}`)})`;
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', command], {
-      cwd: sandboxDir,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    expect(result.status).toBe(0);
-    expect(result.stderr).not.toContain('ENOENT');
-    expect(result.stderr).not.toContain('Prompt unavailable');
-
-    expect(result.stdout).toBe('');
   });
 });

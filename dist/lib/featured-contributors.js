@@ -294,4 +294,3 @@ Notes:
         process.exit(1);
     }
 }
-//# sourceMappingURL=featured-contributors.js.map

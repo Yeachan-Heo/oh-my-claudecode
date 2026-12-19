@@ -1,6 +1,6 @@
 ---
 name: statechart
-description: "Check a TLA+ model of a system that moves between states, such as a product flow or a protocol, and draw it as a Mermaid statechart. The report gives the shortest path to each state that breaks a rule. Use for /statechart."
+description: "Check a TLA+ model and draw its state graph, or inspect a Lean theorem's dependencies, tactic goals, and trust findings. Use for /statechart."
 aliases: []
 metadata:
   credits:
@@ -24,9 +24,27 @@ Work in a scratch folder outside the repo. Write a TLA+ spec and its config. The
 <skill dir>/scripts/statechart SPEC.tla [--config FILE] [--view FILE] [--out DIR]
 ```
 
-`scripts/statechart.ts` is TypeScript, so run it with a runtime that can execute TypeScript. `scripts/statechart` is a POSIX shell script that picks one. On native Windows, run `node --disable-warning=ExperimentalWarning <skill dir>/scripts/statechart.ts` with Node 22.18 to 22.x, or Node 23.6 or later.
+`scripts/statechart.ts` is TypeScript, so run it with a runtime that can execute TypeScript. `scripts/statechart` is a POSIX shell script that picks one, including the installed package's tsx on Node 20. On native Windows, run `node --import tsx <skill dir>/scripts/statechart.ts` from the installed package directory; Node 22.18 to 22.x and Node 23.6 or later can run the source file directly outside `node_modules`.
 
-The first run installs TLC and Java with mise and needs the network.
+The first TLA+ run installs TLC and Java with mise and needs the network.
+
+## Inspect a Lean theorem
+
+Run the same CLI with a Lean file and a theorem name:
+
+```sh
+<skill dir>/scripts/statechart FILE.lean THEOREM [--tactics] [--view FILE] [--out DIR]
+```
+
+Set `LEAN_SYSROOT` to an existing, approved Lean v4.34.1 installation with `bin/lean` and `bin/lake`. Lean mode never installs tools or downloads dependencies. A Lake package must already have its local `lake-manifest.json` and `.lake` directory. A missing or unsupported toolchain exits 2 and writes nothing.
+
+Each run extracts fresh compiler facts. The output has `report.md`, `facts.json`, `lemmas.mmd`, and `proof.mmd` when tactic goals are available. `--tactics` adds tactic text. The default output is `THEOREM-proof` beside the Lean file, using the theorem's final name component. The output directory must be new or empty.
+
+Lean views export `title`, `lemma()`, `group()`, `branch()`, or `caseLabel()`, rather than the TLA+ view functions below. A view cannot hide the target theorem or trust findings. Exit 0 means the extracted theorem has no reported trust findings. Exit 1 publishes a complete report with findings such as `sorry`, custom axioms, unchecked native code, source errors, or open goals. Exit 2 and cancellation publish nothing. A Lean trust report is not a TLA+ state-space check or a proof about the running implementation.
+
+Show the generated Mermaid files and name each reported trust finding. Give the command with a fresh `--out` directory.
+
+The offline native suite explicitly includes the Lean deterministic modules. Compiler acceptance also requires the separate strict target `STATECHART_LEAN_LIVE=1` with `tests/statechart/native-suite.test.ts`, or `node --import tsx --test skills/statechart/scripts/test/lean-live.test.ts`. Missing Lean fails that target. Fixture parity is not live compiler acceptance.
 
 ## Write the spec
 

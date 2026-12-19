@@ -16,12 +16,20 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync, statSync } from 'node:fs';
-import { appendFile, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
+import { appendRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { JEV_PROFILE_NAMES } from '../../../scripts/lib/jev-points.mjs';
 import { JevClientError, queryJev } from './client.js';
-import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, parseJevConfig, pointState } from './config.js';
+import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, isJevEnabled, parseJevConfig, pointState } from './config.js';
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 let breakerModule;
+let stateMaskModule;
+/** The logged state of a call whose state could not be masked. */
+const STATE_NOT_SENT = '[state not sent: mask failed]';
+/** The logged state of a call with a string that is a secret path whole. */
+const STATE_NOT_SENT_PATH = '[state not sent: secret path]';
 /**
  * The breaker and request limit shared with the hook scripts
  * (scripts/lib/jev-breaker.mjs), or undefined when neither OMC_JEV_BREAKER=1
@@ -40,7 +48,7 @@ async function loadSharedBreaker(endpoint, apiKey) {
         return undefined;
     }
 }
-/** Whether OMC_JEV_BREAKER=1 or OMC_JEV_MAX_RPM asks for the shared breaker. Synchronous, so a call without them never yields before it sends. */
+/** Whether OMC_JEV_BREAKER=1 or OMC_JEV_MAX_RPM asks for the shared breaker. Synchronous (the state mask below yields once per call, before this check). */
 function sharedBreakerWanted() {
     const env = process.env;
     return String(env.OMC_JEV_BREAKER ?? '').trim() === '1' || String(env.OMC_JEV_MAX_RPM ?? '').trim() !== '';
@@ -50,6 +58,8 @@ const runtime = {
     consecutiveFailures: new Map(),
     openCircuits: new Set(),
     envWarned: new Set(),
+    maskWarned: false,
+    profileWarned: false,
 };
 /** Reset in-process resolver state (request cap, circuit breaker, warnings). Test hook. */
 export function resetJevResolverState() {
@@ -57,6 +67,8 @@ export function resetJevResolverState() {
     runtime.consecutiveFailures.clear();
     runtime.openCircuits.clear();
     runtime.envWarned.clear();
+    runtime.maskWarned = false;
+    runtime.profileWarned = false;
 }
 /** Keep only finite, non-negative token counts; the client does not validate `usage`. */
 function sanitizeUsage(usage) {
@@ -93,17 +105,19 @@ const LOG_CONTEXT_MAX_CHARS = 1000;
  * The ids of one hook call for the Jev logs: tool_use_id, session_id, cwd,
  * agent_id, agent_type, prompt_id and request_id, read from a hook input
  * (snake or camel case). Only non-empty strings are kept, each cut to 1000
- * characters. Mirror of jevLogContextOf in scripts/jev-resolve.mjs.
+ * characters. A private path of OMC_JEV_COMPACT_PRIVATE_PATHS in cwd is
+ * hidden before the cut. Mirror of jevLogContextOf in scripts/jev-resolve.mjs.
  */
-export function jevLogContextOf(source) {
+export function jevLogContextOf(source, env = process.env) {
     const context = {};
     if (!source || typeof source !== 'object')
         return context;
     const input = source;
+    const hidePaths = privatePathMask(env);
     for (const [field, names] of Object.entries(LOG_CONTEXT_FIELDS)) {
         const value = names.map((name) => input[name]).find((candidate) => typeof candidate === 'string' && candidate !== '');
         if (value !== undefined)
-            context[field] = value.slice(0, LOG_CONTEXT_MAX_CHARS);
+            context[field] = (field === 'cwd' && hidePaths ? hidePaths(value) : value).slice(0, LOG_CONTEXT_MAX_CHARS);
     }
     return context;
 }
@@ -132,13 +146,16 @@ export function rotateJevLog(path, maxBytes, now = new Date()) {
         // Missing file or failed rename: nothing to rotate, the append goes on.
     }
 }
-/** Best-effort JSONL append under the shadow-log dir, rotated per OMC_JEV_LOG_MAX_MB. Never throws. */
+/**
+ * Best-effort JSONL append under the shadow-log dir, rotated per OMC_JEV_LOG_MAX_MB. A FIFO, a device or a directory at the
+ * path is refused by appendRegularFile, never waited for. Never throws.
+ */
 async function writeShadowLog(entry, config) {
     try {
         await mkdir(config.logDir, { recursive: true });
         const path = join(config.logDir, 'shadow.jsonl');
         rotateJevLog(path, config.logMaxBytes);
-        await appendFile(path, JSON.stringify(entry) + '\n', 'utf8');
+        appendRegularFile(path, JSON.stringify(entry) + '\n');
     }
     catch {
         // Best-effort logging: a logging failure must never affect the judgment.
@@ -185,6 +202,15 @@ export async function resolveJudgment(resolveJudgmentArgs) {
     let mode = pointState(args.point, config);
     if (args.mode && mode !== 'off')
         mode = args.mode;
+    // One stderr line when OMC_JEV_PROFILE names no known profile (the value is then ignored). The value is never printed: it may hold the API key. Once per process, as the env-activation line.
+    if ((process.env.OMC_JEV_QUIET ?? '').trim() !== '1' &&
+        config.profile !== null &&
+        !config.profileKnown &&
+        isJevEnabled(config) &&
+        !runtime.profileWarned) {
+        runtime.profileWarned = true;
+        console.error('[jev] OMC_JEV_PROFILE is not a known profile (' + JEV_PROFILE_NAMES.join(', ') + '): ignored');
+    }
     // One stderr line when env activation makes Jev decide (warn once per
     // point per process; code-activated and caller-forced stay silent).
     // OMC_JEV_QUIET=1 silences the line: hook processes are one-shot, so
@@ -209,11 +235,33 @@ export async function resolveJudgment(resolveJudgmentArgs) {
     if (config.maxRequests > 0 && runtime.requestCount >= config.maxRequests) {
         return { answer: twinAnswer(), source: 'twin', mode: 'cap' };
     }
-    // Only the state carries user text; question definitions are static (they must never embed user text) and go out whole.
-    const boundedState = boundExcerpts(args.state, excerptCharsFor(args.point, config));
     const startedAt = Date.now();
     // OMC_JEV_LOG_CONTEXT: the call's ids and one request_id for every line of this judgment.
     const logFields = config.logContext ? { ...jevLogContextOf(args.logContext), request_id: randomUUID() } : undefined;
+    // Secrets are masked before the state is bounded, so before it is sent or logged; a string is cut to the
+    // window that is sent (plus a margin) first, so the cost of the mask does not grow with the prompt. A state
+    // that cannot be masked, a string that is a secret path whole, or a missing mask module sends nothing: fail
+    // closed, the twin answers. This comes before the shared admission and the request count, so a call that is
+    // not sent takes no slot.
+    let maskedState;
+    try {
+        stateMaskModule ??= import('../../../scripts/lib/jev-state-mask.mjs');
+        const { maskJevState, secretProseMask } = await stateMaskModule;
+        maskedState = maskJevState(args.state, { maxChars: excerptCharsFor(args.point, config), hidePaths: privatePathMask(process.env), prose: secretProseMask(process.env) });
+    }
+    catch (error) {
+        const omitted = error instanceof Error && error.name === 'JevStateFieldOmittedError';
+        if (process.env.OMC_JEV_QUIET !== '1' && !runtime.maskWarned) {
+            runtime.maskWarned = true;
+            console.error('[jev] ' + args.point + ': degraded - state not sent: ' + (omitted ? 'secret path' : 'mask failed') + ' (' + (error instanceof Error ? error.name : 'Error') + ')');
+        }
+        const heuristic = twinAnswer();
+        const loggableHeuristic = extractHeuristicForLogging(heuristic, args.questions, args.mapHeuristic, args.questionSet);
+        await writeShadowLog(buildLogEntry(args.point, omitted ? STATE_NOT_SENT_PATH : STATE_NOT_SENT, startedAt, 'degraded', loggableHeuristic, null, args.questions, logFields), config);
+        return { answer: heuristic, source: 'twin', mode: 'degraded' };
+    }
+    // Only the state carries user text; question definitions are static (they must never embed user text) and go out whole.
+    const boundedState = boundExcerpts(maskedState, excerptCharsFor(args.point, config));
     // Opt-in breaker and request limit shared with every process of the machine.
     const shared = sharedBreakerWanted() ? await loadSharedBreaker(config.endpoint, config.apiKey) : undefined;
     // Recheck the process cap right after that await and before admission: concurrent calls passed the first check
@@ -260,6 +308,7 @@ export async function resolveJudgment(resolveJudgmentArgs) {
                     endpoint: config.endpoint,
                     apiKey: config.apiKey,
                     timeoutMs: config.timeoutMs,
+                    model: config.model,
                     fetchFn: args.fetchFn,
                     ...(shared?.settings.breaker
                         ? {
@@ -275,7 +324,7 @@ export async function resolveJudgment(resolveJudgmentArgs) {
             // would give a shorter one if read again later).
             const failureClass = shared && error instanceof JevClientError ? shared.breaker.classifyFailure(error) : undefined;
             if (shared && error instanceof JevClientError) {
-                shared.breaker.recordFailure(shared.settings, failureClass);
+                shared.breaker.recordFailure(shared.settings, failureClass, Date.now(), args.point);
             }
             return {
                 ok: false,
@@ -285,8 +334,13 @@ export async function resolveJudgment(resolveJudgmentArgs) {
             };
         }
     })();
-    // Under the shared breaker or limit a failed call logs why it failed.
-    const failureFields = (failure, failureClass) => shared && failure ? shared.breaker.failureLogFields(shared.settings, failure, granted, failureClass) : {};
+    // Under the shared breaker or limit a failed call logs why it failed. Without them a failed call adds no field, except an
+    // HTTP 402 (payment): the account probe reads it from the log (mirror of scripts/jev-resolve.mjs).
+    const failureFields = (failure, failureClass) => shared && failure
+        ? shared.breaker.failureLogFields(shared.settings, failure, granted, failureClass)
+        : failure?.status === 402
+            ? { error: { status: failure.status, kind: `http-${failure.status}` } }
+            : {};
     // Non-blocking (detector-type) in shadow mode: return the twin now; log when Jev settles.
     if (mode === 'shadow' && args.blocking === false) {
         const heuristic = twinAnswer();
@@ -366,8 +420,8 @@ function buildLogEntry(point, boundedState, startedAt, entryMode, heuristic, res
         answers: response ? response.answers : null,
         confidence: jev?.confidence,
         durationMs: Date.now() - startedAt,
+        ...(response ? { model: servedModelForLog(response.model, process.env) } : {}),
         ...extra,
         ...(safeUsage ? { usage: safeUsage } : {}),
     };
 }
-//# sourceMappingURL=resolver.js.map

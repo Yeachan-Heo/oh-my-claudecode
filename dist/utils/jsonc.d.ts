@@ -16,4 +16,3 @@ export declare function parseJsonc(content: string): unknown;
  * preserved because string contents are copied verbatim.
  */
 export declare function stripJsoncComments(content: string): string;
-//# sourceMappingURL=jsonc.d.ts.map

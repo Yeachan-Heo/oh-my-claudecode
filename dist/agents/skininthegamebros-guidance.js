@@ -22,4 +22,3 @@ export function appendSkininthegamebrosGuidance(basePrompt, surface) {
     }
     return `${basePrompt}\n\n${guidance}`;
 }
-//# sourceMappingURL=skininthegamebros-guidance.js.map

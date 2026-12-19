@@ -150,4 +150,3 @@ export function checkSentinelHealth(logPath, workspace) {
     const [ready, blockers] = isUpstreamReady(stats, config.sentinel.readiness);
     return { ready, blockers, stats };
 }
-//# sourceMappingURL=sentinel.js.map
