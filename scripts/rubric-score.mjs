@@ -18,12 +18,15 @@
  * 4 rubric changed after the baseline.
  */
 
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
+
+hardenWindowsExeSearch();
 
 const RUBRICS_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'refine', 'references', 'rubrics.json');
 const USAGE = "usage: node rubric-score.mjs --run-dir <dir> --profile <name> --scores '<json array>'";
