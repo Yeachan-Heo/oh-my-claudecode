@@ -236,7 +236,7 @@ With `OMC_TASK_LIST=1`, the status prefix of PreToolUse messages (`[N active, M 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_TASK_LIST` | (unset) | `1` enables the task-list tool, the list saving of the `PostToolUse` verifier and the open-tasks line at `compact` and `resume` SessionStart. Any other value leaves them off. |
-| `OMC_TASK_LIST_STOP` | (unset) | `1`, with `OMC_TASK_LIST=1`, blocks a Stop while the main list has open tasks, with the open tasks numbered for `task_list done:[n]` and `drop:[n]`. At most three blocks per version of the list (`Reminder n/3`); a Stop that re-enters the hook and one that ends with a question to the user are not blocked by it, and an active mode (ralph, autopilot, team) decides the Stop before it is checked. Any other value leaves it off. |
+| `OMC_TASK_LIST_STOP` | (unset) | `1`, with `OMC_TASK_LIST=1`, blocks a Stop while the main list has open tasks, with the open tasks numbered for `task_list done:[n]` and `drop:[n]`. A subagent's Stop with open tasks on its own list is blocked once (`SubagentStop`); its reason asks for the final report again, and the next Stop of that agent is released. At most three blocks per version of the main list (`Reminder n/3`); a Stop that re-enters the hook and one that ends with a question to the user are not blocked by it, and an active mode (ralph, autopilot, team) decides the Stop before it is checked. Any other value leaves it off. |
 | `OMC_TASK_LIST_EAGER` | (unset) | `1`, with `OMC_TASK_LIST=1`, adds a short notice to the first prompt of a session that names no mode, asking the agent to send its plan to `task_list` before the first edit. `native` needs no `OMC_TASK_LIST`: the notice names the host's task tool (`TaskCreate`, or `TodoWrite` with `CLAUDE_CODE_ENABLE_TASKS=0`) and is given only when `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` or the session model, recorded by SessionStart in `state/sessions/<session>/session-model.json`, has the task tools by default (Opus 4.7, Sonnet 4.6, Haiku 4.5 and older). The notice is printed once per session: a question, a prompt with a mode keyword, plan mode, a session that already has a list and a disabled task-list group (`OMC_DISABLE_TOOLS=task-list`) do not use it up. Any other value leaves it off. |
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
@@ -311,7 +311,7 @@ Fires when a subagent completes.
 
 | Script | Role | Timeout |
 |--------|------|---------|
-| `subagent-tracker.mjs stop` | Tracks subagent completion | 5s |
+| `subagent-tracker.mjs stop` | Tracks subagent completion; with `OMC_TASK_LIST_STOP=1` may block once for open tasks on the agent's own list | 5s |
 
 With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped. A stop that the completion gate blocks keeps the reservation.
 
@@ -566,6 +566,20 @@ A question that breaks the contract is denied with `[ASK CONTRACT] <code>: <hint
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_ASK_CONTRACT` | (unset) | `1` enables the `AskUserQuestion` contract. Any other value leaves it off. |
+
+#### Ultragoal Question Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`)
+
+Opt-in guard for the main session during an active ultragoal run. Set `OMC_ULTRAGOAL_ASK_GUARD=1` to enable. Without it the hooks behave as before and write nothing.
+
+While the session's ultragoal state is active (the same state the `/goal` guard reads, and not awaiting confirmation), an `AskUserQuestion` call is refused with `[ULTRAGOAL ASK GUARD]`. The text tells the model to decide and continue, or, when only the user can unblock it, to run `omc ultragoal record-user-blocker --goal-id <id> --evidence "<what you need>"` and then ask exactly one question, or end the turn with a `BLOCKED:` line. A subagent (hook input with `agent_id`) and a session other than the state's pass.
+
+- **Recorded blocker.** `omc ultragoal record-user-blocker` appends a `goal_user_blocked` row to the plan's ledger (the goal status does not change; the evidence needs at least 20 characters). After it succeeds, `post-tool-verifier.mjs` writes `sessions/<id>/ultragoal-ask-guard.json` with a `pending` time. The next `AskUserQuestion` with exactly one question passes and removes the mark; a call with more questions is refused with `A recorded blocker admits exactly one question.` and the mark stays. A failed call leaves no mark, because PostToolUse does not fire for it.
+- **Switch.** The refusals happen only with `OMC_JEV_STOP_PROGRESS=1`, the Stop release it is paired with. Without it the question passes and the refusal is written as a `would-deny` row to `ultragoal-ask-guard.jsonl` in the Jev log directory, so the switch can be tried first.
+- **Counter.** With `OMC_JEV_DENIAL_COUNTER=1` the refusal goes through the denial counter under the guard name `ultragoal-ask`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ULTRAGOAL_ASK_GUARD` | (unset) | `1` enables the guard and the recorded-blocker mark. Any other value leaves it off. |
 
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 

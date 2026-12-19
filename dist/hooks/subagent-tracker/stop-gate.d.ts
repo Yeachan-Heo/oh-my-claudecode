@@ -13,11 +13,17 @@
 export declare const STOP_GATE_MAX_REMINDERS = 3;
 /** A final report shorter than this (after trimming whitespace) is treated as missing. */
 export declare const MIN_FINAL_REPORT_LENGTH = 40;
+export interface FinalReportContract {
+    /** Section the role's Final_Response_Contract requires, taken from its Output_Format block in agents/<role>.md. */
+    marker: string;
+    /** Verdict the report ends with, for the roles whose verdict is recorded; absent otherwise. */
+    verdict?: (report: string) => string | null;
+}
 /**
- * Section each OMC role's Final_Response_Contract requires, taken from the first heading of its
- * Output_Format block in agents/<role>.md. A report starting with SUCCESS or FAILED: is exempt.
+ * Section each OMC role's Final_Response_Contract requires. A report starting with SUCCESS or FAILED: is exempt.
+ * The rows of the roles with a recorded verdict also carry the rule that reads it.
  */
-export declare const FINAL_REPORT_MARKERS: Readonly<Record<string, string>>;
+export declare const FINAL_REPORT_CONTRACTS: Readonly<Record<string, FinalReportContract>>;
 export type StopGateVerdict = {
     decision: "pass";
 } | {
@@ -29,6 +35,15 @@ export type StopGateVerdict = {
  * type that names a shipped agents/<name>.md file. Undefined for host agents and unknown types.
  */
 export declare function roleOfAgentType(agentType: string | undefined): string | undefined;
+/**
+ * Role of an agent type whose verdict is recorded (code-reviewer, architect, critic); undefined otherwise.
+ */
+export declare function verdictRoleOf(agentType: string | undefined): string | undefined;
+/**
+ * Verdict a report of the role ends with, or null when the report has no verdict the contract accepts.
+ * A null verdict is never approval.
+ */
+export declare function reviewVerdictOf(role: string, report: string): string | null;
 /**
  * Decide whether a SubagentStop may complete the agent.
  *
