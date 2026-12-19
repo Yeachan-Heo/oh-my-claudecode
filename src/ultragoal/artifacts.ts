@@ -101,7 +101,8 @@ export interface UltragoalLedgerEntry {
     | 'aggregate_completed'
     | 'goal_added'
     | 'final_review_failed'
-    | 'goal_review_blocked';
+    | 'goal_review_blocked'
+    | 'goal_user_blocked';
   goalId?: string;
   status?: UltragoalStatus;
   message?: string;
@@ -162,6 +163,12 @@ export interface AddUltragoalGoalOptions {
 export interface RecordFinalReviewBlockersOptions extends AddUltragoalGoalOptions {
   goalId: string;
   claudeGoal?: unknown;
+}
+
+export interface RecordUserBlockerOptions {
+  goalId: string;
+  evidence: string;
+  planId?: string;
 }
 
 export interface UltragoalQualityGate {
@@ -939,6 +946,25 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
     boundTo,
   }, plan.planId);
   return { plan, blockedGoal: goal, addedGoal };
+}
+
+// The evidence of a user blocker says what the user must provide; a shorter text is not a reason to stop and ask.
+const USER_BLOCKER_MIN_EVIDENCE_CHARS = 20;
+
+/**
+ * Records in the ledger that only the user can unblock the goal, before the agent asks one question. The goal status is
+ * not changed, so the run stays in progress and the row stays visible to the final review.
+ */
+export async function recordUserBlocker(cwd: string, options: RecordUserBlockerOptions): Promise<{ plan: UltragoalPlan; goal: UltragoalItem }> {
+  const plan = await readUltragoalPlan(cwd, options.planId);
+  const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
+  if (!goal) throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
+  const evidence = options.evidence.trim();
+  if (evidence.length < USER_BLOCKER_MIN_EVIDENCE_CHARS) {
+    throw new UltragoalError(`--evidence must name what the user has to provide, at least ${USER_BLOCKER_MIN_EVIDENCE_CHARS} characters.`);
+  }
+  await appendLedger(cwd, { ts: iso(), event: 'goal_user_blocked', goalId: goal.id, status: goal.status, evidence }, plan.planId);
+  return { plan, goal };
 }
 
 export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
