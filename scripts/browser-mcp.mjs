@@ -28,7 +28,7 @@ import {
   browserDataDir,
 } from './lib/browser-profiles.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
-import { loadBrowserPackage, missingPackages } from './lib/browser-packages.mjs';
+import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {
   acquireBrowser,
   managedState,
@@ -40,6 +40,15 @@ hardenWindowsExeSearch();
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SERVER_NAME = 'omc-browser';
+// The dialog guard uses the global WebSocket, which Node.js 22 has and Node.js 20 and 21 lack. A plugin install has no npm
+// package to stand in for it, so the launcher refuses older Node.js rather than running without the guard.
+export const MIN_NODE_MAJOR = 22;
+
+/** The reason this launcher cannot run on `nodeVersion`, or null when it can. */
+export function nodeProblem(nodeVersion = process.versions.node) {
+  if (Number.parseInt(nodeVersion, 10) >= MIN_NODE_MAJOR) return null;
+  return `Node.js ${MIN_NODE_MAJOR} or newer is required (this is Node.js ${nodeVersion}): the dialog guard needs the WebSocket of Node.js ${MIN_NODE_MAJOR}`;
+}
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -154,12 +163,14 @@ function lockPresent(path) {
   }
 }
 
-async function doctor({ profile, deep, env, out }) {
+async function doctor({ profile, deep, env, out, problem }) {
   let failed = false;
   const report = (level, name, detail) => {
     out(`${level} ${name}: ${redactUrl(detail)}`);
     if (level === 'fail') failed = true;
   };
+
+  if (problem !== null) report('fail', 'node', problem);
 
   if (profile.mode === 'managed') {
     const chrome = resolveExecutable({ env });
@@ -207,19 +218,22 @@ async function doctor({ profile, deep, env, out }) {
   return failed ? 1 : 0;
 }
 
-export async function main(argv, { env = process.env, cwd = process.cwd(), out = (line) => console.log(line) } = {}) {
+export async function main(argv, {
+  env = process.env,
+  cwd = process.cwd(),
+  out = (line) => console.log(line),
+  nodeVersion = process.versions.node,
+} = {}) {
   const options = parseArgs(argv);
+  const problem = nodeProblem(nodeVersion);
+  // Refused before anything is registered or started. `disable` and `doctor` still run: doctor reports the problem.
+  if (problem !== null && (options.command === 'enable' || options.command === 'run')) {
+    console.error(`omc-browser: ${problem}`);
+    return 1;
+  }
   if (options.command === 'enable') {
     const result = registerServer(env, options.profile);
     if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
-    // The server registers even without ws. Node.js 22 has a global WebSocket, so only older Node.js needs the package for
-    // the dialog guard. Say so now, not on every start.
-    if (typeof globalThis.WebSocket !== 'function') {
-      const missing = await missingPackages(['ws']);
-      if (missing.length > 0) {
-        console.error('omc-browser: npm package ws is not installed here; the dialog guard stays off on Node.js below 22');
-      }
-    }
     return result.status ?? 1;
   }
   if (options.command === 'disable') {
@@ -231,7 +245,7 @@ export async function main(argv, { env = process.env, cwd = process.cwd(), out =
     return runSession({ profile: await chooseProfile(options, env, cwd), env });
   }
   if (options.command === 'doctor') {
-    return doctor({ profile: await chooseProfile(options, env, cwd), deep: options.deep, env, out });
+    return doctor({ profile: await chooseProfile(options, env, cwd), deep: options.deep, env, out, problem });
   }
   throw new Error('usage: browser-mcp.mjs <run|enable|disable|doctor> [--profile <name>] [--deep]');
 }

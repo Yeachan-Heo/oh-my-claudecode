@@ -7,8 +7,6 @@
  * browser_handle_dialog) is rejected after DIALOG_TIMEOUT_MS, so a page cannot block the browser forever.
  * `auto_dismiss` and `auto_accept` answer at once.
  */
-import { loadBrowserPackage } from './browser-packages.mjs';
-
 export const DIALOG_TIMEOUT_MS = 300_000;
 // A browser that does not answer the attach within this time is not guarded: the launcher must not wait on it forever.
 export const ATTACH_TIMEOUT_MS = 10_000;
@@ -19,11 +17,13 @@ function defaultSchedule(fn, ms) {
 }
 
 /**
- * The WebSocket class: the global one where the runtime has it (Node.js 22 and later, so a plugin install needs no npm
- * package there), else the ws package.
+ * The global WebSocket of Node.js 22 and later. The launcher refuses older runtimes before a guard starts (browser-mcp.mjs),
+ * so this error is only reachable when the guard is used on its own.
  */
-async function socketClass() {
-  return globalThis.WebSocket ?? (await loadBrowserPackage('ws')).default;
+function socketClass() {
+  const Socket = globalThis.WebSocket;
+  if (typeof Socket !== 'function') throw new Error('WebSocket is not available: the dialog guard needs Node.js 22 or newer');
+  return Socket;
 }
 
 /**
@@ -40,7 +40,7 @@ export async function startDialogGuard({
   WebSocketImpl,
   onFailure = () => {},
 }) {
-  const Socket = WebSocketImpl ?? (await socketClass());
+  const Socket = WebSocketImpl ?? socketClass();
   return new Promise((resolveStart, rejectStart) => {
     const socket = new Socket(wsUrl);
     const timers = new Map();
@@ -77,8 +77,6 @@ export async function startDialogGuard({
       socket.close();
     });
 
-    // addEventListener on both classes: the global WebSocket and the ws package deliver the same events, and the data
-    // of a message is a string or a Buffer, which String() reads alike.
     socket.addEventListener('open', () => {
       attachId = nextId;
       send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
