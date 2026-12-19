@@ -202,7 +202,9 @@ Print guide section `step-8` with the Guide block above, then run the Jev comman
 
 ### Step 9: Check for a Secret Scanner
 
-Run this step only when `OMC_SECRET_HINT` is `1`. Check the variable first with `printenv OMC_SECRET_HINT`: when it is unset or any other value, the step is skipped, so print no guide section, run no command and leave out the report row. Otherwise print guide section `step-9` with the Guide block above, then run the secret-scan-hint command of that section and report what it prints, as it says.
+Run this step only when `OMC_SECRET_HINT` is `1`. Check the variable first with `printenv OMC_SECRET_HINT`: when it is unset or any other value, skip the step: print no guide section, run no command and leave out the report row.
+
+Print guide section `step-9` with the Guide block above, then run the secret-scan-hint command of that section and report what it prints, as it says.
 
 **Diagnosis**:
 - If it prints a recommendation: INFO - no trace of a secret scanner (pre-commit config, git hooks or baseline file) was found in the working directory's repository; show the printed text as it is. Never WARN or CRITICAL
