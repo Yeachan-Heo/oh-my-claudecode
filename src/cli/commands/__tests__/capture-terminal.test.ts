@@ -104,6 +104,7 @@ describe('captureTerminalCommand --from-file', () => {
     ['Token', 'tokenValueZ9xQ7wE5rT3yU1'],
     ['Basic', 'dXNlcjpwYXNzd29yZDEyMzQ1'],
     ['Bearer', 'bearerValueZ9xQ7wE5rT3yU1'],
+    ['Digest', 'username="alice-Q7x", realm="r", nonce="n0ncE1", response="9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4"'],
   ])('masks the credential of an Authorization: %s header in every evidence file', async (scheme, credential) => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
