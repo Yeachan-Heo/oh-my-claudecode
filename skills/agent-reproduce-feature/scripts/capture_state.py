@@ -93,16 +93,17 @@ SENSITIVE_PATH_PARTS = {
     "transcripts",
 }
 
-# `token` followed by a plural `s` is a count, not a credential: maxTokens, MAX_THINKING_TOKENS,
-# CLAUDE_CODE_MAX_OUTPUT_TOKENS. Singular names such as refresh_token still match.
+# `token` followed by a plural `s`, `count` or `limit` is a setting, not a credential: maxTokens, MAX_THINKING_TOKENS,
+# CLAUDE_CODE_MAX_OUTPUT_TOKENS, model_auto_compact_token_limit, maxTokenCount. Singular names such as refresh_token still match.
+# The same exemption is in llm_dump.py, on names with the separators removed.
 SENSITIVE_KEY_PATTERN = (
     r"[A-Za-z0-9_.-]*(?:api[_-]?key|authorization|cookie|password|secret|"
-    r"token(?!s)|credential|access[_-]?token|refresh[_-]?token|"
+    r"token(?!s|_?count|_?limit)|credential|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret)[A-Za-z0-9_.-]*"
 )
 # A sensitive flag in an argument list: `--api-key sk-...`, `--token=...`, or TOML `["--token", "..."]`.
 SENSITIVE_FLAG_VALUE_RE = re.compile(
-    r"(?i)(--[A-Za-z0-9_-]*(?:api[-_]?key|token(?!s)|secret|password|credential|cookie)[A-Za-z0-9_-]*)"
+    r"(?i)(--[A-Za-z0-9_-]*(?:api[-_]?key|token(?!s|_?count|_?limit)|secret|password|credential|cookie)[A-Za-z0-9_-]*)"
     r"(=|[\"']?\s*,\s*[\"']?|\s+)([^\"'\s,\]]+)"
 )
 QUOTED_KEY_QUOTED_VALUE_RE = re.compile(

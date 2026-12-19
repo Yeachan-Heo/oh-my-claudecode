@@ -1,5 +1,7 @@
 # Alignment Workflow Reference
 
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
+
 The alignment phase starts after the target project has a candidate implementation. Use it to create a tight loop: run the selected reference agent and the target project, compare traces, patch the target, and rerun only the failing scenario.
 
 ## Trace Inputs
@@ -48,12 +50,16 @@ It intentionally drops:
 
 ## Pairing
 
-`compare_traces.py` pairs the requests of the two traces in two passes, each pass in order within its group:
+`compare_traces.py` pairs the requests of the two traces in passes, each pass in order within its group:
 
-1. By method, URL path (query included) and model. Requests that pair here are compared in full.
-2. The leftovers, by method and tool names. The target project often sends another model or endpoint than the reference agent, so a request can pair on its tools alone. Such a pair is compared in full too, and a different URL path or model is reported on the pair, as a difference of that request.
+1. By method, URL path (query included), model and tool names. Requests that pair here are compared in full.
+2. The leftovers, by method, URL path, model and whether they carry tools. A request without tools never takes a partner that has tools.
+3. The leftovers, by method and tool names. The target project often sends another model or endpoint than the reference agent, so a request can pair on its tools alone.
+4. The leftover requests that carry tools, by the most tool names they share with a request of the same method. A target that changed its model, its endpoint and one tool still pairs with its reference. A request that shares no tool name pairs with nothing.
 
-A request with no partner in either pass is reported on its own side (`missing_in_right` or `extra_in_right`). An extra auxiliary call on one side, such as a title or quota call, therefore shows up alone and does not shift the later pairs.
+Every pair is compared in full, and a different URL path or model is reported on the pair, as a difference of that request.
+
+A request with no partner in any pass is reported on its own side (`missing_in_right` or `extra_in_right`). An extra auxiliary call on one side, such as a title or quota call, therefore shows up alone and does not shift the later pairs.
 
 ## Diff Triage
 

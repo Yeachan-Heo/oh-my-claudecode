@@ -1,5 +1,7 @@
 # Capture Workflow Reference
 
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
+
 This skill follows the nested-agent pattern described in "解决问题的原始冲动": run the original tool under a harness, capture the real request bodies and tool schemas, implement the substitute, then compare traces.
 
 ## Local Roles

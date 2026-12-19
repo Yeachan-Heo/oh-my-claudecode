@@ -95,6 +95,7 @@ for path, max_tokens in ((sys.argv[2], 1024), (sys.argv[3], 64000)):
 // Stand-in for tmux: logs every call and prints a pane for capture-pane.
 const FAKE_TMUX = `#!/usr/bin/env bash
 echo "$*" >> "$TMUX_LOG"
+for arg in "$@"; do if [ -f "$arg" ]; then cat "$arg" >> "$TMUX_LOG.env"; fi; done
 if [ "$1" = "capture-pane" ]; then echo pane; fi
 `;
 
@@ -752,7 +753,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import capture_state
 
-print(capture_state.redact_text("model_auto_compact_token_limit = 100000\nmaxTokenCount = 512\napi_key = opaque-singular-key"))
+print(capture_state.redact_text("model_auto_compact_token_limit = 100000\\nmaxTokenCount = 512\\napi_key = opaque-singular-key"))
 `;
 
 describe("llm_dump.py and capture_state.py credential names", () => {
@@ -938,18 +939,18 @@ describe("run_tmux_capture.sh pane environment and file modes", () => {
         ...extraEnv,
       },
     });
-    return { result, calls: readFileSync(log, "utf-8"), outDir };
+    return { result, calls: readFileSync(log, "utf-8"), env: existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf-8") : "", outDir };
   }
 
   it("passes the proxy and CA variables of the caller into the pane, which a running tmux server would not inherit", () => {
-    const { result, calls } = tmuxEnvRun("tmux-proxy", {
+    const { result, calls, env } = tmuxEnvRun("tmux-proxy", {
       HTTPS_PROXY: "http://127.0.0.1:18080",
       NODE_EXTRA_CA_CERTS: "/tmp/mitm-ca.pem",
     });
     expect(result.status, result.stderr).toBe(0);
-    const respawn = calls.split("\n").find((line) => line.startsWith("respawn-pane")) ?? "";
-    expect(respawn).toContain("HTTPS_PROXY=http://127.0.0.1:18080");
-    expect(respawn).toContain("NODE_EXTRA_CA_CERTS=/tmp/mitm-ca.pem");
+    expect(env).toContain("export HTTPS_PROXY=http://127.0.0.1:18080");
+    expect(env).toContain("export NODE_EXTRA_CA_CERTS=/tmp/mitm-ca.pem");
+    expect(calls).not.toContain("HTTPS_PROXY=");
   });
 
   it("writes its output files readable by the owner only", () => {
@@ -1239,9 +1240,12 @@ describe("run_tmux_capture.sh umask and pane environment", () => {
       CODEX_HOME: "/work/codex-home",
       CLAUDE_CONFIG_DIR: "/work/claude-config",
       OPENAI_API_KEY: "sk-pane-test-key",
+      CLAUDE_CODE_OAUTH_TOKEN: "oauth-pane-test",
     });
     expect(result.status, result.stderr).toBe(0);
     expect(calls).not.toContain("sk-pane-test-key");
+    expect(calls).not.toContain("oauth-pane-test");
+    expect(env).toContain("export CLAUDE_CODE_OAUTH_TOKEN=oauth-pane-test");
     expect(env).toContain("export CODEX_HOME=/work/codex-home");
     expect(env).toContain("export CLAUDE_CONFIG_DIR=/work/claude-config");
     expect(env).toContain("export OPENAI_API_KEY=sk-pane-test-key");

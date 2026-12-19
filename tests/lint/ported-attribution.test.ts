@@ -59,6 +59,13 @@ describe('NOTICE-qwen-code.md derived references', () => {
   });
 });
 
+describe('NOTICE-qwen-code.md reference notices', () => {
+  // The NOTICE table is the attribution index; a reader who opens one adapted reference must also see the notice in it.
+  it.each(ADAPTED.filter((entry) => entry.file.includes('/references/')))('marks $file as modified in the file itself', ({ file }) => {
+    expect(readFileSync(join(REPO_ROOT, file), 'utf8')).toContain('<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->');
+  });
+});
+
 describe('NOTICE-qwen-code.md coverage', () => {
   it('lists every Markdown file under the four ported skills, header or not', () => {
     const listed = new Set(ADAPTED.map((entry) => entry.file));

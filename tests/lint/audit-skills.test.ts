@@ -358,6 +358,7 @@ describe('repo-hygiene documents match the workflow', () => {
 
   it('says it runs only as the CI example, because its phases need the workflow work directory and branch', () => {
     expect(read('skills/repo-hygiene/SKILL.md')).toContain('It runs only as the example workflow');
+    expect(read('skills/repo-hygiene/SKILL.md')).toContain('`Work dir: <existing absolute path>`');
     const map = read('skills/map/SKILL.md');
     expect(map).not.toMatch(/`repo-hygiene scan` manually/);
     expect(map).toMatch(/`repo-hygiene`[^\n]*CI example/);

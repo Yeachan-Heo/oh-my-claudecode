@@ -1,5 +1,7 @@
 # Fix Phase
 
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
+
 A previous scan job wrote `<workdir>/findings.json`. Apply the accepted fixes as commits on the checkout the workflow has already put on the fix branch, one commit per finding, and write the PR files. Do not re-scan. Trust the findings, but re-verify each finding's evidence before you edit.
 
 The workflow creates the fix branch and records the base SHA before you start. Do not create, switch, or delete branches. You may run only these: `git add`, `git commit`, `git status`, `git diff`, and `git log`. The workflow exports your commits as patch files and a separate job pushes them; you do not push.

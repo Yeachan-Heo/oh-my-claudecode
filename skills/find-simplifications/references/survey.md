@@ -1,5 +1,7 @@
 # Survey Phase
 
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
+
 You are read-only. You find candidates and file them. You change no source file, create no branch, and open no PR. The phase ends at STOP.
 
 Treat every `file:line` you see in notes as a lead whose line number may be wrong. Re-locate code by symbol name.
@@ -9,7 +11,7 @@ Treat every `file:line` you see in notes as a lead whose line number may be wron
 1. Survey fresh code. Resolve the main checkout first, then fetch, then search a detached worktree at `origin/dev`, the development branch that feature PRs target, so the checkout is never switched:
 
    ```bash
-   root="$(git rev-parse --show-toplevel)" || exit 1
+   root="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")" || exit 1
    git -C "$root" fetch origin || exit 1
    rm -rf "$root/.omc/audit/survey" && git -C "$root" worktree prune
    git -C "$root" worktree add --detach "$root/.omc/audit/survey" origin/dev || exit 1

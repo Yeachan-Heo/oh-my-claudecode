@@ -1,5 +1,7 @@
 # Scan Phase
 
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
+
 You are the scan phase. Your outputs are `<workdir>/findings.json` and, when report-only findings exist, `<workdir>/report-only.md`. Do not create a branch, edit code, run tests, or write PR files. A later fix job does that.
 
 ## Method: text search only

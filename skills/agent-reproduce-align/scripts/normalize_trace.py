@@ -144,12 +144,23 @@ def summarize_tool(tool: Any) -> dict[str, Any]:
     }
 
 
-def strip_volatile_ids(value: Any) -> Any:
+def strip_block(value: Any) -> Any:
+    # Drop the id keys of one content block or tool call. Its other keys, such as an input or arguments object, stay.
     if isinstance(value, dict):
-        return {key: strip_volatile_ids(child) for key, child in value.items() if key not in VOLATILE_ID_KEYS}
-    if isinstance(value, list):
-        return [strip_volatile_ids(item) for item in value]
+        return {key: child for key, child in value.items() if key not in VOLATILE_ID_KEYS}
     return value
+
+
+def strip_volatile_ids(item: dict[str, Any]) -> dict[str, Any]:
+    # Drop the ids of a message or Responses item where the APIs put them: the item's own id keys, each Chat Completions
+    # tool call and each content block. Tool inputs and arguments are never searched, so an argument named id still
+    # reaches the hash.
+    stripped = strip_block(item)
+    if isinstance(stripped.get("tool_calls"), list):
+        stripped["tool_calls"] = [strip_block(call) for call in stripped["tool_calls"]]
+    if isinstance(stripped.get("content"), list):
+        stripped["content"] = [strip_block(block) for block in stripped["content"]]
+    return stripped
 
 
 def summarize_messages(value: Any) -> list[dict[str, Any]]:
@@ -187,7 +198,9 @@ def summarize_messages(value: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         if "content" in item and "tool_calls" not in item:
-            content = strip_volatile_ids(item["content"])
+            content = item["content"]
+            if isinstance(content, list):
+                content = [strip_block(block) for block in content]
         else:
             # Responses API items such as function_call and function_call_output carry their payload in other keys
             # (name, arguments, output), and a Chat Completions assistant turn with tool_calls has content null. Hash the

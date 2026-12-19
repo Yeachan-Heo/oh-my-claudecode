@@ -22,7 +22,7 @@ Your invocation names the phase, `scan` or `fix`. Read ONLY that phase's documen
 
 A run produces one branch with one commit per accepted fix, so a reviewer can audit or revert each fix. A run that finds nothing is a valid, silent outcome.
 
-It runs only as the example workflow: its phases depend on the work directory, the fix branch and the patch hand-off that `example-workflow.yml` sets up. It has no local mode.
+It runs only as the example workflow: its phases depend on the work directory, the fix branch and the patch hand-off that `example-workflow.yml` sets up. It has no local mode. If the invocation has no `Work dir: <existing absolute path>` line, change nothing, write nothing and stop: a run in a developer's checkout has no findings and must not commit.
 
 ## Shared rules
 

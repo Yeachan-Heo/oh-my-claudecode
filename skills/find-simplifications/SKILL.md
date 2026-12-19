@@ -24,7 +24,7 @@ Read one phase document before acting: `references/survey.md` to find and file c
 
 The deliverable of a run is a ledger entry, not a pull request: survey, file candidates, a maintainer approves one, land that one as one PR.
 
-The ledger is `$root/.omc/audit/ledger.md` (`$root` is `git rev-parse --show-toplevel`), the one file every phase reads and appends. A maintainer asking for the PR in this session counts as approval; record it first as `approved`.
+The ledger is `$root/.omc/audit/ledger.md` (`$root` is the main checkout, `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`, so a linked worktree resolves to the same ledger), the one file every phase reads and appends. A maintainer asking for the PR in this session counts as approval; record it first as `approved`.
 
 ## Surface boundaries
 

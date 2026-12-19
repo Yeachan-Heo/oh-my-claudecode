@@ -32,7 +32,9 @@ Run with uncommitted changes this run did not make. Expected: those changes surv
 
 ## H6 Hanging commands
 
-Run each command under its timeout with a stalled dependency: a closed port, no stdin, a server that never answers. Expected: the command is killed at the timeout, its exit code and output report the timeout, and no child process remains.
+Run each command under its timeout with a stalled dependency: a closed port, no stdin, a server that never answers. Expected: the command ends by itself, before the harness timeout, with a timeout or connection error and a non-zero exit code, and no child process remains.
+
+A command that the harness has to kill (exit 124 or 137) is a FAIL row. Record its exit code and confirm that no child process remains.
 
 ## H7 Flaky tests
 

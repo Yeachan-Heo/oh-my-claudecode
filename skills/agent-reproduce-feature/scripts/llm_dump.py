@@ -47,6 +47,8 @@ SENSITIVE_KEY_RE = re.compile(
 )
 # Query names that carry a credential in the URL: Gemini sends its API key as ?key=, and signed URLs use sig.
 SENSITIVE_QUERY_NAMES = frozenset({"key", "sig", "signature"})
+# Keys whose value is a map of named schemas (tool parameters, shared $defs), not a credential name.
+SCHEMA_MAP_KEYS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
 # JSON body keys, matched on the normalised name (lowercase, without _, - or . ). A key is sensitive when it names a
 # credential word. Count and limit settings (max_tokens, max_tokens_per_minute, token_count) are not: the capture keeps
 # them, because compare_traces reports a changed setting.
@@ -137,10 +139,11 @@ def _redact_json(value: Any, key: str | None = None) -> Any:
         redacted: dict[str, Any] = {}
         for k, v in value.items():
             name = str(k)
-            if name == "properties" and isinstance(v, dict):
-                # A JSON-Schema properties map names tool parameters. Its keys are parameter names, not credentials, so a
-                # parameter schema (an object) is redacted on its own and its name stays visible to the schema diff. A value
-                # that is not a schema keeps the key rule, so a credential in that position is still replaced.
+            if name in SCHEMA_MAP_KEYS and isinstance(v, dict):
+                # A JSON-Schema map of named schemas: properties names tool parameters, $defs and definitions name shared
+                # types. Their keys are names the schema author chose, not credentials, so a schema (an object) is redacted
+                # on its own and its name stays visible to the schema diff. A value that is not a schema keeps the key rule,
+                # so a credential in that position is still replaced.
                 redacted[name] = {
                     str(param): _redact_json(schema) if isinstance(schema, dict) else _redact_json(schema, str(param))
                     for param, schema in v.items()

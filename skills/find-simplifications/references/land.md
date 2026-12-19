@@ -1,12 +1,14 @@
 # Land Phase
 
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
+
 You are landing one approved candidate. One candidate, one branch, one PR. A branch with two candidates produces a commit message that describes neither honestly.
 
 ## Preconditions
 
 Stop and say why if any of these fails:
 
-- A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — <territory> — approved — <date>` to the ledger before opening the PR. No approval, no PR. The ledger is `$root/.omc/audit/ledger.md`, where `$root` is the main checkout (`git rev-parse --show-toplevel`).
+- A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — <territory> — approved — <date>` to the ledger before opening the PR. No approval, no PR. The ledger is `$root/.omc/audit/ledger.md`, where `$root` is the main checkout (`dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`), not the worktree you run from.
 - The id is not `declined`.
 - The candidate is landable. Report-only surface never gets a PR.
 - `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev`. Do not cut from a stale ref.

@@ -20,8 +20,20 @@ def load(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def request_key(request: dict[str, Any]) -> tuple[Any, Any, Any]:
-    return (request.get("method"), request.get("url_path"), request.get("model"))
+def request_key(request: dict[str, Any]) -> tuple[Any, Any, Any, frozenset[str]]:
+    # The exact key: the same method, endpoint, model and tool names. Tool schemas are then compared on the pair.
+    return (
+        request.get("method"),
+        request.get("url_path"),
+        request.get("model"),
+        frozenset(tool_name_counts(request)),
+    )
+
+
+def endpoint_key(request: dict[str, Any]) -> tuple[Any, Any, Any, bool]:
+    # Same method, endpoint and model, and the same tools present or absent. A request without tools never takes a
+    # partner that has tools, so an auxiliary call without tools cannot shift the pairs of the main calls.
+    return (request.get("method"), request.get("url_path"), request.get("model"), bool(request.get("tools")))
 
 
 def tool_names_key(request: dict[str, Any]) -> tuple[Any, frozenset[str]] | None:
@@ -33,19 +45,21 @@ def tool_names_key(request: dict[str, Any]) -> tuple[Any, frozenset[str]] | None
 def pair_requests(
     left: list[dict[str, Any]], right: list[dict[str, Any]]
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
-    """Pair the requests of two traces in two passes, each in order within its group.
+    """Pair the requests of two traces in passes, each in order within its group.
 
-    Pass 1 pairs by (method, url_path, model). Pass 2 pairs the leftovers by (method, tool names): the target project
-    under test usually sends another model or endpoint, so the key of pass 1 does not match, and the pair is still
-    compared. compare_request reports a different url_path or model on such a pair as a difference.
+    Pass 1 pairs by (method, url_path, model, tool names). Pass 2 pairs the leftovers by (method, url_path, model, has
+    tools). Pass 3 pairs the leftovers by (method, tool names), for a target that sends another model or endpoint with
+    the same tools. Pass 4 pairs the leftover requests that have tools by the most shared tool names, so a target that
+    changed its model, endpoint and one tool still pairs with its reference. compare_request reports a different
+    url_path or model on such a pair as a difference.
     Position alone is not a pairing: an extra auxiliary call on one side, such as a title or quota call, would shift
-    every later request onto the wrong partner. A request with no partner in either pass is reported on its own side.
+    every later request onto the wrong partner. A request with no partner in any pass is reported on its own side.
     Returns the (left, right) index pairs, the unpaired left indexes and the unpaired right indexes.
     """
     pairs: list[tuple[int, int]] = []
     left_rest = list(range(len(left)))
     right_rest = list(range(len(right)))
-    for key in (request_key, tool_names_key):
+    for key in (request_key, endpoint_key, tool_names_key):
         waiting: dict[Any, list[int]] = {}
         for idx in right_rest:
             right_key = key(right[idx])
@@ -62,6 +76,22 @@ def pair_requests(
         paired_right = {right_idx for _, right_idx in pairs}
         right_rest = [idx for idx in right_rest if idx not in paired_right]
         left_rest = next_left
+    for idx in list(left_rest):
+        names = frozenset(tool_name_counts(left[idx]))
+        if not names:
+            continue
+        best: int | None = None
+        best_shared = 0
+        for right_idx in right_rest:
+            if right[right_idx].get("method") != left[idx].get("method"):
+                continue
+            shared = len(names & frozenset(tool_name_counts(right[right_idx])))
+            if shared > best_shared:
+                best, best_shared = right_idx, shared
+        if best is not None:
+            pairs.append((idx, best))
+            left_rest.remove(idx)
+            right_rest.remove(best)
     pairs.sort()
     return pairs, left_rest, right_rest
 
