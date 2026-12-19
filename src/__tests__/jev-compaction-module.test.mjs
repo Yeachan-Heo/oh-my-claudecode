@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, sentInputJson, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
-import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
+import { breakerSettings, classifyFailure as sharedClassifyFailure, minuteKey, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
@@ -52,7 +52,7 @@ function okResponse(json) {
   return { ok: true, status: 200, headers: {}, text: JSON.stringify(json) };
 }
 
-function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false } = {}) {
+function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
   const files = new Map();
   const mtimes = new Map();
   let flaked = false;
@@ -61,18 +61,19 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
   const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0 };
   const $ = {
     env: { get: async (name) => env[name] },
-    settings: { read: async ({ key }) => { calls.settings++; return key === 'env' ? settingsEnv : undefined; } },
+    settings: { read: async ({ key }) => { calls.settings++; if (stallSettings) return new Promise(() => {}); return key === 'env' ? settingsEnv : undefined; } },
     fs: {
       read: async (p) => {
         if (fsDelayMs) await new Promise((resolve) => setTimeout(resolve, fsDelayMs));
         if (stallModuleRead && p.endsWith('/hooks/jev-compaction.mjs')) return new Promise(() => {});
         if (lockReadDelayMs && p.endsWith('/breaker.json.lock')) await new Promise((resolve) => setTimeout(resolve, lockReadDelayMs));
+        if (onBreakerRead && p.endsWith('/breaker.json')) onBreakerRead();
         if (flakyBreakerRead && !flaked && p.endsWith('/breaker.json')) { flaked = true; throw new Error('EPERM'); }
         if (brokenBreakerRead && p.endsWith('/breaker.json')) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
         if (stallBreakerRead && p.endsWith('/breaker.json')) return new Promise(() => {});
         if (stallRpmRead && /\/rpm-\d+$/.test(p)) return new Promise(() => {});
         if (rpmReadGate && !gated && /\/rpm-\d+$/.test(p)) { gated = true; await rpmReadGate; }
-        if (/\/rpm-\d+$/.test(p)) { rpmReads += 1; if (rpmReadGates[rpmReads]) await rpmReadGates[rpmReads]; }
+        if (/\/rpm-\d+$/.test(p)) { rpmReads += 1; if (rpmReadGates[rpmReads]) await rpmReadGates[rpmReads]; if (rpmReadFails.includes(rpmReads)) throw Object.assign(new Error('EIO'), { code: 'EIO' }); }
         if (diskPrefix && p.startsWith(diskPrefix)) return readFileSync(p, 'utf8'); if (!files.has(p)) throw new Error('ENOENT'); return files.get(p);
       },
       exists: async (p) => (diskPrefix && p.startsWith(diskPrefix) ? existsSync(p) : files.has(p)),
@@ -228,6 +229,30 @@ describe('jev-compaction module: active compaction', () => {
     expect(record.reduction).toBeGreaterThanOrEqual(0.5);
     // The log holds counts, never content.
     expect(JSON.stringify(record)).not.toMatch(/RESULT-|notes-|Task: review/);
+  });
+
+  it('a batch answered for fewer than half its questions is a failed batch, even when the endpoint answers 200 without a failure', async () => {
+    const answerFirst = (body, n) => ({ answers: Object.fromEntries(Object.keys(body.questions).slice(0, n).map((name) => [name, { type: 'score', score: 3, confidence: 0.9 }])) });
+    const empty = await compactOnce(conversation(30), { respond: () => okResponse({ answers: {} }) });
+    expect(empty.out).toBe(SUMMARY);
+    expect(empty.records()[0]).toMatchObject({ result: 'fallback', reason: 'jev_error' });
+    expect(empty.records()[0].failure).toBeUndefined();
+    // Control: an answer for at least half of the questions is still a compaction by Jev.
+    const half = await compactOnce(conversation(30), { respond: (body) => okResponse(answerFirst(body, Math.ceil(Object.keys(body.questions).length / 2))) });
+    expect(half.records()[0]).toMatchObject({ result: 'jev' });
+  });
+
+  it('a task call is kept whole, and its size counts against the target: the results ranked after it are cut to fit', async () => {
+    const messages = conversation(38, {
+      chars: 2000,
+      tool: (i) => (i % 5 === 0 ? 'TaskCreate' : 'Bash'),
+      input: (i) => (i % 5 === 0 ? { subject: `task ${i}` } : { command: `cat notes-${i}.txt` }),
+      result: (i) => (i % 5 === 0 ? `TASK-${i} ${'t'.repeat(3000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
+    });
+    const { out, records } = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.6' } });
+    expect(records()[0]).toMatchObject({ result: 'jev' });
+    for (let i = 5; i <= 35; i += 5) expect(resultOf(out.messages, `t${i}`)?.text).toBe(resultOf(messages, `t${i}`).text);
+    expect(chars(out.messages)).toBeLessThanOrEqual(Math.floor(chars(messages) * 0.6));
   });
 
   it('cuts a result rated "may be useful" to 300 characters when it does not fit whole, and follows OMC_JEV_COMPACT_TARGET', async () => {
@@ -390,6 +415,23 @@ describe('jev-compaction module: active compaction', () => {
     const sent = sentResults(run.calls).map((r) => r.input).join('\n');
     expect(sent).not.toMatch(/private/);
     expect(run.records()[0]).toMatchObject({ secret_skipped: 3 });
+  });
+
+  it('a relative read before the first shell call is judged by the directory the session started in, and one after the shell call is held', async () => {
+    const calls = {
+      1: ['Read', { file_path: 'notes-1.txt' }],
+      2: ['Bash', { command: 'ls' }],
+      3: ['Read', { file_path: 'notes-3.txt' }],
+    };
+    const messages = conversation(20, {
+      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
+      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      result: (i) => `RESULT-${i} ${'x'.repeat(2000)}`,
+    });
+    const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
+    const sent = sentResults(run.calls).map((r) => r.result).join('\n');
+    expect(sent).toContain('RESULT-1 ');
+    expect(sent).not.toContain('RESULT-3 ');
   });
 
   it('checks every field of an MCP input for secret and private paths, and never sends a line naming one from a result, an input, the user\'s words or the /compact instructions', async () => {
@@ -2532,23 +2574,79 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
     expect(run.calls.settings).toBeGreaterThan(0);
   });
 
-  it('(a) process env activation with deferred settings lookup (RPM) respects the 1-second timeout', async () => {
-    // Settings-only shared-control lookup (OMC_JEV_MAX_RPM) with deferred settings provider.
-    // When settings read is slow, the lookup should timeout and fail-open (allow the request).
-    const c = shared({ OMC_JEV_MAX_RPM: '10' });
-    const settingsEnv = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_MAX_RPM: '10', OMC_JEV_BREAKER_DIR: c.env.OMC_JEV_BREAKER_DIR };
-    // Delay settings lookup to exceed the 1-second timeout (to trigger timeout behavior)
-    // Note: The actual slowdown depends on how the test harness delays things, not on process env activation speed
-    const run = await compactOnce(conversation(30), {
-      env: { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' },
-      settingsEnv,
-      diskPrefix,
-    });
-    // Compaction should succeed: settings-only shared controls still allow the compaction to proceed
+  it('(a) with the mode, the key and the endpoint in the process environment, a settings read that never settles is cut at the 1-second lookup: the compaction goes on, fail-open', async () => {
+    // The gap read of the settings (the breaker, the request limit and the other options) is bounded by its own deadline of 1 s. The settings
+    // never answer here, so the shared controls are unknown and the request goes out; a longer lookup would hold the compaction for that long.
+    const handlers = load();
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_ENDPOINT: ENDPOINT, HOME: '/home/u' };
+    const started = Date.now();
+    const run = await compactOnce(conversation(30), { handlers, env, stallSettings: true, diskPrefix });
+    expect(Date.now() - started).toBeLessThan(4000);
     expect(run.calls.fetch).toHaveLength(1);
-    // The result should be 'jev' (successful compaction) not 'fallback'
     expect(run.records()[0]).toMatchObject({ result: 'jev' });
-  });
+  }, 20_000);
+
+  it('(a) OMC_JEV=off reads no settings at all, so a settings read that never settles cannot stall it', async () => {
+    const fake = fakeDollar({ env: { OMC_JEV: 'off', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' }, stallSettings: true, diskPrefix });
+    const handlers = load();
+    await handlers['session.start'](fake.$, Object.freeze({ cwd: '/work/app' }), async (x) => x);
+    const next = summaryNext();
+    const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), next);
+    expect(out).toBe(SUMMARY);
+    expect(fake.calls.settings).toBe(0);
+    expect(fake.calls.fetch).toHaveLength(0);
+  }, 20_000);
+
+  it('(c) a breaker read that crosses a UTC minute boundary moves the RPM slot to the minute the request goes out in', async () => {
+    await calmMinute();
+    const c = shared({ OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '1' });
+    // The clock stands one millisecond before the boundary when the request is admitted; the breaker file is read after that, one millisecond past it.
+    const boundary = Math.floor(Date.now() / 60000) * 60000 + 60000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(boundary - 1);
+    // Breaker read 1 is the preliminary guard's, read 2 the admission's: the clock moves during read 2, after the admission took its time.
+    let breakerReads = 0;
+    let crossed = false;
+    try {
+      const run = await compactShared(c, conversation(30), { onBreakerRead: () => { breakerReads += 1; if (breakerReads === 2) { crossed = true; vi.setSystemTime(boundary + 1); } } });
+      expect(run.calls.fetch).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(crossed).toBe(true);
+    expect(existsSync(c.settings.dir) ? readdirSync(c.settings.dir).filter((n) => n.startsWith('rpm-')) : []).toEqual([`rpm-${minuteKey(boundary + 1)}`]);
+  }, 20_000);
+
+  it('(c) a transient read error of the minute file while a slot is written leaves the file as it was: the slots of other processes are kept', async () => {
+    await calmMinute();
+    const c = shared({ OMC_JEV_MAX_RPM: '100' });
+    mkdirSync(c.settings.dir, { recursive: true });
+    const file = join(c.settings.dir, `rpm-${minuteKey(Date.now())}`);
+    writeFileSync(file, 'other-process 100\n');
+    // Read 1 is the preliminary peek, read 2 the read of the reservation; read 3 is the read appendLine makes before it writes the slot, and it fails.
+    const run = await compactShared(c, conversation(30), { rpmReadFails: [3] });
+    expect(run.calls.fetch).toHaveLength(1);
+    expect(readFileSync(file, 'utf8')).toBe('other-process 100\n');
+  }, 20_000);
+
+  it('(c) two no-response requests in the same millisecond are both counted: the shared breaker reads them with the script side', async () => {
+    const c = shared({ OMC_JEV_BREAKER: '1' });
+    const at = Math.floor(Date.now() / 60000) * 60000 + 30000;
+    const noresp = () => (existsSync(c.settings.dir) ? readdirSync(c.settings.dir).filter((n) => n.startsWith('noresp-')) : []);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(at);
+    try {
+      for (let k = 0; k < 2; k++) await compactShared(c, conversation(30), { respond: () => { throw new Error('no answer'); } });
+      const lines = noresp().flatMap((n) => readFileSync(join(c.settings.dir, n), 'utf8').split('\n').filter(Boolean));
+      expect(lines, 'both requests without an answer are written').toHaveLength(2);
+      expect(readBreaker(c.settings, at)).toBeUndefined();
+      // The third one, counted by the script side, is the third within the minute: the breaker opens only when both readers count the module's lines.
+      recordFailure(c.settings, { reason: 'no-response' }, at);
+      expect(readBreaker(c.settings, at), 'the script side counts the lines of the module').toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20_000);
 
   it.each([
     ['429 with Retry-After', 429, { 'retry-after': '90' }, '', 90, 'http-429'],
@@ -3731,15 +3829,16 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a score that is a boolean or outside 0-3 leaves its result unrated: only the numbers in range are answers', async () => {
     const scores = new Map();
     const answers = (body) => Object.fromEntries(Object.keys(body.questions).map((q, k) => {
-      const score = [4, true, 3][k % 3];
+      const score = [4, true, 3, 2, 1][k % 5];
       scores.set(q, score);
       return [q, { type: 'score', score, confidence: 0.9 }];
     }));
     const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
-    const threes = [...scores.values()].filter((s) => s === 3).length;
-    expect(threes).toBeGreaterThan(0);
-    expect(threes).toBeLessThan(scores.size);
-    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered: threes, unanswered: scores.size - threes });
+    // The numbers 0 to 3 are answers; the rest leave their results unrated. Most of the batch is answered, so the batch counts as a compaction by Jev.
+    const answered = [...scores.values()].filter((s) => typeof s === 'number' && s >= 0 && s <= 3).length;
+    expect(answered).toBeGreaterThan(scores.size / 2);
+    expect(answered).toBeLessThan(scores.size);
+    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered, unanswered: scores.size - answered });
   });
 
   it('an answer that lacks some of the asked results leaves them unrated: they may be kept short, the rated-0 ones are traces', async () => {

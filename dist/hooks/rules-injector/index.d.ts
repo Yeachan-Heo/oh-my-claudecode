@@ -7,7 +7,7 @@
  *
  * Ported from oh-my-opencode's rules-injector hook.
  */
-import type { RuleToInject } from './types.js';
+import type { ContentRule, ContentRuleFile, RuleToInject } from './types.js';
 export * from './types.js';
 export * from './constants.js';
 export * from './finder.js';
@@ -41,6 +41,31 @@ export declare function createRulesInjectorHook(workingDirectory: string): {
      */
     isTrackedTool: (toolName: string) => boolean;
 };
+/**
+ * Rule files that may carry a content condition: the working directory up to the git root (or, outside git, the nearest
+ * project marker), and the user rule directories ([$CLAUDE_CONFIG_DIR|~/.claude]/rules and ~/.omc/rules). Content rules are
+ * session policy, so the search does not stop at a sub-package's own package.json. The project root of a project rule is the
+ * directory that holds its rule folder (the globs of the rule are relative to it, as the path rules' are to the project); a
+ * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
+ * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
+ */
+export declare function collectContentRuleFiles(cwd: string): ContentRuleFile[];
+/** Why a content rule file is not loaded. */
+export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition';
+/** Options of loadContentRule: `isSafe` decides whether a condition can take long on a long text (safe-regex in the runtime). */
+export interface ContentRuleLoadOptions {
+    isSafe?: (regex: RegExp) => boolean;
+}
+/**
+ * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
+ * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
+ * pattern that `isSafe` refuses all skip the rule.
+ */
+export declare function loadContentRule(file: ContentRuleFile, options?: ContentRuleLoadOptions): {
+    rule: ContentRule;
+} | {
+    skip: ContentRuleSkipReason;
+} | null;
 /**
  * Get rules for a file path (simple utility function).
  */
