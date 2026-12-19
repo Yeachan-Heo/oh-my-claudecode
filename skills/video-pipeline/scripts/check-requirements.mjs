@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console */
 // Checks the `requires:` block of a video brief before a team starts.
 // Reports missing environment variable names and missing binary names.
 // It never prints a variable value and never runs a binary.
@@ -10,6 +11,9 @@
 //       - ffmpeg
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const IS_WINDOWS = process.platform === 'win32';
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
