@@ -632,6 +632,9 @@ function incrementalCandidate(repo: string, plan: IntegrationPlan, resolved: Res
       continue;
     }
     // A source that moved forward is merged on top; one that was rewritten needs a full rebuild.
+    if (!isAncestor(repo, previous.sha, current.sha)) {
+      return null;
+    }
     moved.push(current);
   }
   return moved.length === 0 ? null : { source: 'incremental', start: integrationSha, sources: moved };
@@ -762,6 +765,7 @@ function droppedIntegrationHead(
   candidateSha: string,
 ): string | null {
   if (head === null) return null;
+  if (head === receipt?.integration_sha && receipt.carries_supplied === false) return null;
   return isAncestor(repo, head, candidateSha) ? null : head;
 }
 
@@ -774,8 +778,8 @@ function startCarriesSupplied(plan: CandidatePlan, receipt: SyncReceipt | null, 
   if (plan.source === 'built') return false;
   // A local head that the receipt did not produce holds commits of the user's own, so it counts as carrying them.
   const previous = receipt === null || receipt.integration_sha !== localSha || receipt.carries_supplied;
-  if (plan.source === 'incremental') return true;
-  return plan.start === localSha ? previous : true;
+  if (plan.source === 'incremental') return previous;
+  return plan.start === localSha ? previous : false;
 }
 
 /** Fail when a plan, base, source or upstream ref moved while the candidate was being built. */

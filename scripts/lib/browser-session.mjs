@@ -9,6 +9,7 @@
  * alone. All state changes run under a lock directory, so two launchers cannot both start Chrome.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { Buffer } from 'node:buffer';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -27,6 +28,7 @@ const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_ATTEMPTS = 3;
 const PROBE_RETRY_MS = 500;
 const EXIT_TIMEOUT_MS = 10_000;
+const KILL_TIMEOUT_MS = 3_000;
 
 /** A process is alive when kill -0 succeeds and it is not a zombie (Linux reports zombies to kill -0). */
 export function isAlive(pid) {
@@ -76,15 +78,26 @@ export function ownsPid(pid, recorded) {
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
-/** GET <base>/json/version with the token query kept and the path replaced. Returns webSocketDebuggerUrl. */
+/**
+ * GET <base>/json/version with the token query kept and the path replaced. Returns webSocketDebuggerUrl. Userinfo in the base
+ * goes out as an Authorization header: fetch refuses a URL that carries credentials, and its error quotes the whole URL.
+ */
 async function discoverWebSocket(base) {
   const versionUrl = new URL(base);
+  const headers = {};
+  if (versionUrl.username !== '' || versionUrl.password !== '') {
+    const user = decodeURIComponent(versionUrl.username);
+    const password = decodeURIComponent(versionUrl.password);
+    headers.Authorization = `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
+    versionUrl.username = '';
+    versionUrl.password = '';
+  }
   versionUrl.pathname = '/json/version';
   let response;
   try {
-    response = await fetch(versionUrl, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    response = await fetch(versionUrl, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
   } catch (error) {
-    throw new Error(`cannot reach ${redactUrl(versionUrl.href)}: ${error.cause?.code ?? error.message}`);
+    throw new Error(`cannot reach ${redactUrl(versionUrl.href)}: ${redactUrl(error.cause?.code ?? error.message)}`);
   }
   if (!response.ok) throw new Error(`${redactUrl(versionUrl.href)} answered HTTP ${response.status}`);
   const body = await response.json();
@@ -260,11 +273,19 @@ export function clearStaleLock(lockPath, judged) {
   rmSync(aside, { recursive: true, force: true });
 }
 
+/** A child that exited by code or by signal. Node sets exactly one of exitCode and signalCode when it has exited. */
+function hasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 async function waitForVersion(base, child, startErrors, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (startErrors.length > 0) throw startErrors[0];
-    if (child.exitCode !== null) throw new Error('Chrome exited before its DevTools endpoint came up');
+    if (hasExited(child)) {
+      const how = child.signalCode !== null ? `killed by ${child.signalCode}` : `exit code ${child.exitCode}`;
+      throw new Error(`Chrome exited before its DevTools endpoint came up (${how})`);
+    }
     try {
       return await discoverWebSocket(base);
     } catch (error) {
@@ -308,8 +329,8 @@ async function startChrome(profile, env, stateRoot, timeoutMs) {
   try {
     webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors, timeoutMs);
   } catch (error) {
-    // A Chrome that never answered holds the user-data-dir and no state record points to it: stop it here.
-    if (child.exitCode === null) stopPid(child.pid);
+    // A Chrome that never answered holds the user-data-dir and no state record points to it: stop it here, and wait.
+    if (!hasExited(child)) await stopAndWait(child.pid);
     throw error;
   }
   return { chromePid: child.pid, chromeStart, port, webSocketDebuggerUrl, startedAt: new Date().toISOString() };
@@ -337,23 +358,35 @@ async function managedReusable(state, stateRoot, profileName) {
         'stop those sessions first',
     );
   }
-  stopPid(state.chromePid);
-  await waitForExit(state.chromePid);
+  await stopAndWait(state.chromePid);
   return false;
 }
 
-function stopPid(pid) {
+function signalPid(pid, signal) {
   try {
-    process.kill(pid, 'SIGTERM');
+    process.kill(pid, signal);
   } catch {
     // Already gone.
   }
 }
 
-/** Waits until `pid` has exited, for up to `timeoutMs`, so a replacement Chrome does not start on its data directory. */
-async function waitForExit(pid, timeoutMs = EXIT_TIMEOUT_MS) {
+/** Waits until `pid` has exited, for up to `timeoutMs`. Returns whether it has. */
+async function waitForExit(pid, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (isAlive(pid) && Date.now() < deadline) await sleep(50);
+  return !isAlive(pid);
+}
+
+/**
+ * Stops a Chrome and returns once it has exited: SIGTERM, then SIGKILL when it has not left within EXIT_TIMEOUT_MS. Throws when
+ * it is still alive after SIGKILL, so no replacement starts on a data directory the old process still holds.
+ */
+async function stopAndWait(pid) {
+  signalPid(pid, 'SIGTERM');
+  if (await waitForExit(pid, EXIT_TIMEOUT_MS)) return;
+  signalPid(pid, 'SIGKILL');
+  if (await waitForExit(pid, KILL_TIMEOUT_MS)) return;
+  throw new Error(`Chrome ${pid} did not exit after SIGKILL; stop it by hand before starting this profile again`);
 }
 
 /**
@@ -379,7 +412,11 @@ export async function acquireBrowser({
     if (!(await managedReusable(state, stateRoot, profile.name))) {
       // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port. The
       // name starts with a dot, which no profile name can, so it never equals a profile's own lock.
-      state = await startChrome(profile, env, stateRoot, startTimeoutMs);
+      state = await withLock(
+        join(stateRoot, '.ports.lock'),
+        () => startChrome(profile, env, stateRoot, startTimeoutMs),
+        lockTimeoutMs,
+      );
       writeState(stateRoot, profile.name, state);
     }
     writeLease(stateRoot, profile.name, ownerPid);
@@ -396,10 +433,8 @@ export async function releaseBrowser({ profile, ownerPid }) {
     if (liveLeases(stateRoot, profile.name).length > 0) return { stopped: false };
     if (profile.mode === 'managed') {
       const state = readState(stateRoot, profile.name);
-      if (ownsPid(state?.chromePid, state?.chromeStart)) {
-        stopPid(state.chromePid);
-        await waitForExit(state.chromePid);
-      }
+      // The state record stays when the Chrome cannot be stopped: it is the only pointer to that process.
+      if (ownsPid(state?.chromePid, state?.chromeStart)) await stopAndWait(state.chromePid);
       rmSync(statePath(stateRoot, profile.name), { force: true });
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });

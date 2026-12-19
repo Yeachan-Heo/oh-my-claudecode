@@ -44,7 +44,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? []
+      ? tagCategory(patchTools as unknown as ToolDef[], TOOL_CATEGORIES.PATCH)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ENCODING, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(encodingTools as unknown as ToolDef[], TOOL_CATEGORIES.ENCODING)

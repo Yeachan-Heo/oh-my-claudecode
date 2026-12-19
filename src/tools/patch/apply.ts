@@ -8,23 +8,33 @@ import { randomUUID } from 'crypto';
 import { relative } from 'path';
 import { PatchError, parsePatch } from './parser.js';
 import { planPatch, type PatchTargetResolver, type PlannedChange } from './plan.js';
-import { removeProjectFile, writeProjectFile } from './project-files.js';
+import {
+  PlannedFileChangedError,
+  removePlannedFile,
+  removeProjectFile,
+  writePlannedFile,
+  writeProjectFile,
+  type PlannedFile,
+} from './project-files.js';
 import { removeUndoRecord, saveUndoRecord } from './undo.js';
 
-/** Writes one planned change: the new content, or null to remove the file. `mode` applies to a file that is created. */
-export type PatchWriter = (path: string, content: string | null, mode: number | undefined) => void;
+/**
+ * Writes one planned change: the new content, or null to remove the file. `mode` applies to a file that is created. `planned`
+ * is the file as the plan saw it; a file that has changed since is not written (PlannedFileChangedError).
+ */
+export type PatchWriter = (path: string, content: string | null, mode: number | undefined, planned: PlannedFile) => void;
 
-/** The writer the tools use: it writes project files and removes files. */
-export const writeChange: PatchWriter = (path, content, mode) => {
-  if (content === null) removeProjectFile(path);
-  else writeProjectFile(path, content, mode);
+/** The writer the tools use: it writes project files and removes files, checking each against the plan. */
+export const writeChange: PatchWriter = (path, content, mode, planned) => {
+  if (content === null) removePlannedFile(path, planned);
+  else writePlannedFile(path, content, mode, planned);
 };
 
 /** Puts a file back: its original bytes, or no file when `before` is null. Used when a write failed. */
 export type PatchRestorer = (path: string, before: Buffer | null, mode: number | undefined) => void;
 
 const restoreFile: PatchRestorer = (path, before, mode) => {
-  if (before === null) return;
+  if (before === null) removeProjectFile(path);
   else writeProjectFile(path, before, mode);
 };
 
@@ -65,12 +75,15 @@ export function applyPatch(input: string, options: ApplyPatchOptions): AppliedPa
   try {
     for (const change of changes) {
       attempted++;
-      write(change.path, change.after, change.mode);
+      write(change.path, change.after, change.mode, change.planned);
     }
   } catch (error) {
     const failed = relative(options.root, changes[attempted - 1].path);
     const reason = error instanceof Error ? error.message : String(error);
-    const stuck = restoreChanges(changes.slice(0, attempted), options.root, options.restore ?? restoreFile);
+    // A file that changed since the plan was not written, so only the changes before it are put back: restoring that file
+    // would overwrite the edit that made it refuse.
+    const written = error instanceof PlannedFileChangedError ? attempted - 1 : attempted;
+    const stuck = restoreChanges(changes.slice(0, written), options.root, options.restore ?? restoreFile);
     if (stuck.length === 0) {
       removeUndoRecord(options.undoDir, id);
       throw new PatchError(`apply_patch failed at ${failed}: ${reason}. No file was changed.`);

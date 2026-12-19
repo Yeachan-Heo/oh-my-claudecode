@@ -50,7 +50,7 @@ export function parsePatch(input: string): PatchOperation[] {
   if (Buffer.byteLength(input, 'utf8') > MAX_PATCH_BYTES) {
     throw new PatchError(`Patch is larger than 1 MiB`);
   }
-  const lines = input.split('\n');
+  const lines = input.replace(/\r\n/g, '\n').split('\n');
   let i = 0;
   while (i < lines.length && lines[i].trim() === '') i++;
   if (lines[i] !== BEGIN) throw syntaxError(i + 1, `expected "${BEGIN}"`);
@@ -99,7 +99,7 @@ export function parsePatch(input: string): PatchOperation[] {
   }
 
   for (let rest = i; rest < lines.length; rest++) {
-    if (lines[rest].trim() !== '') break;
+    if (lines[rest].trim() !== '') throw syntaxError(rest + 1, `text after "${END}"`);
   }
   if (ops.length > MAX_PATCH_OPERATIONS) {
     throw new PatchError(`Patch has ${ops.length} operations; the limit is ${MAX_PATCH_OPERATIONS}`);
@@ -112,7 +112,6 @@ function syntaxError(line: number, reason: string): PatchError {
 }
 
 function headerPath(line: string, lineNo: number): string {
-  if (!line.slice(line.indexOf(':') + 1).startsWith(' ')) throw syntaxError(lineNo, 'missing space after the colon');
   const path = line.slice(line.indexOf(':') + 1).trim();
   if (path === '') throw syntaxError(lineNo, 'missing path');
   return path;
@@ -140,36 +139,46 @@ function parseHunks(lines: string[], start: number): { hunks: PatchHunk[]; next:
     const text = lines[i];
     const lineNo = i + 1;
     if (text === '') {
+      // The whole run of blank lines is read once: it ends at a boundary (not context), is skipped after End of File, or is
+      // context of the current hunk. Scanning it again for every blank line would make a long run quadratic.
       let j = i;
       while (j < lines.length && lines[j] === '') j++;
-      if (j >= lines.length) {
+      if (j >= lines.length || isBoundary(lines[j])) {
         i = j;
         break;
       }
       if (hunk !== null && hunk.eof) {
-        i++;
+        i = j;
         continue;
       }
+      for (; i < j; i++) {
+        if (hunk === null) {
+          hunk = newHunk(i + 1, undefined);
+          hunks.push(hunk);
+        }
+        addHunkLine(hunk, '', i + 1);
+      }
+      continue;
     }
     if (text.startsWith('@@')) {
       hunk = newHunk(lineNo, text.slice(2).trim() || undefined);
       hunks.push(hunk);
     } else if (text === END_OF_FILE) {
-      if (hunk === null) hunk = newHunk(lineNo, undefined);
+      if (hunk === null) throw syntaxError(lineNo, `"${END_OF_FILE}" before any hunk`);
       hunk.eof = true;
     } else {
       if (hunk === null) {
         hunk = newHunk(lineNo, undefined);
         hunks.push(hunk);
       } else if (hunk.eof) {
-        // mutant: no error
+        throw syntaxError(lineNo, `hunk line after "${END_OF_FILE}"; start the next hunk with @@`);
       }
       addHunkLine(hunk, text, lineNo);
     }
     i++;
   }
   for (const h of hunks) {
-    if (h.lines.length === 0 && false) throw syntaxError(h.line, 'hunk has no lines');
+    if (h.lines.length === 0) throw syntaxError(h.line, 'hunk has no lines');
   }
   return { hunks, next: i };
 }

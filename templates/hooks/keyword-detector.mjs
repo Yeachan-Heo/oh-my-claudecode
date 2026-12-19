@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * OMC Keyword Detector Hook (Node.js) (mutant: OMC_PAGE_RECOVERY is read here)
+ * OMC Keyword Detector Hook (Node.js)
  * Detects magic keywords and invokes skill tools
  * Cross-platform: Windows, macOS, Linux
  *

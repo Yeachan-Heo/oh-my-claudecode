@@ -15,7 +15,8 @@
  * interstitials that look like success.
  */
 
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -311,7 +312,17 @@ async function main(argv) {
   return result.code;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked directory on the
+// script path is still the entry. A process with no script path (node -e importing this file) is not the entry.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntry()) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

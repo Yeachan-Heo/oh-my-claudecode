@@ -68,6 +68,10 @@ function normalizeProfile(name, raw, source) {
   if (source === 'project' && dialogPolicy === 'auto_accept') {
     throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is allowed only in the user config (${USER_CONFIG}), not in the project file`);
   }
+  // An attached browser is the user's own: the guard answers the dialogs of every tab in it, so no tab's prompt is accepted blind.
+  if (mode === 'attach' && dialogPolicy === 'auto_accept') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is not allowed for mode "attach": the guard answers every tab of the attached browser`);
+  }
   const allowedOrigins = raw.allowedOrigins ?? [];
   const originsValid = Array.isArray(allowedOrigins)
     && allowedOrigins.every((origin) => typeof origin === 'string' && origin.length > 0 && !/[;\s]/.test(origin));
@@ -214,13 +218,13 @@ export function findOnPath(name, env = process.env) {
  * Returns null when none exists. `isExecutable` is injectable for tests.
  */
 export function resolveExecutable({ env = process.env, platform = process.platform, isExecutable = isExecutableFile } = {}) {
+  if (env.CHROME_PATH) return isExecutable(env.CHROME_PATH) ? env.CHROME_PATH : null;
   const windows = platform === 'win32';
   const suffix = windows ? '.exe' : '';
   for (const name of windows ? WINDOWS_CHROME_NAMES : CHROME_NAMES) {
     const found = findOnPath(`${name}${suffix}`, env);
     if (found) return found;
   }
-  if (env.CHROME_PATH && isExecutable(env.CHROME_PATH)) return env.CHROME_PATH;
   if (platform === 'darwin') {
     for (const app of MAC_CHROME_APPS) {
       if (isExecutable(app)) return app;

@@ -84,6 +84,7 @@ async function runSession({ profile, env }) {
 
   const guard = await startDialogGuard({
     wsUrl: wsEndpoint,
+    policy: profile.dialogPolicy,
     onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
   }).catch((error) => {
     console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);

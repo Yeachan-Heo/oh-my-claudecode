@@ -30,7 +30,7 @@ The profile `omc` always exists: managed, headless, data in `~/.omc/browser/omc`
 
 - `mode: "managed"` (default): the launcher starts Chrome with its own data directory and a DevTools port from 18800 to 18899. Chrome stops when the last Claude Code session using it ends.
 - `mode: "attach"` with `cdpUrl` (user config only): connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root.
-- `headless`, `allowedOrigins`, `dialogPolicy` (`must_respond` by default, `auto_dismiss`, `auto_accept`).
+- `headless`, `allowedOrigins`, `dialogPolicy` (`must_respond` by default, `auto_dismiss`, `auto_accept`). `auto_accept` is refused for `mode: "attach"`.
 
 Select a profile with `OMC_BROWSER_PROFILE=<name>` or `--profile <name>`.
 
@@ -45,6 +45,8 @@ chrome --remote-debugging-port=9222 --user-data-dir=/path/to/separate/dir
 ```
 
 Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile in the user config. Chrome refuses remote debugging on its default data directory in recent versions, so a separate directory is required.
+
+The dialog guard watches every tab of an attached browser, not only the tabs this agent drives. A dialog that opens in any of your tabs is answered by the guard: under `must_respond` it is rejected after 300 seconds if nobody answers it, and `auto_dismiss` cancels it at once.
 
 ## Dialogs
 

@@ -656,7 +656,7 @@ export function atomicReplaceUserFileSync(
   }
 
   // Checked before atomicWriteFileSync, which adds a backup link of its own.
-  if (false as boolean) {
+  if (stats.nlink > 1n) {
     throw new Error(
       `target has ${stats.nlink} hard links; refusing to replace it because the rename would split them`,
     );

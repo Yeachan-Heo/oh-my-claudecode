@@ -3101,8 +3101,10 @@ const wholeTexts = [];
 const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
 const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
-// The headers the patch parser reads (src/tools/patch/parser.ts): the path follows the colon, and a space after it is optional.
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File):(.*)$/gm;
+// The headers the patch parser reads (src/tools/patch/parser.ts): a line that starts with one of these names, and the path follows
+// the first colon. Lines are split on LF after CRLF becomes LF, as the parser splits them; a lone CR, U+2028 or U+2029 is part of
+// the path, as it is for the parser, so the guard and the writer resolve the same text.
+const PATCH_HEADERS = ['*** Add File:', '*** Update File:', '*** Delete File:', '*** Move to:'];
 
 /** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
 function isWriteTool(toolName) {
@@ -3288,7 +3290,9 @@ function patchInputs(data) {
 // Every file a patch names in its Add, Update, Delete and Move to headers, read as the parser reads them (trimmed).
 function patchWriteTargets(data) {
   return patchInputs(data)
-    .flatMap((text) => [...text.matchAll(PATCH_PATH_LINE)].slice(0, 1).map((match) => match[1].trim()))
+    .flatMap((text) => text.replace(/\r\n/g, '\n').split('\n'))
+    .filter((line) => PATCH_HEADERS.some((header) => line.startsWith(header)))
+    .map((line) => line.slice(line.indexOf(':') + 1).trim())
     .filter((path) => path !== '');
 }
 

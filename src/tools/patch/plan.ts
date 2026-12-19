@@ -7,6 +7,7 @@ import { readFileSync, statSync } from 'fs';
 import { dominantNewline } from '../encoding/detect.js';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
+import { snapshotProjectFile, type PlannedFile } from './project-files.js';
 
 /**
  * A path of the patch resolved to the file it names: `path` is where the file is read and written. `symlink` is set when
@@ -31,12 +32,15 @@ export interface PlannedChange {
   before: Buffer | null;
   after: string | null;
   mode: number | undefined;
+  /** The file as the plan saw it (null: absent). A write made from this plan checks the file against it. */
+  planned: PlannedFile;
 }
 
 interface FileState {
   before: Buffer | null;
   current: string | null;
   mode: number | undefined;
+  planned: PlannedFile;
 }
 
 /** Plans the operations in order. Throws PatchError when an operation cannot apply. */
@@ -45,9 +49,11 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
   const stateOf = (target: PatchTarget, file: string): FileState => {
     let state = files.get(target.path);
     if (state === undefined) {
-      const before = target.exists ? readFileSync(target.path) : null;
-      const mode = target.exists ? statSync(target.path).mode & 0o7777 : undefined;
-      state = { before, current: before === null ? null : decodeText(before, file), mode };
+      // The identity is taken before the bytes are read, so a change between the two makes the later write refuse.
+      const planned = snapshotProjectFile(target.path);
+      const before = planned === null ? null : readFileSync(target.path);
+      const mode = planned === null ? undefined : statSync(target.path).mode & 0o7777;
+      state = { before, current: before === null ? null : decodeText(before, file), mode, planned };
       files.set(target.path, state);
     }
     return state;
@@ -94,7 +100,7 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
     if (state.before !== null && state.current !== null && state.before.equals(Buffer.from(state.current, 'utf8'))) {
       continue;
     }
-    changes.push({ path, before: state.before, after: state.current, mode: state.mode });
+    changes.push({ path, before: state.before, after: state.current, mode: state.mode, planned: state.planned });
   }
   return changes;
 }

@@ -312,8 +312,8 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       });
     });
     const samples = profile.samples;
-    const weights = requireArray(profile.timeDeltas, 'timeDeltas');
-    if (samples.length !== weights.length) fail('sample/timeDelta counts differ');
+    const deltas = requireArray(profile.timeDeltas, 'timeDeltas');
+    if (samples.length !== deltas.length) fail('sample/timeDelta counts differ');
     const start = requireNumber(profile.startTime, 'startTime');
     const end = requireNumber(profile.endTime, 'endTime');
     if (end < start) fail('profile end precedes start');
@@ -321,13 +321,23 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       // Repeated leaves are aggregated first, then each distinct call chain
       // is expanded once instead of once per sample.
       consume(samples.length);
+      // timeDeltas[i] is the gap from the previous timestamp to sample i. V8 and `node --cpu-prof` can emit a negative gap when
+      // samples are recorded out of order, so the timestamps are a running sum that never moves back (as speedscope reads them).
+      const times = new Array(samples.length);
+      let previous = start;
+      deltas.forEach((delta, i) => {
+        if (typeof delta !== 'number' || !Number.isFinite(delta)) fail('timeDelta must be finite');
+        previous = Math.max(previous, previous + delta);
+        times[i] = previous;
+      });
+      if (previous > end + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
+      // As Chrome DevTools does, a sample is charged the time until the next sample; the last one runs to endTime.
       const leaves = new Map();
-      let total = 0;
       samples.forEach((id, i) => {
         const leaf = ids.get(id);
         if (leaf === undefined) fail('unknown V8 sample node');
-        const weight = requireNumber(weights[i], 'timeDelta');
-        total += weight;
+        const next = i + 1 < times.length ? times[i + 1] : end;
+        const weight = Math.max(0, next - times[i]);
         const existing = leaves.get(leaf);
         if (existing) {
           existing.weight += weight;
@@ -349,7 +359,6 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
         }
         add(stack.reverse(), weight, count);
       }
-      if (total > end - start + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
     })];
   } else {
     fail('unsupported profile: expected Speedscope or V8 CPU JSON');
