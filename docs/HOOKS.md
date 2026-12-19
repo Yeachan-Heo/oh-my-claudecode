@@ -377,7 +377,7 @@ Fires when Claude finishes a response.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
-| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift | 3s |
+| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
@@ -386,6 +386,16 @@ The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWar
 To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
+
+#### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
+
+Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
+
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
 
 ### SessionEnd
 
@@ -1213,3 +1223,15 @@ Each matching notification then starts one extra node process, so add it only if
 **Legacy state files.** A workflow counts as active when its session-scoped `state/sessions/<session>/<mode>-state.json` is active. A legacy `state/<mode>-state.json` that is not session-scoped counts only if it was written in the last two hours, so a run killed mid-workflow does not keep the pane busy for later sessions.
 
 **`omc adapt` reads the bridge state.** `omc adapt herdr <op>` and `omc adapt openclaw <op>` print read-only evidence about the two targets, with the ops `probe`, `status`, `envelope` and `doctor`; `--json` prints JSON. For herdr they show the gate, the pane environment, the last seq and the authority records (one per pane); `doctor` lists the checks that the bridge needs. The command writes nothing. It is off unless `OMC_ADAPT=1`: without it every op exits with code 2 and a message that names the switch, and nothing is read. Any other target or op also exits with code 2.
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
+
+## Scripted Cron and Plan Switches
+
+Both features are off unless their variable is set; the command is not registered otherwise.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
+| `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
