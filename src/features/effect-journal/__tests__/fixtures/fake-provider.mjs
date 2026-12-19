@@ -3,7 +3,10 @@
 // accept or query. argv[2] is the directory that holds the optional `mode` file, the call log and the committed effects.
 // Modes: accept (default), unqualified (describe names no guarantee), crash_after_effect (accept commits and exits 1),
 // crash_and_query_down (accept commits and exits 1, query exits 1), hang (accept never answers), garbage (accept exits 0
-// with output that is not JSON), bad_shape (accept exits 0 with an answer that has no receipt_id).
+// with output that is not JSON), bad_shape (accept exits 0 with an answer that has no receipt_id), describe_down (describe
+// exits 1), describe_bad_shape (describe answers guarantees as a string), no_readback (describe declares the guarantees but
+// readback false), rejected and no_change (accept and query answer that decision), crash_rejected and crash_no_change
+// (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -24,9 +27,22 @@ function stored() {
   return JSON.parse(readFileSync(storedPath, 'utf8'));
 }
 
+// The decision a mode settles on: rejected and no_change modes answer that decision, every other mode answers accepted.
+function decisionFor(m) {
+  if (m.endsWith('rejected')) return 'rejected';
+  if (m.endsWith('no_change')) return 'no_change';
+  return 'accepted';
+}
+
 if (request.op === 'describe') {
-  const guarantees = mode === 'unqualified' ? [] : ['strict_provider_acceptance_v0', 'explicit_no_blind_retry_v0'];
-  respond({ guarantees, readback: true });
+  if (mode === 'describe_down') {
+    process.exitCode = 1;
+  } else if (mode === 'describe_bad_shape') {
+    respond({ guarantees: 'strict_provider_acceptance_v0', readback: true });
+  } else {
+    const guarantees = mode === 'unqualified' ? [] : ['strict_provider_acceptance_v0', 'explicit_no_blind_retry_v0'];
+    respond({ guarantees, readback: mode !== 'no_readback' });
+  }
 } else if (request.op === 'accept') {
   if (existsSync(storedPath)) {
     respond(stored());
@@ -38,13 +54,18 @@ if (request.op === 'describe') {
   } else if (mode === 'bad_shape') {
     respond({ decision: 'accepted', projection: {} });
   } else {
-    const decision = { decision: 'accepted', receipt_id: `r-${request.effect_id}`, projection: { tag: request.binding.args.tag } };
+    const decision = {
+      decision: decisionFor(mode),
+      receipt_id: `r-${request.effect_id}`,
+      projection: { tag: request.binding.args.tag },
+    };
     writeFileSync(storedPath, JSON.stringify(decision));
     if (mode.startsWith('crash')) process.exitCode = 1;
     else respond(decision);
   }
 } else if (request.op === 'query') {
   if (mode === 'crash_and_query_down') process.exitCode = 1;
+  else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
   else if (existsSync(storedPath)) respond(stored());
   else respond({ decision: 'unknown' });
 } else {
