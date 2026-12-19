@@ -2852,7 +2852,8 @@ async function discardRecoveryPane(
   const liveness = await getOwnedWorkerLiveness(ownership).catch(
     () => "unknown" as const,
   );
-  if (liveness === "dead")
+  // RED MUTATION: the split marker is never cleared, so the adopted-pane test must fail.
+  if (liveness === "dead" && false)
     await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
 }
 

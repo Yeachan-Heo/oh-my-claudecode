@@ -6031,6 +6031,126 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    async function setUpAttestedCodexRecovery(label: string) {
+      cwd = await mkdtempFixture(`omc-runtime-v2-${label}-`);
+      const binDir = join(cwd, 'bin');
+      await mkdir(binDir, { recursive: true });
+      const binaryPath = join(binDir, 'codex');
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n', 'utf-8');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
+      const { attestBinary } = await import('../binary-attestation.js');
+      const fixture = await seedOwnerRecoveryFixture('codex', label, {
+        binary: binaryPath,
+        binary_attestation: attestBinary(binaryPath),
+      });
+      configureOwnerPaneLifecycle();
+      return { binaryPath, fixture };
+    }
+
+    async function replaceCodexBinary(binaryPath: string): Promise<void> {
+      await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
+      await chmod(`${binaryPath}.new`, 0o755);
+      await rename(`${binaryPath}.new`, binaryPath);
+    }
+
+    async function executeRecovery(fixture: { teamName: string; requestId: string; instanceId: string }) {
+      const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+      return executeRecoverDeadWorkerV2Owner({
+        teamName: fixture.teamName,
+        cwd,
+        workerName: 'worker-1',
+        requestId: fixture.requestId,
+        instanceId: fixture.instanceId,
+      });
+    }
+
+    /**
+     * Commits pane %2 for the recovery (the dispatch store is refused after the spawn), then the caller changes the
+     * binary. The retry adopts the committed pane and must refuse it.
+     */
+    async function commitThenRetryAfterBinaryChange(
+      label: string,
+      proveDead: boolean,
+    ): Promise<{ result: unknown; splitPath: string; requestId: string }> {
+      const { binaryPath, fixture } = await setUpAttestedCodexRecovery(label);
+      await seedOwnedRecoveryTask(fixture.teamName);
+      useProductionLaunchFence();
+      const storePath = absPath(cwd, TeamPaths.dispatchRequests(fixture.teamName));
+      await mkdir(join(storePath, '..'), { recursive: true });
+      await writeFile(storePath, '{corrupt store', 'utf8');
+      const firstRun = await executeRecovery(fixture);
+      expect(firstRun).toMatchObject({ outcome: 'failed', message: expect.stringMatching(/^dispatch_enqueue_failed:/) });
+      const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+      const committed = config.workers[0];
+      expect(committed).toMatchObject({ pane_id: '%2', recovery_id: fixture.recoveryId });
+      const splitPath = absPath(
+        cwd,
+        TeamPaths.recoveryPaneSplit(fixture.teamName, fixture.recoveryId, committed.pane_attempt_id),
+      );
+      expect(existsSync(splitPath)).toBe(true);
+
+      await replaceCodexBinary(binaryPath);
+      await rm(storePath);
+      if (!proveDead) mocks.killOwnedWorkerPane.mockImplementation(async () => {});
+      const spawnsBeforeRetry = mocks.spawnOwnedWorkerInPane.mock.calls.length;
+      const result = await executeRecovery(fixture);
+      expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(spawnsBeforeRetry);
+      expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+      return { result, splitPath, requestId: fixture.requestId };
+    }
+
+    it('stops an adopted recovery pane whose binary was replaced, and clears its split marker once the pane is dead', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { result, splitPath, requestId } = await commitThenRetryAfterBinaryChange('adopted-replaced', true);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(existsSync(splitPath)).toBe(false);
+        expect(readRecoveryOutcome(cwd, requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps the split marker of an adopted pane that cannot be proven dead and reports a transient cleanup failure', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { result, splitPath } = await commitThenRetryAfterBinaryChange('adopted-unproven', false);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(existsSync(splitPath)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses a recovery whose descriptor carries no attestation when the switch is on, before any pane is split', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        cwd = await mkdtempFixture('omc-runtime-v2-recovery-no-attestation-');
+        const fixture = await seedOwnerRecoveryFixture('codex', 'no-attestation');
+        configureOwnerPaneLifecycle();
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('leaves an adopted pane alone and recovers as before when the switch is off after the binary changed', async () => {
+      const { binaryPath, fixture } = await setUpAttestedCodexRecovery('switch-off-replaced');
+      await replaceCodexBinary(binaryPath);
+      const result = await executeRecovery(fixture);
+      expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+      expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    });
+
     it('re-checks the binary under the lifecycle lock before any state is reserved', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
