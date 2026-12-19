@@ -568,7 +568,7 @@ function chooseProfileName(doc, env, name) {
 }
 
 // `extends: "catalog:<id>"`: the catalog provider fills the fields the profile leaves out (baseUrl, and for each tier its wire format,
-// name, window, output limit and prices from the tier's model id); the profile's own fields win. A baseUrl taken from the catalog is
+// name and window from the tier's model id); the profile's own fields win. A baseUrl taken from the catalog is
 // pinned to its host (returned as `pin`), so a changed host cannot receive the key unnoticed.
 function applyCatalogExtends(input, chosen, env) {
   if (input.extends === undefined) return { input, pin: null };
@@ -600,8 +600,6 @@ function catalogTier(entry, model) {
   if (model) {
     if (model.name !== undefined) fields.name = model.name;
     if (model.contextWindow !== undefined) fields.contextWindow = model.contextWindow;
-    if (model.maxTokens !== undefined) fields.maxOutput = model.maxTokens;
-    if (model.pricing !== undefined) fields.pricing = model.pricing;
   }
   return fields;
 }
