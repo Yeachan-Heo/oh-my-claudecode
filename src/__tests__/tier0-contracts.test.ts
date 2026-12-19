@@ -1,14 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   clearSkillsCache,
   createBuiltinSkills,
   getBuiltinSkill,
   listBuiltinSkillNames,
 } from '../features/builtin-skills/skills.js';
-
-vi.mock('../features/auto-update.js', () => ({
-  isTeamEnabled: () => true,
-}));
 
 import { getPrimaryKeyword } from '../hooks/keyword-detector/index.js';
 

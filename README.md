@@ -171,8 +171,6 @@ Enable Claude Code native teams in `~/.claude/settings.json`:
 }
 ```
 
-> If teams are disabled, OMC will warn you and fall back to non-team execution where possible.
-
 ### tmux CLI Workers — Codex, Gemini & Antigravity (v4.4.0+)
 
 **v4.4.0 removes the Codex/Gemini MCP servers** (`x`, `g` providers). Use the CLI-first Team runtime (`omc team ...`) to spawn real tmux worker panes:
