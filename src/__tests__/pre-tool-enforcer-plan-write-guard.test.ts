@@ -952,6 +952,26 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
   });
 });
 
+describe('plan write guard covers the edit_file tool', () => {
+  const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+
+  it('denies the planner an edit_file section that names a source file', () => {
+    const result = callTool(EDIT_FILE, '', { input: { input: '[src/a.js#ABCD]\nPUT 1.=1:\n+x' } });
+    expect(verdictOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('PLAN WRITE GUARD');
+  });
+
+  it('denies a move of a plan file to a source file through the MV row of a section', () => {
+    const result = callTool(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nMV src/a.js' } });
+    expect(verdictOf(result)).toBe('deny');
+  });
+
+  it('allows the planner an edit_file section that names a plan file', () => {
+    const result = callTool(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nPUT 1.=1:\n+x' } });
+    expect(verdictOf(result)).toBe('allow');
+  });
+});
+
 describe('deep-interview skill releases its state before handoff', () => {
   const text = readFileSync(join(process.cwd(), 'skills', 'deep-interview', 'SKILL.md'), 'utf8');
   const release = 'state_write(mode="deep-interview", active=false, current_phase="pending_approval"';

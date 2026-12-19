@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { snapshotTag } from '../../../scripts/lib/edit-apply.mjs';
 import { recordHashlineView } from '../../../scripts/lib/hashline-state.mjs';
@@ -186,6 +187,22 @@ describe('edit_file', () => {
     expect(refused.text).toContain('unseen_lines');
     const allowed = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+x`);
     expect(allowed.isError).toBe(false);
+  });
+
+  it('refuses an anchor on a line that the Read hook showed no view of, with no session id in the tool process', async () => {
+    // The Read hook records its view under the session id of its own payload; the MCP server has no OMC_SESSION_ID.
+    const text = '1\n2\n3\n';
+    writeFileSync(file('a.txt'), text);
+    delete process.env.OMC_SESSION_ID;
+    const hook = fileURLToPath(new URL('../../../scripts/post-tool-rules-injector.mjs', import.meta.url));
+    spawnSync(process.execPath, [hook], {
+      input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'a.txt', offset: 1, limit: 2 }, session_id: 'hook-session', cwd: sandbox.root }),
+      env: { ...process.env, DISABLE_OMC: '', OMC_HASHLINE: '1' },
+      encoding: 'utf8',
+    });
+    const refused = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 3.=3:\n+x`);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('unseen_lines');
   });
 
 });
