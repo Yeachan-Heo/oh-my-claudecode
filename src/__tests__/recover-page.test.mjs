@@ -334,7 +334,7 @@ describe('recoverPage API-first pivot', () => {
 
 describe('provenanceNote', () => {
   it('says that a pivot hit is a live API answer, not the article', () => {
-    expect(provenanceNote({ route: 'api-pivot', provenance: 'live', source: API_URL })).toMatch(/API answer/);
+    expect(provenanceNote({ route: 'api-pivot', provenance: 'live', source: 'https://ex.com/api/a' })).toMatch(/API answer/);
   });
 });
 
