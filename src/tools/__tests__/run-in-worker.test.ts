@@ -26,4 +26,9 @@ describe('runInWorker', () => {
   it('rejects an unknown task', async () => {
     await expect(runInWorker('nosuchtask', {}, 1000)).rejects.toThrow(/Unknown tool task/);
   });
+
+  it('does not run the sqlite task: a worker thread cannot be stopped inside native SQLite code', async () => {
+    const operation = { op: 'list', path: join(REPO_ROOT, 'missing.db') };
+    await expect(runInWorker('sqlite', { operation }, 1000)).rejects.toThrow(/Unknown tool task: sqlite/);
+  });
 });
