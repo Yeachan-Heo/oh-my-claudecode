@@ -91,6 +91,11 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     };
   }
 
+  // The debate scenarios use two seats, codex and gemini, as in the plan.
+  function debateEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    return councilEnv({ OMC_COUNCIL_ROSTER: 'codex,gemini', ...extra });
+  }
+
   async function runWith(env: NodeJS.ProcessEnv, flags: Record<string, unknown>, task = 'Should the cache ship?') {
     const start = await startCouncilRun({
       cwd: wd,
@@ -110,7 +115,7 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   }
 
   it('runs two debate rounds with blinded critique and writes one file per seat and round', async () => {
-    const { runDir, summary } = await runWith(councilEnv(), { mode: 'debate', rounds: 2, critique: 'blinded' });
+    const { runDir, summary } = await runWith(debateEnv(), { mode: 'debate', rounds: 2, critique: 'blinded' });
     expect(summary?.status).toBe('complete');
     const rounds = readdirSync(join(runDir, 'rounds')).filter((file) => /^r00[12]_/.test(file));
     expect(rounds).toHaveLength(4);
@@ -120,7 +125,7 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   });
 
   it('shows the other seat in round 2 under a blinded label and never under its provider name', async () => {
-    const { runDir } = await runWith(councilEnv(), { mode: 'debate', rounds: 2, critique: 'blinded' });
+    const { runDir } = await runWith(debateEnv(), { mode: 'debate', rounds: 2, critique: 'blinded' });
     expect(runDir).toBeTruthy();
     const codexRoundTwo = readJsonLines(stubLog).filter(
       (event) => event.bin === 'codex' && event.ev === 'start' && String(event.prompt).includes('Round 2 of 2'),
@@ -133,7 +138,7 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   });
 
   it('excludes a seat whose answer stays under 50 quality points and marks the round incomplete', async () => {
-    const { runDir, summary } = await runWith(councilEnv({ COUNCIL_STUB_SHORT_BIN: 'gemini' }), {
+    const { runDir, summary } = await runWith(debateEnv({ COUNCIL_STUB_SHORT_BIN: 'gemini' }), {
       mode: 'debate',
       rounds: 2,
       critique: 'blinded',
@@ -147,7 +152,7 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
   });
 
   it('keeps a seat whose one elaboration reaches 50 quality points', async () => {
-    const { runDir, summary } = await runWith(councilEnv({ COUNCIL_STUB_SHORT_ONCE_BIN: 'gemini' }), {
+    const { runDir, summary } = await runWith(debateEnv({ COUNCIL_STUB_SHORT_ONCE_BIN: 'gemini' }), {
       mode: 'debate',
       rounds: 1,
       critique: 'cross',
