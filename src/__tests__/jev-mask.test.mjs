@@ -282,6 +282,9 @@ describe.each([
   it('keeps what the Authorization, mysql, JWT and KEY= rules mask', () => {
     const cases = [
       ['Authorization: Bearer abcdefghijklmnop1234', 'Authorization: Bearer ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKl', 'Authorization: Bot ***'],
+      ['Authorization: Token tokenValueZ9xQ7wE5rT3', 'Authorization: Token ***'],
+      ['Authorization header is required', 'Authorization header is required'],
       ['Proxy-Authorization:   token   xyz', 'Proxy-Authorization:   token   ***'],
       ['authorization:\tbearerXYZ', 'authorization:\tbearer***'],
       ['authorization: basic', 'authorization: ***'],
