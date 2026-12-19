@@ -23,8 +23,8 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-/** Runs the PreToolUse hook on one payload with its own home and state directories. */
-function runHook(payload: Record<string, unknown>) {
+/** Runs the PreToolUse hook on one payload with its own home and state directories; `extraEnv` adds OMC_ switches. */
+function runHook(payload: Record<string, unknown>, extraEnv: Record<string, string> = {}) {
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key)),
   );
@@ -43,6 +43,7 @@ function runHook(payload: Record<string, unknown>) {
       CLAUDE_CONFIG_DIR: join(homeDir, '.claude'),
       OMC_STATE_DIR: stateDir,
       OMC_JEV_QUIET: '1',
+      ...extraEnv,
     },
     encoding: 'utf8',
     timeout: 60000,
@@ -58,27 +59,44 @@ function runHook(payload: Record<string, unknown>) {
   }
 }
 
+const ACP_ON = { OMC_ACP: '1' };
+
 describe('PreToolUse guard for acp_run', () => {
   it('denies acp_run in plan mode', () => {
-    const output = runHook({ tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'plan' });
+    const output = runHook({ tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'plan' }, ACP_ON);
 
     expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
     expect(output?.hookSpecificOutput?.permissionDecisionReason).toContain('[ACP RUN]');
   });
 
   it('denies acp_run for an agent type whose definition disallows Write and Edit', () => {
-    const output = runHook({
-      tool_name: ACP_RUN,
-      tool_input: { agent: 'claude', task: 'x' },
-      permission_mode: 'default',
-      agent_type: 'oh-my-claudecode:analyst',
-    });
+    const output = runHook(
+      {
+        tool_name: ACP_RUN,
+        tool_input: { agent: 'claude', task: 'x' },
+        permission_mode: 'default',
+        agent_type: 'oh-my-claudecode:analyst',
+      },
+      ACP_ON,
+    );
 
     expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
 
   it('allows acp_run outside plan mode for an agent type that may write', () => {
-    const output = runHook({ tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default' });
+    const output = runHook({ tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default' }, ACP_ON);
+
+    expect(output?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('leaves a same-named foreign tool alone when OMC_ACP is off', () => {
+    const output = runHook({ tool_name: 'mcp__foo__acp_run', tool_input: { task: 'x' }, permission_mode: 'plan' });
+
+    expect(output?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('does not deny acp_run in plan mode when OMC_ACP is off', () => {
+    const output = runHook({ tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'plan' });
 
     expect(output?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });

@@ -78,16 +78,17 @@ describe('PostToolUse of an Agent call with a yielded result', () => {
     expect(context).toContain('{"schema_overridden":false,"data":{"files":["a.ts"]}}');
   });
 
-  it('names agent_result for the saved report when OMC_AGENT_RESULT=1', () => {
+  it('names agent_result with structured: true for the full value when OMC_AGENT_RESULT=1', () => {
     seed({ terminal: { failed: false, data: { ok: true } } });
     const context = post({ OMC_AGENT_RESULT: '1' }).hookSpecificOutput?.additionalContext ?? '';
-    expect(context).toContain(`read it with agent_result (id ${AGENT})`);
+    expect(context).toContain(`read it with agent_result (id ${AGENT}, structured: true)`);
   });
 
-  it('cuts the value at 4 KB and says so', () => {
+  it('cuts the value at 4 KB and says so, without pointing at a record no tool reads', () => {
     seed({ terminal: { failed: false, data: { text: 'x'.repeat(6000) } } });
     const context = post().hookSpecificOutput?.additionalContext ?? '';
-    expect(context).toContain('(cut; the record holds the rest)');
+    expect(context).toContain(' ...(cut)');
+    expect(context).not.toContain('agent_result');
     expect(Buffer.byteLength(context, 'utf8')).toBeLessThan(4096 + 400);
   });
 

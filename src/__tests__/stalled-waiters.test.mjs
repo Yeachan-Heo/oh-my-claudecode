@@ -37,10 +37,59 @@ describe('stalled waiters', () => {
 
     const waiters = stalledWaiters(omcRoot, SESSION, NOW);
 
-    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', ageMs: 5 * 60_000, team: 'alpha', messageId: 'm1' })]);
-    expect(stalledWaitersNotice(waiters)).toContain(
+    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', ageMs: 5 * 60_000, team: 'alpha', messageIds: ['m1'] })]);
+    expect(stalledWaitersNotice(waiters, {})).toContain(
       `omc team api mailbox-mark-delivered --input '{"team_name":"alpha","worker":"leader-fixed","message_id":"m1"}' --json`,
     );
+  });
+
+  it('names the plugin bridge when omc is not on PATH and CLAUDE_PLUGIN_ROOT is set', () => {
+    writeFileSync(
+      join(mailbox, 'leader-fixed.json'),
+      JSON.stringify({ messages: [{ message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO }] }),
+    );
+    const env = { PATH: join(omcRoot, 'empty-bin'), CLAUDE_PLUGIN_ROOT: '/cache/plugin' };
+
+    const notice = stalledWaitersNotice(stalledWaiters(omcRoot, SESSION, NOW), env);
+
+    expect(notice).toContain(
+      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api mailbox-mark-delivered --input '{"team_name":"alpha","worker":"leader-fixed","message_id":"m1"}' --json`,
+    );
+    expect(notice).not.toContain('`omc team api');
+  });
+
+  it.skipIf(process.platform === 'win32')('names omc when it is on PATH, even with CLAUDE_PLUGIN_ROOT set', () => {
+    writeFileSync(
+      join(mailbox, 'leader-fixed.json'),
+      JSON.stringify({ messages: [{ message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO }] }),
+    );
+    const binDir = join(omcRoot, 'bin');
+    mkdirSync(binDir);
+    writeFileSync(join(binDir, 'omc'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const env = { PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`, CLAUDE_PLUGIN_ROOT: '/cache/plugin' };
+
+    const notice = stalledWaitersNotice(stalledWaiters(omcRoot, SESSION, NOW), env);
+
+    expect(notice).toContain('`omc team api mailbox-mark-delivered');
+  });
+
+  it('lists every undelivered message of a sender in one entry, so each can be cleared', () => {
+    writeFileSync(
+      join(mailbox, 'leader-fixed.json'),
+      JSON.stringify({
+        messages: [
+          { message_id: 'm2', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'second', created_at: new Date(NOW - 2 * 60_000).toISOString() },
+          { message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'first', created_at: MINUTES_AGO },
+        ],
+      }),
+    );
+
+    const waiters = stalledWaiters(omcRoot, SESSION, NOW);
+    const notice = stalledWaitersNotice(waiters, {});
+
+    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', messageIds: ['m1', 'm2'], ask: 'first' })]);
+    expect(notice).toContain('it has 2 undelivered messages (ids: m1, m2)');
+    expect(notice).toContain('"message_id":"<message_id>"');
   });
 
   it('does not list a message delivered under any of the runtime delivered fields', () => {
