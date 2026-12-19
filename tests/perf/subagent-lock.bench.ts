@@ -30,11 +30,12 @@ const WARMUP_RUNS = 1;
 const MEASURED_RUNS = 5;
 const LOCAL_P99_LIMIT_MS = 8;
 // CI ceilings sit above noisy GitHub-hosted runners (observed p95 ~75ms on
-// tag-publish, second-highest p99 ~123ms on PR Test). Median p50/p95 still
+// tag-publish, second-highest p99 ~123ms on PR Test, and 207ms on PR Test
+// 2026-12-17 while median p50/p95 stayed 12.6ms/14.4ms). Median p50/p95 still
 // catch sustained slowdowns. Strict 8ms p99 is local-only. See #3352.
 const CI_MEDIAN_P50_LIMIT_MS = 80;
 const CI_MEDIAN_P95_LIMIT_MS = 90;
-const CI_SECOND_HIGHEST_P99_LIMIT_MS = 150;
+const CI_SECOND_HIGHEST_P99_LIMIT_MS = 300;
 const isCi = process.env.CI === "true" || process.env.CI === "1";
 
 function makeEmptyState(): SubagentTrackingState {
