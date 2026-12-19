@@ -98,6 +98,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
       "name": "OMC_CRON",
       "class": "public"
     },
@@ -383,6 +387,10 @@
     },
     {
       "name": "OMC_LOCK_DEBUG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_APPLY",
       "class": "internal"
     },
     {
