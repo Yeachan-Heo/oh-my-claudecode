@@ -31,7 +31,7 @@ function parseCustomLine(line: string): VoiceEntry | null {
 }
 
 /** `say -v ?` prints `Name   locale   # sample`. */
-function parseSayLine(line: string): VoiceEntry | null {
+export function parseSayLine(line: string): VoiceEntry | null {
   const match = /^(.+?)\s{2,}\S+\s+#/.exec(line);
   if (!match) return null;
   const name = match[1].trim();
@@ -39,7 +39,7 @@ function parseSayLine(line: string): VoiceEntry | null {
 }
 
 /** `espeak-ng --voices` prints columns: Pty Language Age/Gender VoiceName File ... */
-function parseEspeakLine(line: string): VoiceEntry | null {
+export function parseEspeakLine(line: string): VoiceEntry | null {
   const columns = line.trim().split(/\s+/);
   if (columns.length < 5 || columns[0] === "Pty") return null;
   return { id: columns[4], name: columns[3] };
