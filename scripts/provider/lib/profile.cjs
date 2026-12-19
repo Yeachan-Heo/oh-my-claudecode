@@ -507,7 +507,8 @@ function checkRouter(profile, name) {
   const field = `profiles.${name}.router`;
   if (router.module === null || !isAbsolute(router.module)) throw new ProfileError('bad_field', `provider profile field ${field}.module: expected an absolute path when router is enabled`);
   if (router.virtualModels.length === 0) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected at least one id when router is enabled`);
-  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => profile.models[tier].id);
+  // A tier without its own model (haiku is optional) takes the sonnet model, as the router does.
+  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => (profile.models[tier] ?? profile.models.sonnet).id);
   if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
 }
 

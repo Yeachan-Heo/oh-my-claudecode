@@ -2,9 +2,9 @@
 /* global process, console */
 // Owner probe for the request router (profile router.*, lib/router.cjs). It needs a logged-in Claude Code session, so it is
 // not run by the tests. Steps: 1) write a router module whose route() answers the other of two model ids of one provider on
-// every call (keep the prior state in `state`); 2) set router.enabled and router.virtualModels to a virtual id, set the
-// profile model of the tier you use to that virtual id; 3) start the gateway with --profile; 4) run a Claude Code session of
-// 5 turns that uses tools; 5) run this script with --state-dir <gateway state dir> --session <session id>.
+// every call (keep the prior state in `state`); 2) set router.enabled and router.virtualModels to a virtual id, and give
+// Claude Code that virtual id as its model (the --model flag or ANTHROPIC_MODEL); 3) start the gateway with --profile;
+// 4) run a Claude Code session of 5 turns that uses tools; 5) run this script with --state-dir <gateway state dir> --session <session id>.
 // The script reads the route journal and the gateway log and reports whether the session went through with no error row,
 // with the model changing every turn, and with no answer above 399 from the provider. Exit 0 when all three hold, 1 otherwise.
 //

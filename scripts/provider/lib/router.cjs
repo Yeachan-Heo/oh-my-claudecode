@@ -6,7 +6,7 @@
 // Requests for other models, other paths and other methods pass unchanged. Nothing here reads a key or touches the network.
 
 const { createHash } = require('node:crypto');
-const { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
+const { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { Transform } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
@@ -21,6 +21,8 @@ const RETRY_WINDOW_MS = 60_000;
 const STATE_TTL_MS = 7 * 24 * 3600_000;
 // The first event of an answer that is streamed is held until it ends; a longer first event is passed on unchanged.
 const FIRST_EVENT_LIMIT = 64 * 1024;
+// The journal is moved to journal.jsonl.1 (one previous file) when it reaches this size, as the gateway log is.
+const JOURNAL_MAX_BYTES = 8 * 1024 * 1024;
 
 class RouteError extends Error {
   constructor(code, message) {
@@ -71,9 +73,43 @@ function writeState(stateDir, session, record) {
 function writeJournal(stateDir, row, logger) {
   try {
     ensureRouteDir(stateDir);
-    appendFileSync(join(routeDir(stateDir), 'journal.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 });
+    const file = join(routeDir(stateDir), 'journal.jsonl');
+    rotateIfFull(file);
+    appendFileSync(file, `${JSON.stringify(row)}\n`, { mode: 0o600 });
   } catch (error) {
     logger.line(`route journal row not written: ${error.code ?? 'error'}`);
+  }
+}
+
+// At the size cap the journal is renamed to <file>.1, replacing the previous one, before the next row is appended.
+function rotateIfFull(file) {
+  let size;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return; // no journal yet
+  }
+  if (size >= JOURNAL_MAX_BYTES) renameSync(file, `${file}.1`);
+}
+
+// Deletes the session state files older than STATE_TTL_MS. It runs when a gateway starts: a stale file is never read again,
+// so the directory would otherwise grow for good.
+function pruneStates(stateDir, at) {
+  const dir = routeDir(stateDir);
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return; // no route directory yet
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const file = join(dir, name);
+    try {
+      if (at - statSync(file).mtimeMs > STATE_TTL_MS) rmSync(file, { force: true });
+    } catch {
+      // removed or unreadable meanwhile: nothing to prune
+    }
   }
 }
 
@@ -193,9 +229,11 @@ function checkAnswer(answer, ids) {
 // route(body, { method, pathOnly, session, agentId }) resolves null when the request passes unchanged, otherwise
 // { body, model, reason, effort }; it rejects with a RouteError, and the caller answers 502 with no provider request.
 function createRouter({ stateDir, mod, virtualModels, timeoutMs, models, logger, now = () => Date.now() }) {
+  pruneStates(stateDir, now());
   const virtual = new Set(virtualModels);
+  // A tier without its own model (haiku is optional) takes the sonnet model, as the rest of the gateway does.
   const tierModels = {};
-  for (const tier of TIERS) tierModels[tier] = models[tier].id;
+  for (const tier of TIERS) tierModels[tier] = (models[tier] ?? models.sonnet).id;
   const ids = TIERS.map((tier) => tierModels[tier]);
   const ctx = { models: tierModels };
 

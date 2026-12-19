@@ -481,10 +481,17 @@ async function collectOnce(ctx, dir, batchId = null) {
       lines.push(`task ${task.id}: batch ${attempt.remoteId} ${status.processingStatus ?? 'unknown'}`);
       return { settled: false, lines };
     }
-    if (!status.resultsUrl) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
-    // results_url in the answer only proves that the batch has results; the wire builds the URL from the batch id.
-    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl });
-    applyResults(task, attempt, rows, lines);
+    if (!status.resultsUrl && status.endedWithoutResults !== true) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
+    if (status.resultsUrl) {
+      // results_url in the answer only proves that the batch has results; the wire builds the URL from the batch id.
+      const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl });
+      applyResults(task, attempt, rows, lines);
+    } else {
+      // A batch that ended with no results file (failed, expired, cancelled) fails the items of this attempt with its status.
+      for (const item of task.items) {
+        if (item.attempt === attempt.n && item.status === 'pending') Object.assign(item, { status: 'failed', reason: `batch ${status.batchStatus}: no results file` });
+      }
+    }
     attempt.state = 'collected';
     ledger.writeRecord(dir, task);
   }
@@ -578,7 +585,8 @@ function listTasks(ctx) {
 }
 
 // Deletes the local record. Refused while a batch may still be open, unless forced. Cancels nothing. For a settled task the
-// remote files of every attempt are removed first; when that fails the record stays, so clean can run again.
+// remote files of every attempt are removed first; when that fails the record stays, so clean can run again, unless --force
+// deletes it anyway and names the remote files that may remain.
 async function clean(ctx, taskId, { force }) {
   const dir = ledger.taskDir(ctx.store, taskId);
   return ledger.withLock(dir, async () => {
@@ -594,23 +602,38 @@ async function clean(ctx, taskId, { force }) {
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: ${stored} held item(s) hold a paid answer; run retry first or use --force`);
     }
     const removes = settled && typeof ctx.wire.removeFiles === 'function';
+    // Without --force a failed removal keeps the record, so clean can run again. With --force the record goes anyway, and the
+    // warning names the remote files that may remain.
+    let remoteFailure = null;
     if (removes) {
-      const apiKey = apiKeyOf(ctx);
-      assertPinned(ctx, task, apiKey);
-      for (const attempt of task.attempts) {
-        if (attempt.inputRef === null && attempt.remoteId === null) continue;
-        try {
-          await ctx.wire.removeFiles({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, inputRef: attempt.inputRef });
-        } catch (error) {
-          throw new BatchError(EXIT.FAILURE, `task ${task.id}: remote files were not removed (${mask(error.message)}); the record is kept, clean again`);
-        }
+      try {
+        await removeRemote(ctx, task);
+      } catch (error) {
+        if (!force) throw error;
+        remoteFailure = mask(error.message);
       }
     }
     ledger.rmTask(dir);
+    if (remoteFailure !== null) return [`${remoteFailure}; record deleted with --force; check the provider console for the remote files`];
     if (removes) return [`task ${task.id}: record deleted; remote files removed; no batch was cancelled`];
     if (settled) return [`task ${task.id}: record deleted; no batch was cancelled`];
     return [`task ${task.id}: record deleted; no batch was cancelled; remote files of the open attempt were kept`];
   });
+}
+
+// Removes the remote files of every attempt of a settled task. Throws: a key that is missing or is not the one the task was
+// created with, or a removal the provider refused.
+async function removeRemote(ctx, task) {
+  const apiKey = apiKeyOf(ctx);
+  assertPinned(ctx, task, apiKey);
+  for (const attempt of task.attempts) {
+    if (attempt.inputRef === null && attempt.remoteId === null) continue;
+    try {
+      await ctx.wire.removeFiles({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, inputRef: attempt.inputRef });
+    } catch (error) {
+      throw new BatchError(EXIT.FAILURE, `task ${task.id}: remote files were not removed (${mask(error.message)})`);
+    }
+  }
 }
 
 // Collects each open task of the project (every project when `project` is undefined) once, without waiting. Returns the lines
