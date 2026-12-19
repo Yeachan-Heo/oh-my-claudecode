@@ -67,6 +67,41 @@ describe('hashline operations', () => {
     expect(errorCode(() => hashlineOps('1\n2\n3\n', ['PUT 2.=2:', '+2']))).toBe('no_change');
   });
 
+  it('keeps the CRLF line endings of the file, and the missing final newline', () => {
+    expect(hashlineOps('1\r\n2\r\n3\r\n', ['PUT 2.=2:', '+dwa'])).toBe('1\r\ndwa\r\n3\r\n');
+    expect(hashlineOps('1\r\n2', ['PUT 2.=2:', '+x'])).toBe('1\r\nx');
+  });
+
+  it('puts a PUT <N or PUT >N row at the gap before or after line N', () => {
+    expect(hashlineOps('a\nb\n', ['PUT <2:', '+x'])).toBe('a\nx\nb\n');
+    expect(hashlineOps('a\nb\n', ['PUT >1:', '+x'])).toBe('a\nx\nb\n');
+    expect(parseHashline(['PUT >$:', '+x']).ops).toEqual([{ type: 'insert', gap: 'end', body: ['x'] }]);
+  });
+
+  it('refuses an insert that falls inside a changed range with overlap, and allows one at its edge', () => {
+    const lines = ['1', '2', '3'];
+    expect(errorCode(() => applyOps(lines, [
+      { type: 'range', a: 0, b: 2, body: ['x'] },
+      { type: 'insert', gap: 1, body: ['y'] },
+    ]))).toBe('overlap');
+    expect(applyOps(lines, [
+      { type: 'range', a: 1, b: 2, body: ['x'] },
+      { type: 'insert', gap: 1, body: ['y'] },
+    ])).toEqual(['1', 'y', 'x', '3']);
+  });
+
+  it('parses a block operation but refuses it in applyOps until the caller resolves it', () => {
+    expect(parseHashline(['CUT 2*']).ops).toEqual([{ type: 'block', line: 2, cut: true, body: [] }]);
+    expect(parseHashline(['PUT 2*:', '+x']).ops).toEqual([{ type: 'block', line: 2, cut: false, body: ['x'] }]);
+    expect(errorCode(() => hashlineOps('1\n2\n', ['CUT 2*']))).toBe('parse');
+  });
+
+  it('reads the destination of MV with or without the double quotes, and refuses a second MV', () => {
+    expect(parseHashline(['MV new.txt']).mv).toBe('new.txt');
+    expect(parseHashline(['MV "a b.txt"']).mv).toBe('a b.txt');
+    expect(errorCode(() => parseHashline(['MV a.txt', 'MV b.txt']))).toBe('parse');
+  });
+
   it('refuses an empty PUT, an unknown line and a body row outside a PUT with parse', () => {
     expect(errorCode(() => hashlineOps('1\n', ['PUT 1.=1:']))).toBe('parse');
     expect(errorCode(() => hashlineOps('1\n', ['FOO']))).toBe('parse');
@@ -124,6 +159,21 @@ describe('find operations', () => {
     expect(errorCode(() => parseFind(['@@:open a', '@@:find', '@@:rep', 'y']))).toBe('parse');
   });
 
+  it('inserts before the match with @@:before and reads the … guards of the old and new side', () => {
+    expect(findEdit('1\n2\n3\n', '@@:open a\n@@:find\n2\n@@:before\nX')).toBe('1\nX\n2\n3\n');
+    expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n@@:rep\nx\n…'))).toBe('parse');
+    expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n…\nb\n…\nc\n@@:rep\nx'))).toBe('parse');
+    expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\n…\nb\n@@:rep\nx'))).toBe('parse');
+  });
+
+  it('ends a find section at a hashline header, and keeps an escaped header row as text', () => {
+    const sections = parseInput('@@:open a.txt\n@@:find\nx\n@@:rep\ny\n[b.txt#CD34]\nREM');
+    expect(sections.map((s) => s.format)).toEqual(['find', 'hashline']);
+    expect(sections[1]).toMatchObject({ path: 'b.txt', tag: 'CD34' });
+    const [escaped] = parseInput('@@:open a.txt\n@@:find\n\\[b.txt#CD34]\n@@:rep\ny');
+    expect(parseFind(escaped.body).edits[0].find).toEqual(['[b.txt#CD34]']);
+  });
+
   it('splits one input into one section per @@:open', () => {
     const sections = parseInput('@@:open a\n@@:find\nx\n@@:rep\ny\n@@:open b\n@@:find\nz\n@@:rep\nw');
     expect(sections.map((s) => s.format)).toEqual(['find', 'find']);
@@ -140,6 +190,10 @@ describe('input sections', () => {
 
   it('refuses a header without a tag with missing_tag', () => {
     expect(errorCode(() => parseInput('[a.txt]\nREM'))).toBe('missing_tag');
+  });
+
+  it('refuses a header whose tag is not four upper-case hex characters with parse', () => {
+    expect(errorCode(() => parseInput('[a.txt#zz12]\nREM'))).toBe('parse');
   });
 
   it('refuses text before the first header with parse', () => {
