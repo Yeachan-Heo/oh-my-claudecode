@@ -34,7 +34,9 @@
 // ANSI C quoting is decoded the way Bash joins the word: numeric escapes (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) and the control escape \cX; a NUL ends the span for the stop words, so $'kill\c@' is read as kill.
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
-// and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
+// and nested shells were removed as generic rules: a command that uses them passes unless it names a stop word or an environment word, builds a program word alone from an
+// expansion or a glob (expansionProgramDenial), or runs a -c text with a $ or a backtick, or lets xargs feed a shell (shellBodyDenial); the forms that need unusual syntax
+// are named residuals in docs/HOOKS.md.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
 const { realpathSync } = require('node:fs');
@@ -238,8 +240,12 @@ const maskGlobs = (text) => {
 };
 // The expansions of a word: a substitution, a backtick pair, a parameter expansion and a simple variable; each can spell any text, so each is a star.
 const EXPANSION_SPAN = /\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+/g;
+// An extglob group (@(a|b), ?(a), *(a), +(a), !(a)) is a glob that matches any text, and bash reads it only with extglob set (bash -O extglob, shopt -s extglob).
+// The whole group is masked as a star: `/bin/k@(ill)` reads as `/bin/k*`, which the glob rule matches with kill. The star matches every text the group can, so the mask is wider
+// than the group (a denial, never a miss); the parentheses are gone before the word split, so the group is not cut into words.
+const EXTGLOB_GROUP = /[?*+@!]\([^()]*\)/g;
 const builtWordDenial = (plain, nest = 0) => {
-  const masked = maskGlobs(plain.replace(EXPANSION_SPAN, '\uE000'));
+  const masked = maskGlobs(plain.replace(EXPANSION_SPAN, '\uE000').replace(EXTGLOB_GROUP, '\uE000'));
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     if (!/[\uE000\uE001]/.test(word)) continue;
     const members = word.split(/[./\\]/);
@@ -450,6 +456,139 @@ const programDenial = (text) => {
   }
   return builtWordDenial(words.join(' '));
 };
+// The statements of a text with their words as Bash splits them, for the program position: quotes are taken off and a quoted or escaped blank stays in its word,
+// so `A='1 B' $T go` is the assignment `A=1 B` and then `$T` as the program. The separators ; & | ( ) and a newline outside quotes end a statement. The body of a
+// here-document is data, not a statement, when its header line runs no shell and no wrapper and holds no arithmetic `((`; a body that a shell reads stays a statement.
+const statementWords = (text, dataBodies = true) => {
+  const statements = [];
+  let words = []; // the words of the statement being read
+  let lineWords = []; // the words of the line, which holds the here-document headers
+  let word = null; // the word being read; null between words
+  let quote = '';
+  let delimiterNext = false; // the word after a bare << is a delimiter
+  let delimiters = []; // the delimiters of the here-documents that start on this line
+  let lineStart = 0;
+  const endWord = () => {
+    if (word === null) return;
+    const w = word;
+    word = null;
+    words.push(w);
+    lineWords.push(w);
+    if (delimiterNext) { delimiters.push(w); delimiterNext = false; return; }
+    const m = /^\d*<<(?!<)-?(.*)$/.exec(w);
+    if (m) { if (m[1]) delimiters.push(m[1]); else delimiterNext = true; }
+  };
+  const endStatement = () => { if (words.length) statements.push(words); words = []; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") { if (ch === "'") quote = ''; else word += ch; continue; }
+    if (quote === '"') {
+      if (ch === '"') quote = '';
+      else if (ch === '\\' && /["\\$`]/.test(text[i + 1] ?? '')) word += text[++i];
+      else word += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; word = word ?? ''; continue; }
+    if (ch === '\\') { word = (word ?? '') + (text[++i] ?? ''); continue; }
+    if (ch === ' ' || ch === '\t' || ch === '\r') { endWord(); continue; }
+    if (ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')') { endWord(); endStatement(); continue; }
+    if (ch === '\n') {
+      endWord();
+      endStatement();
+      const header = text.slice(lineStart, i);
+      const dataBody = dataBodies && delimiters.length > 0 && !/\(\(/.test(header) && !lineWords.some((w) => SHELLS.has(base(w)) || WRAPPERS.has(base(w)));
+      lineWords = [];
+      if (dataBody) { // skip each body up to the line that holds its delimiter, or to the end of the text
+        let pos = i + 1;
+        for (const delimiter of delimiters) {
+          while (pos < text.length) {
+            const end = text.indexOf('\n', pos);
+            const line = text.slice(pos, end < 0 ? text.length : end);
+            pos = end < 0 ? text.length : end + 1;
+            if (line.trim() === delimiter) break;
+          }
+        }
+        i = pos - 1;
+      }
+      lineStart = i + 1;
+      delimiters = [];
+      continue;
+    }
+    word = (word ?? '') + ch;
+  }
+  endWord();
+  endStatement();
+  return statements;
+};
+// A program word that an expansion or a glob builds alone: no literal character besides the separators . / \ (`$CMD`, `"$a$b"`, `$(printf ...)`, `${K}`, `*`).
+// It can name any program, so the guard cannot tell which program runs. A word with a literal name is read by the rules above, and a brace group by programDenial.
+const EXPANSION_PROGRAM_MESSAGE = 'a program word is built by an expansion or a glob alone (a variable, a substitution, or a pattern with no name in it), so the guard cannot tell which program runs; instead write the name of the program literally';
+const EXEC_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const expansionOnlyWord = (word) => {
+  if (!/[\uE000\uE001]/.test(word)) return false;
+  for (const ch of word) if (ch !== '\uE000' && ch !== '\uE001' && ch !== '.' && ch !== '/' && ch !== '\\') return false;
+  return true;
+};
+// The program positions of a text that an expansion or a glob fills alone: the first word of a statement after its assignments and shell words, the first two
+// operands of a wrapper (flock /dev/null "$a$b" runs "$a$b"; options and a number aside) and the command after a find -exec action. An expansion in an argument is
+// no program (echo $HOME, ls "$DIR" pass), and a launcher that is not in WRAPPERS is not read.
+const expansionProgramDenial = (raw) => {
+  const masked = raw.replace(EXPANSION_SPAN, '\uE000').replace(EXTGLOB_GROUP, '\uE000');
+  for (const statement of statementWords(masked)) {
+    const words = [];
+    for (let i = 0; i < statement.length; i++) {
+      const w = statement[i];
+      if (/^\d*[<>]/.test(w)) { if (/^\d*[<>]+$/.test(w)) i++; continue; } // a redirection; a bare operator takes the next word as its target
+      words.push(w.replace(/\*/g, '\uE000').replace(CLASS_OR_QUESTION, '\uE001'));
+    }
+    const first = words.findIndex((w) => !(/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)));
+    if (first < 0) continue;
+    if (expansionOnlyWord(words[first])) return EXPANSION_PROGRAM_MESSAGE;
+    if (WRAPPERS.has(base(words[first]))) {
+      let operands = 0;
+      for (let i = first + 1; i < words.length && operands < 2; i++) {
+        if (words[i].startsWith('-') || /^\d+[smhd]?$/.test(words[i])) continue;
+        operands++;
+        if (expansionOnlyWord(words[i])) return EXPANSION_PROGRAM_MESSAGE;
+      }
+    }
+    for (let i = first + 1; i < words.length; i++) if (EXEC_ACTIONS.has(words[i - 1]) && expansionOnlyWord(words[i])) return EXPANSION_PROGRAM_MESSAGE;
+  }
+  return null;
+};
+// A shell that runs a -c text takes its commands from that text, and the guard reads a literal text only: a text with a $ or a backtick is built at run time and is
+// refused, also behind a wrapper or a find -exec action. xargs fills a text in: a shell that xargs starts with a replace option (-I, -i, --replace) runs text that
+// xargs writes, and a shell that xargs starts without a literal -c text runs the input of xargs as its script; both are refused.
+const SHELL_BODY_MESSAGE = 'a shell runs a command text that a variable, a substitution or xargs builds (a -c text with a $ or a backtick, or a shell that xargs starts with a replace option or without a literal -c text), so the guard cannot read the commands it runs; instead write the commands literally after -c, without variables or substitutions, and do not feed a shell with xargs';
+const XARGS_OPTIONS_WITH_ARGUMENT = new Set(['-I', '-n', '-P', '-L', '-d', '-s', '-a', '-E']);
+const SHELL_CALL = /^-[a-z]*c[a-z]*$/;
+// The text of a -c option is the first word after it (bash reads the words after that as its positional parameters), read with the quotes taken off;
+// the here-document bodies are read too, because a body can be written to a file and run. The text of a -c option with a $ or a backtick is refused.
+const shellBodyDenial = (raw) => {
+  for (const words of statementWords(decodeAnsiC(raw), false)) {
+    for (let i = 0; i < words.length; i++) {
+      if (base(words[i]) === 'xargs') {
+        let replace = false;
+        let j = i + 1;
+        for (; j < words.length; j++) {
+          const x = words[j];
+          if (!x.startsWith('-')) { if (WRAPPERS.has(base(x))) continue; break; }
+          if (/^-[A-Za-z0-9]*[Ii]|^--replace/.test(x)) replace = true;
+          if (XARGS_OPTIONS_WITH_ARGUMENT.has(x)) j++;
+        }
+        if (j < words.length && SHELLS.has(base(words[j]))) {
+          const k = words.findIndex((x, n) => n > j && SHELL_CALL.test(x));
+          if (replace || k < 0 || /[$`]/.test(words[k + 1] ?? '')) return SHELL_BODY_MESSAGE;
+        }
+      }
+      if (SHELLS.has(base(words[i]))) {
+        const k = words.findIndex((x, n) => n > i && SHELL_CALL.test(x));
+        if (k >= 0 && /[$`]/.test(words[k + 1] ?? '')) return SHELL_BODY_MESSAGE;
+      }
+    }
+  }
+  return null;
+};
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
@@ -482,7 +621,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name, also through a brace group with a slash
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
-    const program = programDenial(plain); if (program) return program; const anywhere = builtWordDenial(plain); if (anywhere) return anywhere; // a glob or a brace that spells a stop or environment word is refused in any position: echo 1 > /sys/fs/cgroup/cgroup.k?ll writes cgroup.kill // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
+    const program = programDenial(plain) || expansionProgramDenial(joined); if (program) return program; const anywhere = builtWordDenial(plain); if (anywhere) return anywhere; const shell = shellBodyDenial(joined); if (shell) return shell; // a glob or a brace that spells a stop or environment word is refused in any position: echo 1 > /sys/fs/cgroup/cgroup.k?ll writes cgroup.kill // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
   // Every rule above reads the whole text, message included.
