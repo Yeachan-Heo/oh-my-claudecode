@@ -3428,13 +3428,6 @@ async function main() {
       }
     }
 
-    // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
-    const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
-    if (roleBashDeny) {
-      roleBashDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('role-bash-guard', roleBashDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(roleBashDeny, data);
-      return;
-    }
 
     // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is refused.
     const generatedFileDeny = evaluateGeneratedFileGuard(toolName, data, directory);
@@ -3455,6 +3448,13 @@ async function main() {
       }
     }
 
+    // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
+    const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
+    if (roleBashDeny) {
+      roleBashDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('role-bash-guard', roleBashDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(roleBashDeny, data);
+      return;
+    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
