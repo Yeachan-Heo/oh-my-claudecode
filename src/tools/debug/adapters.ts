@@ -222,15 +222,25 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
  */
 export function findExecutable(command: string, cwd: string): string | null {
   if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
-    const path = resolve(cwd, command);
-    return isExecutableFile(path) ? path : null;
+    return firstExecutable(executableNames(resolve(cwd, command)));
   }
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, command);
-    if (isExecutableFile(candidate)) return candidate;
+    const found = firstExecutable(executableNames(join(dir, command)));
+    if (found) return found;
   }
   return null;
+}
+
+/** On Windows a command is a file with one of the PATHEXT extensions (gdb is gdb.exe), so each is tried after the name. */
+function executableNames(path: string): string[] {
+  if (process.platform !== 'win32') return [path];
+  const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+  return [path, ...extensions.map((extension) => path + extension)];
+}
+
+function firstExecutable(candidates: string[]): string | null {
+  return candidates.find(isExecutableFile) ?? null;
 }
 
 function isExecutableFile(path: string): boolean {

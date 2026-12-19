@@ -735,6 +735,17 @@ describe('/dev guard in the pre-tool-enforcer hook', () => {
     }
   });
 
+  it('sends an edit_file call through the /dev guard only with OMC_SHELL_CHECKS=1', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const input = { input: '[/dev/null#ABCD]\nPUT 1.=1:\n+x' };
+    const on = hook(EDIT_FILE, input);
+    expect(on.denied, on.stdout).toBe(true);
+    expect(on.reason).toMatch(/\/dev\/null/);
+    expect(hook(EDIT_FILE, input, { OMC_SHELL_CHECKS: '0' }).denied).toBe(false);
+    expect(hook(EDIT_FILE, input, {}).denied).toBe(false);
+    expect(hook(EDIT_FILE, { input: '[notes.txt#ABCD]\nMV "/dev/null"' }).denied).toBe(true);
+  });
+
   it('denies Write, Edit, MultiEdit and NotebookEdit to /dev/null, and not a write to an ordinary path', () => {
     const calls: Array<[string, Record<string, unknown>]> = [
       ['Write', { file_path: '/dev/null', content: 'x' }],
