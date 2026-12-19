@@ -257,7 +257,9 @@
  *
  * /cut (OMC_CUT_COMMAND=1; unset: off, and the command is not registered). `/cut list` numbers the message groups of the conversation
  * (scripts/lib/message-groups.mjs), `/cut 2-3` selects them, `/cut confirm` removes the selection in a plugin compaction of the user's own: no request to
- * Jev, no built-in summary, and it does not need OMC_JEV. Only that compaction writes a record while the point is off (event `cut`).
+ * Jev, no built-in summary, and it does not need OMC_JEV. Its record (event `cut`) is written only while the compaction point is on: with the point
+ * off, no SessionStart reads the spool, so no record is written there. The host's command event is read as /cut from `cut` or `/cut`, its args as a string
+ * or as a list of words; the host contract for command.run and command.register is not documented by the host and is assumed as the module's own tests pin it.
  *
  * Quiet: no $.ui.log; a toast only with OMC_JEV_COMPACT_TOAST=1. One JSON file per event goes to the
  * spool directory (<state dir>/compaction-spool, $.fs cannot append); the classic SessionStart hook
@@ -4565,14 +4567,20 @@ function parseCutSelection(text, count) {
   return { ids: [...ids].sort((a, b) => a - b) };
 }
 
-async function cutCommand($, e) {
+// The host's command.run event for `cut`. The filter of `on` is a hint only: the handler checks the command name and the switch itself and passes
+// everything else on to the next handler (with the switch unset, /cut is not ours at all). The host's shapes of the event (the command name with or
+// without a leading slash, the args as one string or as an array of words) are read as the same command; the contract itself is not documented by the host.
+async function cutCommand($, e, next) {
+  let on = false;
+  try { on = (await $.env.get('OMC_CUT_COMMAND')) === '1'; } catch { on = false; }
+  if (!on || String(e?.command ?? '').replace(/^\/+/, '') !== 'cut') return next(e);
   const reply = (text) => ({ text, isTextDisplayOnly: true });
   let messages;
   try { messages = await $.session.messages(); } catch { messages = undefined; }
   if (!Array.isArray(messages)) return reply('cut: the conversation could not be read');
   const groups = messageGroups(messages);
   const digest = await groupsDigest(groups);
-  const args = String(e?.args ?? '').trim();
+  const args = (Array.isArray(e?.args) ? e.args.map(String).join(',') : String(e?.args ?? '')).trim();
   const current = session.cut !== undefined && session.cut.digest === digest;
   if (args === 'list') {
     session.cut = { digest, groups };
@@ -4633,7 +4641,8 @@ async function cutCompaction($, e, plan) {
   try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
   let cfg;
   try { cfg = await readConfig($); } catch { cfg = undefined; }
-  if (cfg) {
+  // With the compaction point off no SessionStart reads the spool (afterSessionStart returns at once), so the record would stay there for good: none is written.
+  if (cfg && cfg.mode !== 'off') {
     await writeRecord($, cfg, {
       ts: isoNow(), point: POINT, event: 'cut', session_id: sessionId ?? null, agent_id: null, trigger: e.trigger,
       result: matches ? 'cut' : 'skipped', cut_groups: plan.groups.map((g) => g.id), messages_before: messages.length,

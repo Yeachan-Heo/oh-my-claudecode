@@ -8,6 +8,7 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getConfigPaths } from '../../config/loader.js';
+import { MAX_ARCHIVE_BYTES, MAX_STATE_BYTES } from '../../features/backup/constants.js';
 import {
   CONFIG_PREFIX,
   checkRestoreDestination,
@@ -41,6 +42,19 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Reads an archive as text. A file over MAX_ARCHIVE_BYTES fails before it is read: the archive is held in one string, which V8 cannot make
+ * past about 512 MiB, so a larger one would fail with a generic error.
+ */
+function readArchive(file: string): string {
+  const path = resolve(file);
+  const size = statSync(path).size;
+  if (size > MAX_ARCHIVE_BYTES) {
+    throw new Error(`archive is ${size} bytes, over the archive limit of ${MAX_ARCHIVE_BYTES} bytes`);
+  }
+  return readFileSync(path, 'utf8');
+}
+
 export function resolveBackupLocations(scope: BackupScope = {}): BackupLocations {
   const env = scope.env ?? process.env;
   const config = getConfigPaths(scope.cwd ?? process.cwd());
@@ -72,6 +86,14 @@ export async function backupExportCommand(options: BackupExportOptions): Promise
           'If the state lives in a centralized directory, set OMC_STATE_DIR in the environment of this command',
       );
     }
+    // Checked before anything is encoded: the state over the limit fails at once, with nothing written (see MAX_STATE_BYTES).
+    const stateBytes = files.reduce((sum, file) => sum + file.data.length, 0);
+    if (stateBytes > MAX_STATE_BYTES) {
+      throw new Error(
+        `the files to back up are ${stateBytes} bytes, over the archive limit of ${MAX_STATE_BYTES} bytes; ` +
+          'back up the largest files another way, and leave out --include-logs if the logs are the large part',
+      );
+    }
     const encoded = encodeBackup(
       {
         createdAt: new Date().toISOString(),
@@ -100,7 +122,7 @@ export interface BackupVerifyOptions {
 /** `omc backup verify <file>`: checks the chain, the seal and every record hash; exit code 1 on any failure. */
 export async function backupVerifyCommand(file: string, options: BackupVerifyOptions = {}): Promise<number> {
   try {
-    const parsed = parseBackup(readFileSync(resolve(file), 'utf8'));
+    const parsed = parseBackup(readArchive(file));
     const expected = options.expectedSha256?.toLowerCase();
     if (expected !== undefined && expected !== parsed.archiveSha256) {
       throw new Error(`archive_sha256 is ${parsed.archiveSha256}, not the expected value`);
@@ -126,7 +148,7 @@ export interface BackupRestoreOptions extends BackupScope {
  */
 export async function backupRestoreCommand(file: string, options: BackupRestoreOptions): Promise<number> {
   try {
-    const parsed = parseBackup(readFileSync(resolve(file), 'utf8'));
+    const parsed = parseBackup(readArchive(file));
     const destination = resolve(options.destination);
     checkRestoreDestination(destination, resolveBackupLocations(options).omcRoot);
     if (options.execute !== true) {
@@ -148,7 +170,7 @@ export async function backupRestoreCommand(file: string, options: BackupRestoreO
 function digestsOf(source: string): Map<string, string> {
   const path = resolve(source);
   if (statSync(path).isDirectory()) return digestsOfDirectory(path);
-  return digestsOfArchive(parseBackup(readFileSync(path, 'utf8')));
+  return digestsOfArchive(parseBackup(readArchive(path)));
 }
 
 /**

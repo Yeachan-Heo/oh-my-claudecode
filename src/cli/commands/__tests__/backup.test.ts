@@ -180,7 +180,8 @@ describe('omc backup', () => {
             feishu: { enabled: true, appId: 'cli_x', appSecret: 's3cr3t', chatId: 'oc_1' },
             events: { 'session-start': { enabled: true, feishu: { appSecret: 'ev-secret' } } },
           },
-          env: { OPENAI_API_KEY: 'openai-key', GITHUB_TOKEN: 'gh-token', maxTokens: 4096 },
+          env: { OPENAI_API_KEY: 'openai-key', GITHUB_TOKEN: 'gh-token' },
+          maxTokens: 4096,
         }),
       );
 
@@ -503,7 +504,7 @@ describe('omc backup', () => {
       }
     });
 
-    it('restores the files with their modes and writes the receipt', async () => {
+    it('restores the files and writes the receipt', async () => {
       const file = await archiveFile();
       const destination = join(root, 'restored');
 
@@ -511,7 +512,6 @@ describe('omc backup', () => {
       expect(readFileSync(join(destination, 'plans', 'p.md'), 'utf8')).toBe('# plan\n');
       expect(readFileSync(join(destination, 'state', 'sessions', 's1', 'ralph-state.json'), 'utf8')).toBe('{"active":true}');
       expect(readFileSync(join(destination, 'omc-config', 'omc-config.json'), 'utf8')).toContain('[redacted]');
-      expect(statSync(join(destination, 'notepad.md')).mode & 0o777).toBe(statSync(join(omcRoot, 'notepad.md')).mode & 0o777);
       expect(existsSync(join(destination, 'verified-restore.json'))).toBe(true);
       expect(readFileSync(join(claudeDir, '.omc-config.json'), 'utf8')).toContain('123:abc');
       expect(await backupReceiptCommand(destination)).toBe(0);

@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseJsonc } from '../../utils/jsonc.js';
-import { CONFIG_PREFIX, REDACTED_VALUE, SECRET_KEY_SUFFIX, SECRET_KEYS } from './constants.js';
+import { CONFIG_PREFIX, REDACTED_VALUE, SECRET_KEY_CONTAINS, SECRET_KEY_SUFFIX, SECRET_KEYS } from './constants.js';
 import type { BackupFile, BackupLocations, CollectOptions } from './types.js';
 
 /** Temporary files written by atomic-write: `.<name>.tmp.<id>`. */
@@ -71,7 +71,7 @@ function walkStateRoot(root: string, relDir: string, options: CollectOptions, ou
 }
 
 function isSecretKey(key: string): boolean {
-  return SECRET_KEYS.has(key) || SECRET_KEY_SUFFIX.test(key);
+  return SECRET_KEYS.has(key) || SECRET_KEY_SUFFIX.test(key) || SECRET_KEY_CONTAINS.test(key);
 }
 
 /** Replaces every secret value in a parsed configuration document, at any depth. */

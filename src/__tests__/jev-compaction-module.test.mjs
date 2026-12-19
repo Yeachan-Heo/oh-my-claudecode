@@ -5921,7 +5921,6 @@ describe('jev-compaction module: /cut removes chosen message groups from the con
     expect(s.compacts[0].messages.map((m) => m.text)).toEqual(['Task: review the notes', 'look', '', 'Question four', 'answer four']);
     expect(s.fake.calls.fetch).toHaveLength(0);
     expect(s.next.seen).toHaveLength(0);
-    expect(s.fake.records().find((r) => r.event === 'cut')).toMatchObject({ point: 'compaction', cut_groups: [2, 3] });
     expect(await s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: s.rows }), s.next)).toBe(SUMMARY);
   });
 

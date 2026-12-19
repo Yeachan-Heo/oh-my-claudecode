@@ -6,10 +6,12 @@
  * Two opt-in additions come in as options of maskJevState: the user's own private paths (hidePaths, from
  * jev-private-paths.mjs) and secrets written in prose (prose, from secretProseMask here).
  *
- * No Node imports and no Node APIs, like jev-mask.mjs. The first part of SECRET_PATH is a copy of the
- * expression in hooks/jev-compaction.mjs (a hooks module may import only plain files of its plugin, and the
- * test of that module pins its imports); src/__tests__/jev-state-mask.test.mjs checks that everything the
- * compaction expression catches is caught here too.
+ * No Node imports and no Node APIs, like jev-mask.mjs. The first part of SECRET_PATH is the expression of
+ * hooks/jev-compaction.mjs in a bounded form: the same alternatives, with each anchor read first and its prefix
+ * bounded (boundedBefore), so the scan does not backtrack from every boundary. It is not a textual copy any more
+ * (a hooks module may import only plain files of its plugin, and the test of that module pins its imports).
+ * src/__tests__/jev-state-mask-lexer.test.mjs pins that both forms match the same strings, and
+ * src/__tests__/jev-state-mask.test.mjs checks that everything the compaction expression catches is caught here too.
  */
 
 import { maskPrivateKeys, maskSecrets } from './jev-mask.mjs';
