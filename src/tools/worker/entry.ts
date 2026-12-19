@@ -16,10 +16,6 @@ type Task = (payload: unknown) => unknown;
 
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
-  sqlite: (payload) => {
-    const { operation, engines } = payload as { operation: SqliteOperation; engines?: SqliteEngine[] };
-    return runSqliteOperation(operation, engines);
-  },
   // Spins for payload.ms milliseconds: lets the time limit be checked. With payload.pidFile it first writes its process id
   // there, so a test can see whether the process still exists.
   busy: (payload) => {
@@ -32,6 +28,15 @@ const TASKS: Record<string, Task> = {
     return null;
   },
 };
+
+// Only the child process runs the sqlite task. A worker thread cannot be stopped while native SQLite code runs, so a query
+// that never ends would keep the thread.
+if (isMainThread) {
+  TASKS.sqlite = (payload) => {
+    const { operation, engines } = payload as { operation: SqliteOperation; engines?: SqliteEngine[] };
+    return runSqliteOperation(operation, engines);
+  };
+}
 
 type Reply = { ok: true; value: unknown } | { ok: false; error: string };
 
