@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -883,6 +884,29 @@ deepinit_manifest(action="check")
 ```
 
 Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable incremental AGENTS.md regeneration instead of full re-scans.
+
+---
+
+## GitHub
+
+Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+
+### Tool
+
+#### `github_view`
+
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name`; without it, the repository of the working directory is used. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments. `refresh: true` skips the stored view.
+
+The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
+
+Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the gh credentials (`GH_TOKEN`, `GITHUB_TOKEN`, the enterprise variants and the gh `hosts.yml`), so a view read with one account is not returned for another. Without any of these, nothing is stored.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
 
 ---
 

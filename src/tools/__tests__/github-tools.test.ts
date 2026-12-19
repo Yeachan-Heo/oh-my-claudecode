@@ -1,0 +1,334 @@
+/**
+ * github_view (OMC_ENABLE_TOOLS=github): the text of an issue, a pull request or a pull request diff through the gh CLI,
+ * with a private memory of the views. The gh binary is replaced by a script in PATH that logs every call it gets.
+ */
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { delimiter, join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+interface ToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
+
+interface GithubTool {
+  name: string;
+  annotations?: { openWorldHint?: boolean };
+  handler: (args: unknown) => Promise<ToolResult>;
+}
+
+const IS_WINDOWS = process.platform === 'win32';
+const T0 = Date.parse('2026-12-18T12:00:00Z');
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SAVED_CWD = process.cwd();
+
+const TOUCHED_ENV = [
+  'PATH',
+  'CLAUDE_PLUGIN_DATA',
+  'GH_CONFIG_DIR',
+  'XDG_CONFIG_HOME',
+  'GH_HOST',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+  'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
+  'OMC_GITHUB_CACHE_HARD_TTL_SEC',
+  'FAKE_GH_LOG',
+  'FAKE_GH_FAIL',
+  'FAKE_GH_BODY_BYTES',
+] as const;
+const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
+
+// The gh stand-in: it logs its arguments as one JSON line, then answers the calls that the tool makes.
+const FAKE_GH = `#!${process.execPath}
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
+const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
+if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
+if (args[0] === 'repo' && args[1] === 'view') {
+  if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
+  process.stdout.write(fs.readFileSync('repo.txt', 'utf8'));
+} else if (args[0] === 'issue' && args[1] === 'view') {
+  const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
+  const body = size > 0 ? 'x'.repeat(size) : 'issue body';
+  process.stdout.write('Issue ' + args[2] + '\\n' + body + '\\n' + (args.includes('--comments') ? 'issue comment\\n' : ''));
+} else if (args[0] === 'pr' && args[1] === 'view') {
+  process.stdout.write('PR ' + args[2] + '\\npr body\\n' + (args.includes('--comments') ? 'pr comment\\n' : ''));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  process.stdout.write('diff --git a/f b/f\\n+added\\n');
+} else if (args[0] === 'api') {
+  // Two pages, each a JSON array, written one after the other as gh --paginate does.
+  process.stdout.write('[{"path":"f.ts","line":3,"user":{"login":"x"},"body":"a][b"}]');
+  process.stdout.write('[{"path":"g.ts","original_line":5,"user":{"login":"y"},"body":"c\\\\nd"}]');
+} else {
+  fail('gh: unexpected call');
+}
+`;
+
+let root: string;
+let logPath: string;
+let cacheDir: string;
+let tool: GithubTool;
+
+const calls = (): string[][] =>
+  existsSync(logPath)
+    ? readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[])
+    : [];
+const callsOf = (command: string): string[][] => calls().filter((args) => args[0] === command);
+const textOf = (result: ToolResult): string => result.content[0].text;
+const firstLine = (result: ToolResult): string => textOf(result).split('\n')[0];
+const cachedFiles = (): string[] => (existsSync(cacheDir) ? readdirSync(cacheDir) : []);
+const issue1 = { kind: 'issue', number: 1, repo: 'a/b' };
+
+async function loadTool(): Promise<GithubTool> {
+  vi.resetModules();
+  const { buildOptInTools } = await import('../opt-in-tools.js');
+  const found = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view');
+  if (!found) throw new Error('github_view is not registered with OMC_ENABLE_TOOLS=github');
+  return found as unknown as GithubTool;
+}
+
+describe.skipIf(IS_WINDOWS)('github_view', () => {
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), 'omc-github-view-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
+    logPath = join(root, 'gh-calls.log');
+    cacheDir = join(root, 'plugin-data', 'github-cache');
+    const ghConfig = join(root, 'gh-config');
+    mkdirSync(ghConfig);
+    writeFileSync(join(ghConfig, 'hosts.yml'), 'github.com:\n  user: tester\n');
+    const work = join(root, 'work');
+    mkdirSync(work);
+    writeFileSync(join(work, 'repo.txt'), 'a/b\n');
+    process.chdir(work);
+
+    process.env.PATH = `${bin}${delimiter}${savedEnv.get('PATH') ?? ''}`;
+    process.env.FAKE_GH_LOG = logPath;
+    process.env.CLAUDE_PLUGIN_DATA = join(root, 'plugin-data');
+    process.env.GH_CONFIG_DIR = ghConfig;
+    process.env.GH_TOKEN = 'token-one';
+    for (const name of [
+      'XDG_CONFIG_HOME',
+      'GH_HOST',
+      'GITHUB_TOKEN',
+      'GH_ENTERPRISE_TOKEN',
+      'GITHUB_ENTERPRISE_TOKEN',
+      'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
+      'OMC_GITHUB_CACHE_HARD_TTL_SEC',
+      'FAKE_GH_FAIL',
+      'FAKE_GH_BODY_BYTES',
+    ]) {
+      delete process.env[name];
+    }
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+    tool = await loadTool();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    process.chdir(SAVED_CWD);
+    for (const [name, value] of savedEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('calls gh once for two identical issue views and marks the second one as stored', async () => {
+    const first = await tool.handler(issue1);
+    const second = await tool.handler(issue1);
+    expect(calls()).toEqual([['issue', 'view', '1', '--repo', 'a/b']]);
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(firstLine(second)).toBe('Cached: 0s ago');
+    expect(textOf(second)).toContain('Issue 1');
+  });
+
+  it('returns a stored view past the soft TTL at once and refreshes it once in the background', async () => {
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + 301_000);
+    const [a, b] = await Promise.all([tool.handler(issue1), tool.handler(issue1)]);
+    expect(firstLine(a)).toBe('Cached: 5m ago (refreshing in background)');
+    expect(firstLine(b)).toBe('Cached: 5m ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(callsOf('issue')).toHaveLength(2);
+    expect(firstLine(await tool.handler(issue1))).toBe('Cached: 0s ago');
+  });
+
+  it('reads the soft TTL from OMC_GITHUB_CACHE_SOFT_TTL_SEC', async () => {
+    process.env.OMC_GITHUB_CACHE_SOFT_TTL_SEC = '10';
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + 11_000);
+    const stale = await tool.handler(issue1);
+    expect(firstLine(stale)).toBe('Cached: 11s ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+  });
+
+  it('fetches again past the hard TTL', async () => {
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + 8 * DAY_MS);
+    const again = await tool.handler(issue1);
+    expect(firstLine(again)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('removes the stored views past the hard TTL on the next call', async () => {
+    await tool.handler(issue1);
+    expect(cachedFiles()).toHaveLength(1);
+    process.env.GH_TOKEN = 'token-two';
+    vi.setSystemTime(T0 + 8 * DAY_MS);
+    await tool.handler(issue1);
+    expect(cachedFiles()).toHaveLength(1);
+  });
+
+  it('calls gh again when GH_TOKEN changes and does not hand out the view of the first account', async () => {
+    await tool.handler(issue1);
+    process.env.GH_TOKEN = 'token-two';
+    const second = await tool.handler(issue1);
+    expect(firstLine(second)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('keeps the token out of the stored view', async () => {
+    await tool.handler(issue1);
+    expect(cachedFiles().length).toBeGreaterThan(0);
+    for (const file of cachedFiles()) {
+      expect(readFileSync(join(cacheDir, file), 'utf8')).not.toContain('token-one');
+    }
+  });
+
+  it('calls gh again when hosts.yml changes', async () => {
+    await tool.handler(issue1);
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), 'github.com:\n  user: other\n');
+    const second = await tool.handler(issue1);
+    expect(firstLine(second)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('fetches live every time and stores nothing without a credential source', async () => {
+    delete process.env.GH_TOKEN;
+    rmSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'));
+    const first = await tool.handler(issue1);
+    const second = await tool.handler(issue1);
+    expect(firstLine(first)).toBe('Cache disabled; fetched live');
+    expect(firstLine(second)).toBe('Cache disabled; fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it('resolves the repository once per working directory and keys the views by it', async () => {
+    const workB = join(root, 'work-b');
+    mkdirSync(workB);
+    writeFileSync(join(workB, 'repo.txt'), 'c/d\n');
+    await tool.handler({ kind: 'issue', number: 1 });
+    await tool.handler({ kind: 'issue', number: 1 });
+    process.chdir(workB);
+    await tool.handler({ kind: 'issue', number: 1 });
+    expect(callsOf('repo')).toHaveLength(2);
+    expect(callsOf('issue')).toEqual([
+      ['issue', 'view', '1', '--repo', 'a/b'],
+      ['issue', 'view', '1', '--repo', 'c/d'],
+    ]);
+    expect(cachedFiles()).toHaveLength(2);
+  });
+
+  it('answers an error that asks for repo when gh cannot resolve the repository, and calls no view', async () => {
+    const empty = join(root, 'no-repo');
+    mkdirSync(empty);
+    process.chdir(empty);
+    const result = await tool.handler({ kind: 'issue', number: 1 });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/pass repo as owner\/name/);
+    expect(callsOf('issue')).toHaveLength(0);
+  });
+
+  it('reads the review comments of a pull request only with comments true, and keeps that view apart', async () => {
+    const withComments = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
+    expect(calls()).toEqual([
+      ['pr', 'view', '2', '--repo', 'a/b', '--comments'],
+      ['api', 'repos/a/b/pulls/2/comments', '--paginate'],
+    ]);
+    expect(textOf(withComments)).toContain('f.ts:3 x: a][b');
+    expect(textOf(withComments)).toContain('g.ts:5 y: c d');
+    await tool.handler({ kind: 'pr', number: 2, repo: 'a/b' });
+    expect(calls()).toHaveLength(3);
+    expect(calls()[2]).toEqual(['pr', 'view', '2', '--repo', 'a/b']);
+  });
+
+  it('asks for a pull request diff without colour', async () => {
+    const result = await tool.handler({ kind: 'pr-diff', number: 3, repo: 'a/b' });
+    expect(calls()).toEqual([['pr', 'diff', '3', '--repo', 'a/b', '--color', 'never']]);
+    expect(textOf(result)).toContain('+added');
+  });
+
+  it('refuses a repo that is not owner/name, and a number that is not a positive integer, before gh runs', async () => {
+    const badRepo = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b; rm -rf x' });
+    const badNumber = await tool.handler({ kind: 'issue', number: 1.5, repo: 'a/b' });
+    expect(badRepo.isError).toBe(true);
+    expect(badNumber.isError).toBe(true);
+    expect(calls()).toEqual([]);
+  });
+
+  it('puts the freshness note on the first line, before the framed untrusted text', async () => {
+    const result = await tool.handler(issue1);
+    const text = textOf(result);
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(text.indexOf('--- UNTRUSTED CLI RESPONSE (github_view')).toBeGreaterThan(0);
+    expect(text.indexOf('--- END UNTRUSTED CLI RESPONSE ---')).toBeGreaterThan(text.indexOf('Issue 1'));
+  });
+
+  it('caps the whole result at 40 KB, the frame included', async () => {
+    process.env.FAKE_GH_BODY_BYTES = '100000';
+    const result = await tool.handler(issue1);
+    expect(Buffer.byteLength(textOf(result))).toBeLessThanOrEqual(40 * 1024);
+    expect(textOf(result)).toMatch(/bytes cut/);
+  });
+
+  it('stores views in a 0700 directory as 0600 files', async () => {
+    await tool.handler(issue1);
+    expect(cachedFiles()).toHaveLength(1);
+    expect(statSync(cacheDir).mode & 0o777).toBe(0o700);
+    for (const file of cachedFiles()) {
+      expect(statSync(join(cacheDir, file)).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('answers an error and stores nothing when gh fails', async () => {
+    process.env.FAKE_GH_FAIL = '1';
+    const result = await tool.handler(issue1);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('simulated failure');
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it('reports a failed background refresh on stderr only and keeps serving the stored view', async () => {
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await tool.handler(issue1);
+    process.env.FAKE_GH_FAIL = '1';
+    vi.setSystemTime(T0 + 301_000);
+    const stale = await tool.handler(issue1);
+    expect(stale.isError).toBeFalsy();
+    expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
+    await vi.waitFor(() => expect(stderr).toHaveBeenCalledWith(expect.stringMatching(/background refresh/)));
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('skips the stored view when refresh is true and stores the new one', async () => {
+    await tool.handler(issue1);
+    const again = await tool.handler({ ...issue1, refresh: true });
+    expect(firstLine(again)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('is an open-world tool', () => {
+    expect(tool.annotations).toEqual({ openWorldHint: true });
+  });
+});
