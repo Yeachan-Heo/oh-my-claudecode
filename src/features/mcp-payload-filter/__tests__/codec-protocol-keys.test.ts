@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createTermMatcher, decodeValue, encodeValue } from '../codec.js';
+import { createTermMatcher, encodeValue } from '../codec.js';
 
 // The codec never rewrites a protocol key (a word of the MCP messages, see MCP_PROTOCOL_WORDS). It filters the values and
 // the other keys. A term inside a protocol word is reported when the config loads; a value that equals one is still filtered.
