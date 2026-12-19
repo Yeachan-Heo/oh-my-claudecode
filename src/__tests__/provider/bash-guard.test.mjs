@@ -345,6 +345,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const no = ['kill -9 1', 'kill 1', 'kill 0', 'kill -9 -1', 'kill 4294967295', 'kill -9 4294967297', 'kill 4294967296', 'kill 99999999999', 'kill 12345678', 'kill 4242 1', 'kill 4242 -1', 'kill 4242;', 'kill 4242 && ls', 'kill 4242 | cat', 'kill 4242 > out', 'kill $x', 'kill 4242 $x', 'ls; kill 4242', 'kill -s 4242', 'kill -9 4242 # note', `${KILL_CHANNEL}; kill 4242`, `omc team api send-message --input "$(kill 1)"`, `omc team api send-message --input '{}' --json && kill 4242`, 'tmux ls; kill 4242', 'tmux ls | head', 'tmux show-environment'];
     expect(refusedOf(no)).toEqual([]);
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
+    expect(why('kill 12345678')).toMatch(/from 2 to 9999999/); // the refusal names the bound it enforces
   });
   it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {
     const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
