@@ -459,12 +459,22 @@ export function formatAskUserQuestion(payload: NotificationPayload): string {
 }
 
 /**
+ * Wraps arbitrary text in a code block. Script output is plain text, and a single
+ * `_` or `*` makes Telegram's Markdown mode reject the whole message; a run of
+ * three backticks inside the text would close the block, so it is neutralised.
+ */
+function fenceCronText(text: string): string {
+  return ["```", text.replace(/`{3,}/g, (run) => "'".repeat(run.length)), "```"].join("\n");
+}
+
+/**
  * Format the output of a scheduled cron script.
- * The job name is the session id without its `cron:` prefix.
+ * The job name is the session id without its `cron:` prefix. The output, which
+ * also carries a failure alert, is fenced as code.
  */
 export function formatCronOutput(payload: NotificationPayload): string {
   const job = payload.sessionId.replace(/^cron:/, "");
-  const lines = [`**cron ${job}**`, "", payload.cronOutput ?? "", "", buildFooter(payload, true)];
+  const lines = [`**cron ${job}**`, "", fenceCronText(payload.cronOutput ?? ""), "", buildFooter(payload, true)];
   return lines.join("\n");
 }
 

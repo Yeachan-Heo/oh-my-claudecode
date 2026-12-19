@@ -307,6 +307,15 @@ function validateOutgoingContracts(
           `human-ask node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route timeout`,
         );
       }
+      // Only the scheduler's node-result path arrives a branch token at a join;
+      // an answer or an expiry would create the join activation without a cohort.
+      for (const edge of edges) {
+        if (nodes.get(edge.to)?.kind === "join") {
+          issues.push(
+            `human-ask node ${node.id} must not point at join ${edge.to}: an answer or expiry would skip the join's branch accounting`,
+          );
+        }
+      }
       continue;
     }
     if (node.kind === "join") {

@@ -34,11 +34,12 @@ import type {
 } from "../types.js";
 import {
   assertSafeContainedFileName,
+  createOperationFileExclusively,
   readOperationFileNoFollow,
   withContainedSubdirectoryOperations,
   writeOperationFileAtomically,
 } from "./safe-fs.js";
-import { publishAnswerFiles, sourceFileValue } from "./human-ask-files.js";
+import { publishAnswerFiles, removePublishedFiles, sourceFileValue } from "./human-ask-files.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 import type { DirectoryOperations } from "./contained-fd.js";
@@ -378,6 +379,11 @@ export function writeApprovalDecision(
     throw new Error(`unknown run "${runId}" (no run directory under ${runsRoot})`);
   }
   const runDir = resolveRunDirHandle(runsRoot, runId);
+  // A plain decision on a human-ask question would be ignored by its poll and
+  // block the real answer as "already answered": refuse it here.
+  if (readPendingRecord(runDir, activationId)?.kind === "answer") {
+    throw new Error(`question "${activationId}" in run "${runId}" is a human-ask question: use approvals answer`);
+  }
   const record: ApprovalDecisionRecord = {
     decision,
     decided_at: new Date().toISOString(),
@@ -478,7 +484,8 @@ export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanA
  * Record a person's answer to a pending question (`omc graph approvals answer`).
  * The answer is checked against the question's fields before anything is
  * written: a refused answer leaves no decision file and keeps the question open.
- * Published files are copied into the run directory before the decision lands.
+ * Published files are copied into the run directory before the decision lands;
+ * when the decision then loses a race, those copies are removed again.
  */
 export function writeHumanAnswer(options: {
   readonly runsRoot: string;
@@ -503,6 +510,11 @@ export function writeHumanAnswer(options: {
     options.input,
     sourceFileValue(options.projectRoot, runDir.path),
   );
+  const alreadyAnswered = (): Error =>
+    new Error(`question "${options.activationId}" in run "${options.runId}" is already answered`);
+  // The first answer stands. Refused before anything is copied, so a second
+  // answer never replaces the files the first answer points at.
+  if (hasAnswerDecision(runDir, options.activationId)) throw alreadyAnswered();
   const answer = publishAnswerFiles(runDir, options.activationId, checked, pending.publish ?? []);
   const record: AnswerDecisionRecord = {
     kind: "answer",
@@ -510,18 +522,43 @@ export function writeHumanAnswer(options: {
     decided_at: new Date().toISOString(),
     ...(options.decidedBy !== undefined ? { decided_by: options.decidedBy } : {}),
   };
-  withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
-    // The first answer stands: a second one must not replace it before the runner polls.
-    if (operations.readDir().includes(artifactFileName(options.activationId))) {
-      throw new Error(`question "${options.activationId}" in run "${options.runId}" is already answered`);
-    }
-    writeOperationFileAtomically(
-      operations,
-      artifactFileName(options.activationId),
-      `${JSON.stringify(record, null, 2)}\n`,
-    );
-  });
+  try {
+    withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
+      const fileName = artifactFileName(options.activationId);
+      // A plain or malformed decision file is not an answer: it is replaced.
+      if (operations.readDir().includes(fileName) && !isAnswerIn(operations, fileName)) {
+        operations.unlink(fileName);
+      }
+      try {
+        // Exclusive create: of two racing answers, only one lands.
+        createOperationFileExclusively(operations, fileName, `${JSON.stringify(record, null, 2)}\n`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw alreadyAnswered();
+        throw error;
+      }
+    });
+  } catch (error) {
+    removePublishedFiles(runDir, answer, pending.publish ?? []);
+    throw error;
+  }
   return record;
+}
+
+/** True when the question already has an answer decision (a plain decision file does not count). */
+function hasAnswerDecision(runDir: RunDirHandle, activationId: string): boolean {
+  return withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) =>
+    isAnswerIn(operations, artifactFileName(activationId)),
+  ) ?? false;
+}
+
+function isAnswerIn(operations: DirectoryOperations, fileName: string): boolean {
+  if (!operations.readDir().includes(fileName)) return false;
+  try {
+    const parsed = parseDecisionArtifact(readOperationFileNoFollow(operations, fileName));
+    return parsed !== null && isAnswerDecision(parsed);
+  } catch {
+    return false;
+  }
 }
 
 /**

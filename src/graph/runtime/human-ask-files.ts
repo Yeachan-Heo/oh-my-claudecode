@@ -5,7 +5,7 @@
  * one cap per run, and sweeping the run directory (`omc graph gc`) removes them.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
@@ -95,6 +95,8 @@ export function publishAnswerFiles(
     return [{ field, file: value }];
   });
   if (sources.length === 0) return answer;
+  // Per attempt: a racing answer can never overwrite these copies under the one that wins.
+  const attempt = randomBytes(6).toString("hex");
 
   withContainedSubdirectoryOperations(
     runDir,
@@ -117,7 +119,7 @@ export function publishAnswerFiles(
             `published files exceed the ${PUBLISH_LIMIT_BYTES} byte limit of this run`,
           );
         }
-        const name = `${activationId}-${field}-${basename(file.path)}`.replace(
+        const name = `${activationId}-${attempt}-${field}-${basename(file.path)}`.replace(
           UNSAFE_NAME_CHARS,
           "_",
         );
@@ -131,6 +133,34 @@ export function publishAnswerFiles(
     { create: true },
   );
   return published;
+}
+
+/**
+ * Removes the copies that `publishAnswerFiles` made for an answer that did not
+ * land (it lost the decision race). Only this answer's own published names are removed.
+ */
+export function removePublishedFiles(
+  runDir: RunDirHandle,
+  answer: GraphHumanAnswer,
+  publish: readonly string[],
+): void {
+  const names = publish.flatMap((field) => {
+    const value = answer[field];
+    return typeof value === "object" ? [basename(value.path)] : [];
+  });
+  if (names.length === 0) return;
+  try {
+    withContainedSubdirectoryOperations(
+      runDir,
+      [ARTIFACTS_DIR],
+      (operations) => {
+        for (const name of names) operations.unlink(name);
+      },
+      { create: false },
+    );
+  } catch {
+    // Best-effort: a leftover copy only costs run-cap space, never a decision.
+  }
 }
 
 /** Lists the run's published artifacts with their digests (empty when there are none). */

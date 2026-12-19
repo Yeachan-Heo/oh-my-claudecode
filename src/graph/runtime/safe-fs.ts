@@ -277,6 +277,39 @@ export function writeOperationFileAtomically(
   operations.sync();
 }
 
+/**
+ * Create one contained artifact with `O_EXCL`: when two writers race, exactly
+ * one creates `name` and the other fails with EEXIST. Contents are written and
+ * fsynced through the descriptor; a failed write removes the partial file. A
+ * reader that polls mid-write sees a truncated JSON prefix, which never parses.
+ */
+export function createOperationFileExclusively(
+  operations: DirectoryOperations,
+  name: string,
+  contents: string | Buffer,
+): void {
+  assertSafeContainedFileName(name);
+  const fd = operations.open(
+    name,
+    fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NONBLOCK ?? 0),
+    0o600,
+  );
+  try {
+    assertPrivateRegularFile(fd, name);
+    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    try { operations.unlink(name); } catch { /* best-effort partial cleanup */ }
+    throw error;
+  }
+  closeSync(fd);
+  operations.sync();
+}
+
 export interface ContainedSubdirectoryOptions {
   /** Create missing components (descriptor-relative). Default: false. */
   readonly create?: boolean;
