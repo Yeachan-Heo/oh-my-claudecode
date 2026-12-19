@@ -224,8 +224,8 @@ describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => 
 
     expect(run.status).toBe(0);
     const context = contextOf(run.stdout) ?? '';
+    expect(context.length).toBeLessThanOrEqual(HOST_LIMIT);
     expect(context).toContain('### Release Notes 1 (project)');
     expect(context).toContain(TRUNCATED);
-    expect(context.length).toBeLessThanOrEqual(HOST_LIMIT);
   });
 });
