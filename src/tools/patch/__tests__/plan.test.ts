@@ -108,4 +108,10 @@ describe('planPatch', () => {
     expect(change.after).toBe('a\nc');
     expect(readFileSync(join(dir, 'nolf.txt'), 'utf8')).toBe('a\nb');
   });
+
+  it('writes the changed line of a CRLF file with CRLF and keeps the other lines as they were', () => {
+    writeFileSync(join(dir, 'win.txt'), 'a\r\nb\r\nc\r\n');
+    const [change] = plan(['*** Update File: win.txt', '@@', ' a', '-b', '+B']);
+    expect(change.after).toBe('a\r\nB\r\nc\r\n');
+  });
 });
