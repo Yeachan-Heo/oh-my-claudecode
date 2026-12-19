@@ -217,8 +217,11 @@ describe('omc pr command', () => {
 describe('omc session search --pr', () => {
   it('returns only hits from sessions bound to the pull request', async () => {
     const repo = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-repo-')));
+    const originalCwd = process.cwd();
     try {
       execFileSync('git', ['init', '-q', repo]);
+      // Search trusts the process working tree: a workingDirectory in another repository is replaced.
+      process.chdir(repo);
       const projectDir = join(root, 'claude', 'projects', encodeProjectPath(repo));
       writeTranscript(join(projectDir, 'S1.jsonl'), [
         { sessionId: 'S1', cwd: repo, message: { role: 'assistant', content: 'deploy staging' } },
@@ -241,6 +244,7 @@ describe('omc session search --pr', () => {
       expect(report.results.map((result) => result.sessionId)).toEqual(['S1']);
       expect(report.totalMatches).toBe(1);
     } finally {
+      process.chdir(originalCwd);
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
