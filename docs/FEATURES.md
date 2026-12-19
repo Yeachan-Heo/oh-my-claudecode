@@ -422,11 +422,15 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+Speak requests into a tmux pane and start a turn with a wake word. Everything is off by default.
+
 ### Commands
 
 - `omc voice status`: switch, engine, chosen voice.
 - `omc voice list [limit]`: up to 50 voices, 12 by default.
 - `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
+- `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
+- `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; each wake line runs one `listen` turn. A failed turn is printed at once and the detector keeps running.
 - `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
 
 ### Variables
@@ -439,12 +443,14 @@ const entries = await readLedger(path);
 | `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_WAKE_CMD` | none | Your detector process. It gets `OMC_VOICE_WAKE_TRIGGERS` (JSON) and prints a line per detection. |
 
 The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
 
 ### Implementation
 
-- Modules: `src/voice/` (`tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`); CLI: `src/cli/commands/voice.ts`.
+- Modules: `src/voice/` (`tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
+- Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
 
 ## Jev Task-Size Configuration
 
