@@ -208,6 +208,9 @@ describe('git-guardrails hook', () => {
     ['git -C /tmp -c user.name=agent commit -n -m msg', 'git commit --no-verify'],
     ["sh -c 'git commit --no-verify -m msg'", 'git commit --no-verify'],
     ['echo --no-verify | xargs git commit -m msg', 'git commit --no-verify'],
+    // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
+    ["git commit $'--no-verif\\u0079' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
     ['git push --no-verify origin main', 'git push'],
     ['git push origin main --no-verify', 'git push'],
     // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, a
@@ -829,6 +832,8 @@ describe('git-guardrails hook', () => {
     "git $'status'",
     "echo $'\\x70ush'",
     "git commit -m $'fix\\n\\nbody'",
+    // An undecodable escape in the value of -m is not read as an option word.
+    "git commit -m $'a\\qb'",
     // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
     'echo {fd}>x git push',
     '{ git push --dry-run; }',
@@ -1323,6 +1328,20 @@ describe('git-guardrails hook', () => {
         'guardrail-test',
       );
       expect(result.code).toBe(0);
+    });
+
+    it('does not block git commit --no-verify during an unattended run (opt-in only)', async () => {
+      const dir = await dirWithActiveMode('autopilot', true);
+      for (const command of [
+        'git commit --no-verify -m msg',
+        'git commit -n -m msg',
+        "git commit $'--no-verif\\u0079' -m x",
+        'echo --no-verify | xargs git commit -m msg',
+      ]) {
+        const result = await runHook(command, {}, dir, 'guardrail-test');
+        expect(result.code, command).toBe(0);
+        expect(result.stderr, command).toBe('');
+      }
     });
 
     it('an active mode state still allows safe commands', async () => {
