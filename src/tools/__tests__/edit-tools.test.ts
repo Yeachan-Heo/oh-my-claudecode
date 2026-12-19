@@ -33,7 +33,7 @@ const CASE_SENSITIVE = (() => {
 })();
 
 // The real getSgModule, for the tests that run a step between the read and the write (the parse check is the step before the write).
-const actualSgModule = async () => (await vi.importActual<typeof import('../ast-tools.js')>('../ast-tools.js')).getSgModule();
+const actualGetSgModule = async () => (await vi.importActual<typeof import('../ast-tools.js')>('../ast-tools.js')).getSgModule;
 
 let outside = '';
 
@@ -387,12 +387,12 @@ describe('edit_file reply and write guards', () => {
     writeFileSync(file('b.txt'), '1\n2\n');
     // b.txt changes after the read and before the write, so its snapshot refuses the write. The change is made by the parse
     // check, which runs between the read and the write and is the first call to getSgModule.
-    const realSgModule = await actualSgModule();
+    const realGetSgModule = await actualGetSgModule();
     vi.mocked(getSgModule).mockImplementationOnce(async () => {
       writeFileSync(file('b.txt'), '1\n2\n3\n');
       const later = new Date(Date.now() + 60_000);
       utimesSync(file('b.txt'), later, later);
-      return realSgModule();
+      return realGetSgModule();
     });
     const result = await edit(
       `[a.ts#${snapshotTag('export const a = 1;\n')}]\nPUT 1.=1:\n+export const a = 2;\n[b.txt#${snapshotTag('1\n2\n')}]\nPUT 1.=1:\n+y`,
@@ -407,10 +407,10 @@ describe('edit_file reply and write guards', () => {
     writeFileSync(file('c.ts'), 'export const c = 1;\n');
     writeFileSync(file('b.txt'), '2\n');
     // z.txt appears during the parse check, after the MV target was checked and before the rename.
-    const realSgModule = await actualSgModule();
+    const realGetSgModule = await actualGetSgModule();
     vi.mocked(getSgModule).mockImplementationOnce(async () => {
       writeFileSync(file('z.txt'), 'appeared\n');
-      return realSgModule();
+      return realGetSgModule();
     });
     const result = await edit(
       `[old.txt#${snapshotTag('1\n')}]\nREM\n[c.ts#${snapshotTag('export const c = 1;\n')}]\nPUT 1.=1:\n+export const c = 2;\n[b.txt#${snapshotTag('2\n')}]\nMV z.txt`,
