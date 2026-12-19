@@ -15,8 +15,9 @@
  *
  * The upload flow (the page, the policy, the storage host, the finish request) is not documented by GitHub. Its fields are read
  * from the answers as they are and checked for shape; scripts/pr-evidence-probe.mjs prints the field names of a live answer.
- * Cookies go only to the GitHub origin of the PR. The storage host gets the bytes and no cookie. Stdout and stderr never carry a
- * cookie, a token or a form field value.
+ * The calls to GitHub carry the page's fetch nonce and the Sec-Fetch headers of a same-origin request, and the session cookie follows
+ * the Set-Cookie answers. Cookies go only to the GitHub origin of the PR. The storage host gets the bytes and no cookie. Stdout and
+ * stderr never carry a cookie, a token or a form field value.
  */
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -133,27 +134,60 @@ function readCookie(path) {
   return cookie;
 }
 
-function github(base, cookie, path, init) {
-  return fetch(new URL(path, base), { ...init, headers: { cookie, ...init.headers }, redirect: 'manual' });
+// The web session of one run: the cookie jar of the GitHub origin. GitHub rotates _gh_sess on its answers, so each Set-Cookie
+// replaces the value in the jar and the next call sends the newest one.
+function webSession(cookie) {
+  const jar = new Map();
+  for (const pair of cookie.split(';')) {
+    const eq = pair.indexOf('=');
+    if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+  }
+  return jar;
+}
+
+async function github(base, jar, path, init) {
+  const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+  const response = await fetch(new URL(path, base), { ...init, headers: { cookie, ...init.headers }, redirect: 'manual' });
+  for (const setCookie of response.headers.getSetCookie()) {
+    const [pair] = setCookie.split(';');
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    if (value === '') jar.delete(name);
+    else jar.set(name, value);
+  }
+  return response;
+}
+
+// The headers a browser sends with the upload calls of the PR page: the fetch nonce, and the Sec-Fetch set of a same-origin call.
+function uploadHeaders(context) {
+  return {
+    ...(context.nonce ? { 'x-fetch-nonce': context.nonce } : {}),
+    'sec-fetch-site': 'same-origin',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-dest': 'empty',
+  };
 }
 
 // The repository id and the CSRF token of the PR page. A page without them is a page without a web session (a login redirect or a
 // sign-in page), which the caller reports as a blocker.
-async function pageContext(base, cookie, pathName) {
-  const response = await github(base, cookie, pathName, { headers: { accept: 'text/html' } });
+async function pageContext(base, jar, pathName) {
+  const response = await github(base, jar, pathName, { headers: { accept: 'text/html' } });
   const html = await response.text();
   if (!response.ok) throw fail(EXIT.failed, `the PR page answered ${response.status}`);
   const repository = /<meta name="octolytics-dimension-repository_id" content="(\d+)"/.exec(html);
   const tokenInput = /<input\b[^>]*\bname="authenticity_token"[^>]*>/.exec(html);
   const token = tokenInput && /\bvalue="([^"]+)"/.exec(tokenInput[0]);
   if (!repository || !token) throw fail(EXIT.failed, 'the PR page shows no repository id or upload token: the web session is missing or expired');
-  return { repositoryId: repository[1], csrf: token[1] };
+  const nonce = /<meta name="fetch-nonce" content="([^"]+)"/.exec(html);
+  return { repositoryId: repository[1], csrf: token[1], nonce: nonce?.[1] };
 }
 
-async function requestPolicy(base, cookie, context, file) {
-  const response = await github(base, cookie, '/upload/policies/assets', {
+async function requestPolicy(base, jar, context, file) {
+  const response = await github(base, jar, '/upload/policies/assets', {
     method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded', 'x-requested-with': 'XMLHttpRequest' },
+    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded', 'x-requested-with': 'XMLHttpRequest', ...uploadHeaders(context) },
     body: new URLSearchParams({
       name: file.name,
       size: String(file.bytes.length),
@@ -175,7 +209,7 @@ function assertPolicy(policy) {
   const shaped =
     typeof policy?.upload_url === 'string' &&
     typeof policy.form === 'object' && policy.form !== null &&
-    typeof policy.asset?.id === 'string' &&
+    ((typeof policy.asset?.id === 'string' && policy.asset.id !== '') || Number.isSafeInteger(policy.asset?.id)) &&
     typeof policy.asset_upload_authenticity_token === 'string';
   if (!shaped) throw fail(EXIT.failed, 'the upload policy has an unexpected shape');
 }
@@ -192,10 +226,10 @@ async function sendBytes(base, policy, file) {
   if (!response.ok) throw fail(EXIT.failed, `the upload answered ${response.status}`);
 }
 
-async function finishAsset(base, cookie, policy) {
-  const response = await github(base, cookie, `/upload/assets/${encodeURIComponent(policy.asset.id)}`, {
+async function finishAsset(base, jar, context, policy) {
+  const response = await github(base, jar, `/upload/assets/${encodeURIComponent(policy.asset.id)}`, {
     method: 'PUT',
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    headers: { accept: 'application/json', 'content-type': 'application/json', ...uploadHeaders(context) },
     body: JSON.stringify({ authenticity_token: policy.asset_upload_authenticity_token }),
   });
   const text = await response.text();
@@ -235,13 +269,13 @@ export async function runPrEvidenceUpload({
     const files = paths.map((path) => resolve(project, path));
     for (const file of files) assertLocation(file, { project, stateRoot: omcStateRoot });
     const evidence = files.map((file) => readEvidence(file, reviewed));
-    const cookie = readCookie(env[COOKIE_FILE]);
-    const context = await pageContext(base, cookie, pathName);
+    const jar = webSession(readCookie(env[COOKIE_FILE]));
+    const context = await pageContext(base, jar, pathName);
     for (const file of evidence) {
-      const policy = await requestPolicy(base, cookie, context, file);
+      const policy = await requestPolicy(base, jar, context, file);
       assertPolicy(policy);
       await sendBytes(base, policy, file);
-      const href = await finishAsset(base, cookie, policy);
+      const href = await finishAsset(base, jar, context, policy);
       stdout.write(`${href}\t${file.name}\t${file.bytes.length}\t${file.type}\n`);
     }
     return EXIT.ok;
@@ -266,10 +300,10 @@ export async function probePrEvidence({
     if (env[SWITCH] !== '1') throw fail(EXIT.switchOff, `set ${SWITCH}=1 to probe the evidence upload`);
     const base = new URL(baseUrl);
     const pathName = pullPath(prUrl, base);
-    const cookie = readCookie(env[COOKIE_FILE]);
-    const context = await pageContext(base, cookie, pathName);
+    const jar = webSession(readCookie(env[COOKIE_FILE]));
+    const context = await pageContext(base, jar, pathName);
     stdout.write('page: repository id and upload token found\n');
-    const policy = await requestPolicy(base, cookie, context, { name: 'probe.txt', type: 'text/plain', bytes: Buffer.alloc(0) });
+    const policy = await requestPolicy(base, jar, context, { name: 'probe.txt', type: 'text/plain', bytes: Buffer.alloc(0) });
     stdout.write(`policy keys: ${Object.keys(policy ?? {}).sort().join(', ')}\n`);
     stdout.write(`asset keys: ${Object.keys(policy?.asset ?? {}).sort().join(', ')}\n`);
     stdout.write(`form keys: ${Object.keys(policy?.form ?? {}).sort().join(', ')}\n`);

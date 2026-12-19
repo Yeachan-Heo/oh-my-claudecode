@@ -93,21 +93,24 @@ function readSeq(path) {
 
 /**
  * Next sequence number for a source, strictly increasing across concurrent hook
- * processes and restarts: read, increment and persist under the state-file lock.
- * Herdr ignores a report whose seq is not above the last accepted one, so an
- * in-memory counter would reset on every short-lived hook process.
+ * processes and restarts. Herdr ignores a report whose seq is not above the last
+ * accepted one, so an in-memory counter would reset on every short-lived hook
+ * process. Every value is timestamp-scale (never below the clock), so a value
+ * issued without the lock still sorts above the persisted values before it.
  */
 export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE) {
   const path = herdrSeqPath(stateRoot, source);
+  const candidate = () => Math.max(readSeq(path) + 1, Date.now());
   mkdirSync(dirname(path), { recursive: true });
-  const locked = withStateFileLockSync(path, () => {
-    const next = readSeq(path) + 1;
-    atomicWriteFileSync(path, `${JSON.stringify({ seq: next, updated_at: new Date().toISOString() })}\n`);
-    return next;
+  let persisted;
+  withStateFileLockSync(path, () => {
+    persisted = candidate();
+    atomicWriteFileSync(path, `${JSON.stringify({ seq: persisted, updated_at: new Date().toISOString() })}\n`);
   });
-  if (locked.value !== undefined) return locked.value;
-  // Lock contention: never drop the report and never go below the persisted value.
-  return Math.max(readSeq(path) + 1, Date.now());
+  // Written under the lock; a failed release after the write still leaves a valid, unsent value.
+  if (persisted !== undefined) return persisted;
+  // Lock contention: the report is not dropped. Nothing is persisted, so the next locked call takes the clock again.
+  return candidate();
 }
 
 /**

@@ -1102,8 +1102,10 @@ With the switch on, the existing hooks report, each within a 250 ms budget:
 | UserPromptSubmit | `keyword-detector.mjs` | `working` |
 | PostToolUse | `post-tool-verifier.mjs` | `working` |
 | SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact` |
-| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request only (the registered matcher is `Bash`); other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`) |
+| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`) |
 | Stop | `persistent-mode.mjs` | `working` when the Stop output blocks the stop, `idle` otherwise |
 | SessionEnd | `session-end.mjs` | release the pane when no workflow is active, `idle` otherwise |
 
 **Notification is not registered by default.** `scripts/herdr-report.mjs` reports a Notification (`blocked` for a permission or elicitation prompt, `idle` for an idle prompt). To use it, register it yourself on the Notification event, as with the model overlay. Each matching notification then starts one extra node process, so register it only if you want that report.
+
+**`omc adapt` reads the bridge state.** `omc adapt herdr <op>` and `omc adapt openclaw <op>` print read-only evidence about the two targets, with the ops `probe`, `status`, `envelope` and `doctor`; `--json` prints JSON. For herdr they show the gate, the pane environment, the last seq and the authority record; `doctor` lists the checks that the bridge needs. The command writes nothing and has no environment switch. Any other target or op exits with code 2.
