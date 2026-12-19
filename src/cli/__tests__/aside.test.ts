@@ -79,6 +79,19 @@ describe('omc aside', () => {
     });
   });
 
+  it('finds the binary on PATH when no candidate under HOME holds it', () => {
+    const pathDir = join(ws.root, 'path-bin');
+    const bin = writeArgvAside(join(pathDir, 'aside'), ws.marker);
+    const result = runOmc(['aside', 'exec', 'from path'], { home: ws.home, path: `${pathDir}:/usr/bin:/bin` });
+
+    expect({ status: result.status, argv: parseArgv(result.stdout), ran: existsSync(ws.marker), bin }).toEqual({
+      status: 0,
+      argv: ['exec', 'from path'],
+      ran: true,
+      bin,
+    });
+  });
+
   it('joins a bare prompt into one exec argument', () => {
     writeArgvAside(join(ws.localBin, 'aside'), ws.marker);
     const result = runOmc(['aside', 'zrób', 'coś'], { home: ws.home, path: '/usr/bin:/bin' });

@@ -101,6 +101,29 @@ describe('session start points to a queued import', () => {
     expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
   });
 
+  it('points to the document even when the shell that starts the hook has OMC_TEAM_WORKER set', () => {
+    queue();
+    const previousWorker = process.env.OMC_TEAM_WORKER;
+    process.env.OMC_TEAM_WORKER = 'leaked-from-shell';
+    try {
+      expect(runHook(project, home, stateDir, 'startup')).toContain(join(importsDir, DOCUMENT));
+    } finally {
+      if (previousWorker === undefined) delete process.env.OMC_TEAM_WORKER;
+      else process.env.OMC_TEAM_WORKER = previousWorker;
+    }
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+  });
+
+  it('leaves the marker for the interactive session when a headless claude -p run starts first', () => {
+    queue();
+
+    expect(runHook(project, home, stateDir, 'startup', { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })).not.toContain(join(importsDir, DOCUMENT));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(true);
+
+    expect(runHook(project, home, stateDir, 'startup', { CLAUDE_CODE_ENTRYPOINT: 'cli' })).toContain(join(importsDir, DOCUMENT));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+  });
+
   it('does not point on a resumed session and keeps the marker for the next startup', () => {
     queue();
 
