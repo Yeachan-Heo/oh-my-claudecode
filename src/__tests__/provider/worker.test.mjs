@@ -100,6 +100,27 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     return { dir, home, state, ...p, rows, read, run, runAsync, settingsOf };
   };
 
+  it('(endpoint-split) a worker with worker.baseUrl sends to that address; a live worker gateway takes precedence over it, the interactive gateway does not', async () => {
+    const f = fixture({ worker: { baseUrl: 'https://b.example/anthropic' } });
+    const stub = stubProxyProcess(join(f.dir, 'stub-worker-split'));
+    try {
+      mkdirSync(join(f.state, 'proxy'), { recursive: true });
+      writeFileSync(join(f.state, 'proxy', 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(f.state, 'proxy', 'proxy.port'), '41036\n');
+      const direct = f.run({ ...TEAM });
+      expect(direct.status, direct.stderr).toBe(0);
+      expect(f.settingsOf(direct).env.ANTHROPIC_BASE_URL).toBe('https://b.example/anthropic');
+      mkdirSync(join(f.state, 'proxy-worker'), { recursive: true });
+      writeFileSync(join(f.state, 'proxy-worker', 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(f.state, 'proxy-worker', 'proxy.port'), '41037\n');
+      const gateway = f.run({ ...TEAM });
+      expect(gateway.status, gateway.stderr).toBe(0);
+      expect(f.settingsOf(gateway).env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41037');
+    } finally {
+      await stub.stop();
+    }
+  });
+
   it('(1) not a worker and not a provider process: arguments and env unchanged, claude called', () => {
     const f = fixture();
     const r = f.run({ ANTHROPIC_API_KEY: 'x' }, ['--version']);
