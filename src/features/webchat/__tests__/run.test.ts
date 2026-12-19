@@ -88,6 +88,25 @@ describe('omc webchat run', () => {
     expect(io.log).toHaveBeenCalledWith('Copied code context to clipboard');
   });
 
+  it('does not offer a block whose path is refused, so nothing is asked or written', async () => {
+    writeFileSync(join(root, '.env'), 'SECRET=1\n');
+    let reads = 0;
+    const nextLine = vi.fn(async () => '');
+    const io = fakeIo({
+      readClipboard: () => {
+        reads += 1;
+        return reads === 1 ? '' : `.env\n${FENCE}\nSTOLEN=1\n${FENCE}\n`;
+      },
+      nextLine,
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
+
+    expect(io.log).toHaveBeenCalledWith(expect.stringContaining('path .env refused'));
+    expect(nextLine).not.toHaveBeenCalled();
+    expect(readFileSync(join(root, '.env'), 'utf-8')).toBe('SECRET=1\n');
+  });
+
   it('never asks for confirmation for text without a valid block', async () => {
     const nextLine = vi.fn(async () => '');
     const io = fakeIo({ readClipboard: () => 'hello there', nextLine });

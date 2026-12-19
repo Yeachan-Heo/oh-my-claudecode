@@ -69,6 +69,45 @@ describe('startAiCommentWatch with a tmux sink', () => {
     }
   });
 
+  it('does not send a delivered comment again when lines are inserted above it', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().length === 2);
+
+      writeFileSync(join(repo, 'a.py'), 'import os\n\n# add retry AI!\n');
+      await sleep(400);
+      expect(sentLines()).toHaveLength(2);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('sends a comment again once it has left the file and is written again', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().length === 2);
+
+      writeFileSync(join(repo, 'a.py'), 'done = True\n');
+      await sleep(400);
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().length === 4);
+    } finally {
+      watch.close();
+    }
+  });
+
   it('skips comments in git-ignored files', async () => {
     writeFileSync(join(repo, '.gitignore'), 'ignored.py\n');
     const watch = startAiCommentWatch({

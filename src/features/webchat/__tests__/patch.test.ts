@@ -102,4 +102,21 @@ describe('applyWebchatBlocks', () => {
 
     expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('second\nbeta\n');
   });
+
+  it.each([
+    '.env',
+    '.env.production',
+    'keys/server.pem',
+    'id_rsa',
+    '.git/hooks/pre-commit',
+    '.GIT/hooks/pre-commit',
+    '.Claude/settings.json',
+  ])('refuses to write %s, as the copy path does, and writes nothing', (path) => {
+    writeFileSync(join(root, '.env'), 'SECRET=1\n');
+    const blocks = parseWebchatBlocks(`${path}\n${FENCE}\nCHANGED=1\n${FENCE}\n`);
+
+    expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/refused/);
+    expect(readFileSync(join(root, '.env'), 'utf-8')).toBe('SECRET=1\n');
+    expect(existsSync(join(root, path))).toBe(false);
+  });
 });

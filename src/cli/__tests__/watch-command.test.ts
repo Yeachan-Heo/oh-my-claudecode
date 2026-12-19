@@ -1,5 +1,8 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { watchCommand } from '../commands/watch.js';
+import { channelMcpConfig, watchCommand } from '../commands/watch.js';
 
 describe('omc watch comments', () => {
   let previousWatch: string | undefined;
@@ -56,14 +59,51 @@ describe('omc watch comments', () => {
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('OMC_CHANNEL=1'));
   });
 
-  it('prints an omc-channel entry in .mcp.json form when OMC_CHANNEL=1', async () => {
-    process.env.OMC_CHANNEL = '1';
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    await watchCommand().parseAsync(['comments', '--print-mcp-config'], { from: 'user' });
-    expect(process.exitCode).toBeUndefined();
-    const printed = JSON.parse(String(log.mock.calls[0][0])) as {
-      mcpServers: Record<string, { command: string; args: string[] }>;
-    };
-    expect(printed.mcpServers['omc-channel'].args[0]).toMatch(/channel-mcp\.cjs$/);
+});
+
+describe('channelMcpConfig', () => {
+  let dir: string;
+  let savedArgv: string[];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-channel-config-'));
+    savedArgv = process.argv;
+  });
+
+  afterEach(() => {
+    process.argv = savedArgv;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeBundle(path: string): string {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, '');
+    return path;
+  }
+
+  it('finds the bundle beside the esbuild bundle bridge/cli.cjs', () => {
+    // The bin shim (bin/oh-my-claudecode.js) is argv[1] for the normal installs; it must not decide the path.
+    const shim = join(dir, 'bin', 'oh-my-claudecode.js');
+    mkdirSync(dirname(shim), { recursive: true });
+    writeFileSync(shim, '');
+    process.argv = [process.execPath, shim];
+    const bundle = writeBundle(join(dir, 'bridge', 'channel-mcp.cjs'));
+
+    expect(channelMcpConfig(join(dir, 'bridge'))).toEqual({
+      mcpServers: { 'omc-channel': { command: process.execPath, args: [bundle] } },
+    });
+  });
+
+  it('finds the bundle in the package bridge/ from dist/ (three levels below the package root)', () => {
+    const bundle = writeBundle(join(dir, 'bridge', 'channel-mcp.cjs'));
+    writeBundle(join(dir, 'dist', 'cli', 'commands', 'placeholder.js'));
+
+    expect(channelMcpConfig(join(dir, 'dist', 'cli', 'commands'))?.mcpServers['omc-channel'].args).toEqual([bundle]);
+  });
+
+  it('returns null when the bundle is missing', () => {
+    writeBundle(join(dir, 'dist', 'cli', 'commands', 'placeholder.js'));
+
+    expect(channelMcpConfig(join(dir, 'dist', 'cli', 'commands'))).toBeNull();
   });
 });
