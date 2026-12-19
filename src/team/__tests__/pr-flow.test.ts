@@ -381,6 +381,13 @@ describe('PR flow: a task that changed no file completes without a PR line', () 
     expect(completed.ok, JSON.stringify(completed)).toBe(true);
   });
 
+  // The leader installs the worker overlay as the root AGENTS.md of the worktree: that file is not a change the worker made.
+  it('completes a task whose worktree holds only the installed overlay AGENTS.md, without a PR line', async () => {
+    writeFileSync(join(worktreePath, 'AGENTS.md'), 'worker overlay\n');
+    const completed = await complete(await claimed());
+    expect(completed.ok, JSON.stringify(completed)).toBe(true);
+  });
+
   it('refuses a task that left an untracked file in its worktree, without a PR line', async () => {
     writeFileSync(join(worktreePath, 'notes.txt'), 'changed\n');
     const completed = await complete(await claimed());
