@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -129,5 +129,29 @@ describe('omc session import command', () => {
 
     expect(code).toBe(2);
     expect(errors.join('\n')).toContain('Supported:');
+  });
+
+  it('exits 1 with a one-line message, not a stack trace, when the path is a directory', async () => {
+    mkdirSync(join(root, 'a-directory'));
+
+    const code = await sessionImportCommand('a-directory', { cwd: root });
+
+    expect(code).toBe(1);
+    expect(errors.join('\n')).toContain('Not a file: a-directory');
+  });
+
+  it('with --next-session and a pointer that does not fit the startup line, exits 1 and queues nothing, but writes the document', async () => {
+    process.env.OMC_STATE_DIR = join(root, 'd'.repeat(200));
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: root, nextSession: true, json: true });
+
+    const importsDir = resolveOmcPath('imports', root);
+    expect(code).toBe(1);
+    expect(logs).toEqual([]);
+    expect(errors.join('\n')).toContain('would not fit its 300-byte limit');
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+    expect(readdirSync(importsDir).filter((name) => name.endsWith('.md'))).toHaveLength(1);
   });
 });

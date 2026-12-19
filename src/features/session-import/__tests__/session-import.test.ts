@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -522,14 +523,14 @@ describe('session import: redaction of conversation text', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('keeps the words bot, robot and bearer in ordinary prose', () => {
+  it('keeps the words bot and robot in ordinary prose', () => {
     const source = join(root, 'prose.jsonl');
     writeFileSync(
       source,
       rolloutLines([
         SESSION_META,
         mirror('user_message', 'the bot comment says it failed, and the robot arm is idle'),
-        mirror('agent_message', 'the bearer token shape is in the docs, not a secret'),
+        mirror('agent_message', 'the bot token shape is in the docs, not a secret'),
       ]),
     );
 
@@ -537,8 +538,27 @@ describe('session import: redaction of conversation text', () => {
 
     const document = readFileSync(result.documentPath, 'utf8');
     expect(document).toContain('the bot comment says it failed, and the robot arm is idle');
-    expect(document).toContain('the bearer token shape is in the docs, not a secret');
+    expect(document).toContain('the bot token shape is in the docs, not a secret');
     expect(result.redactions).toBe(0);
+  });
+
+  it('masks a bearer value of 8 or more characters in prose, as maskSecrets does, so the word is not kept', () => {
+    const source = join(root, 'bearer-prose.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'we use the bearer authentication scheme'),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('we use the bearer *** scheme');
+    expect(document).not.toContain('authentication');
+    expect(result.redactions).toBe(1);
   });
 
   it('masks the value of an Authorization header with a Bot scheme', () => {
@@ -686,23 +706,95 @@ describe('session import: limits and errors', () => {
     expect(boundDocumentBody(body)).toEqual({ text: body, truncated: false });
   });
 
-  it('stores at most 2048 characters of a quarantined record, with its hash over the whole record', () => {
+  it('stores at most 2048 characters of a quarantined record, with its hash and byte length over the whole record', () => {
     const source = join(root, 'wide-unknown.jsonl');
+    // Spaced words, so the long-identifier rule does not mask the blob and the cut really happens.
+    const unknown = JSON.stringify({ type: 'unknown-kind', blob: 'lorem ipsum '.repeat(1000) });
     // A Claude transcript line first, so the file is detected; the unknown record after it is quarantined.
     writeFileSync(
       source,
       [
         JSON.stringify({ type: 'user', sessionId: 'wide', cwd: '/work/app', message: { role: 'user', content: 'hi' } }),
-        JSON.stringify({ type: 'unknown-kind', blob: 'y'.repeat(10000) }),
+        unknown,
       ].join('\n') + '\n',
     );
 
     const result = importSessionFile(source, { importsDir });
 
     expect(result.quarantined).toBe(1);
-    const quarantined = JSON.parse(readFileSync(result.quarantinePath!, 'utf8').trim()) as { line: string; sha256: string };
+    const quarantined = JSON.parse(readFileSync(result.quarantinePath!, 'utf8').trim()) as {
+      line: string;
+      sha256: string;
+      byteLength: number;
+    };
     expect(quarantined.line.length).toBeLessThanOrEqual(2048);
-    expect(quarantined.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(quarantined.line.length).toBeGreaterThan(2048 - 100);
+    expect(quarantined.sha256).toBe(createHash('sha256').update(unknown).digest('hex'));
+    expect(quarantined.byteLength).toBe(Buffer.byteLength(unknown));
+  });
+
+  it('keeps at most 512 quarantine records in the file, and counts every quarantined record', () => {
+    const source = join(root, 'many-unknown.jsonl');
+    writeFileSync(
+      source,
+      [
+        JSON.stringify({ type: 'user', sessionId: 'many', cwd: '/work/app', message: { role: 'user', content: 'hi' } }),
+        ...Array.from({ length: 600 }, (_, index) => JSON.stringify({ type: 'unknown-kind', n: index })),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.quarantined).toBe(600);
+    expect(readFileSync(result.quarantinePath!, 'utf8').trim().split('\n')).toHaveLength(512);
+  });
+
+  it('keeps at most 100 tool evidence lines for one assistant turn', () => {
+    const source = join(root, 'many-tools.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'run many commands'),
+        ...Array.from({ length: 150 }, (_, index) => ({
+          type: 'response_item',
+          payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['echo', String(index)] }) },
+        })),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const evidence = readFileSync(result.documentPath, 'utf8').split('\n').filter((line) => line.startsWith('  $ '));
+    expect(evidence).toHaveLength(100);
+  });
+
+  it('keeps at most 8 KiB of tool evidence for one assistant turn', () => {
+    const source = join(root, 'long-tools.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'run long commands'),
+        ...Array.from({ length: 40 }, () => ({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'shell',
+            arguments: JSON.stringify({ command: ['echo', 'lorem ipsum '.repeat(25)] }),
+          },
+        })),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const evidence = readFileSync(result.documentPath, 'utf8').split('\n').filter((line) => line.startsWith('  $ '));
+    expect(evidence.length).toBeGreaterThan(0);
+    expect(evidence.length).toBeLessThan(40);
+    expect(evidence.reduce((total, line) => total + line.length - 2, 0)).toBeLessThanOrEqual(8 * 1024);
   });
 
   it('quarantines a corrupt JSONL line with its reason and imports the rest of the conversation', () => {
