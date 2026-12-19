@@ -115,7 +115,6 @@
     "safe-regex": "^2.1.1",
     "tsx": "^4.19.2",
     "vscode-languageserver-protocol": "^3.17.5",
-    "ws": "^8.23.3",
     "zod": "^3.23.8"
   },
   "devDependencies": {
@@ -132,7 +131,8 @@
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.11",
+    "ws": "^8.23.3"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"

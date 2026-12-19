@@ -10,11 +10,11 @@ The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot 
 
 ## Setup
 
-1. Install Chrome or Chromium, Node 20+ and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH. On macOS the launcher also finds the Chrome and Chromium applications in `/Applications`. On Windows it also finds `chrome.exe` on PATH and under Program Files. `enable` and `disable` run `claude`, so `claude.exe` must be on PATH there; the npm `claude.cmd` shim is not run.
+1. Install Chrome or Chromium, Node.js 22 or newer and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH. On macOS the launcher also finds the Chrome and Chromium applications in `/Applications`. On Windows it also finds `chrome.exe` on PATH and under Program Files. `enable` and `disable` run `claude`, so `claude.exe` must be on PATH there; the npm `claude.cmd` shim is not run.
 2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
 3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" enable` registers the server at user scope. Restart Claude Code to load it. Run `enable` again after a plugin update: the registration holds the script path of the installed version.
 
-A plugin install ships no `node_modules`, and the launcher needs none for profiles or for the dialog guard on Node.js 22 and later, which has a global WebSocket. On Node.js 20 and 21 the dialog guard needs the `ws` package, which a plugin install does not have: there `run` starts with no dialog guard, so no dialog is rejected after 300 seconds, and `auto_dismiss` and `auto_accept` do not apply. `enable` still registers the server, and it prints that `ws` is missing.
+A plugin install ships no `node_modules`, and the launcher needs none: profiles and the dialog guard use only Node.js, whose global WebSocket the guard needs. So the launcher requires Node.js 22 or newer. On an older Node.js `enable` and `run` refuse with a message and `doctor` reports it; nothing is registered or started. Install Node.js 22 or newer, then run `enable` again.
 
 - `doctor --deep` also needs `@modelcontextprotocol/sdk`.
 - `enable` and `disable` need no packages.
@@ -48,7 +48,7 @@ Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profi
 
 ## Dialogs
 
-A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answer with `browser_handle_dialog`. Under `must_respond`, an unanswered dialog is rejected after 300 seconds so the page is not stuck forever. This needs the dialog guard, which needs Node.js 22 or later (see Setup). Native windows (file pickers, permission prompts) are not dialogs: answer them with the `browser_handle_dialog` rule when the page offers one, otherwise send Escape.
+A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answer with `browser_handle_dialog`. Under `must_respond`, an unanswered dialog is rejected after 300 seconds so the page is not stuck forever. This needs the dialog guard, which runs on Node.js 22 or newer (see Setup). Native windows (file pickers, permission prompts) are not dialogs: answer them with the `browser_handle_dialog` rule when the page offers one, otherwise send Escape.
 
 ## Safety
 
