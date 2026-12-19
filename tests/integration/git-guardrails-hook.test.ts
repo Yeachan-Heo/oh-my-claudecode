@@ -208,6 +208,10 @@ describe('git-guardrails hook', () => {
     ['git -C /tmp -c user.name=agent commit -n -m msg', 'git commit --no-verify'],
     ["sh -c 'git commit --no-verify -m msg'", 'git commit --no-verify'],
     ['echo --no-verify | xargs git commit -m msg', 'git commit --no-verify'],
+    // The value of -F and --message is the next word, so -n after them is still a flag. -u takes only an attached value, so -n after -um is a flag too.
+    ['git commit -F msg.txt -n', 'git commit --no-verify'],
+    ['git commit --message x --no-verify', 'git commit --no-verify'],
+    ['git commit -um -n', 'git commit --no-verify'],
     // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
     ["git commit $'--no-verif\\u0079' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
     ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
@@ -782,6 +786,11 @@ describe('git-guardrails hook', () => {
     'git log -n 5',
     'git log -n 5 --oneline',
     'git commit -m msg',
+    // The value of -F, --message and -C is the next word, and -S takes only an attached value: none of these words is the flag.
+    'git commit -F -n',
+    'git commit --message --no-verify',
+    'git commit -C -n',
+    'git commit -Sn',
     'echo git commit --no-verify',
     "printf '%s\\n' 'git commit -n'",
     'echo git push',
