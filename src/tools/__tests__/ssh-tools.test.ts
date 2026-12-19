@@ -7,7 +7,7 @@ import { delimiter, join } from 'path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { classifyHostInfo } from '../../lib/ssh-host-info.js';
+import { classifyHostInfo, writeSshHostInfo, type SshHostInfo } from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { sshTools } from '../ssh-tools.js';
 
@@ -157,7 +157,34 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     installFakeSsh("echo 'Host key verification failed.' >&2; exit 255");
     const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('omc ssh add --trust-host');
+    expect(result.content[0].text).toContain('Connect to the host once by hand');
+    expect(result.content[0].text).not.toContain('omc ssh');
+  });
+
+  it('ends stdin so a remote command that reads stdin gets end of file', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh('cat > /dev/null\nprintf "done\\n"');
+    const result = await sshExec.handler({ host: 'prod', command: 'read-all', timeout: 2 });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('done');
+  });
+
+  it('returns the output read so far when it passes 8 MB, and says that ssh was stopped', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh("head -c 9000000 /dev/zero | tr '\\0' 'a'");
+    const result = await sshExec.handler({ host: 'prod', command: 'journalctl' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('output stopped at 8 MB');
+    expect(result.content[0].text).toContain('aaaa');
+  });
+
+  it('returns the output printed before a timeout, with isError', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh("printf 'partial\\n'\nexec sleep 5");
+    const result = await sshExec.handler({ host: 'prod', command: 'slow', timeout: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('timed out');
+    expect(result.content[0].text).toContain('partial');
   });
 
   it('takes the target from the user registry when the project file reuses the name', async () => {
@@ -172,17 +199,30 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
 
 describe('classifyHostInfo', () => {
   it.each([
-    ['linux-gnu|/bin/bash|5.2', 'linux', 'bash'],
-    ['darwin23|/bin/zsh|', 'macos', 'zsh'],
-    ['linux-gnu|/bin/sh|', 'linux', 'sh'],
-    ['linux-gnu|/usr/bin/fish|', 'linux', 'unknown'],
-    ['%OS%|%COMSPEC%|', 'windows', 'cmd'],
-    ['Windows_NT|C:\\Windows\\system32\\cmd.exe|', 'windows', 'cmd'],
-    ['Windows_NT|pwsh.exe|', 'windows', 'powershell'],
-    ['$OSTYPE|$SHELL|$BASH_VERSION', 'windows', 'unknown'],
-    ['', 'unknown', 'unknown'],
+    ['OMC_HOSTINFO|linux-gnu|/bin/bash|5.2', 'linux', 'bash'],
+    ['OMC_HOSTINFO|darwin23|/bin/zsh|', 'macos', 'zsh'],
+    ['OMC_HOSTINFO|linux-gnu|/bin/sh|', 'linux', 'sh'],
+    ['OMC_HOSTINFO|linux-gnu|/usr/bin/fish|', 'linux', 'unknown'],
+    ['OMC_HOSTINFO|%OS%|%COMSPEC%|', 'windows', 'cmd'],
+    ['OMC_HOSTINFO|Windows_NT|C:\\Windows\\system32\\cmd.exe|', 'windows', 'cmd'],
+    ['OMC_HOSTINFO|Windows_NT|pwsh.exe|', 'windows', 'powershell'],
+    ['OMC_HOSTINFO|msys|/usr/bin/bash|5.2', 'windows', 'bash'],
+    ['OMC_HOSTINFO|$OSTYPE|$SHELL|$BASH_VERSION', 'windows', 'unknown'],
   ])('reads %j as %s/%s', (output, os, shell) => {
     expect(classifyHostInfo(output)).toEqual({ os, shell });
+  });
+
+  it('reads the marked line after a login banner', () => {
+    expect(classifyHostInfo('Welcome to Ubuntu on Windows Subsystem\nOMC_HOSTINFO|linux-gnu|/bin/bash|5.2\n')).toEqual({
+      os: 'linux',
+      shell: 'bash',
+    });
+  });
+
+  it('returns undefined when no line carries the marker', () => {
+    expect(classifyHostInfo('Welcome to Ubuntu on Windows Subsystem\n')).toBeUndefined();
+    expect(classifyHostInfo('linux-gnu|/bin/bash|5.2')).toBeUndefined();
+    expect(classifyHostInfo('')).toBeUndefined();
   });
 });
 
@@ -190,6 +230,11 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
   /** A fake ssh that answers the probe command with `probe` and every other command with `hello`. */
   function installProbingSsh(probe: string): void {
     installFakeSsh(`for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf '%s\\n' '${probe}' ;; *) printf 'hello\\n' ;; esac`);
+  }
+
+  /** The host info of the registry entry `prod`, so that no probe runs before the command. */
+  function storeHostInfo(info: SshHostInfo): void {
+    writeSshHostInfo({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 }, info);
   }
 
   function hostInfoFiles(): string[] {
@@ -222,6 +267,20 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(stored).toEqual({ os: 'linux', shell: 'bash' });
   });
 
+  it('stores the host info that follows a login banner, and nothing when the marker is missing', async () => {
+    installFakeSsh(
+      `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf 'Welcome to Ubuntu on Windows Subsystem\\nOMC_HOSTINFO|linux-gnu|/bin/bash|5.2\\n' ;; *) printf 'hello\\n' ;; esac`,
+    );
+    await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
+    rmSync(join(process.env.OMC_HOME as string, 'state'), { recursive: true, force: true });
+    installFakeSsh(
+      `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf 'Welcome to Ubuntu on Windows Subsystem\\n' ;; *) printf 'hello\\n' ;; esac`,
+    );
+    await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(hostInfoFiles()).toHaveLength(0);
+  });
+
   it('keeps the command result when the probe fails, and stores nothing', async () => {
     installFakeSsh(`for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) exit 1 ;; *) printf 'hello\\n' ;; esac`);
     const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
@@ -252,8 +311,24 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(description).toContain('Host keys are checked strictly');
   });
 
+  it('quotes the remote working directory for a POSIX shell on a Windows host', async () => {
+    installProbingSsh('OMC_HOSTINFO|msys|/usr/bin/bash|5.2');
+    await sshExec.handler({ host: 'prod', command: 'ls' });
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/bash']);
+    installFakeSsh('exit 0');
+    await sshExec.handler({ host: 'prod', command: 'ls', cwd: '/c/work dir' });
+    expect(argv().at(-1)).toBe("cd -- '/c/work dir' && ls");
+  });
+
+  it('sets the working directory with Set-Location for a PowerShell host', async () => {
+    storeHostInfo({ os: 'windows', shell: 'powershell' });
+    installFakeSsh('exit 0');
+    await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir'; dir");
+  });
+
   it('quotes the remote working directory for cmd on a Windows host', async () => {
-    installProbingSsh('%OS%|%COMSPEC%|');
+    installProbingSsh('OMC_HOSTINFO|%OS%|%COMSPEC%|');
     await sshExec.handler({ host: 'prod', command: 'dir' });
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
@@ -262,7 +337,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
   });
 
   it('doubles the double quote in a cmd working directory', async () => {
-    installProbingSsh('%OS%|%COMSPEC%|');
+    installProbingSsh('OMC_HOSTINFO|%OS%|%COMSPEC%|');
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'a"b' });
