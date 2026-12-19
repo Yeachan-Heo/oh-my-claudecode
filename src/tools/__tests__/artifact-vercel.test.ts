@@ -23,6 +23,7 @@ let base: string;
 let seen: Seen[];
 let deployment: 'ready' | 'failed';
 let denyProjects: boolean;
+let projectsCreated: number;
 let storeCount: number;
 
 beforeEach(async () => {
@@ -30,6 +31,7 @@ beforeEach(async () => {
   seen = [];
   deployment = 'ready';
   denyProjects = false;
+  projectsCreated = 0;
   storeCount = 0;
   // A fake Vercel REST API: projects, file upload by digest, deployments and their status.
   server = createServer((req, res) => {
@@ -45,7 +47,12 @@ beforeEach(async () => {
         res.end(json === undefined ? '' : JSON.stringify(json));
       };
       if (denyProjects && path === '/v11/projects') return send(403, { error: { message: 'forbidden for this token' } });
-      if (method === 'POST' && path === '/v11/projects') return send(200, { id: 'prj_1' });
+      if (method === 'POST' && path === '/v11/projects') {
+        if (projectsCreated > 0) return send(409, { error: { message: 'a project with this name already exists' } });
+        projectsCreated++;
+        return send(200, { id: 'prj_1' });
+      }
+      if (method === 'GET' && path === '/v9/projects/omc-demo') return send(200, { id: 'prj_1', name: 'omc-demo' });
       if (method === 'POST' && path === '/v2/files') return send(200, {});
       if (method === 'POST' && path === '/v13/deployments') return send(200, deployment === 'ready' ? READY : FAILED);
       if (method === 'GET' && path.startsWith('/v13/deployments/')) return send(200, READY);
@@ -127,6 +134,17 @@ describe('Vercel provider: static publish', () => {
     await publish(vercelEnv({ VERCEL_TEAM_ID: 'team_x' }));
     expect(seen.every((request) => request.url.includes('teamId=team_x'))).toBe(true);
     expect((JSON.parse(readReceipt()) as { target: string }).target).toBe('vercel:team_x');
+  });
+
+  it('adopts the project an earlier failed publish left, so a retry with the same ID succeeds', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    deployment = 'failed';
+    expect((await publish(vercelEnv())).isError).toBe(true);
+    deployment = 'ready';
+    const retried = await publish(vercelEnv());
+    expect(retried.isError).toBe(false);
+    expect(projectsCreated).toBe(1);
+    expect((JSON.parse(readReceipt()) as { state: { projectId: string } }).state.projectId).toBe('prj_1');
   });
 
   it('reports a failed deployment with the Vercel message and writes no receipt', async () => {

@@ -241,6 +241,34 @@ describe('Cloudflare provider: server code, bindings, migrations and crons', () 
     expect(seen.some((request) => request.body.includes('CREATE TABLE notes'))).toBe(false);
   });
 
+  it.each(['./migrations', 'migrations/'])(
+    'applies the migrations in %s and keeps them out of the public files',
+    async (folder) => {
+      writeFiles(join(root, 'site'), {
+        'index.html': 'ok',
+        'artifact.json': JSON.stringify({ server: 'server.js', bindings: [{ name: 'DB', kind: 'sqlite', migrations: [folder] }] }),
+        'server.js': 'export default { fetch: () => new Response("hi") };',
+        'migrations/001_init.sql': 'CREATE TABLE notes (id INTEGER);',
+      });
+      const result = await publish(cfEnv());
+      expect(result.isError).toBe(false);
+      expect(seen.some((request) => request.body.includes("INSERT INTO d1_migrations (name) VALUES ('001_init.sql')"))).toBe(true);
+      const session = seen.find((request) => request.path.endsWith('/assets-upload-session'));
+      expect(Object.keys((JSON.parse(session?.body ?? '{}') as { manifest: object }).manifest)).toEqual(['/index.html']);
+    },
+  );
+
+  it('accepts a server file written as ./server.js', async () => {
+    writeFiles(join(root, 'site'), {
+      'index.html': 'ok',
+      'artifact.json': JSON.stringify({ server: './server.js' }),
+      'server.js': 'export default { fetch: () => new Response("hi") };',
+    });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(false);
+    expect(scriptPut()?.body).toContain('export default worker');
+  });
+
   it('stops before the upload when a migration fails', async () => {
     writeFiles(join(root, 'site'), { ...serverSite(), 'migrations/002_bad.sql': 'BROKEN SQL;' });
     const result = await publish(cfEnv());

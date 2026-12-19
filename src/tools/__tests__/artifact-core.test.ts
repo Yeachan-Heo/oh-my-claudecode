@@ -80,6 +80,12 @@ describe('artifact group registration', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'artifact', OMC_DISABLE_TOOLS: 'artifact' }).map((tool) => tool.name);
     expect(names.some((name) => name.startsWith('artifact_'))).toBe(false);
   });
+
+  it('builds the tool list when an S3 setting is invalid, so the server still starts', () => {
+    const env = { OMC_ENABLE_TOOLS: 'artifact', OMC_ARTIFACT_S3_BUCKET: 'a/b', OMC_ARTIFACT_S3_PUBLIC_BASE_URL: 'x' };
+    expect(() => buildAllTools(env)).not.toThrow();
+    expect(buildAllTools(env).map((tool) => tool.name)).toContain('artifact_publish');
+  });
 });
 
 describe('artifact_publish refusals before any request', () => {
@@ -123,6 +129,16 @@ describe('artifact_publish refusals before any request', () => {
     expect(result.text).toContain('Markdown');
     expect(calls).toEqual([]);
   });
+
+  it.each(['.git/HEAD', '.omc/artifacts/demo.json', '.ssh/config', 'id_ed25519', 'id_ecdsa.pub', '.npmrc'])(
+    'refuses %s before any request',
+    async (path) => {
+      writeFiles(join(root, 'site'), { 'index.html': 'ok', [path]: 'x' });
+      const result = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true });
+      expect(result.isError).toBe(true);
+      expect(calls).toEqual([]);
+    },
+  );
 
   it('refuses a symbolic link', async () => {
     writeFiles(join(root, 'site'), { 'index.html': 'ok' });
@@ -201,6 +217,26 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     expect(listed.text).toContain('fake');
   });
 
+  it('lists a corrupt receipt as unreadable and still lists the others', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    writeFileSync(join(root, '.omc', 'artifacts', 'broken.json'), '{"id":');
+    const listed = await call('artifact_list', {});
+    expect(listed.isError).toBe(false);
+    expect(listed.text).toContain('broken\tunreadable receipt');
+    expect(listed.text).toContain('demo\tfake');
+  });
+
+  it('refuses an id that is not an artifact ID before it reads or deletes any file', async () => {
+    mkdirSync(join(root, 'notes'));
+    const receipt = { id: 'x', provider: 'fake', target: 'fake:one', url: 'https://fake.test/x', objects: ['a'], state: null, updated: 'now' };
+    writeFileSync(join(root, 'notes', 'keep.json'), JSON.stringify(receipt));
+    const deleted = await call('artifact_delete', { id: '../../notes/keep' });
+    expect(deleted.isError).toBe(true);
+    expect(calls).toEqual([]);
+    expect(existsSync(join(root, 'notes', 'keep.json'))).toBe(true);
+  });
+
   it('deletes the artifact objects and its receipt', async () => {
     writeFiles(join(root, 'site'), { 'index.html': 'ok' });
     await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
@@ -242,6 +278,21 @@ describe('artifact.json parser', () => {
 
   it('refuses an unknown key instead of dropping it', () => {
     expect(() => parseArtifactManifest({ spaa: true })).toThrow('spaa');
+  });
+
+  it('reads a server file and a migration folder the same way whatever their spelling', () => {
+    const manifest = parseArtifactManifest({
+      assets: 'dist/',
+      server: './server.js',
+      bindings: [{ name: 'DB', kind: 'sqlite', migrations: ['./migrations/'] }],
+    });
+    expect(manifest.assets).toBe('dist');
+    expect(manifest.server).toBe('server.js');
+    expect(manifest.bindings[0]?.migrations).toEqual(['migrations']);
+  });
+
+  it('refuses a migration folder that is the artifact itself', () => {
+    expect(() => parseArtifactManifest({ bindings: [{ name: 'DB', kind: 'sqlite', migrations: ['.'] }] })).toThrow('migrations');
   });
 
   it('refuses a path that leaves the folder', () => {

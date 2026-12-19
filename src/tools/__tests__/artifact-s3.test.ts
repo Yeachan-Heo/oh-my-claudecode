@@ -178,6 +178,14 @@ describe('S3 provider: configuration and credentials', () => {
     expect(s3Provider({ OMC_ARTIFACT_S3_BUCKET: 'bucket' })).toBeUndefined();
   });
 
+  it('reports an invalid public base URL through the tool result, without any request', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    const result = await publish(s3Env({ OMC_ARTIFACT_S3_PUBLIC_BASE_URL: 'cdn.test' }));
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('OMC_ARTIFACT_S3_PUBLIC_BASE_URL must be an http or https URL');
+    expect(seen).toEqual([]);
+  });
+
   it('signs with the static keys of the profile when the environment has none', async () => {
     const credentials = join(root, 'credentials');
     writeFileSync(credentials, '[default]\naws_access_key_id = AKIDFILE\naws_secret_access_key = filesecret\n');
