@@ -1,10 +1,11 @@
 # Notice: files adapted from qwen-code
 
-The files below are adapted from the `agent-reproduce-align` and
-`agent-reproduce-feature` skills of qwen-code
-(https://github.com/QwenLM/qwen-code), licensed under the Apache License,
-Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Each script keeps
-the upstream path in its header comment.
+The files below are adapted from the `agent-reproduce-align`,
+`agent-reproduce-feature`, `repo-hygiene` and `find-simplifications` skills of
+qwen-code (https://github.com/QwenLM/qwen-code), licensed under the Apache
+License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Each script
+keeps the upstream path in its header comment; the Markdown files are listed
+with their upstream path only.
 
 | Adapted file | Upstream file (`.qwen/skills/`) |
 | --- | --- |
@@ -17,9 +18,14 @@ the upstream path in its header comment.
 | `skills/agent-reproduce-feature/scripts/run_with_mitm.sh` | `agent-reproduce-feature/scripts/run_with_mitm.sh` |
 | `skills/agent-reproduce-align/references/alignment-workflow.md` | `agent-reproduce-align/references/alignment-workflow.md` |
 | `skills/agent-reproduce-feature/references/capture-workflow.md` | `agent-reproduce-feature/references/capture-workflow.md` |
+| `skills/repo-hygiene/SKILL.md` | `repo-hygiene/SKILL.md` |
+| `skills/find-simplifications/SKILL.md` | `find-simplifications/SKILL.md` |
 
 Changes made in the port: the output directory is `.omc/repro-runs/`; the
 scripts are referenced through `${CLAUDE_SKILL_DIR}`; the Claude Code state
 root follows `CLAUDE_CONFIG_DIR`; the target side of the paired runner is named
 `target`; the tmux and paired runners refuse to run in a provider session; the
-wording refers to the project under test instead of a specific product.
+wording refers to the project under test instead of a specific product. In
+`repo-hygiene` and `find-simplifications`, the body refers to the project under
+test instead of qwen-code; the `metadata.credits` block in the frontmatter names
+qwen-code as the source.

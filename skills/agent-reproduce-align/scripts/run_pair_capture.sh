@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Adapted from target-code (Apache-2.0), see NOTICE-target-code.md.
-# Source: .target/skills/agent-reproduce-align/scripts/run_pair_capture.sh
+# Adapted from qwen-code (Apache-2.0), see NOTICE-qwen-code.md.
+# Source: .qwen/skills/agent-reproduce-align/scripts/run_pair_capture.sh
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not
 # use this file except in compliance with the License. You may obtain a copy of

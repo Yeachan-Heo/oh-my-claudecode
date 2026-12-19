@@ -62,13 +62,6 @@ function fakeOmcAsk(answer: string): string {
   return bin;
 }
 
-// Stands in for `omc ask`: a fixture script that prints a fixed answer.
-function fakeAsk(name: string): string {
-  const path = join(FIXTURES, name);
-  chmodSync(path, 0o755);
-  return path;
-}
-
 describe('tool-prompt-probe --show', () => {
   it('prints the schema and an outline with blanked bodies and makes no model call', () => {
     // An empty PATH makes any `omc` lookup fail, so a clean exit proves no model was called.
@@ -101,7 +94,7 @@ describe('tool-prompt-probe scoring', () => {
   it('marks every real line recovered and stable when the answer is the real prompt', () => {
     const result = runProbe([
       '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo',
-      '--ask-bin', fakeAsk('echo-real.sh'),
+      '--ask-bin', fakeOmcAsk(readFileSync(TEMPLATE, 'utf8')),
     ]);
     expect(result.status, result.stderr).toBe(0);
     const report = JSON.parse(result.stdout) as ProbeReport;
@@ -115,7 +108,7 @@ describe('tool-prompt-probe scoring', () => {
   it('marks no real line recovered when the answer is unrelated', () => {
     const result = runProbe([
       '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo',
-      '--ask-bin', fakeAsk('echo-x.sh'),
+      '--ask-bin', fakeOmcAsk('x\n'),
     ]);
     expect(result.status, result.stderr).toBe(0);
     const report = JSON.parse(result.stdout) as ProbeReport;
@@ -123,22 +116,6 @@ describe('tool-prompt-probe scoring', () => {
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line, line.text).toMatchObject({ recovered: false, stable: false });
-    }
-  });
-});
-
-describe('tool-prompt-probe reads the answer from the advisor artifact', () => {
-  it('marks every real line recovered when ask prints the path of an artifact holding the real prompt', () => {
-    const result = runProbe([
-      '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo',
-      '--ask-bin', fakeOmcAsk(readFileSync(TEMPLATE, 'utf8')),
-    ]);
-    expect(result.status, result.stderr).toBe(0);
-    const report = JSON.parse(result.stdout) as ProbeReport;
-    const lines = report.panel[0]?.lines ?? [];
-    expect(lines.length).toBeGreaterThan(0);
-    for (const line of lines) {
-      expect(line, line.text).toMatchObject({ recovered: true, stable: true });
     }
   });
 });

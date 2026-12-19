@@ -14,6 +14,7 @@
  * --template is the real prompt. The probe keeps its section tags and blanks its prose.
  * --show prints the schema and the outline and calls no model.
  * Each sample runs `<ask-bin> ask <provider> --read-only --prompt <prompt>`; the default ask-bin is `omc`.
+ * `ask` prints the path of an artifact, not the answer; the answer is the "## Raw output" block in that file.
  * A real line is recovered when some answer line has token Jaccard >= 0.6 with it.
  * A line is stable when at least ceil(2N/3) of N samples recover it.
  */
@@ -160,6 +161,12 @@ function buildPrompt(name, schema, outline) {
   ].join('\n');
 }
 
+// The advisor artifact (scripts/run-provider-advisor.js writeArtifact) holds the answer in a fenced block
+// under "## Raw output"; the block ends before "## Concise summary".
+const RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
+const RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
+const EMPTY_RAW_OUTPUT = '(no output)';
+
 async function askOnce(askBin, provider, prompt) {
   let stdout;
   try {
@@ -172,8 +179,19 @@ async function askOnce(askBin, provider, prompt) {
     const detail = String(error.stderr ?? '').trim().slice(0, 300) || String(error.code ?? error.signal ?? 'failed');
     throw new ProbeError(`ask ${provider} failed: ${detail}`);
   }
-  const text = String(stdout).trim();
-  if (text === '') throw new ProbeError(`ask ${provider} returned an empty answer`);
+  const artifactPath = String(stdout).trim().split('\n').pop().trim();
+  if (artifactPath === '') throw new ProbeError(`ask ${provider} printed no artifact path`);
+  let artifact;
+  try {
+    artifact = readFileSync(artifactPath, 'utf8');
+  } catch {
+    throw new ProbeError(`ask ${provider} printed a path that cannot be read: ${artifactPath}`);
+  }
+  const open = artifact.indexOf(RAW_OUTPUT_OPEN);
+  const close = open === -1 ? -1 : artifact.indexOf(RAW_OUTPUT_CLOSE, open);
+  if (close === -1) throw new ProbeError(`ask ${provider} artifact has no Raw output block: ${artifactPath}`);
+  const text = artifact.slice(open + RAW_OUTPUT_OPEN.length, close).trim();
+  if (text === '' || text === EMPTY_RAW_OUTPUT) throw new ProbeError(`ask ${provider} returned an empty answer`);
   return text;
 }
 

@@ -57,7 +57,7 @@ For a tool description, read [tool-prompts.md](references/tool-prompts.md) first
 
 ## Probe
 
-Build dist first (`npm run build`), then run from the repository root:
+`--tool` reads the registry from `dist/`, so it needs a source checkout after `npm run build`. Run from the repository root:
 
 ```bash
 node scripts/tool-prompt-probe.mjs --tool <name> --show
@@ -67,8 +67,8 @@ node scripts/tool-prompt-probe.mjs --schema <file|json> --template <file|text> -
 - `--tool <name>` reads the live schema and description of a registered tool.
 - `--schema` and `--template` take a file path or inline text. `--template` is the real prompt: the probe keeps its tags and blanks its prose.
 - `--show` prints the schema and the outline and calls no model. Run it before you spend tokens.
-- `--provider <a,b>` names the providers to ask (default `claude`). `--samples <N>` sets the samples per provider (default 3). `--ask-bin <path>` replaces `omc` for the calls.
-- Each sample runs `omc ask <provider> --read-only --prompt`. Ask artifacts land in `.omc/artifacts/ask/`.
+- `--provider <a,b>` names the providers to ask (default `claude`); `omc ask --read-only` accepts only `claude`, `codex` and `gemini`. `--samples <N>` sets the samples per provider (default 3). `--ask-bin <path>` replaces `omc` for the calls.
+- Each sample runs `omc ask <provider> --read-only --prompt`. `omc ask` prints the path of an artifact in `.omc/artifacts/ask/`; the probe reads the answer from that file's `## Raw output` block.
 
 Reading the report: a real line is `recovered` when one sample writes a line with token Jaccard of at least 0.6 against it. It is `stable` when at least two of three samples do.
 
