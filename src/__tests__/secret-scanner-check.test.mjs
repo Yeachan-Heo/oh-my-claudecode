@@ -1,10 +1,11 @@
 /* global process, Buffer */
 /**
- * Tests for the secret scanner hint: scripts/lib/secret-scanner-check.mjs (the trace check) and the
- * `secret-scan-hint` command of scripts/omc-doctor.mjs (the text that deepinit and the doctor print).
+ * Tests for the secret scanner hint: the `secret-scan-hint` command of scripts/omc-doctor.mjs, which deepinit and the doctor
+ * print. The command runs as a process, so the tests see what a user sees: the recommendation, or nothing.
  *
- * Git runs with an empty global configuration, so a core.hooksPath set on the host cannot change what
- * the fixtures see.
+ * Git runs with an empty global configuration, so a core.hooksPath set on the host cannot change what the fixtures see.
+ * GIT_CEILING_DIRECTORIES stops git from finding a repository above the sandbox, so a fixture outside any repository stays
+ * outside one even when TMPDIR lies inside a work tree.
  */
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,8 +13,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-
-import { checkSecretScanner } from '../../scripts/lib/secret-scanner-check.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DOCTOR = join(REPO_ROOT, 'scripts', 'omc-doctor.mjs');
@@ -24,9 +23,14 @@ let savedEnv;
 beforeAll(() => {
   sandbox = mkdtempSync(join(tmpdir(), 'secret-scan-test-'));
   writeFileSync(join(sandbox, 'empty.gitconfig'), '');
-  savedEnv = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+  savedEnv = {
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+    GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES,
+  };
   process.env.GIT_CONFIG_GLOBAL = join(sandbox, 'empty.gitconfig');
   process.env.GIT_CONFIG_NOSYSTEM = '1';
+  process.env.GIT_CEILING_DIRECTORIES = sandbox;
 });
 
 afterAll(() => {
@@ -63,57 +67,6 @@ function runHint(dir, env = {}) {
   return spawnSync(process.execPath, [DOCTOR, 'secret-scan-hint', dir], { encoding: 'utf8', env: childEnv });
 }
 
-describe('checkSecretScanner', () => {
-  it('reports no scanner in an empty repository', () => {
-    const dir = gitRepo();
-    expect(checkSecretScanner(dir)).toEqual({ repo: true, present: false, evidence: [] });
-  });
-
-  it('finds a scanner named in .pre-commit-config.yaml', () => {
-    const dir = gitRepo();
-    write(dir, '.pre-commit-config.yaml', 'repos:\n  - repo: https://github.com/gitleaks/gitleaks\n    hooks:\n      - id: gitleaks\n');
-    const result = checkSecretScanner(dir);
-    expect(result.present).toBe(true);
-    expect(result.evidence).toContain('.pre-commit-config.yaml:gitleaks');
-  });
-
-  it('reads the pre-commit hook in core.hooksPath', () => {
-    const dir = gitRepo();
-    spawnSync('git', ['-C', dir, 'config', 'core.hooksPath', '.githooks'], { encoding: 'utf8' });
-    write(dir, '.githooks/pre-commit', 'gitleaks protect --staged\n');
-    const result = checkSecretScanner(dir);
-    expect(result.present).toBe(true);
-    expect(result.evidence).toContain('.githooks/pre-commit:gitleaks');
-  });
-
-  it('reads .husky/pre-commit', () => {
-    const dir = gitRepo();
-    write(dir, '.husky/pre-commit', 'npx secretlint --secretlintrc\n');
-    const result = checkSecretScanner(dir);
-    expect(result.present).toBe(true);
-    expect(result.evidence).toContain('.husky/pre-commit:secretlint');
-  });
-
-  it('counts an empty .secrets.baseline as a trace', () => {
-    const dir = gitRepo();
-    write(dir, '.secrets.baseline', '');
-    const result = checkSecretScanner(dir);
-    expect(result.present).toBe(true);
-    expect(result.evidence).toContain('.secrets.baseline');
-  });
-
-  it('does not count a hook that runs no scanner', () => {
-    const dir = gitRepo();
-    write(dir, '.git/hooks/pre-commit', 'npm test\n');
-    expect(checkSecretScanner(dir)).toEqual({ repo: true, present: false, evidence: [] });
-  });
-
-  it('reports no repository for a directory without git', () => {
-    const dir = freshDir();
-    expect(checkSecretScanner(dir)).toEqual({ repo: false, present: false, evidence: [] });
-  });
-});
-
 describe('secret-scan-hint command', () => {
   it('prints a hint that names detect-secrets and gitleaks, within 400 bytes, and exits 0', () => {
     const dir = gitRepo();
@@ -124,12 +77,51 @@ describe('secret-scan-hint command', () => {
     expect(Buffer.byteLength(run.stdout)).toBeLessThanOrEqual(400);
   });
 
-  it('prints nothing when a scanner is present', () => {
+  it('prints nothing when a scanner is named in .pre-commit-config.yaml', () => {
     const dir = gitRepo();
     write(dir, '.pre-commit-config.yaml', 'repo: https://github.com/gitleaks/gitleaks\n');
     const run = runHint(dir);
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
+  });
+
+  it('prints the hint when the pre-commit configuration names no scanner', () => {
+    const dir = gitRepo();
+    write(dir, '.pre-commit-config.yaml', 'repos: []\n');
+    expect(runHint(dir).stdout).toContain('gitleaks');
+  });
+
+  it('prints nothing when the pre-commit hook in core.hooksPath names a scanner', () => {
+    const dir = gitRepo();
+    spawnSync('git', ['-C', dir, 'config', 'core.hooksPath', '.githooks'], { encoding: 'utf8' });
+    write(dir, '.githooks/pre-commit', 'gitleaks protect --staged\n');
+    const run = runHint(dir);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('prints nothing when .husky/pre-commit names a scanner', () => {
+    const dir = gitRepo();
+    write(dir, '.husky/pre-commit', 'npx secretlint --secretlintrc\n');
+    expect(runHint(dir).stdout).toBe('');
+  });
+
+  it('prints nothing when an empty .secrets.baseline is there: its name is the trace', () => {
+    const dir = gitRepo();
+    write(dir, '.secrets.baseline', '');
+    expect(runHint(dir).stdout).toBe('');
+  });
+
+  it('prints nothing when a .gitleaks.toml is there: its name is the trace', () => {
+    const dir = gitRepo();
+    write(dir, '.gitleaks.toml', '');
+    expect(runHint(dir).stdout).toBe('');
+  });
+
+  it('prints the hint when the default pre-commit hook runs no scanner', () => {
+    const dir = gitRepo();
+    write(dir, '.git/hooks/pre-commit', 'npm test\n');
+    expect(runHint(dir).stdout).toContain('detect-secrets');
   });
 
   it('prints nothing outside a git repository and exits 0', () => {

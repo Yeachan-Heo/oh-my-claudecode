@@ -32,7 +32,7 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
   test('the guide file has the sections the skill is written for, and the Guide paragraph lists exactly them', () => {
     expect(sectionNames).toEqual([
       'channel-unknown', 'channel-plugin-dir', 'latest-grammar', 'versions-order', 'cache-guard', 'paths-and-locator',
-      'step-7', 'step-8', 'fix-legacy-hooks', 'fix-legacy-script-files', 'fix-stale-cache', 'fix-missing-claude-md', 'fix-legacy-curl-content',
+      'step-7', 'step-8', 'step-9', 'fix-legacy-hooks', 'fix-legacy-script-files', 'fix-stale-cache', 'fix-missing-claude-md', 'fix-legacy-curl-content',
     ]);
     expect(guideStart).toBeGreaterThan(0);
     expect(guideEnd).toBeGreaterThan(guideStart);

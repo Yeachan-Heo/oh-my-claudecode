@@ -32,7 +32,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
     expect(lookup).toHaveLength(1);
     const program = lookup.join('');
-    expect(skillAndGuide.split(program)).toHaveLength(14); // Eight script blocks and five config blocks.
+    expect(skillAndGuide.split(program)).toHaveLength(15); // Fourteen blocks: nine that run the script and five that read the configuration directory.
     for (const text of [skillAndGuide, locateScript]) {
       expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
     }
@@ -46,8 +46,8 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const withLocator = bashBlocks().filter((block) => block.split('\n').includes(locatorLine));
     const callers = bashBlocks().filter((block) => block.includes('node "$S" '));
     expect(withLocator).toEqual(callers);
-    // Seven blocks run the eight commands (Step 1 and its npm line share one block), and the Guide block prints a section.
-    expect(callers).toHaveLength(8);
+    // Eight blocks run the nine commands (Step 1 and its npm line share one block), and the Guide block prints a section.
+    expect(callers).toHaveLength(9);
     for (const block of callers) {
       const lines = block.split('\n');
       expect(lines.filter((line) => line === locatorLine)).toEqual([locatorLine]);
@@ -66,7 +66,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     expect(locateScript).toContain('exit 1');
   });
 
-  test('each of the eight commands is called once, and the script knows every command the skill calls', () => {
+  test('each of the nine commands is called once, and the script knows every command the skill calls', () => {
     const called = [...skillAndGuide.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect([...called].sort()).toEqual([...allCommands].sort());
     const dispatch = scriptSection('dispatch');
@@ -162,7 +162,7 @@ describe.skipIf(!posix)('omc-doctor: the locator line finds the script, or says 
     try {
       const bare = path.join(base, 'no-scripts');
       mkdirSync(bare);
-      // A stub npm that prints nothing keeps the 35 runs of this case fast: only the global-package case below asks the real one.
+      // A stub npm that prints nothing keeps the 45 runs of this case fast: only the global-package case below asks the real one.
       const stubBin = path.join(base, 'stub-bin');
       mkdirSync(stubBin);
       writeFileSync(path.join(stubBin, 'npm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });

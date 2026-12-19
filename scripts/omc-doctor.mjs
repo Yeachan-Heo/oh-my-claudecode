@@ -29,8 +29,6 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-import { checkSecretScanner } from './lib/secret-scanner-check.mjs';
-
 // == config dir ==
 // CLAUDE_CONFIG_DIR expanded like getClaudeConfigDir() in scripts/lib/config-dir.mjs: surrounding spaces are
 // ignored, an empty value means the .claude directory of the home directory, a value that is ~ or starts with ~/ or
@@ -1779,13 +1777,54 @@ const containedFs = () => {
 };
 
 // == secret scanner hint ==
-// The recommendation that deepinit (Step 6) and the doctor (Step 9) print when a repository shows no trace of a secret scanner
-// (scripts/lib/secret-scanner-check.mjs). The text says that no trace was found, not that no scanner exists: a scanner under a name the
-// check does not know would otherwise be advised against. It installs nothing and exits 0 in every case.
+// The recommendation that deepinit (Step 6) and the doctor (Step 9) print when a repository shows no trace of a secret scanner.
+// The traces are files of the repository: a pre-commit configuration, the pre-commit hook in the hooks directory git reports (so a
+// core.hooksPath set in the repository or globally is read where git runs the hooks), a husky or lefthook file. A file is a trace
+// when its text names a known scanner; a baseline or a gitleaks configuration is a trace by its name alone. The text printed says that
+// no trace was found, not that no scanner exists: a scanner under a name the check does not know would otherwise be advised against.
+// It installs nothing and exits 0 in every case.
+// Files of the repository that may name a scanner, relative to its directory.
+const SECRET_FILES = [
+  '.pre-commit-config.yaml',
+  '.pre-commit-config.yml',
+  '.husky/pre-commit',
+  'lefthook.yml',
+  '.secrets.baseline',
+  '.gitleaks.toml',
+];
+// The files that are a trace by their name alone: the scanner's own configuration.
+const SECRET_BY_NAME = new Set(['.secrets.baseline', '.gitleaks.toml']);
+// Scanner names looked for in the text of a file (lower case).
+const SECRET_SCANNERS = ['detect-secrets', 'gitleaks', 'trufflehog', 'ggshield', 'git-secrets', 'secretlint'];
+// The text of a file, or null when it cannot be read (missing, a directory, no permission).
+const secretText = (file) => {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+};
+// Whether the repository of root shows a trace of a scanner: null when root is not in a git repository, otherwise true or false.
+const secretScanTrace = (root) => {
+  const result = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (result.error || result.status !== 0) return null;
+  const hooks = path.resolve(root, result.stdout.trim());
+  const files = [
+    ...SECRET_FILES.map((rel) => ({ file: path.join(root, rel), byName: SECRET_BY_NAME.has(rel) })),
+    { file: path.join(hooks, 'pre-commit'), byName: false },
+  ];
+  return files.some(({ file, byName }) => {
+    const text = secretText(file);
+    if (text === null) return false;
+    if (byName) return true;
+    const lower = text.toLowerCase();
+    return SECRET_SCANNERS.some((scanner) => lower.includes(scanner));
+  });
+};
 const secretScanHint = () => {
   if (process.env.OMC_SECRET_HINT === '0') return;
-  const result = checkSecretScanner(path.resolve(process.argv[3] || '.'));
-  if (!result.repo || result.present) return;
+  // Printed only in a git repository whose trace check found nothing (null is no repository, true a trace).
+  if (secretScanTrace(path.resolve(process.argv[3] || '.')) !== false) return;
   process.stdout.write(
     'No trace of a secret scanner found in this repository (pre-commit config, git hooks or .secrets.baseline). Consider adding one before ' +
       'committing: detect-secrets (https://github.com/Yelp/detect-secrets) or gitleaks (https://github.com/gitleaks/gitleaks). ' +
