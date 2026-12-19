@@ -849,17 +849,16 @@ describe('jev-compaction-state: registry limits by window (OMC_JEV_COMPACT_REGIS
     expect(cut).toHaveLength(150);
   });
 
-  it('writes the task texts as they stand without the switch', () => {
+  it('masks the task texts without the switch too, and cuts them the same way', () => {
     for (const value of [undefined, '', 'off', 'true']) {
       const { env: base, sid } = setup();
       const env = { ...base, [SWITCH]: value };
       withKeys(env, sid);
       post(env, sid, 'TaskCreate', { subject: `${' '.repeat(590)}head${' '.repeat(20)}tail` });
       const events = eventsOf(env, sid);
-      expect(events[0].v.map((x) => x.text).slice(10, 13), String(value)).toEqual(KEYS.map((key) => `rotate ${key}`));
-      expect(events.slice(1, 6).flatMap((e) => (e.t === 'tasks' ? e.v.map((x) => x.text) : [e.text]))).toEqual([
-        `Rotating ${KEYS[1]}`, `step ${KEYS[1]}`, `step ${KEYS[2]}`, `create ${KEYS[1]}`, `describe ${KEYS[2]}`, `update ${KEYS[0]}`,
-      ]);
+      expect(events[0].v.map((x) => x.text).slice(10, 13), String(value)).toEqual(['rotate sk-ant-***', 'rotate gsk_***', 'rotate ASIA***']);
+      const texts = events.flatMap((e) => (e.t === 'tasks' ? e.v.map((x) => x.text) : [e.text])).join('\n');
+      for (const key of KEYS) expect(texts, String(value)).not.toContain(key.slice(-16));
       expect(events.at(-1).text).toBe('head tail');
     }
   });
