@@ -103,15 +103,15 @@ story, and keeps the Claude `/goal` active.
 
 `omc ultragoal record-review-blockers` refuses a round once the plan holds
 `OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` goals in `review_blocked` status. The
-default is 3; `0` means no ceiling.
+ceiling is opt-in: unset means no ceiling, and so does `0`.
 
-- **Value**: unset or empty gives 3. The value must be digits only. Negative,
-  fractional, hexadecimal, exponent or text values are invalid: the default 3
-  applies and one warning line is printed on stderr.
+- **Value**: unset or empty gives no ceiling. A positive digits-only value sets
+  one. Negative, fractional, hexadecimal, exponent or text values are invalid:
+  no ceiling applies and one warning line is printed on stderr.
 - **Cumulative**: the count is all `review_blocked` goals of the plan, not
-  consecutive rounds. The ceiling applies at once to an existing plan: a plan
-  that already has three `review_blocked` goals refuses its next round right
-  after upgrade. Raise the variable or set it to `0` before resuming such a plan.
+  consecutive rounds. Setting the variable applies at once to an existing plan,
+  so a plan that already has that many `review_blocked` goals refuses its next
+  round right after the variable is set.
 - **Refusal**: the round is not applied and the goal stays `in_progress`. The
   refused findings are appended to `ledger.jsonl` as a `final_review_failed`
   row with `"capped":true`, so they are not lost. The error names the command
@@ -121,7 +121,8 @@ default is 3; `0` means no ceiling.
   (`goal_started`, `goal_resumed`, `goal_retried`, `goal_completed`,
   `goal_added`, `goal_review_blocked`, `aggregate_completed`,
   `steering_accepted`). `goal_failed` and `goal_blocked` do not end the release.
-  This needs no `OMC_JEV_STOP_PROGRESS` switch.
+  The release needs `OMC_JEV_STOP_PROGRESS=1`, like the other progress releases;
+  without it the Stop block is unchanged.
 
 ## Limitations
 

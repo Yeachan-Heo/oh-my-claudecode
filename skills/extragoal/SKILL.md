@@ -31,8 +31,9 @@ The command builds the reviewer input itself (merge-base diff, shown line number
 | 0 | GO with a valid citation | Stage 6 |
 | 10 | STOP: concerns listed with ids `R<round>-<n>` | Stage 3 |
 | 11 | No valid verdict (format, token, citation, stale diff). The round is not used | Fix the cause (for a stale diff: the reviewer changed the tree, remove its output), rerun |
-| 12 | Secret-like text in the diff; the provider was not called | Remove the secret from the branch. Use `--waive-secrets` only on the user's explicit decision |
+| 12 | Secret-like text in the diff; the provider was not called | Remove the secret from the branch. `--waive-secrets` does not make that file reviewable (exit 14) |
 | 13 | Round limit reached (round 1 plus two re-signs) | Stop. Escalate to the user with `omc extragoal status` |
+| 14 | A changed file is not shown to the reviewer in full (named on stderr); the provider was not called | Not approved. Split the branch so every file fits the input budget, or review the named files by hand |
 | 2 | Configuration error (message on stderr) | Fix the cause; do not change the reviewer |
 
 ## Stage 3: triage every concern

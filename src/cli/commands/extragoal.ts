@@ -21,6 +21,7 @@ export const EXTRAGOAL_EXIT = Object.freeze({
   NO_VERDICT: 11,
   SECRET: 12,
   ROUND_LIMIT: 13,
+  INCOMPLETE_INPUT: 14,
 });
 
 // Round 1 plus at most two re-sign rounds.
@@ -50,6 +51,7 @@ Exit codes:
   11  no valid verdict (format, token, citations, stale diff); the round is not used
   12  refused: secret-like text in the diff; the provider was not called
   13  round limit reached; escalate to the user
+  14  refused: a changed file is not shown to the reviewer in full (named on stderr); the provider was not called
 `;
 
 class GateExit extends Error {
@@ -210,6 +212,25 @@ interface Judgment {
   concerns: Concern[];
 }
 
+// The changed files of the task: the merge-base diff names and the untracked files, the set the reviewer input is built from.
+function changedFiles(root: string, mergeBase: string): string[] {
+  const tracked = git(root, ['diff', '--name-only', '-z', mergeBase, '--', '.', ':(exclude).omc']);
+  const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.', ':(exclude).omc']);
+  if (tracked.status !== 0 || untracked.status !== 0) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'cannot list the changed files');
+  return [...tracked.stdout.split('\0'), ...untracked.stdout.split('\0')].filter((name) => name.length > 0);
+}
+
+// What the reviewer input leaves out: the files the builder dropped or cut, the changed files it does not name at all, and
+// a cut by the hard cap of the whole input. An empty list is the only input the gate may approve.
+function incompleteInput(meta: { files: string[]; omitted: string[]; hardTrimmed: boolean }, changed: string[]): string[] {
+  const gaps = [...meta.omitted];
+  for (const file of changed) {
+    if (!meta.files.includes(file)) gaps.push(`${file} (not in the input)`);
+  }
+  if (meta.hardTrimmed) gaps.push('the whole input was cut to the hard cap');
+  return gaps;
+}
+
 // Maps the parsed answer to a gate outcome. A GO that is not backed by a valid citation or that carries a CRITICAL or
 // HIGH concern is not a pass; a stale diff (or one that cannot be compared) never passes.
 function judge(parsed: ParsedAnswer, validation: CitationValidation, stale: boolean | null, round: number): Judgment {
@@ -318,6 +339,15 @@ function runReview(args: readonly string[]): number {
   };
   const built = advisorInput.buildInput({ env, question, token });
   if (built.refused) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, built.message);
+  // A partial review must not approve: a changed file the reviewer did not see in full refuses the gate before any provider call.
+  const gaps = incompleteInput(built.meta, changedFiles(root, mergeBase));
+  if (gaps.length > 0) {
+    throw new GateExit(
+      EXTRAGOAL_EXIT.INCOMPLETE_INPUT,
+      `review incomplete, not sent to the provider; the reviewer would not see these in full: ${gaps.join('; ')}. `
+      + 'Split the branch so that every file fits the input budget (100 KB in total, 24 000 characters per file; OMC_PROVIDER_ADVISOR_CAP_DIFF_FILE raises the per-file limit), or review the omitted parts by hand.',
+    );
+  }
   const prompt = `${role}\n\n${built.prompt}`;
   if (Buffer.byteLength(prompt) > PROMPT_BYTES) {
     throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `prompt over ${PROMPT_BYTES} bytes after the input cap`);

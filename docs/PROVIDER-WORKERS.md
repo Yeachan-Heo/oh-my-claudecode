@@ -368,8 +368,9 @@ Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need `--disposit
 | 2 | configuration error: bad arguments, default branch, uncommitted changes, missing dispositions, provider not allowed |
 | 10 | changes requested: STOP |
 | 11 | no valid verdict: format, token, citations, or a stale diff (the reviewer changed the tree); the round is not used |
-| 12 | secret-like text in the diff: the provider was not called (`--waive-secrets` records a waiver in the state) |
+| 12 | secret-like text in the diff: the provider was not called (`--waive-secrets` lets the review run, but the secret-matching file is then omitted and exit 14 applies) |
 | 13 | round limit reached: escalate to the user |
+| 14 | review incomplete: a changed file is not shown to the reviewer in full (diff over the per-file budget, dropped, cut to the input budget, binary, secret-matching or not named); the provider was not called and the files are named on stderr |
 
 Providers: `codex` and `gemini` have a verified read-only mode. `claude` is the authoring family and needs `--allow-same-family`; other providers need `--allow-unverified-provider`. The prompt is passed as one argument and is capped at 100 000 bytes including the reviewer role.
 

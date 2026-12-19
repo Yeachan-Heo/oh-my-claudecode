@@ -37,7 +37,7 @@ Usage:
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
   omc ultragoal record-user-blocker --goal-id <id> --evidence <text> [--plan-id <id>] [--json]
   omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text> [--plan-id <id>] [--json]
-  omc ultragoal steer --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|mark_blocked_superseded|annotate_ledger> --evidence <text> --rationale <text>
+  omc ultragoal steer --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|mark_blocked_superseded|unblock_goal|annotate_ledger> --evidence <text> --rationale <text>
                       [--goal-id <id>] [--title <title> --objective <text>] [--child <title::objective>]... [--order <id,id,...>] [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
@@ -78,12 +78,13 @@ Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
   OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals of the plan are review_blocked
-    (unset or empty: 3; 0: no limit; a value that is not digits only, negatives included, is invalid: 3 with a warning).
+    (unset, empty or 0: no limit; a value that is not digits only, negatives included, is invalid: no limit with a warning).
     Past the limit the refused findings stay in the ledger; hand the remaining blockers to the user, who ends the goal
-    with checkpoint --status failed.
+    with checkpoint --status failed. With OMC_JEV_STOP_PROGRESS=1 the Stop hook releases the turn on that refusal.
   OMC_ULTRAGOAL_MAX_STEER_GOALS=<n>  steer refuses a proposal that would take the goals created by steering past <n>
-    (unset or empty: 10; 0: no limit; a value that is not digits only, negatives included, is invalid: 10 with a warning).
-    Past the limit, hand the decision to the user.
+    (unset, empty or 0: no limit; a value that is not digits only, negatives included, is invalid: no limit with a warning).
+    Past the limit, hand the decision to the user. A goal that steering blocked is made schedulable again only by
+    steer --kind unblock_goal --goal-id <id> on the user's decision.
   OMC_ULTRAGOAL_STRICT_GATE=1       the final checkpoint (and complete-goals handoff) requires code-reviewer
     APPROVE and architect CLEAR records bound to the committed tree; same as checkpoint --strict.
   OMC_ULTRAGOAL_STRICT_REVIEWERS=<list>  roles the strict gate requires, comma-separated from code-reviewer,

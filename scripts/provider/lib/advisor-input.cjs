@@ -147,7 +147,14 @@ function parseDiff(text) {
   let current = null;
   let hunk = null;
   for (const line of String(text).split('\n')) {
-    if (line.startsWith('diff --git ')) { current = { file: '', deleted: false, binary: false, hunks: [] }; files.push(current); hunk = null; continue; }
+    // The header names the file too, so a deletion (`+++ /dev/null`) and a rename without hunks keep their name.
+    if (line.startsWith('diff --git ')) {
+      const header = /^diff --git a\/(.*) b\/(.*)$/.exec(line);
+      current = { file: header ? header[2] : '', deleted: false, binary: false, hunks: [] };
+      files.push(current);
+      hunk = null;
+      continue;
+    }
     if (!current) continue;
     if (hunk === null && line.startsWith('+++ b/')) { current.file = line.slice(6); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
@@ -287,6 +294,7 @@ function buildInput({ env, question, planSection, context, token }) {
   const skippedDiff = [];
   const skippedFiles = [];
   const skippedUntracked = [];
+  const partialFiles = []; // embedded only up to the input budget
   const shown = Object.create(null); // keyed by file names (see shownFromPrompt)
   const shownFiles = [];
   const addFile = (file) => { if (!shownFiles.includes(file)) shownFiles.push(file); };
@@ -329,6 +337,7 @@ function buildInput({ env, question, planSection, context, token }) {
       if (cut.shownNumbers.length > 0) {
         diffParts.push(`=== diff file ${wp.file} (trimmed to the input budget) ===\n${cut.lines.join('\n')}`);
         addFile(wp.file);
+        partialFiles.push(`${wp.file} (trimmed to the input budget)`);
       } else {
         skippedDiff.push(`${wp.file} (input budget exhausted)`);
       }
@@ -392,6 +401,7 @@ function buildInput({ env, question, planSection, context, token }) {
     const embeddedUntracked = embedFile(content, Math.min(S.fileBytes * 4, left));
     if (!embeddedUntracked.lines.length) { skippedUntracked.push(`${name} (input budget exhausted)`); continue; }
     untrackedParts.push(`=== file ${name} (untracked, ${embeddedUntracked.lineCount} lines) ===\n${embeddedUntracked.lines.join('\n')}`);
+    if (embeddedUntracked.trimmed) partialFiles.push(`${name} (trimmed to the input budget)`);
     addFile(name);
     left -= embeddedUntracked.lines.join('\n').length + 64;
     untrackedCount += 1;
@@ -405,7 +415,8 @@ function buildInput({ env, question, planSection, context, token }) {
   if (skippedDiff.length) parts.push(`FILES OMITTED FROM THE DIFF: ${skippedDiff.join('; ')}`);
   let prompt = parts.join('\n');
   if (token) prompt = `${prompt}\nINPUT TOKEN: ${token}\n`; // the token in the input (proof of reading); the tail survives the hard cap
-  if (prompt.length > S.input) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
+  const hardTrimmed = prompt.length > S.input;
+  if (hardTrimmed) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
     const headChars = Math.floor(S.input * 0.6);
     prompt = trimMaterial(prompt, headChars, S.input - headChars - 80).text;
   }
@@ -421,6 +432,10 @@ function buildInput({ env, question, planSection, context, token }) {
     head,
     decision_chars: decision.length,
     token: token || null,
+    // Changed files the input does not show whole (a diff or an untracked file dropped or cut to the budget), and whether the
+    // hard cap cut the input. A caller that needs every changed file in full refuses when either is set.
+    omitted: [...skippedDiff, ...skippedUntracked, ...partialFiles],
+    hardTrimmed,
   };
   return { prompt, meta };
 }

@@ -47,8 +47,9 @@ export type UltragoalSteeringMutationKind =
   | 'reorder_pending'
   | 'revise_pending_wording'
   | 'mark_blocked_superseded'
+  | 'unblock_goal'
   | 'annotate_ledger';
-/** `superseded`: replaced by goals in `supersededBy`; `blocked`: no replacement, the plan cannot end. */
+/** `superseded`: replaced by goals in `supersededBy`; `blocked`: no replacement, the plan cannot end until unblock_goal. */
 export type UltragoalSteeringStatus = 'superseded' | 'blocked';
 /** Advisory triage of a blocker: `human_blocked` means only the user can clear it. */
 export type BlockerClassification = 'resolvable' | 'human_blocked';
@@ -60,6 +61,7 @@ export const ULTRAGOAL_STEERING_MUTATION_KINDS: readonly UltragoalSteeringMutati
   'reorder_pending',
   'revise_pending_wording',
   'mark_blocked_superseded',
+  'unblock_goal',
   'annotate_ledger',
 ];
 
@@ -213,7 +215,7 @@ export interface RecordUserBlockerOptions {
 export interface SteerUltragoalOptions {
   /** Raw kind from the command line; validated against ULTRAGOAL_STEERING_MUTATION_KINDS. */
   kind: string;
-  /** Target goal of split_subgoal, revise_pending_wording and mark_blocked_superseded. */
+  /** Target goal of split_subgoal, revise_pending_wording, mark_blocked_superseded and unblock_goal. */
   goalId?: string;
   /** add_subgoal goal title, or the revised title of revise_pending_wording. */
   title?: string;
@@ -511,25 +513,25 @@ function ceilingFromEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim() ?? '';
   if (raw === '') return fallback;
   if (!/^\d+$/.test(raw)) {
-    console.warn(`[ultragoal] ${name}=${raw} is not a non-negative integer; using ${fallback}.`);
+    console.warn(`[ultragoal] ${name}=${raw} is not a non-negative integer; using ${fallback === 0 ? 'no ceiling' : fallback}.`);
     return fallback;
   }
   return Number(raw);
 }
 
-// Ceiling on goals left review_blocked by record-review-blockers, so that a review that never
-// comes back clean cannot keep appending blocker goals. The default is 3; 0 means no ceiling.
+// Opt-in ceiling on goals left review_blocked by record-review-blockers, so that a review that never comes back clean
+// cannot keep appending blocker goals. Unset means no ceiling; a positive value sets one; 0 means no ceiling.
 const ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV = 'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS';
-const DEFAULT_MAX_REVIEW_BLOCKERS = 3;
+const DEFAULT_MAX_REVIEW_BLOCKERS = 0;
 
 function maxReviewBlockers(): number {
   return ceilingFromEnv(ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV, DEFAULT_MAX_REVIEW_BLOCKERS);
 }
 
-// Ceiling on goals created by steering (add_subgoal, split children, mark-blocked replacements), so that
-// steering cannot grow a plan without end. The default is 10; 0 means no ceiling.
+// Opt-in ceiling on goals created by steering (add_subgoal, split children, mark-blocked replacements), so that
+// steering cannot grow a plan without end. Unset means no ceiling; a positive value sets one; 0 means no ceiling.
 const ULTRAGOAL_MAX_STEER_GOALS_ENV = 'OMC_ULTRAGOAL_MAX_STEER_GOALS';
-const DEFAULT_MAX_STEER_GOALS = 10;
+const DEFAULT_MAX_STEER_GOALS = 0;
 
 function maxSteerGoals(): number {
   return ceilingFromEnv(ULTRAGOAL_MAX_STEER_GOALS_ENV, DEFAULT_MAX_STEER_GOALS);
@@ -1052,6 +1054,10 @@ function steeringRejections(plan: UltragoalPlan, options: SteerUltragoalOptions)
     if (!target) reasons.push(`Unknown ultragoal id: ${options.goalId ?? '<missing --goal-id>'}.`);
     else if (!isSchedulable(target)) reasons.push(`${kind} can only target a pending goal; ${target.id} is ${target.steeringStatus ?? target.status}.`);
   }
+  if (kind === 'unblock_goal') {
+    if (!target) reasons.push(`Unknown ultragoal id: ${options.goalId ?? '<missing --goal-id>'}.`);
+    else if (target.steeringStatus !== 'blocked') reasons.push(`unblock_goal can only target a goal blocked by steering; ${target.id} is ${target.steeringStatus ?? target.status}.`);
+  }
   if (kind === 'add_subgoal') {
     if (!options.title?.trim()) reasons.push('add_subgoal requires --title.');
     if (!options.objective?.trim()) reasons.push('add_subgoal requires --objective.');
@@ -1156,6 +1162,12 @@ export async function steerUltragoal(cwd: string, options: SteerUltragoalOptions
       }
     } else if (kind === 'reorder_pending') {
       applyPendingOrder(plan, options.order ?? []);
+    } else if (kind === 'unblock_goal') {
+      // The user's decision: the goal is schedulable again, as a plain pending goal.
+      if (target) {
+        delete target.steeringStatus;
+        target.updatedAt = now;
+      }
     }
     plan.updatedAt = now;
     await writePlan(cwd, plan);

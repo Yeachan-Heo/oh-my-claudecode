@@ -16,6 +16,8 @@ export interface AdvisorInputMeta {
   head: string | null;
   decision_chars: number;
   token: string | null;
+  omitted: string[];
+  hardTrimmed: boolean;
 }
 
 export type BuildInputResult =
