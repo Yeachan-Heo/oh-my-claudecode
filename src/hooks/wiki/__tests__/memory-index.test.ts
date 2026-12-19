@@ -696,6 +696,22 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(titles(result.content[0].text)[0]).toBe('Release plan');
   });
 
+  // Runs before the tests that make the endpoint fail: the one warning per process is spent here.
+  it('answers with keyword results only, and warns once per process, when the endpoint answers 500', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    failing = true;
+    await addPages();
+
+    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const vector = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+    expect(vector.content[0].text).toContain('No wiki pages match "canary".');
+    expect(vector.content[0].text).not.toContain('vector_paused');
+    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('embedding'));
+    expect(lines).toHaveLength(1);
+  });
+
   it('fills the vectors of an index built while the endpoint failed, once the endpoint answers again', async () => {
     failing = true;
     await addPages();
@@ -763,21 +779,6 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(paused.content[0].text).toContain('vector_paused: true');
     expect(requests).toBe(before);
     expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
-  });
-
-  it('answers with keyword results only, and warns once per process, when the endpoint answers 500', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    failing = true;
-    await addPages();
-
-    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
-    const vector = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
-
-    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
-    expect(vector.content[0].text).toContain('No wiki pages match "canary".');
-    expect(vector.content[0].text).not.toContain('vector_paused');
-    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('embedding'));
-    expect(lines).toHaveLength(1);
   });
 
   it('uses keyword search only, with a warning, when OMC_EMBED_URL is not https or loopback', async () => {

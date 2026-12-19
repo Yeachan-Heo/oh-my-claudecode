@@ -129,6 +129,7 @@ export const wikiIngestTool: ToolDefinition<{
         sources: args.sources,
         confidence: args.confidence as 'high' | 'medium' | 'low' | undefined,
         relations: args.relations,
+        aliases: args.aliases,
       });
 
       return {
@@ -149,7 +150,7 @@ export const wikiIngestTool: ToolDefinition<{
   },
 };
 
-/** Arguments of wiki_ingest. `relations` is present only in the graph-mode tool. */
+/** Arguments of wiki_ingest. `relations` is present only in the graph-mode tool; `aliases` only with OMC_MEMORY_INDEX=1. */
 type WikiIngestToolArgs = {
   title: string;
   content: string;
@@ -158,6 +159,7 @@ type WikiIngestToolArgs = {
   sources?: string[];
   confidence?: 'high' | 'medium' | 'low';
   relations?: WikiRelationInput[];
+  aliases?: string[];
   workingDirectory?: string;
 };
 
@@ -195,6 +197,26 @@ export const wikiIngestGraphTool: ToolDefinition<typeof wikiIngestGraphSchema> =
   ...wikiIngestTool,
   description: `${wikiIngestTool.description} Graph mode: pass relations with evidence quotes.`,
   schema: wikiIngestGraphSchema,
+};
+
+const wikiIngestAliasSchema = {
+  aliases: z.array(z.string().max(200)).max(20).optional().describe('Other names of the page; merged into its aliases (default: none)'),
+};
+
+const wikiIngestIndexSchema = { ...wikiIngestTool.schema, ...wikiIngestAliasSchema };
+
+/** wiki_ingest with the aliases argument; registered only when OMC_MEMORY_INDEX=1. */
+export const wikiIngestIndexTool: ToolDefinition<typeof wikiIngestIndexSchema> = {
+  ...wikiIngestTool,
+  schema: wikiIngestIndexSchema,
+};
+
+const wikiIngestGraphIndexSchema = { ...wikiIngestGraphSchema, ...wikiIngestAliasSchema };
+
+/** wiki_ingest in graph mode with the aliases argument; registered only when OMC_MEMORY_INDEX=1. */
+export const wikiIngestGraphIndexTool: ToolDefinition<typeof wikiIngestGraphIndexSchema> = {
+  ...wikiIngestGraphTool,
+  schema: wikiIngestGraphIndexSchema,
 };
 
 // ============================================================================
@@ -849,8 +871,8 @@ export const wikiTools = [
 
 /**
  * The wiki tools for a server. wiki_ingest takes relations only in graph mode.
- * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add takes aliases,
- * and wiki_lookup is added.
+ * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add and wiki_ingest take
+ * aliases, and wiki_lookup is added.
  */
 export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false) {
   const base = graphMode
@@ -859,6 +881,8 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
   if (!memoryIndex) return base;
   return [
     ...base.map(tool => {
+      if (tool === wikiIngestTool) return wikiIngestIndexTool;
+      if (tool === wikiIngestGraphTool) return wikiIngestGraphIndexTool;
       if (tool === wikiQueryTool) return wikiQueryIndexToolFor(vectors);
       if (tool === wikiAddTool) return wikiAddIndexTool;
       if (tool === wikiReadTool) return wikiReadIndexTool;
