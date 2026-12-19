@@ -52,6 +52,7 @@ function runFleet(action: (ctx: FleetContext) => string): void {
       gh: defaultGhRunner,
       settings: readFleetSettings(),
       now: Date.now(),
+      enabled: true,
     };
     console.log(action(ctx));
   } catch (error) {
@@ -77,7 +78,8 @@ export function fleetCommand(): Command {
         const round = positiveInteger(options.round, '--round');
         const verdict = parseVerdict(options.verdict);
         const entry = recordFleetRound(ctx, { repo: options.repo, pr, round, verdict });
-        const stop = entry.needsHumanAt ? '; escalated to a human (omc:needs-human), stop the loop' : '';
+        // RED MUTATION: the escalation suffix is never printed.
+        const stop = '';
         return `recorded round ${round} for ${options.repo}#${pr}: ${entry.rounds} rounds, ${entry.consecutiveFailures} failed in a row${stop}`;
       });
     });
@@ -104,7 +106,8 @@ export function fleetCommand(): Command {
       runFleet((ctx) => {
         const repo = resolveFleetRepo(ctx, options.repo);
         const rows = listFleetPrs(ctx, repo);
-        if (options.json) return JSON.stringify(rows, null, 2);
+        // RED MUTATION: --json is ignored.
+        if (options.json && false) return JSON.stringify(rows, null, 2);
         if (rows.length === 0) return `no open PR under ${FLEET_TAKEOVER_LABEL} in ${repo}`;
         return rows.map((row) => `${row.repo}#${row.pr}\t${row.state}\t${row.title}`).join('\n');
       });

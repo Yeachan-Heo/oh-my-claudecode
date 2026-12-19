@@ -100,4 +100,86 @@ describe('omc fleet', () => {
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
     expect(registry.prs['o/r#5']).toMatchObject({ repo: 'o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
   });
+
+  it('escalates a PR at OMC_FLEET_MAX_ROUNDS and tells babysit to stop the loop', async () => {
+    process.env.OMC_FLEET = '1';
+    process.env.OMC_FLEET_MAX_ROUNDS = '1';
+    try {
+      vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
+        status: 0,
+        stdout: args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
+        stderr: '',
+      }));
+
+      await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');
+
+      expect(logs).toEqual([
+        'recorded round 1 for o/r#5: 1 rounds, 0 failed in a row; escalated to a human (omc:needs-human), stop the loop',
+      ]);
+      const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => args.slice(0, 2).join(' '));
+      expect(calls).toContain('pr comment');
+    } finally {
+      delete process.env.OMC_FLEET_MAX_ROUNDS;
+    }
+  });
+
+  it('lists the PRs under takeover as JSON with --json', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
+      status: 0,
+      stdout: args[0] === 'pr' && args[1] === 'list'
+        ? JSON.stringify([{ number: 5, title: 'Fix', labels: [{ name: 'omc:takeover' }], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }])
+        : '',
+      stderr: '',
+    }));
+
+    await run('list', '--repo', 'o/r', '--json');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(JSON.parse(logs[0])).toEqual([{ repo: 'o/r', pr: 5, title: 'Fix', state: 'idle' }]);
+  });
+
+  it('resolves the repository from gh when list has no --repo', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => {
+      if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r"}', stderr: '' };
+      return {
+        status: 0,
+        stdout: JSON.stringify([{ number: 5, title: 'Fix', labels: [{ name: 'omc:takeover' }], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }]),
+        stderr: '',
+      };
+    });
+
+    await run('list');
+
+    expect(logs).toEqual(['o/r#5\tidle\tFix']);
+    expect(vi.mocked(defaultGhRunner).mock.calls[0][0]).toEqual(['repo', 'view', '--json', 'nameWithOwner']);
+  });
+
+  it('reports an empty sweep and releases nothing when no takeover is stopped', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation(() => ({ status: 0, stdout: '[]', stderr: '' }));
+
+    await run('sweep', '--repo', 'o/r');
+
+    expect(logs).toEqual(['no takeover to release in o/r']);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('re-arms a PR after a record and resets its round counts', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
+      status: 0,
+      stdout: args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
+      stderr: '',
+    }));
+    await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');
+
+    await run('rearm', '--repo', 'o/r', '--pr', '5');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(logs).toEqual(['re-armed o/r#5: omc:needs-human removed, omc:takeover restored, rounds reset to 0']);
+    const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
+    expect(registry.prs['o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
+  });
 });
