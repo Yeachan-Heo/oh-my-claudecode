@@ -21,9 +21,17 @@ const MAX_LIMIT = 500;
 const POLL_MS = 100;
 
 export function readEvents(key: string, afterSeq = 0, limit = 100): CoordinatorEvent[] {
+  return scanEvents(key, afterSeq, Math.min(Math.max(1, Math.floor(limit)), MAX_LIMIT));
+}
+
+/** Every row of the log, oldest first. For readers that must see all of it (open gates, expiries), not a page. */
+export function readAllEvents(key: string): CoordinatorEvent[] {
+  return scanEvents(key, 0, Number.POSITIVE_INFINITY);
+}
+
+function scanEvents(key: string, afterSeq: number, cap: number): CoordinatorEvent[] {
   const path = coordinatorEventsPath(key);
   if (!existsSync(path)) return [];
-  const cap = Math.min(Math.max(1, Math.floor(limit)), MAX_LIMIT);
   const rows: CoordinatorEvent[] = [];
   const lines = readFileSync(path, 'utf8').split('\n');
   for (let index = 0; index < lines.length && rows.length < cap; index++) {

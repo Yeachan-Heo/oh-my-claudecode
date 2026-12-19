@@ -5,15 +5,21 @@
  *
  * Run it as `omc session-coordinator serve` or as the bundle bridge/session-coordinator-mcp.cjs.
  */
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { pathToFileURL } from 'node:url';
 import { callCoordinatorTool, coordinatorToolDefinitions } from '../coordinator/tools.js';
-import { deliverWebhookEvents, webhookTargetOf } from '../coordinator/webhook.js';
+import { deliverWebhookEvents, seedWebhookCursors, webhookTargetOf } from '../coordinator/webhook.js';
 import { readRegistry } from '../coordinator/registry.js';
 
+// The coordinator starts the `claude` starter: no executable in the working directory may stand in for it on Windows.
+hardenWindowsExeSearch();
+
 const WEBHOOK_INTERVAL_MS = 2_000;
+
+const registryKeys = (): string[] => readRegistry().map((entry) => entry.key);
 
 export function listToolsResponse(env: NodeJS.ProcessEnv = process.env) {
   return { tools: coordinatorToolDefinitions({ mutations: env.OMC_COORDINATOR_MCP_MUTATIONS === '1' }) };
@@ -39,9 +45,19 @@ export async function runSessionCoordinatorServer(): Promise<void> {
   await server.connect(new StdioServerTransport());
   const webhook = webhookTargetOf(process.env);
   if (webhook) {
-    // Every new event of a registered session goes to the webhook once; the poll runs while the server runs.
+    // The rows already in the logs at start are not posted again; every row after that is posted once. The poll runs while
+    // the server runs, and a failed poll is logged, never thrown into the timer.
+    try {
+      seedWebhookCursors(webhook, registryKeys());
+    } catch (error) {
+      console.error('session coordinator webhook: the registry could not be read at start:', error);
+    }
     setInterval(() => {
-      void deliverWebhookEvents(webhook, readRegistry().map((entry) => entry.key));
+      try {
+        deliverWebhookEvents(webhook, registryKeys()).catch((error: unknown) => console.error('session coordinator webhook:', error));
+      } catch (error) {
+        console.error('session coordinator webhook:', error);
+      }
     }, WEBHOOK_INTERVAL_MS).unref();
   }
   console.error('OMC session coordinator running on stdio');

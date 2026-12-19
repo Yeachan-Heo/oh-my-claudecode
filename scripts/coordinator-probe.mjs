@@ -13,19 +13,34 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const STARTER = process.env.OMC_COORDINATOR_PROBE_STARTER || 'claude';
 const POLL_MS = 5_000;
 const WAIT_MS = 900_000;
+// The directory the sessions start in. It must be one claude trusts (a fresh temporary directory is not), so the owner passes it.
+let probeCwd = process.cwd();
 
 function parseArgs(argv) {
   const [probe, ...rest] = argv;
   let out = null;
   for (let i = 0; i < rest.length; i++) {
     if (rest[i] === '--out') out = rest[++i];
+    else if (rest[i] === '--cwd') probeCwd = resolve(rest[++i]);
     else throw new Error(`unknown argument ${rest[i]}`);
   }
   return { probe, out };
+}
+
+// A probe says something about the host only when its session started. A refused or failed start is inconclusive, never a 'closed'.
+function startProblem(started) {
+  if (started.error || started.status !== 0) {
+    const trust = /not trusted/i.test(started.output) ? ' (the directory is not trusted: run claude once in it and accept the trust, or pass --cwd)' : '';
+    return `no session started (${started.error ?? `exit ${started.status}`})${trust}`;
+  }
+  return shortIdOf(started.output) ? null : 'no session started (no backgrounded line)';
 }
 
 function run(argv, cwd) {
@@ -80,11 +95,13 @@ async function probeHooks(out) {
   const dir = mkdtempSync(join(tmpdir(), 'omc-probe-hooks-'));
   const { settingsPath, markers } = settingsFor(dir);
   const name = `omc-probe-hooks-${Date.now().toString(36)}`;
-  const started = run(['--bg', '--name', name, '--settings', settingsPath, 'uruchom echo probe'], dir);
+  const started = run(['--bg', '--name', name, '--settings', settingsPath, 'uruchom echo probe'], probeCwd);
   writeFileSync(join(out, 'hooks-start.txt'), started.output);
+  const problem = startProblem(started);
+  if (problem) return { verdict: `inconclusive: ${problem}`, state: null };
   const id = shortIdOf(started.output);
   const row = await waitForState(name);
-  if (id) run(['stop', id], dir);
+  if (id) run(['stop', id], probeCwd);
   const seen = markers.filter((m) => existsSync(m));
   const verdict = seen.length === markers.length ? 'hooks open: both markers exist; gates go through --settings' : `hooks closed: ${seen.length}/${markers.length} markers exist; gates go to hooks/hooks.json`;
   return { verdict, state: row?.state ?? null };
@@ -94,32 +111,35 @@ async function probeTimeout(out) {
   const dir = mkdtempSync(join(tmpdir(), 'omc-probe-timeout-'));
   const { settingsPath, markers } = settingsFor(dir, { timeout: 700, sleepSeconds: 620 });
   const name = `omc-probe-timeout-${Date.now().toString(36)}`;
-  const started = run(['--bg', '--name', name, '--settings', settingsPath, 'uruchom echo probe'], dir);
+  const started = run(['--bg', '--name', name, '--settings', settingsPath, 'uruchom echo probe'], probeCwd);
   writeFileSync(join(out, 'timeout-start.txt'), started.output);
+  const problem = startProblem(started);
+  if (problem) return { verdict: `inconclusive: ${problem}` };
   const id = shortIdOf(started.output);
   await waitForState(name, { timeoutMs: WAIT_MS });
-  if (id) run(['stop', id], dir);
+  if (id) run(['stop', id], probeCwd);
   const alive = existsSync(markers[0]);
   return { verdict: alive ? 'timeout open: the host honours a hook timeout above 600 s; gate timeout 3600, own deadline 3590' : 'timeout closed: no marker after 620 s; gate timeout 600, own deadline 590' };
 }
 
 async function probeShapes(out) {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-probe-shapes-'));
   const name = `omc-probe-shapes-${Date.now().toString(36)}`;
-  const agents = run(['agents', '--json'], dir);
+  const agents = run(['agents', '--json'], probeCwd);
   writeFileSync(join(out, 'shapes-agents.json'), agents.output);
-  const started = run(['--bg', '--name', name, 'uruchom echo probe'], dir);
+  const started = run(['--bg', '--name', name, 'uruchom echo probe'], probeCwd);
   writeFileSync(join(out, 'shapes-start.txt'), started.output);
+  const problem = startProblem(started);
+  if (problem) return { verdict: `inconclusive: ${problem}; the agents output is captured` };
   const id = shortIdOf(started.output);
   const row = await waitForState(name);
   if (row?.sessionId) {
-    const resumed = run(['--resume', row.sessionId, '--bg', 'powtorz echo probe'], dir);
+    const resumed = run(['--resume', row.sessionId, '--bg', 'powtorz echo probe'], probeCwd);
     writeFileSync(join(out, 'shapes-resume.txt'), resumed.output);
   }
-  writeFileSync(join(out, 'shapes-agents-after.json'), run(['agents', '--json'], dir).output);
+  writeFileSync(join(out, 'shapes-agents-after.json'), run(['agents', '--json'], probeCwd).output);
   if (id) {
-    writeFileSync(join(out, 'shapes-logs.txt'), run(['logs', id], dir).output);
-    writeFileSync(join(out, 'shapes-stop.txt'), run(['stop', id], dir).output);
+    writeFileSync(join(out, 'shapes-logs.txt'), run(['logs', id], probeCwd).output);
+    writeFileSync(join(out, 'shapes-stop.txt'), run(['stop', id], probeCwd).output);
   }
   return { verdict: 'shapes captured: compare them with readClaudeAgents (scripts/lib/jev-pool.mjs) and the line parser of jev-session.mjs' };
 }

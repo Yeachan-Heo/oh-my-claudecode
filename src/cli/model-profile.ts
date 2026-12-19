@@ -42,16 +42,21 @@ export function describeActiveModelProfile(
 
 /**
  * Write activeModelProfile to the user config, or to the project config with
- * `project`. Refuses names that no config file defines. Returns the file written.
+ * `project`. Refuses names that no config file defines. A user-scope activation
+ * needs the name in the user config itself: the user config is read in every
+ * directory, and a name that only one project defines would break it there.
+ * Returns the file written.
  */
 export function setActiveModelProfile(name: string, options: { project: boolean; cwd: string }): string {
   const paths = getConfigPaths(options.cwd);
-  const known = new Set([
-    ...Object.keys(loadJsoncFile(paths.user)?.modelProfiles ?? {}),
-    ...Object.keys(loadJsoncFile(paths.project)?.modelProfiles ?? {}),
-  ]);
+  const userNames = Object.keys(loadJsoncFile(paths.user)?.modelProfiles ?? {});
+  const projectNames = Object.keys(loadJsoncFile(paths.project)?.modelProfiles ?? {});
+  const known = new Set([...userNames, ...projectNames]);
   if (!known.has(name)) {
     throw new Error(`Model profile "${name}" is not defined. Defined: ${[...known].join(', ') || 'none'}`);
+  }
+  if (!options.project && !userNames.includes(name)) {
+    throw new Error(`Model profile "${name}" is defined only in the project config; use --project to make it active there`);
   }
 
   const target = options.project ? paths.project : paths.user;
@@ -87,7 +92,13 @@ export function runModelProfileCommand(
     }
   }
 
-  const config = loadConfig(cwd);
+  let config: PluginConfig;
+  try {
+    config = loadConfig(cwd);
+  } catch (error) {
+    // An activeModelProfile naming no profile makes loadConfig throw; the message names it, and --use can repair it.
+    return usageError((error as Error).message);
+  }
   const names = listModelProfileNames(config);
   const active = selectModelProfileName(config, envName);
 

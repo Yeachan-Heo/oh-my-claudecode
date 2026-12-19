@@ -14,7 +14,8 @@ function requireText(value: unknown, code: string, message: string): string {
 
 async function delegate(args: Record<string, unknown>, env: NodeJS.ProcessEnv, prompt: string): Promise<Record<string, unknown>> {
   const started: StartedSession = await startSession({ ...args, prompt }, env);
-  return { key: started.key, id: started.id, turn_id: lastSeq(started.key), cwd: started.cwd };
+  // A repeated idempotency key returns the earlier session: the log end is then after its turn, so no turn_id is given.
+  return { key: started.key, id: started.id, turn_id: started.replayed ? null : lastSeq(started.key), replayed: started.replayed, cwd: started.cwd };
 }
 
 export function delegatePlan(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {

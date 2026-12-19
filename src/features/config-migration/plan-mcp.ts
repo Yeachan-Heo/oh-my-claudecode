@@ -6,7 +6,7 @@ import {
   getCodexConfigPath,
   getUnifiedMcpRegistryPath,
   parseCodexMcpRegistryEntries,
-  readUnifiedMcpRegistry,
+  readUnifiedMcpRegistryStrict,
   stripManagedCodexBlock,
   type UnifiedMcpRegistry,
 } from '../../installer/mcp-registry.js';
@@ -19,35 +19,37 @@ interface SourceServers {
   exists: boolean;
   entries: UnifiedMcpRegistry;
   unreadableEnv: Set<string>;
+  droppedFields: Map<string, string[]>;
 }
 
 function readSourceServers(from: MigrationSource, projectRoot: string): SourceServers {
   if (from === 'codex') {
     const path = getCodexConfigPath();
     if (!existsSync(path)) {
-      return { path, exists: false, entries: {}, unreadableEnv: new Set() };
+      return { path, exists: false, entries: {}, unreadableEnv: new Set(), droppedFields: new Map() };
     }
     // The managed block is OMC's own copy of the registry; importing it would loop back.
     const parsed = parseCodexMcpRegistryEntries(stripManagedCodexBlock(readFileSync(path, 'utf-8')));
-    return { path, exists: true, entries: parsed.entries, unreadableEnv: parsed.unreadableEnv };
+    return { path, exists: true, entries: parsed.entries, unreadableEnv: parsed.unreadableEnv, droppedFields: parsed.droppedFields };
   }
 
   const path = join(projectRoot, '.cursor', 'mcp.json');
   if (!existsSync(path)) {
-    return { path, exists: false, entries: {}, unreadableEnv: new Set() };
+    return { path, exists: false, entries: {}, unreadableEnv: new Set(), droppedFields: new Map() };
   }
   return {
     path,
     exists: true,
     entries: extractClaudeMcpRegistry(readJsonObjectStrict(path)),
     unreadableEnv: new Set(),
+    droppedFields: new Map(),
   };
 }
 
 /** Servers the target scope holds now: the user registry, or the project's .mcp.json. */
 export function readTargetServers(scope: MigrationScope, projectRoot: string): { path: string; entries: UnifiedMcpRegistry } {
   if (scope === 'user') {
-    return { path: getUnifiedMcpRegistryPath(), entries: readUnifiedMcpRegistry() };
+    return { path: getUnifiedMcpRegistryPath(), entries: readUnifiedMcpRegistryStrict() };
   }
 
   const path = join(projectRoot, '.mcp.json');
@@ -84,6 +86,16 @@ export function planMcpItems(options: MigrationPlanOptions): MigrationItem[] {
         ...base,
         action: 'conflict',
         reason: 'env table could not be read; the server is not imported',
+      };
+    }
+    const dropped = source.droppedFields.get(name);
+    if (dropped) {
+      // The registry format cannot carry these keys (auth, enabled, cwd, tool filters). Importing the rest would
+      // silently change the server, so it is not imported.
+      return {
+        ...base,
+        action: 'conflict',
+        reason: `Codex keys the import does not carry: ${dropped.join(', ')}; the server is not imported`,
       };
     }
 

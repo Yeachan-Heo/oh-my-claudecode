@@ -945,6 +945,11 @@ Examples:
   $ omc telemetry off            Disable update telemetry`)
   .action((action: string) => {
     if (action === 'status') {
+      if (process.env.OMC_DISABLE_TELEMETRY === '1') {
+        // The variable wins over the config file, so a config value of enabled: true is not in effect.
+        console.log('Update telemetry: disabled (OMC_DISABLE_TELEMETRY=1 overrides the config)');
+        return;
+      }
       console.log(isTelemetryEnabled() ? 'Update telemetry: enabled' : 'Update telemetry: disabled');
       return;
     }

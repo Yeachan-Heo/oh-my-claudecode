@@ -6,10 +6,10 @@ import {
   coordinatorGatePath,
   coordinatorPermissionPath,
   isCoordinatorKey,
-  writeCoordinatorFile,
+  writeCoordinatorFileOnce,
 } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError } from './envelope.js';
-import { readEvents, type CoordinatorEvent } from './events.js';
+import { readAllEvents, type CoordinatorEvent } from './events.js';
 import { findEntry, readRegistry } from './registry.js';
 
 /**
@@ -91,6 +91,16 @@ function pendingOf(id: string, type: PendingGate['type'], notFound: string): Pen
   return record;
 }
 
+/** Publishes an answer or decision exactly once: a writer that finds the file already there (a concurrent controller) is refused. */
+function writeOnce(path: string, value: unknown, code: string, message: string): void {
+  try {
+    writeCoordinatorFileOnce(path, value);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new CoordinatorError(code, message);
+    throw error;
+  }
+}
+
 function expiredIds(events: CoordinatorEvent[], expiredType: string): Set<string> {
   return new Set(events.filter((event) => event.type === expiredType && typeof event.id === 'string').map((event) => String(event.id)));
 }
@@ -111,7 +121,7 @@ function keyOf(session: string): string {
 export function listQuestions(session: string): Record<string, unknown> {
   if (registeredEntry(session)) return { questions: [], gates: false };
   const key = keyOf(session);
-  const events = readEvents(key, 0, 500);
+  const events = readAllEvents(key);
   const closed = expiredIds(events, 'question_expired');
   const questions = events
     .filter((event) => event.type === 'question' && typeof event.id === 'string' && !closed.has(String(event.id)) && !existsSync(coordinatorAnswerPath(String(event.id))))
@@ -122,7 +132,7 @@ export function listQuestions(session: string): Record<string, unknown> {
 export function listPermissionRequests(session: string): Record<string, unknown> {
   if (registeredEntry(session)) return { requests: [], gates: false };
   const key = keyOf(session);
-  const events = readEvents(key, 0, 500);
+  const events = readAllEvents(key);
   const closed = expiredIds(events, 'permission_expired');
   const requests = events
     .filter((event) => event.type === 'permission_request' && typeof event.id === 'string' && !closed.has(String(event.id)) && !existsSync(coordinatorPermissionPath(String(event.id))))
@@ -136,7 +146,7 @@ export function submitAnswer(args: Record<string, unknown>): Record<string, unkn
   const answers = args.answers;
   if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new CoordinatorError('answers_required', 'answers is an object: question text to the chosen label');
   const pending = pendingOf(id, 'question', 'question_not_found');
-  const events = readEvents(pending.key, 0, 500);
+  const events = readAllEvents(pending.key);
   if (expiredIds(events, 'question_expired').has(id)) throw new CoordinatorError('question_expired', 'the question was not answered in time');
   if (existsSync(coordinatorAnswerPath(id))) throw new CoordinatorError('already_resolved', 'the question was already answered');
   const record = answers as Record<string, unknown>;
@@ -150,7 +160,7 @@ export function submitAnswer(args: Record<string, unknown>): Record<string, unkn
       if (typeof label !== 'string' || !options.includes(label)) throw new CoordinatorError('invalid_option', `"${String(label)}" is not an option of "${question.question}"`);
     }
   }
-  writeCoordinatorFile(coordinatorAnswerPath(id), { answers: record, answered_at: new Date().toISOString() });
+  writeOnce(coordinatorAnswerPath(id), { answers: record, answered_at: new Date().toISOString() }, 'already_resolved', 'the question was already answered');
   return { accepted: true, question_id: id };
 }
 
@@ -161,9 +171,9 @@ export function decidePermission(args: Record<string, unknown>): Record<string, 
   if (decision !== 'allow' && decision !== 'deny') throw new CoordinatorError('decision_invalid', 'decision is allow or deny');
   const message = typeof args.message === 'string' && args.message !== '' ? args.message : undefined;
   const pending = pendingOf(id, 'permission', 'request_not_found');
-  const events = readEvents(pending.key, 0, 500);
+  const events = readAllEvents(pending.key);
   if (expiredIds(events, 'permission_expired').has(id)) throw new CoordinatorError('permission_expired', 'the request was not decided in time');
   if (existsSync(coordinatorPermissionPath(id))) throw new CoordinatorError('already_resolved', 'the request was already decided');
-  writeCoordinatorFile(coordinatorPermissionPath(id), { behavior: decision, ...(message ? { message } : {}), decided_at: new Date().toISOString() });
+  writeOnce(coordinatorPermissionPath(id), { behavior: decision, ...(message ? { message } : {}), decided_at: new Date().toISOString() }, 'already_resolved', 'the request was already decided');
   return { decided: true, request_id: id, behavior: decision };
 }

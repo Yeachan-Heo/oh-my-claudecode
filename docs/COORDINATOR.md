@@ -34,6 +34,16 @@ omc session-coordinator status                           # the registry as JSON
 A `permission_mode` given to a start must be one of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` (otherwise
 `permission_mode_not_allowed`). The coordinator never passes `bypassPermissions` or `--dangerously-skip-permissions`.
 
+A prompt, name, model or worktree that starts with `-` is refused (`argument_not_allowed`): the host CLI would read it as an
+option. A prompt that starts with `/` or `!` is refused too (`prompt_not_allowed`).
+
+Limits of the server: a start, a resume, a `claude agents --json` read and a `claude logs` read run as blocking child processes.
+While one runs (up to 120 s for a start, 10 s for an agents read) the server answers no other request, so its gates, answers and
+webhook wait. The registry lock waits up to 10 s for another coordinator process, then answers `registry_busy`.
+
+The gate hooks, the 600 s hook timeout and the shape of `claude agents --json` are not verified on a real host yet: the host
+probes below have not been run against it (see Host probes).
+
 ## Tools
 
 Read tools (listed always):

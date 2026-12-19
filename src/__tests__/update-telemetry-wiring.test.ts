@@ -120,9 +120,12 @@ describe('update telemetry wiring in auto-update', () => {
     const result = await updater.checkForUpdates();
 
     expect(result.updateAvailable).toBe(true);
-    expect(events.map((e) => e.event)).toEqual(['update_check_started', 'update_check_completed']);
-    expect(events[1]).toMatchObject({ result: 'available', installMethod: 'npm', installId: expect.any(String) });
-    expect(events[0].installId).toBe(events[1].installId);
+    // The two POSTs run in parallel: the order of arrival is not claimed, the events are picked by name.
+    expect(events.map((e) => e.event).sort()).toEqual(['update_check_completed', 'update_check_started']);
+    const completed = events.find((e) => e.event === 'update_check_completed');
+    const started = events.find((e) => e.event === 'update_check_started');
+    expect(completed).toMatchObject({ result: 'available', installMethod: 'npm', installId: expect.any(String) });
+    expect(started?.installId).toBe(completed?.installId);
   });
 
   it('reports a failed install before performUpdate returns', async () => {
@@ -136,8 +139,8 @@ describe('update telemetry wiring in auto-update', () => {
     const result = await updater.performUpdate({ verbose: false });
 
     expect(result.success).toBe(false);
-    expect(events.map((e) => e.event)).toEqual(['update_install_started', 'update_install_failed']);
-    expect(events[1]).toMatchObject({ result: 'failed', installMethod: 'npm' });
+    expect(events.map((e) => e.event).sort()).toEqual(['update_install_failed', 'update_install_started']);
+    expect(events.find((e) => e.event === 'update_install_failed')).toMatchObject({ result: 'failed', installMethod: 'npm' });
   });
 
   it('reports a blocked in-session install as update_install_failed with blocked_plugin_session', async () => {
@@ -149,8 +152,8 @@ describe('update telemetry wiring in auto-update', () => {
     const result = await updater.performUpdate({ verbose: false });
 
     expect(result.success).toBe(false);
-    expect(events.map((e) => e.event)).toEqual(['update_install_started', 'update_install_failed']);
-    expect(events[1]).toMatchObject({ result: 'blocked_plugin_session' });
+    expect(events.map((e) => e.event).sort()).toEqual(['update_install_failed', 'update_install_started']);
+    expect(events.find((e) => e.event === 'update_install_failed')).toMatchObject({ result: 'blocked_plugin_session' });
   });
 
   it('returns from a background call without waiting on a receiver that never answers', async () => {

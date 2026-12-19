@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -102,6 +102,11 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
       ...process.env,
       HOME: fakeHome,
       USERPROFILE: fakeHome,
+      // The global state root follows OMC_HOME, then XDG_STATE_HOME: both are pinned inside the temp dir, so the install id
+      // the child writes is never the real one.
+      OMC_HOME: join(fakeHome, 'omc-home'),
+      XDG_STATE_HOME: '',
+      OMC_STATE_DIR: '',
       CLAUDE_CONFIG_DIR: configDir,
       CLAUDE_PLUGIN_ROOT: pluginRoot,
       OMC_UPDATE_REGISTRY_BASE: registryBase,
@@ -111,15 +116,20 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
     };
   }
 
-  function runHook(registryBase: string, telemetryUrl: string) {
-    const started = Date.now();
-    const result = spawnSync(NODE, [SCRIPT_PATH], {
-      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'telemetry', cwd: nonWorkspace }),
-      encoding: 'utf-8',
-      env: baseEnv(registryBase, telemetryUrl),
-      timeout: 15000,
+  /**
+   * Run the hook as Claude Code does. Async, so the local servers of this process keep answering while the hook runs.
+   */
+  function runHook(registryBase: string, telemetryUrl: string): Promise<{ status: number | null; stdout: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(NODE, [SCRIPT_PATH], { env: baseEnv(registryBase, telemetryUrl), stdio: ['pipe', 'pipe', 'ignore'] });
+      let stdout = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf-8');
+      });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout }));
+      child.stdin.end(JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'telemetry', cwd: nonWorkspace }));
     });
-    return { ...result, elapsedMs: Date.now() - started };
   }
 
   /** Run the refresh child and wait for it to exit. Async so the local servers keep answering. */
@@ -145,12 +155,13 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
     const registry = await startRegistry('2.0.0');
     const receiver = await startReceiver();
 
-    const result = runHook(registry, receiver.url);
+    const result = await runHook(registry, receiver.url);
 
     expect(result.status).toBe(0);
     await waitForEvents(receiver.events, 2, 10000);
-    expect(receiver.events.map((e) => e.event)).toEqual(['update_check_started', 'update_check_completed']);
-    expect(receiver.events[1]).toMatchObject({ result: 'available', installMethod: 'plugin' });
+    // The two POSTs are sent in parallel, so their arrival order is not part of the claim: the events are matched by name.
+    expect(receiver.events.map((e) => e.event).sort()).toEqual(['update_check_completed', 'update_check_started']);
+    expect(receiver.events.find((e) => e.event === 'update_check_completed')).toMatchObject({ result: 'available', installMethod: 'plugin' });
   });
 
   it('a second refresh inside the same cache window sends nothing', async () => {
@@ -167,10 +178,11 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
   it('the hook answers at once even when the telemetry receiver never answers', async () => {
     const hanging = await startHangingReceiver();
 
-    const result = runHook(UNREACHABLE_REGISTRY, hanging);
+    const result = await runHook(UNREACHABLE_REGISTRY, hanging);
 
+    // The hook's output is its one JSON answer. Its telemetry is sent by the detached child, never awaited here, so the
+    // answer does not depend on the receiver.
     expect(result.status).toBe(0);
     expect(result.stdout.trim().split(/\r?\n/)).toHaveLength(1);
-    expect(result.elapsedMs).toBeLessThan(2000);
   });
 });

@@ -58,6 +58,7 @@ import { resolveTeamMultiplexer } from '../team/tmux-session.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 import { loadConfig } from '../config/loader.js';
+import { listModelProfileNames } from '../config/model-profiles.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -1700,8 +1701,16 @@ export async function launchCommand(args: string[]): Promise<void> {
   }
   let launchArgs = argsAfterProfile;
   if (modelProfile) {
+    // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
+    // and the launch would then run on the default models without the user noticing.
+    const config = loadConfig(process.cwd());
+    const defined = listModelProfileNames(config);
+    if (!defined.includes(modelProfile)) {
+      console.error(`[omc] Error: model profile "${modelProfile}" is not defined. Defined: ${defined.join(', ') || 'none'}`);
+      process.exit(1);
+    }
     process.env.OMC_MODEL_PROFILE = modelProfile;
-    launchArgs = withProfileMainModel(argsAfterProfile, loadConfig(process.cwd()).modelProfiles?.[modelProfile]?.main);
+    launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
   }
 
   const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
