@@ -1160,7 +1160,7 @@ const POINTER_MAX_PROMPT_CHARS = 600;
 const POINTER_MAX_EXCERPT_CHARS = 8000;
 const POINTER_MAX_FILE_BYTES = 1024 * 1024;
 const POINTER_BINARY_SCAN_BYTES = 8192;
-const POINTER_PATH_RE = /(?<![\w.\-/:~])\/[\w.\-/\p{L}]+\.md/u;
+const POINTER_PATH_RE = /(?<![\w.\-/:~])\/[\w.\-/\p{L}]+\.md(?![.\w])/u;
 function isPointerExpandEnabled(env = process.env) {
   return String(env.OMC_JEV_POINTER_EXPAND ?? '').trim() === '1';
 }
@@ -1206,6 +1206,7 @@ function pointerSecretDirs(env = process.env) {
 function isPathInDirectory(canonicalPath, directory) {
   if (canonicalPath === directory) return true;
   // Handle root directory case: '/' + '/' = '//', but '/etc/passwd' starts with '/', not '//'
+  if (directory === sep) return canonicalPath.startsWith(sep);
   return canonicalPath.startsWith(directory + sep);
 }
 
