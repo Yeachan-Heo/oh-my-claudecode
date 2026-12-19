@@ -131,6 +131,12 @@ export declare const EXECUTION_GATE_KEYWORDS: Set<KeywordType>;
  */
 export declare function isUnderspecifiedForExecution(text: string): boolean;
 /**
+ * Text the ralplan gate's specificity check reads. Fenced blocks are removed, but
+ * single-backtick spans keep their inner text, so a path or symbol quoted in
+ * inline code still counts as an anchor. Keyword detection uses removeCodeBlocks.
+ */
+export declare function sanitizeForRalplanGate(text: string): string;
+/**
  * Apply the ralplan-first gate (issue #997): if execution keywords are present
  * but the prompt is underspecified, redirect to ralplan.
  *
