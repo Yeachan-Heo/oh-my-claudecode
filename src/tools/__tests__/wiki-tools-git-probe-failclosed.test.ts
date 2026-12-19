@@ -299,7 +299,7 @@ describe('wiki tools fail closed on generic git probe failure (#3858 remaining P
     clearWorktreeCache();
     const secretBefore = readFileSync(secretPage, 'utf8');
     const results = await invokeAllWikiTools(undefined as unknown as string);
-    expect(results).toHaveLength(8);
+    expect(results).toHaveLength(9);
     for (const { name, result } of results) {
       expect(result.isError, name).toBe(true);
       expect(result.content[0].text, name).toMatch(/git probe failed and was not used/);

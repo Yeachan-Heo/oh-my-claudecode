@@ -10,6 +10,12 @@
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
 const EMBED_TIMEOUT_MS = 30_000;
+/** Characters sent per text; a longer text is cut, so one oversized page cannot fail a whole batch. */
+const EMBED_INPUT_CHARS = 6000;
+/** After a failed request the endpoint is not called again for this long; queries keep the keyword results meanwhile. */
+const RETRY_AFTER_MS = 5 * 60_000;
+/** Endpoint base URL to the epoch millisecond before which it is not called. */
+const retryAfter = new Map<string, number>();
 
 export interface EmbedConfig {
   /** Endpoint base URL, without the trailing /embeddings. */
@@ -49,9 +55,24 @@ function parseEndpoint(raw: string): URL {
   throw new Error('OMC_EMBED_URL must use https, or http with 127.0.0.1 or [::1]');
 }
 
-/** One vector per input text, in input order. Throws on a transport error, a non-2xx status or a malformed answer. */
+/**
+ * One vector per input text, in input order. Throws on a transport error, a non-2xx status or a malformed answer.
+ * A failure pauses the endpoint for RETRY_AFTER_MS: calls in that window throw at once without a request.
+ */
 export async function embedTexts(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
   if (inputs.length === 0) return [];
+  if (Date.now() < (retryAfter.get(config.baseUrl) ?? 0)) {
+    throw new Error('embedding endpoint is paused after a failed request');
+  }
+  try {
+    return await requestEmbeddings(config, inputs.map(text => text.slice(0, EMBED_INPUT_CHARS)));
+  } catch (error) {
+    retryAfter.set(config.baseUrl, Date.now() + RETRY_AFTER_MS);
+    throw error;
+  }
+}
+
+async function requestEmbeddings(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
   const response = await fetch(`${config.baseUrl}/embeddings`, {
