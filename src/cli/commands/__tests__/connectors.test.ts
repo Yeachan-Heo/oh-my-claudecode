@@ -1,11 +1,12 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { routeBoundary } from '../../../connectors/routes.js';
 import {
   brief,
+  connectorsCommand,
   githubPublicProbe,
   githubReplyMonitor,
   installCheck,
@@ -396,6 +397,131 @@ describe('omc connectors github-reply-monitor', () => {
   it('an issue URL reads issue comments only, not the pull request endpoints', async () => {
     await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
     expect(argvLog()).not.toContain('/pulls/');
+  });
+
+  it('orders a review comment by its review: a comment drafted before the cursor is reported when its review is submitted after it', async () => {
+    mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
+    writeFileSync(
+      join(connectorsDir(), 'cursors', 'o__r__1.json'),
+      JSON.stringify({ issue: 'https://github.com/o/r/pull/1', since: '2026-12-02T03:00:00Z', seen_at_since: [] }),
+    );
+    // Comment 41 was drafted at 01:00 in review 31, which was submitted at 06:00. Comment 42 is in pending review 34 and stays out.
+    writePage('review-comments', 1, [
+      { id: 41, html_url: 'https://github.com/o/r/pull/1#discussion_r41', pull_request_review_id: 31, created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-02T01:00:00Z', user: { login: 'd' }, body: 'PRIVATE REVIEW COMMENT' },
+      { id: 42, html_url: 'https://github.com/o/r/pull/1#discussion_r42', pull_request_review_id: 34, created_at: '2026-12-02T02:00:00Z', updated_at: '2026-12-02T02:00:00Z', user: { login: 'e' }, body: 'PENDING REVIEW COMMENT' },
+    ]);
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/pull/1', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout).newComments.map((c: { kind: string; id: number }) => `${c.kind}:${c.id}`)).toEqual([
+      'review:31',
+      'review_comment:41',
+      'issue_comment:12',
+    ]);
+    expect(result.stdout).not.toMatch(/PRIVATE|PENDING/);
+  });
+
+  it('lets an explicit --since later than the saved cursor replace the cursor', async () => {
+    mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
+    writeFileSync(
+      join(connectorsDir(), 'cursors', 'o__r__1.json'),
+      JSON.stringify({ issue: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', seen_at_since: [] }),
+    );
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-03T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(argvLog()).toContain('since=2026-12-03T00%3A00%3A00Z');
+    expect(argvLog()).not.toContain('since=2026-12-01');
+  });
+
+  it('names the recovery when a list past 1000 items meets a saved cursor', async () => {
+    mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
+    writeFileSync(
+      join(connectorsDir(), 'cursors', 'o__r__1.json'),
+      JSON.stringify({ issue: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', seen_at_since: [] }),
+    );
+    for (let page = 1; page <= 10; page += 1) {
+      writePage('comments', page, Array.from({ length: 100 }, (_, i) => issueComment(page * 1000 + i, secondAt(page * 100 + i))));
+    }
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('more than 1000 items');
+    expect(result.stderr).toContain('--since');
+  });
+});
+
+describe('omc connectors command wiring', () => {
+  let savedEnv: Record<string, string | undefined>;
+  let stdoutText: string;
+  let stderrText: string;
+
+  beforeEach(() => {
+    savedEnv = { OMC_CONNECTORS: process.env.OMC_CONNECTORS, OMC_STATE_DIR: process.env.OMC_STATE_DIR, PATH: process.env.PATH };
+    process.env.OMC_CONNECTORS = '1';
+    process.env.OMC_STATE_DIR = state;
+    process.env.PATH = env.PATH;
+    stdoutText = '';
+    stderrText = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      stdoutText += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      stderrText += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.exitCode = undefined;
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  it('passes --issue-url and --since through to the reply monitor and prints its JSON', async () => {
+    await connectorsCommand().parseAsync(
+      ['github-reply-monitor', '--issue-url', 'https://github.com/o/r/issues/1', '--since', '2026-12-01T00:00:00Z', '--json'],
+      { from: 'user' },
+    );
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(JSON.parse(stdoutText).newComments.map((c: { id: number }) => c.id)).toEqual([11, 12]);
+    expectGetOnly();
+  });
+
+  it('passes --consent to the publish gate, which records the draft', async () => {
+    const draftPath = join(root, 'draft.json');
+    const consentPath = join(root, 'consent.json');
+    writeFileSync(draftPath, JSON.stringify({
+      body: 'Draft reply body',
+      channel: 'github',
+      account: 'owner-account',
+      sources: ['https://github.com/o/r/issues/1'],
+      stop_conditions: ['account boundary unclear'],
+    }));
+    writeFileSync(consentPath, JSON.stringify({
+      approved_by: 'owner',
+      channel: 'github',
+      account: 'owner-account',
+      scope: 'one reply on o/r issue 1',
+      approved_at: '2026-12-17T10:00:00Z',
+    }));
+    await connectorsCommand().parseAsync(['publish-gate', draftPath, '--consent', consentPath], { from: 'user' });
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(true);
+  });
+
+  it('exits 2 and names the switch, with the switch off', async () => {
+    delete process.env.OMC_CONNECTORS;
+    await connectorsCommand().parseAsync(['install-check'], { from: 'user' });
+    expect(process.exitCode).toBe(2);
+    expect(stderrText).toContain('OMC_CONNECTORS=1');
+    expect(argvLog()).toBe('');
+  });
+
+  it('describes the reply monitor as reading pull request reviews too', () => {
+    const monitor = connectorsCommand().commands.find((command) => command.name() === 'github-reply-monitor');
+    expect(monitor?.description()).toMatch(/review/i);
   });
 });
 

@@ -106,6 +106,51 @@ describe('omc adapt herdr', () => {
     expect(report.env.paneId).toBe('w1:p1');
   });
 
+  it('status --json shows the last seq and each authority record under the state root', async () => {
+    const seqDir = join(stateRoot, 'adapters', 'herdr', 'seq');
+    mkdirSync(seqDir, { recursive: true });
+    writeFileSync(join(seqDir, 'omc-runtime.json'), JSON.stringify({ seq: 1700000000000, updated_at: '2026-12-19T10:00:00Z' }));
+    const authorityDir = join(stateRoot, 'adapters', 'herdr', 'authority');
+    mkdirSync(authorityDir, { recursive: true });
+    const record = { pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: 4242, session_id: 's1', acquired_at: '2026-12-19T10:00:00Z', updated_at: '2026-12-19T10:00:00Z' };
+    writeFileSync(join(authorityDir, 'w1-p1.json'), JSON.stringify(record));
+    expect(await adaptCommand('herdr', 'status', { json: true, cwd })).toBe(0);
+    const report = JSON.parse(output());
+    expect(report.seq).toBe(1700000000000);
+    expect(report.authority).toEqual([record]);
+  });
+
+  it('reports the transport and a trusted binary from an absolute HERDR_BIN_PATH and an existing HERDR_SOCKET_PATH', async () => {
+    const bin = join(tmp, 'herdr');
+    writeFileSync(bin, '#!/bin/sh\n');
+    const socket = join(tmp, 'herdr.sock');
+    writeFileSync(socket, '');
+    process.env.HERDR_ENV = '1';
+    process.env.HERDR_PANE_ID = 'w1:p1';
+    process.env.HERDR_BIN_PATH = bin;
+    process.env.HERDR_SOCKET_PATH = socket;
+    expect(await adaptCommand('herdr', 'doctor', { json: true, cwd })).toBe(0);
+    const checks = JSON.parse(output()).checks as Array<{ name: string; ok: boolean }>;
+    expect(checks.find((c) => c.name === 'transport')?.ok).toBe(true);
+    logged = [];
+    expect(await adaptCommand('herdr', 'status', { json: true, cwd })).toBe(0);
+    expect(JSON.parse(output()).env.binTrusted).toBe(true);
+  });
+
+  it('probe leaves out the capabilities', async () => {
+    expect(await adaptCommand('herdr', 'probe', { json: true, cwd })).toBe(0);
+    expect(JSON.parse(output())).not.toHaveProperty('capabilities');
+  });
+
+  it('prints key: value lines in plain mode', async () => {
+    process.env.HERDR_ENV = '1';
+    process.env.HERDR_PANE_ID = 'w1:p1';
+    expect(await adaptCommand('herdr', 'status', { cwd })).toBe(0);
+    expect(logged).toContain('target: herdr');
+    expect(logged.some((line) => line.startsWith('seq: '))).toBe(true);
+    expect(logged.some((line) => line.startsWith('authority: '))).toBe(true);
+  });
+
   it('has no init op: exits 2 and writes nothing under the state root', async () => {
     const before = contents(stateRoot);
     expect(await adaptCommand('herdr', 'init', { cwd })).toBe(2);

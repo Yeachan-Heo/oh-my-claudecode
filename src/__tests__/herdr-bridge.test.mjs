@@ -42,6 +42,32 @@ function readArgv() {
   return readRawArgv().map((line) => line.replace(/--seq \d+/, '--seq N'));
 }
 
+// The authority records under a state root: one file per pane in adapters/herdr/authority/.
+function authorityRecords(root = stateRoot) {
+  return authorityRecordsIn(join(root, 'adapters', 'herdr', 'authority'));
+}
+
+function authorityRecordsIn(dirPath) {
+  if (!existsSync(dirPath)) return [];
+  return readdirSync(dirPath)
+    .filter((name) => name.endsWith('.json'))
+    .sort()
+    .map((name) => JSON.parse(readFileSync(join(dirPath, name), 'utf8')));
+}
+
+// The authority records under every herdr state directory below `root`, for a hook whose state root the test does not name.
+function authorityRecordsUnder(root) {
+  if (!existsSync(root)) return [];
+  return herdrStateDirs(root).flatMap((herdr) => authorityRecordsIn(join(herdr, 'authority')));
+}
+
+// Writes one authority record the way the bridge lays it out: one file per pane.
+function writeAuthorityRecord(record, root = stateRoot) {
+  const dirPath = join(root, 'adapters', 'herdr', 'authority');
+  mkdirSync(dirPath, { recursive: true });
+  writeFileSync(join(dirPath, `${record.pane_id.replace(/[^A-Za-z0-9._-]+/g, '-')}.json`), JSON.stringify(record));
+}
+
 function readSeqs() {
   return readRawArgv().map((line) => Number(/--seq (\d+)/.exec(line)?.[1]));
 }
@@ -232,10 +258,17 @@ describe('herdr lifecycle bridge: CLI transport', () => {
   it('reports idle without releasing while a ralph run is active', async () => {
     mkdirSync(join(stateRoot, 'state'), { recursive: true });
     writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));
-    await reportHerdrLifecycle('SessionEnd', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, reason: 'clear' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
     expect(readArgv()).toEqual([
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
+  });
+
+  it('releases the pane when the session exits, even while a ralph run is active', async () => {
+    mkdirSync(join(stateRoot, 'state'), { recursive: true });
+    writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, reason: 'prompt_input_exit' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq N']);
   });
 });
 
@@ -370,34 +403,58 @@ describe('herdr lifecycle bridge: hook budget', () => {
 
 describe('herdr lifecycle bridge: authority and team rollup', () => {
   it('replaces an authority record whose owner pid is dead on SessionStart', async () => {
-    mkdirSync(join(stateRoot, 'adapters', 'herdr'), { recursive: true });
-    const authorityPath = join(stateRoot, 'adapters', 'herdr', 'authority.json');
-    writeFileSync(authorityPath, JSON.stringify({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: 4194303, acquired_at: 'x', updated_at: 'x' }));
+    writeAuthorityRecord({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: 4194303, acquired_at: 'x', updated_at: 'x' });
     await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
-    const record = JSON.parse(readFileSync(authorityPath, 'utf8'));
-    expect(record.owner_pid).not.toBe(4194303);
-    expect(record.pane_id).toBe('w1:p1');
-    expect(record.acquired_at).not.toBe('x');
+    expect(authorityRecords().map((record) => record.pane_id)).toEqual(['w1:p1']);
+    expect(authorityRecords()[0].owner_pid).not.toBe(4194303);
+    expect(authorityRecords()[0].acquired_at).not.toBe('x');
   });
 
-  it('keeps the authority record of a live owner when its report fails on SessionStart', async () => {
-    mkdirSync(join(stateRoot, 'adapters', 'herdr'), { recursive: true });
-    const authorityPath = join(stateRoot, 'adapters', 'herdr', 'authority.json');
-    writeFileSync(authorityPath, JSON.stringify({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: process.pid, acquired_at: 'x', updated_at: 'x' }));
+  it('clears an authority record whose owner pid is dead even when the report fails on SessionStart', async () => {
+    writeAuthorityRecord({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: 4194303, acquired_at: 'x', updated_at: 'x' });
     const failing = join(dir, 'failing-herdr');
     writeFileSync(failing, '#!/bin/sh\nexit 1\n');
     chmodSync(failing, 0o755);
     await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: failing }, { stateRoot });
-    expect(JSON.parse(readFileSync(authorityPath, 'utf8'))).toMatchObject({ pane_id: 'w9:p9', owner_pid: process.pid });
+    expect(authorityRecords().map((record) => record.pane_id)).not.toContain('w9:p9');
+  });
+
+  it('keeps the authority record of a live owner when its report fails on SessionStart', async () => {
+    writeAuthorityRecord({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: process.pid, acquired_at: 'x', updated_at: 'x' });
+    const failing = join(dir, 'failing-herdr');
+    writeFileSync(failing, '#!/bin/sh\nexit 1\n');
+    chmodSync(failing, 0o755);
+    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: failing }, { stateRoot });
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w9:p9', owner_pid: process.pid })]);
   });
 
   it('does not rewrite an unchanged authority record on a report', async () => {
-    mkdirSync(join(stateRoot, 'adapters', 'herdr'), { recursive: true });
-    const authorityPath = join(stateRoot, 'adapters', 'herdr', 'authority.json');
     const stamp = new Date(Date.now() - 60 * 1000).toISOString();
-    writeFileSync(authorityPath, JSON.stringify({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', acquired_at: stamp, updated_at: stamp }));
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', acquired_at: stamp, updated_at: stamp });
     await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
-    expect(JSON.parse(readFileSync(authorityPath, 'utf8')).updated_at).toBe(stamp);
+    expect(authorityRecords()[0].updated_at).toBe(stamp);
+  });
+
+  it('keeps one record per pane, so two sessions in two panes do not rewrite each other\'s record', async () => {
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', acquired_at: stamp, updated_at: stamp });
+    const owner = { OMC_SESSION_OWNER_PID: String(process.pid) };
+    const other = { ...PANE_ENV, HERDR_PANE_ID: 'w2:p2', HERDR_BIN_PATH: bin, ...owner };
+    const first = { ...PANE_ENV, HERDR_BIN_PATH: bin, ...owner };
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's2' }, other, { stateRoot });
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, first, { stateRoot });
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's2' }, other, { stateRoot });
+    const records = authorityRecords();
+    expect(records.map((record) => record.pane_id)).toEqual(['w1:p1', 'w2:p2']);
+    expect(records.find((record) => record.pane_id === 'w1:p1')?.updated_at).toBe(stamp);
+  });
+
+  it('releases only the pane whose session ends, and keeps the record of another pane', async () => {
+    const owner = { OMC_SESSION_OWNER_PID: String(process.pid) };
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's2' }, { ...PANE_ENV, HERDR_PANE_ID: 'w2:p2', HERDR_BIN_PATH: bin, ...owner }, { stateRoot });
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, ...owner }, { stateRoot });
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: 's1', reason: 'other' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, ...owner }, { stateRoot });
+    expect(authorityRecords().map((record) => record.pane_id)).toEqual(['w2:p2']);
   });
 
   // A team of the session, in the layout the team runtime writes: manifest.json names the leader session, phase-state.json the phase.
@@ -470,18 +527,18 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
 
   it('records the Claude Code process as the owner, from OMC_SESSION_OWNER_PID', async () => {
     await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '424242' }, { stateRoot });
-    expect(JSON.parse(readFileSync(join(stateRoot, 'adapters', 'herdr', 'authority.json'), 'utf8')).owner_pid).toBe(424242);
+    expect(authorityRecords().map((record) => record.owner_pid)).toEqual([424242]);
   });
 
   it('falls back to the parent process as owner when OMC_SESSION_OWNER_PID is not a pid', async () => {
     await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '1' }, { stateRoot });
-    expect(JSON.parse(readFileSync(join(stateRoot, 'adapters', 'herdr', 'authority.json'), 'utf8')).owner_pid).toBe(process.ppid);
+    expect(authorityRecords().map((record) => record.owner_pid)).toEqual([process.ppid]);
   });
 });
 
-// Runs one real hook script. The bridge is on unless `switchOn` is false; `extraEnv` is added to the hook's environment.
-// The payload is the stdin; the state root is under the test directory.
-function runHookScript(script, payload, { switchOn = true, extraEnv = {} } = {}) {
+// The environment of a hook run: the developer's environment without the variables that reach the bridge or Jev, unless the test
+// names them in extraEnv. The bridge is on unless `switchOn` is false.
+function hookEnv({ switchOn = true, extraEnv = {} } = {}) {
   const home = join(dir, 'home');
   mkdirSync(home, { recursive: true });
   const env = {
@@ -498,9 +555,18 @@ function runHookScript(script, payload, { switchOn = true, extraEnv = {} } = {})
   };
   if (!switchOn) delete env.OMC_HERDR_BRIDGE;
   // A variable the test passes in extraEnv is its own choice and stays; the rest of the developer's environment is removed.
-  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS']) {
+  const inheritedJev = Object.keys(env).filter((key) => key.startsWith('OMC_JEV') || key === 'TYPESAFE_API_KEY');
+  for (const key of [...AMBIENT_HERDR_ENV, 'CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS', ...inheritedJev]) {
     if (!Object.hasOwn(extraEnv, key)) delete env[key];
   }
+  return env;
+}
+
+// Runs one real hook script (see hookEnv for the environment). The payload is the stdin, unless `rawStdin` replaces it. `anchored`
+// makes the test directory a workspace anchor (a .git directory). `holdStdin` leaves stdin open, so only the hook's own timeout ends it.
+function runHookScript(script, payload, { switchOn = true, extraEnv = {}, anchored = false, rawStdin, holdStdin = false } = {}) {
+  if (anchored) mkdirSync(join(dir, '.git'), { recursive: true });
+  const env = hookEnv({ switchOn, extraEnv });
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(SCRIPTS_DIR, script)], { cwd: dir, env });
     let stdout = '';
@@ -508,7 +574,7 @@ function runHookScript(script, payload, { switchOn = true, extraEnv = {} } = {})
     child.stdin.on('error', () => {});
     child.on('error', reject);
     child.on('exit', (code) => resolve({ code, stdout }));
-    child.stdin.end(JSON.stringify({ cwd: dir, ...payload }));
+    if (!holdStdin) child.stdin.end(rawStdin ?? JSON.stringify({ cwd: dir, ...payload }));
   });
 }
 
@@ -553,14 +619,14 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('session-start reports idle on a startup, which waits for the first prompt', async () => {
-    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' });
+    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' }, { anchored: true });
     expect(readArgv()).toEqual([
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('session-start reports working on a compaction, which runs mid-turn', async () => {
-    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'compact' });
+    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'compact' }, { anchored: true });
     expect(readArgv()).toEqual([
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
@@ -582,9 +648,16 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
 
   it('session-start records the owner from OMC_SESSION_OWNER_PID, as run.cjs sets it for the hook', async () => {
     await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' }, {
+      anchored: true,
       extraEnv: { OMC_SESSION_OWNER_PID: '424242' },
     });
-    expect(JSON.parse(readFileSync(join(dir, 'omc-state', 'non-git', 'adapters', 'herdr', 'authority.json'), 'utf8')).owner_pid).toBe(424242);
+    expect(authorityRecordsUnder(join(dir, 'omc-state')).map((record) => record.owner_pid)).toEqual([424242]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('session-start reports nothing and writes no bridge state outside a workspace anchor', async () => {
+    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' });
+    expect(readArgv()).toEqual([]);
+    expect(existsSync(join(dir, 'omc-state')) ? herdrStateDirs(join(dir, 'omc-state')) : []).toEqual([]);
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('no hook script does any bridge work with the switch unset', async () => {
@@ -636,6 +709,27 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
 
+  it('persistent-mode reports idle when OMC_SKIP_HOOKS switches it off', async () => {
+    await runHookScript('persistent-mode.mjs', { hook_event_name: 'Stop' }, { extraEnv: { OMC_SKIP_HOOKS: 'persistent-mode' } });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('persistent-mode reports idle when its stdin is not JSON', async () => {
+    await runHookScript('persistent-mode.mjs', {}, { rawStdin: 'not json' });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('persistent-mode reports idle when its safety timeout ends the hook before stdin arrives', async () => {
+    await runHookScript('persistent-mode.mjs', {}, { holdStdin: true, extraEnv: { OMC_PERSISTENT_MODE_TIMEOUT_MS: '300' } });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
+    ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
   it('permission-handler reports blocked for a Bash permission the user decides', async () => {
     await runHookScript('permission-handler.mjs', {
       hook_event_name: 'PermissionRequest',
@@ -663,6 +757,24 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
+});
+
+describe('herdr lifecycle bridge: hook environment', () => {
+  it('leaves the developer\'s Jev variables and Typesafe key out of a hook run, unless the test names them', () => {
+    const names = ['OMC_JEV', 'OMC_JEV_ENDPOINT', 'TYPESAFE_API_KEY'];
+    const saved = Object.fromEntries(names.map((key) => [key, process.env[key]]));
+    Object.assign(process.env, { OMC_JEV: 'all:active', OMC_JEV_ENDPOINT: 'https://jev.example', TYPESAFE_API_KEY: 'key' });
+    try {
+      const env = hookEnv();
+      for (const key of names) expect(env).not.toHaveProperty(key);
+      expect(hookEnv({ extraEnv: { OMC_JEV: 'compaction' } }).OMC_JEV).toBe('compaction');
+    } finally {
+      for (const key of names) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  });
 });
 
 describe('herdr lifecycle bridge: call-site guards', () => {
