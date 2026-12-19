@@ -17,7 +17,10 @@
 import { createHash } from "node:crypto";
 
 import { isValidStableId, parseGraphDescriptorShape } from "./schema.js";
+import { parseWhenExpression, productNodeIds } from "./when.js";
 import type {
+  GraphAgentNode,
+  GraphCommandNode,
   GraphDescriptor,
   GraphDescriptorInput,
   GraphEdge,
@@ -363,6 +366,85 @@ function validateOutgoingContracts(
   }
 }
 
+/**
+ * `when`, `on_unavailable` and `skip_route` are product-presence conditions and
+ * need OMC_GRAPH_WHEN=1. With the switch on, each executable node is checked:
+ * the expression parses and names known nodes, the terminal node has none, and a
+ * node with conditional edges names a declared route as its skip_route.
+ */
+function validateWhenConditions(
+  descriptor: GraphDescriptor,
+  nodes: ReadonlyMap<string, GraphNode>,
+  outgoing: ReadonlyMap<string, readonly GraphEdge[]>,
+  issues: string[],
+): void {
+  const executables = descriptor.nodes.filter(
+    (node): node is GraphAgentNode | GraphCommandNode =>
+      node.kind === "agent" || node.kind === "command",
+  );
+  const withWhenFields = executables.filter(
+    (node) =>
+      node.when !== undefined ||
+      node.on_unavailable !== undefined ||
+      node.skip_route !== undefined,
+  );
+  if (withWhenFields.length === 0) return;
+  if (process.env.OMC_GRAPH_WHEN !== "1") {
+    issues.push(
+      `when, on_unavailable and skip_route need OMC_GRAPH_WHEN=1 (nodes: ${withWhenFields.map((node) => node.id).join(", ")})`,
+    );
+    return;
+  }
+  for (const node of executables) {
+    if (node.when === undefined) {
+      if (node.on_unavailable !== undefined || node.skip_route !== undefined) {
+        issues.push(
+          `node ${node.id} sets on_unavailable or skip_route without when`,
+        );
+      }
+      continue;
+    }
+    if (node.id === descriptor.terminal_verification_node_id) {
+      issues.push(`terminal verification node ${node.id} must not have when`);
+    }
+    let references: string[] = [];
+    try {
+      references = productNodeIds(parseWhenExpression(node.when));
+    } catch (error) {
+      issues.push(
+        `node ${node.id} has ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const referenced of references) {
+      if (!nodes.has(referenced)) {
+        issues.push(
+          `node ${node.id} when references unknown node ${referenced}`,
+        );
+      }
+    }
+    const routes = (outgoing.get(node.id) ?? []).flatMap((edge) =>
+      edge.kind === "conditional" || edge.kind === "back_edge"
+        ? [edge.route]
+        : [],
+    );
+    if (routes.length > 0) {
+      if (node.skip_route === undefined) {
+        issues.push(
+          `node ${node.id} has conditional edges and a when condition, so it needs skip_route`,
+        );
+      } else if (!routes.includes(node.skip_route)) {
+        issues.push(
+          `node ${node.id} skip_route ${node.skip_route} is not a declared route`,
+        );
+      }
+    } else if (node.skip_route !== undefined) {
+      issues.push(
+        `node ${node.id} sets skip_route but declares no conditional edges`,
+      );
+    }
+  }
+}
+
 function validateForkRegions(
   descriptor: GraphDescriptor,
   nodes: ReadonlyMap<string, GraphNode>,
@@ -641,6 +723,7 @@ export function validateGraphDescriptor(
   );
   const outgoing = groupByFrom(descriptor.edges);
   validateOutgoingContracts(descriptor, nodes, outgoing, issues);
+  validateWhenConditions(descriptor, nodes, outgoing, issues);
 
   for (const entry of descriptor.entry_node_ids) {
     if (!nodes.has(entry)) issues.push(`entry node ${entry} does not exist`);
