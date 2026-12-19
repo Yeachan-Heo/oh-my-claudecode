@@ -198,6 +198,15 @@ Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` n
 - **Clear.** Only the pointer (path, title, modification time, up to 300 characters, no content), and only for a plan changed within `OMC_PLAN_REMINDER_CLEAR_HOURS` (default 12).
 - **Refusals.** `compact` and `resume` sources give nothing; the marker is written only once the final context carries the block. The 300 ms source deadline and the start budget apply.
 
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
+
+Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
+
+- **Source.** The block is read from the cache that `repo_map` writes (`<state root>/state/repo-map/<hash>.json`). No source file is parsed at start. A cached file whose path, mtime or size no longer matches the disk is left out.
+- **Refresh.** A start with the switch on runs one detached child that calls `repo_map` over the directory from `dist/tools/repo-map-tools.js`, so the next session has the current map. The child stops itself after 2 minutes, and a folder has one refresh at a time (a lock beside the cache file, released when the child ends or after 10 minutes). The refresh starts only where the plugin root resolves `zod` and `@ast-grep/napi` from its own `node_modules`, which is a plugin install with its dependencies; in any other install no child starts and the block keeps the cache it has.
+- **Cold start.** With no cache the session gets no map block; the first session after the switch is turned on has none.
+- **Budget.** With the switch on the default context budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters) grows by the map budget plus 32 characters for the tags. An explicit `OMC_SESSION_START_CONTEXT_BUDGET` is used as it is. The block is kept only whole, after the advisories and before the workspace tree (`OMC_WORKSPACE_TREE`), and it sorts after the project memory and the notepad.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -369,6 +378,8 @@ Fires immediately before context compaction.
 | `pre-compact.mjs` | Preserves state before compaction | 10s |
 
 Saves the state checkpoint before compaction runs because the context window is full. The checkpoint captures active mode states, TODO counts, background job status, and durable plan anchors (PRD/boulder references). After compaction, the `SessionStart` hook (`source: "compact"`) restores the newest matching checkpoint into context so OMC-owned plan detail survives compaction (issue #3730). `PreCompact` does not send the project memory or wiki index to the compaction summarizer; `SessionStart` injects them from disk on every source, including `compact`.
+
+When the compaction start notice is switched on, `PreCompact` also sends a `compact-start` notification through a detached child. The notice is off by default. It is switched on by `OMC_NOTIFY_COMPACTION=1` or by `events.compact-start.enabled` in the notification config, at any verbosity level. With the switch off, `PreCompact` spawns nothing for it. `OMC_NOTIFY=0` turns it off.
 
 ### Stop
 
