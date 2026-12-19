@@ -1,17 +1,23 @@
 // Reader of Claude Code session transcripts (JSONL). Shared by the session audit bundle (scripts/session-audit-bundle.mjs)
-// and the session history commands and autonomous memory that come after it.
+// and the omc session commands (src/features/session-history-search/transcript.ts).
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent }
+//   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
 // written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
-// `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
+// `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
+// of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
+//
+// Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
+// message ids, sidechain rows and compaction rows as JSON.
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -39,10 +45,11 @@ export function entriesOf(record, agent = null) {
   const ts = typeof record.timestamp === 'string' ? record.timestamp : null;
   const isSidechain = record.isSidechain === true;
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
-    return [{ ts, role: 'system', kind: 'compaction', tool: null, toolUseId: null, target: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent }];
+    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent }];
   }
   const message = isObject(record.message) ? record.message : {};
   const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);
+  const model = typeof message.model === 'string' ? message.model : null;
   const messageId = typeof message.id === 'string' ? message.id : null;
   const usage = isObject(message.usage) ? message.usage : null;
   const meta = record.isMeta === true || record.isCompactSummary === true;
@@ -52,7 +59,7 @@ export function entriesOf(record, agent = null) {
   const entries = [];
   for (const block of blocks) {
     if (!isObject(block)) continue;
-    const base = { ts, role, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
       entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
@@ -76,13 +83,62 @@ export async function readTranscript(file, { agent = null } = {}) {
   await stat(file);
   const entries = [];
   let skipped = 0;
+  let records = 0;
   const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const raw of lines) {
     if (!raw.trim()) continue;
     let record;
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
-    entries.push(...entriesOf(record, agent));
+    records += 1;
+    for (const entry of entriesOf(record, agent)) entries.push({ ...entry, line: records });
   }
-  return { entries, skipped };
+  return { entries, skipped, records };
+}
+
+// Counts for the format probe. Each count is per record, not per entry.
+export async function transcriptStats(file) {
+  const { entries, skipped, records } = await readTranscript(file);
+  const usageLines = new Set();
+  const sidechainLines = new Set();
+  const usageKeys = new Set();
+  const linesByMessage = new Map();
+  let compactBoundaries = 0;
+  for (const entry of entries) {
+    if (entry.usage) {
+      usageLines.add(entry.line);
+      for (const [key, value] of Object.entries(entry.usage)) if (typeof value === 'number') usageKeys.add(key);
+    }
+    if (entry.isSidechain) sidechainLines.add(entry.line);
+    if (entry.kind === 'compaction') compactBoundaries += 1;
+    if (entry.messageId) {
+      const lines = linesByMessage.get(entry.messageId) ?? new Set();
+      lines.add(entry.line);
+      linesByMessage.set(entry.messageId, lines);
+    }
+  }
+  let repeatedMessageIds = 0;
+  for (const lines of linesByMessage.values()) if (lines.size > 1) repeatedMessageIds += 1;
+  return {
+    lines: records,
+    skipped,
+    usageRows: usageLines.size,
+    repeatedMessageIds,
+    sidechainRows: sidechainLines.size,
+    compactBoundaries,
+    usageKeys: [...usageKeys].sort(),
+  };
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const [flag, file] = process.argv.slice(2);
+  if (flag !== '--stats' || !file) {
+    process.stderr.write('usage: transcript-reader.mjs --stats <file.jsonl>\n');
+    process.exitCode = 2;
+  } else {
+    transcriptStats(file).then(
+      (stats) => { process.stdout.write(`${JSON.stringify(stats, null, 2)}\n`); },
+      (error) => { process.stderr.write(`transcript-reader: ${error.message}\n`); process.exitCode = 1; },
+    );
+  }
 }
