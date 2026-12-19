@@ -375,6 +375,7 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
   const packed = await readExact(handle, dataStart, record.compressedSize);
 
   if (record.method === 0) {
+    if (record.compressedSize !== record.size) throw sizeMismatch(record.name);
     return packed;
   }
   if (record.method !== 8) {
