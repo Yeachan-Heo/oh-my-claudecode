@@ -451,11 +451,21 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
     expect(result.text).toMatch(/does not match/);
   });
 
-  it('refuses an entry whose central uncompressed size is false', async () => {
+  it('refuses an entry whose central size differs from its local header, before any size check', async () => {
     const fake = writeArchive('fake-size.zip', buildZip([{ name: 'x.txt', data: 'hello world', centralSize: 99 }]));
     const result = await readTool({ path: fake, entry: 'x.txt' });
     expect(result.isError).toBe(true);
-    expect(result.text).toMatch(/does not match/);
+    expect(result.text).toMatch(/local header/);
+  });
+
+  it('refuses a stored entry whose central and local sizes agree on a false size', async () => {
+    const fake = writeArchive(
+      'false-size-both.zip',
+      buildZip([{ name: 'x.txt', data: 'hello world', centralSize: 5, localSize: 5 }]),
+    );
+    const result = await readTool({ path: fake, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match its size in the archive directory/);
   });
 });
 
