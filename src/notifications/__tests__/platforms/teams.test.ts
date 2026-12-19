@@ -284,7 +284,10 @@ describe("teams gaps: health, mention switch, approval card", () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const base = fakeFetch(calls);
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      if (String(url).includes("/v3/conversations/")) return new Response(JSON.stringify({ id: "bot-msg-1" }), { status: 201 });
+      if (String(url).includes("/v3/conversations/")) {
+        calls.push({ url: String(url), init: init ?? {} });
+        return new Response(JSON.stringify({ id: "bot-msg-1" }), { status: 201 });
+      }
       return base(url, init);
     }) as typeof fetch;
     const result = await sendTeams(
