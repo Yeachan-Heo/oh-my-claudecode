@@ -716,6 +716,8 @@ function guardResponse(data, env = process.env) {
     }
     if (!w) return null;
     const supervision = w.startsWith('write to the supervision configuration');
+    // An account session is the user's own session: its denial names the credential rules and is addressed to the user, not to a lead.
+    if (config.scope === 'credentials') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Account session: blocked (${w}). This session refuses reading credential files and the environment of processes; use another command, or ask the user for the value.` } };
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
       permissionDecisionReason: supervision
         ? `NEED: write to the supervision configuration of the provider session (${w}). Protected: the host settings files, hooks and plugins directories and the OMC jev state; the lead changes these files in a session of the host, not the provider worker.`
