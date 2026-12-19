@@ -1,7 +1,8 @@
 /**
- * The database work of the sqlite_read tool. It runs in a child process of the tool worker bundle (see
- * src/tools/run-in-worker.ts), because both SQLite engines are synchronous and a query can run for a long time: the
- * child is killed at the time limit, and a worker thread could not be.
+ * The database work of the sqlite_read tool. Both SQLite engines are synchronous, so a query can run for a long time and
+ * block its thread. This module does not own a thread or a process: a caller must run it where it can be stopped. The
+ * tool layer runs it in a child process (src/tools/run-in-worker.ts in the next PR of the stack), because a worker thread
+ * cannot be stopped while native code runs.
  *
  * Engines: node:sqlite first (built into Node 22.13 and later), then better-sqlite3. Each loads at the first open, so a
  * server that never reads a database never loads either. Every connection is read-only and runs with
@@ -26,7 +27,7 @@ export type SqliteOperation =
   | { op: 'query'; path: string; sql: string; maxRows: number };
 
 export type SqliteOperationResult =
-  | { kind: 'list'; tables: Array<{ name: string; rowCount: number }> }
+  | { kind: 'list'; tables: Array<{ name: string; rowCount: number | null }> }
   | { kind: 'table'; schema: string; columns: string[]; rows: string[][]; totalCount: number }
   | { kind: 'row'; columns: string[]; row: string[] | null }
   | { kind: 'query'; columns: string[]; rows: string[][]; truncated: boolean };
@@ -150,6 +151,19 @@ function coerceLookupValue(key: string, type: string): Binding {
 }
 
 /**
+ * The values to try, in order, for a primary key lookup. A column with no declared type or a BLOB type has no type
+ * affinity: an integer stored there does not match the text '2'. So an integer-looking key is tried as an integer first,
+ * then as text.
+ */
+function lookupCandidates(key: string, type: string): Binding[] {
+  const normalized = type.trim().toUpperCase();
+  if ((normalized === '' || normalized.includes('BLOB')) && /^-?\d+$/.test(key.trim())) {
+    return [coerceIntegerKey(key, `Primary key '${key}'`), key];
+  }
+  return [coerceLookupValue(key, type)];
+}
+
+/**
  * Prepares a statement whose integers come back exact: as BigInt above 2^53. node:sqlite raises ERR_OUT_OF_RANGE for them
  * by default, and better-sqlite3 returns the rounded number. Only the row statements use it; the counts and PRAGMA
  * checks keep numbers.
@@ -186,9 +200,11 @@ function tableMaster(db: SqliteConnection, table: string): MasterRow {
 }
 
 function tableColumns(db: SqliteConnection, table: string): ColumnInfo[] {
+  // table_xinfo lists generated columns, which SELECT * returns. Only the hidden columns of virtual tables are left out.
   return db
-    .prepare(`PRAGMA table_info(${quoteSqliteIdentifier(table)})`)
+    .prepare(`PRAGMA table_xinfo(${quoteSqliteIdentifier(table)})`)
     .all()
+    .filter((row) => Number(row.hidden) !== 1)
     .map((row) => ({ name: String(row.name), type: String(row.type ?? ''), pk: Number(row.pk) }));
 }
 
@@ -196,8 +212,13 @@ function listTables(db: SqliteConnection): SqliteOperationResult {
   const names = db.prepare(`SELECT name FROM sqlite_master WHERE ${USER_TABLE_FILTER} ORDER BY name COLLATE NOCASE`).all();
   const tables = names.map((row) => {
     const name = String(row.name);
-    const count = db.prepare(`SELECT COUNT(*) AS count FROM ${quoteSqliteIdentifier(name)}`).get();
-    return { name, rowCount: assertCount(Number(count?.count ?? 0), 'row count') };
+    // A table that cannot be counted (for example a virtual table whose module is missing) stays in the list, with no count.
+    try {
+      const count = db.prepare(`SELECT COUNT(*) AS count FROM ${quoteSqliteIdentifier(name)}`).get();
+      return { name, rowCount: assertCount(Number(count?.count ?? 0), 'row count') };
+    } catch {
+      return { name, rowCount: null };
+    }
   });
   return { kind: 'list', tables };
 }
@@ -229,31 +250,50 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
   const columns = tableColumns(db, table);
   const primary = columns.filter((column) => column.pk > 0).sort((left, right) => left.pk - right.pk);
   let clause: string;
-  let binding: Binding;
+  let bindings: Binding[];
   if (primary.length > 1) {
     throw new Error(`SQLite table '${table}' has a composite primary key; use 'where' instead`);
   }
   if (primary.length === 1) {
     clause = `${quoteSqliteIdentifier(primary[0].name)} = ?`;
-    binding = coerceLookupValue(key, primary[0].type);
+    bindings = lookupCandidates(key, primary[0].type);
   } else {
     if (/\bWITHOUT\s+ROWID\b/i.test(master.sql ?? '')) {
       throw new Error(`SQLite table '${table}' does not expose ROWID; use 'where' instead`);
     }
     clause = 'rowid = ?';
-    binding = coerceIntegerKey(key, 'SQLite ROWID');
+    bindings = [coerceIntegerKey(key, 'SQLite ROWID')];
   }
   const names = columns.map((column) => column.name);
-  const row = prepareExact(db, `SELECT * FROM ${quoteSqliteIdentifier(table)} WHERE ${clause} LIMIT 1`).get(binding);
+  const select = `SELECT * FROM ${quoteSqliteIdentifier(table)} WHERE ${clause} LIMIT 1`;
+  let row: Row | undefined;
+  for (const binding of bindings) {
+    row = prepareExact(db, select).get(binding);
+    if (row !== undefined) break;
+  }
   return {
     kind: 'row',
     columns: names,
-    row: row === undefined ? null : names.map((name) => displayValue(row[name])),
+    row: row === undefined ? null : names.map((name) => displayValue(row?.[name])),
   };
+}
+
+/** Two result columns with one name cannot be read as objects: the second value would replace the first. */
+function assertUniqueColumns(names: readonly string[]): void {
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) {
+      throw new Error(
+        `SQLite query result has two columns named '${name}'; give each column its own alias (for example SELECT u.id AS user_id, o.id AS order_id)`,
+      );
+    }
+    seen.add(name);
+  }
 }
 
 function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOperationResult {
   const statement = prepareExact(db, validateSqliteReadQuery(sql));
+  if (typeof statement.columns === 'function') assertUniqueColumns(statement.columns().map((column) => column.name));
   const rows: Row[] = [];
   let truncated = false;
   // Streams the rows and stops one past the cap, so a huge result is never built in full.
