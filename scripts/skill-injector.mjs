@@ -219,11 +219,14 @@ function topOfMindRequested() {
     process.env.OMC_TOP_OF_MIND_DIRECTIVES === '1';
 }
 
+// The blocks of one additionalContext field are joined with this separator.
+const CONTEXT_SEPARATOR = '\n\n';
+
 // A failing top-of-mind block must not take the learned skills down with it.
-async function topOfMindContextFor(data) {
+async function topOfMindContextFor(data, reservedChars) {
   try {
     const { topOfMindContext } = await import('./lib/top-of-mind.mjs');
-    return await topOfMindContext(data);
+    return await topOfMindContext(data, reservedChars);
   } catch (error) {
     console.error(`[omc top-of-mind] ${error instanceof Error ? error.message : String(error)}`);
     return '';
@@ -233,8 +236,8 @@ async function topOfMindContextFor(data) {
 // Main
 async function main() {
   try {
-    const topOfMind = topOfMindRequested();
-    if (!bridge && !topOfMind) {
+    const topOfMindOn = topOfMindRequested();
+    if (!bridge && !topOfMindOn) {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
@@ -243,11 +246,13 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input) ?? {}; } catch { /* ignore parse errors */ }
 
-    // One additionalContext: the top-of-mind block first, then the learned skills.
-    const context = [
-      topOfMind ? await topOfMindContextFor(data) : '',
-      await learnedSkillsContext(data).catch(() => ''),
-    ].filter(Boolean).join('\n\n');
+    // One additionalContext: the top-of-mind block first, then the learned skills. The host caps the field, so the
+    // block gets the room that the learned skills leave.
+    const learned = await learnedSkillsContext(data).catch(() => '');
+    const topOfMind = topOfMindOn
+      ? await topOfMindContextFor(data, learned ? learned.length + CONTEXT_SEPARATOR.length : 0)
+      : '';
+    const context = [topOfMind, learned].filter(Boolean).join(CONTEXT_SEPARATOR);
     if (!context) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;

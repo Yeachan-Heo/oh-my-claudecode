@@ -7,8 +7,9 @@
  *
  * Idea from goose's top-of-mind MCP (Apache-2.0, documentation/docs/mcp/tom-mcp.md). The code is written for OMC.
  * The host limits each additionalContext field to 10 000 characters and moves a longer one to a file, so the whole
- * block, frame included, stays within HOST_LIMIT. The host keeps each injected block in the conversation, so every
- * turn adds one more copy until the next compaction.
+ * block, frame included, stays within HOST_LIMIT. The learned skills of the same prompt share that field, so the caller
+ * passes their length as reservedChars and the block gets only the room that is left. The host keeps each injected
+ * block in the conversation, so every turn adds one more copy until the next compaction.
  *
  * With no source set, or with OMC_SKIP_HOOKS=top-of-mind, the block is empty. DISABLE_OMC=1 turns off skill-injector.mjs
  * and with it the block.
@@ -104,9 +105,11 @@ function fitBlock(body, maxChars) {
 }
 
 // The top-of-mind block for a UserPromptSubmit payload, or '' when no source is set or the block is skipped. Reads only
-// the environment and, with the directives switch on, the project memory of the payload's cwd.
-export async function topOfMindContext(payload) {
+// the environment and, with the directives switch on, the project memory of the payload's cwd. reservedChars is the
+// length of the other text in the same additionalContext field. Its block is '' when no room is left for this one.
+export async function topOfMindContext(payload, reservedChars = 0) {
   if (isSkipped()) return '';
+  if (HOST_LIMIT - reservedChars < MIN_MAX_CHARS) return '';
 
   const projectRoot = typeof payload?.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
 
@@ -125,5 +128,5 @@ export async function topOfMindContext(payload) {
   const body = parts.filter(Boolean).join('\n');
   if (!body) return '';
 
-  return fitBlock(body, maxCharsFromEnv(process.env.OMC_TOP_OF_MIND_MAX_CHARS));
+  return fitBlock(body, Math.min(maxCharsFromEnv(process.env.OMC_TOP_OF_MIND_MAX_CHARS), HOST_LIMIT - reservedChars));
 }
