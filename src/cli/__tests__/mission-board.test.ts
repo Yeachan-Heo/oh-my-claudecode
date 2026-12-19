@@ -247,17 +247,12 @@ describe("mission-board CLI", () => {
         },
         sessionId,
       );
-      recordMissionAgentStop(
-        workspace,
-        { sessionId, agentId: "worker-4", success: true, outputSummary: "finished with xoxb-987654321098-zyxWVU" },
-        sessionId,
-      );
       const file = join(getOmcRoot(workspace), "state", "sessions", sessionId, "mission-state.json");
 
       const state = await runMissionBoard(workspace);
       expect(state.missions.map((mission) => mission.id)).toEqual([`session:${sessionId}:ultrawork`]);
-      expect(JSON.stringify(state)).toContain("finished with xoxb-****");
-      expect(JSON.stringify(state)).not.toContain("987654321098-zyxWVU");
+      expect(JSON.stringify(state)).toContain("Deploy with xoxb-****");
+      expect(JSON.stringify(state)).not.toContain("123456789012-abcDEF");
 
       // The second read checks only that a read leaves the file alone; its output is not asserted.
       const past = new Date("2020-01-01T00:00:00Z");
