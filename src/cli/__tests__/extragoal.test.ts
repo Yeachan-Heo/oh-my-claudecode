@@ -4,7 +4,6 @@ import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { statePath } from '../commands/extragoal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
@@ -114,14 +113,15 @@ function reviewEnv(binDir: string, extra: Record<string, string> = {}): Record<s
 }
 
 function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }>; waivedSecrets: number } {
-  return JSON.parse(readFileSync(statePath(root, 'feature'), 'utf8'));
+  // The state is read through `omc extragoal status`, so the tests do not depend on where the state file is kept.
+  return JSON.parse(runCli(root, ['extragoal', 'status']).stdout);
 }
 
 // One disposition per concern of every counted round: fixed with the current HEAD. The file lives outside the repository,
 // as a user's file would: a file in the tree would itself make the work tree dirty.
 function writeDispositions(root: string): string {
   const head = git(root, 'rev-parse', 'HEAD');
-  const state = existsSync(statePath(root, 'feature')) ? readState(root) : { rounds: [] };
+  const state = readState(root);
   const entries = state.rounds.flatMap((r) => r.concerns.map((c) => ({ id: c.id, fixed: head })));
   const path = join(mkdtempSync(join(tmpdir(), 'omc-extragoal-disp-')), 'dispositions.json');
   writeFileSync(path, JSON.stringify(entries), 'utf8');
@@ -278,7 +278,7 @@ describe('omc extragoal review', () => {
       expect(result.status).toBe(14);
       expect(result.stderr).toContain('src/big.txt');
       expect(existsSync(calls)).toBe(false);
-      expect(existsSync(statePath(root, 'feature'))).toBe(false);
+      expect(readState(root).rounds).toEqual([]);
     });
   }, REVIEW_TIMEOUT_MS);
 
