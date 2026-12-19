@@ -32,13 +32,16 @@ describe('sessionIdFromEnv', () => {
 
 describe('the packet within its budget', () => {
   it('drops the attention line before the next line when the packet is over 700 bytes', () => {
+    // Critical posture, a week figure, a reset time and a 100-character core goal: the packet with all its optional lines is over 700 bytes.
+    const now = Date.parse('2026-12-19T10:00:00Z');
     const id = (i: number) => `${'x'.repeat(30)}${String(i).padStart(10, '0')}`;
     const goals = [
-      { id: 'G-active', status: 'in_progress', title: 'Active' },
+      { id: 'G-active', status: 'in_progress', title: 'A'.repeat(90) },
       ...[1, 2, 3].map((i) => ({ id: id(i), status: 'failed' })),
       ...[4, 5, 6, 7, 8].map((i) => ({ id: id(i), status: 'pending' })),
     ];
-    const { text } = buildHorizon({ snapshot: { fiveHourPct: 78, weekPct: null, resetsAtMs: null, source: 'hud' }, goals });
+    const snapshot = { fiveHourPct: 95, weekPct: 30, resetsAtMs: now + 42 * 60_000, source: 'hud' };
+    const { text } = buildHorizon({ snapshot, goals, now });
     expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(700);
     expect(text).not.toContain('Attention:');
     expect(text).toContain('Next:');

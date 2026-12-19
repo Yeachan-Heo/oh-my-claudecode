@@ -157,15 +157,18 @@ describe('recording an assessment', () => {
   });
 
   it('marks target_met only when the scored bytes match the delivered file', () => {
+    // A copy with bytes of its own: a copy with the incumbent's bytes is no progress (see the unchanged-copy rule).
+    const delivered = join(root, 'delivered.md');
+    writeFileSync(delivered, 'a delivered copy\n');
     const two: Assessment = {
       pairId: 'p1',
-      sha256: sha(candidate),
+      sha256: sha(delivered),
       judges: [
         { provider: 'claude', ok: true, criteria: allScores(4), blockers: [] },
         { provider: 'codex', ok: true, criteria: allScores(4), blockers: [] },
       ],
     };
-    const row = record({ runDir, round: 1, candidatePath: candidate, assessment: two, guardsPassed: true });
+    const row = record({ runDir, round: 1, candidatePath: delivered, assessment: two, guardsPassed: true });
     expect(row.targetMet).toBe(true);
     expect(row.kept).toBe(true);
   });

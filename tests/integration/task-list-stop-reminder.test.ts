@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
+import { runGateCheck } from '../../src/cli/commands/gate.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hook = join(root, 'scripts', 'persistent-mode.mjs');
@@ -226,9 +227,13 @@ describe('task-list Stop reminder', () => {
     const f = makeFixture();
     const sid = 'stop-gate-failed';
     listCall(f, sid, LIST_TOOL, { items: [{ content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } }] });
-    // `omc gate check --tasks` found the pull request closed without a merge: the state it writes is 'failed'.
-    const env = { OMC_TASK_LIST_LOG_DIR: f.logs };
-    L.setGateStates(L.listPath(sid, L.MAIN, env) as string, () => 'failed', env);
+    // `omc gate check --tasks` finds the pull request closed without a merge: the state it writes is 'failed'.
+    const closedPr = () => ({ status: 0, stdout: JSON.stringify({ state: 'CLOSED', mergedAt: null }), stderr: '' });
+    runGateCheck({
+      runsRoot: join(f.project, 'runs'),
+      ghRunner: closedPr,
+      tasksFile: L.listPath(sid, L.MAIN, { OMC_TASK_LIST_LOG_DIR: f.logs }) as string,
+    });
     const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
     expect(r).toContain('Reminder 1/3');
   }, SLOW);
