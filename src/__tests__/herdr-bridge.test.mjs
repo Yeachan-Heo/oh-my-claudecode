@@ -201,10 +201,13 @@ describe('herdr lifecycle bridge: seq store', () => {
     // A live holder: it takes the seq lock and keeps it for the whole test.
     const holder = spawn(process.execPath, ['--input-type=module', '-e', `import { withStateFileLockSync } from ${JSON.stringify(lockModule)};
 withStateFileLockSync(process.argv[1], () => { process.stdout.write('held\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); });`, seqPath]);
+    let holderError = '';
+    holder.stderr.on('data', (chunk) => { holderError += chunk; });
     try {
       await new Promise((resolve, reject) => {
         holder.stdout.once('data', resolve);
         holder.once('error', reject);
+        holder.once('exit', (code) => reject(new Error(`lock holder exited with ${code}: ${holderError}`)));
       });
       const started = Date.now();
       await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
@@ -335,6 +338,7 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
   }
 
   function writeTeamModeActive() {
+    mkdirSync(join(stateRoot, 'state'), { recursive: true });
     writeFileSync(join(stateRoot, 'state', 'team-state.json'), JSON.stringify({ active: true }));
   }
 
