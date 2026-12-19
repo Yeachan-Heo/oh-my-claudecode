@@ -134,7 +134,7 @@ describe('tool-prompt-probe sandbox', () => {
       '#!/bin/sh',
       `printf '%s\\n' "$PWD" > ${shellQuote(record)}`,
       `printf '%s\\n' "$(ls -A | wc -l)" >> ${shellQuote(record)}`,
-      `{ printf '%s\\n' '## Raw output' '' '\`\`\`text'; cat ${shellQuote(answer)}; printf '%s\\n' '\`\`\`' '' '## Concise summary' '' 'summary'; } > ${shellQuote(artifact)}`,
+      `{ printf '%s\\n' '# claude advisor artifact' '' '## Raw output' '' '\`\`\`text'; cat ${shellQuote(answer)}; printf '%s\\n' '\`\`\`' '' '## Concise summary' '' 'summary'; } > ${shellQuote(artifact)}`,
       `printf '%s\\n' ${shellQuote(artifact)}`,
       '',
     ].join('\n'));

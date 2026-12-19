@@ -415,7 +415,7 @@ print(json.dumps({
 function runKeyRulesProbe(): Record<string, unknown> {
   const file = join(work, "key-rules-probe.py");
   writeFileSync(file, KEY_RULES_PROBE, "utf-8");
-  const result = run("python3", [file, FEATURE_SCRIPTS]);
+  const result = run("python3", [file, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
   expect(result.status, result.stderr).toBe(0);
   return JSON.parse(result.stdout) as Record<string, unknown>;
 }
