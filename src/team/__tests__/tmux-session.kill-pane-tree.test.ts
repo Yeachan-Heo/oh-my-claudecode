@@ -20,11 +20,23 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 import {
   capturePaneProcessTree,
   killOwnedWorkerPane,
-  killWorkerPaneProcessTree,
   terminatePaneProcessTree,
+  type PaneProcessTreeDependencies,
   type WorkerPaneOwnership,
 } from "../tmux-session.js";
 import { currentStrictProcessStartIdentity } from "../team-owner-epoch.js";
+
+// The capture-then-terminate sequence the production callers in scaling.ts run.
+async function captureThenTerminatePaneTree(
+  identity: Parameters<typeof capturePaneProcessTree>[0],
+  paneId: string,
+  dependencies: PaneProcessTreeDependencies = {},
+): Promise<void> {
+  await terminatePaneProcessTree(
+    await capturePaneProcessTree(identity, paneId, dependencies),
+    dependencies,
+  );
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -133,14 +145,14 @@ afterAll(async () => {
   expect((await listProcesses()).filter((p) => p.args.includes(TAG)).map((p) => p.pid)).toEqual([]);
 });
 
-describe("killWorkerPaneProcessTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
+describe("captureThenTerminatePaneTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
   it("does nothing without the variable: no tmux query and descendants keep running", async () => {
     const pane = startPane(`sh -c 'sleep 240.${TAG}' & sleep 241.${TAG} & wait`);
     await waitForTaggedSleeps("240", 1);
     await waitForTaggedSleeps("241", 1);
     mockPanePid(pane.pid!);
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
 
     expect(tmuxUtilsMocks.tmuxCmdAsync).not.toHaveBeenCalled();
     expect((await taggedSleeps("240")).length).toBe(1);
@@ -155,7 +167,7 @@ describe("killWorkerPaneProcessTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
     mockPanePid(pane.pid!);
     const killSpy = vi.spyOn(process, "kill");
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
 
     expect((await taggedSleeps("240")).length).toBe(0);
     expect((await taggedSleeps("241")).length).toBe(0);
@@ -169,7 +181,7 @@ describe("killWorkerPaneProcessTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
     mockPanePid(pane.pid!);
 
     const started = Date.now();
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
 
     expect(Date.now() - started).toBeLessThan(1_500);
     expect(isAlive(pane.pid!)).toBe(true);
@@ -185,7 +197,7 @@ describe("killWorkerPaneProcessTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
       await waitForTaggedSleeps("240", 1);
       mockPanePid(pane.pid!);
 
-      await killWorkerPaneProcessTree(IDENTITY, "%7");
+      await captureThenTerminatePaneTree(IDENTITY, "%7");
 
       expect((await taggedSleeps("240")).length).toBe(0);
       expect(isAlive(pane.pid!)).toBe(true);
@@ -198,7 +210,7 @@ describe("killWorkerPaneProcessTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
     const killSpy = vi.spyOn(process, "kill");
     mockPanePid(process.pid);
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
 
     expect(killSpy).not.toHaveBeenCalled();
   });
@@ -209,14 +221,14 @@ describe("killWorkerPaneProcessTree (opt-in OMC_TEAM_KILL_PANE_TREE=1)", () => {
     await waitForTaggedSleeps("240", 1);
     tmuxUtilsMocks.tmuxCmdAsync.mockResolvedValue({ stdout: "", stderr: "tmux_server_unavailable" });
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
 
     expect((await taggedSleeps("240")).length).toBe(1);
     expect(isAlive(pane.pid!)).toBe(true);
   });
 });
 
-describe("killWorkerPaneProcessTree with a pane root that is not the one it read (real processes)", () => {
+describe("captureThenTerminatePaneTree with a pane root that is not the one it read (real processes)", () => {
   it("signals nothing when the pane is dead at the second read: the descendants keep running and the root is not touched", async () => {
     process.env.OMC_TEAM_KILL_PANE_TREE = "1";
     const pane = startPane(`sh -c 'sleep 240.${TAG}' & sleep 241.${TAG} & wait`);
@@ -225,7 +237,7 @@ describe("killWorkerPaneProcessTree with a pane root that is not the one it read
     mockPanePid(pane.pid!, { pid: pane.pid!, dead: true });
     const killSpy = vi.spyOn(process, "kill");
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
 
     expect((await taggedSleeps("240")).length).toBe(1);
     expect((await taggedSleeps("241")).length).toBe(1);
@@ -234,7 +246,7 @@ describe("killWorkerPaneProcessTree with a pane root that is not the one it read
   });
 });
 
-describe("killWorkerPaneProcessTree SIGKILL identity check (injected dependencies, no real signals)", () => {
+describe("captureThenTerminatePaneTree SIGKILL identity check (injected dependencies, no real signals)", () => {
   const FAKE_PANE_PID = 4_000_000;
   const CHILD = 4_000_001;
   const GRANDCHILD = 4_000_002;
@@ -250,7 +262,7 @@ describe("killWorkerPaneProcessTree SIGKILL identity check (injected dependencie
     const calls: Array<[number, NodeJS.Signals | 0]> = [];
     sleepArgs.length = 0;
     let waited = false;
-    await killWorkerPaneProcessTree(IDENTITY, "%7", {
+    await captureThenTerminatePaneTree(IDENTITY, "%7", {
       readProcessRecords: async () =>
         new Map([
           [CHILD, { ppid: FAKE_PANE_PID }],
@@ -294,7 +306,7 @@ describe("killWorkerPaneProcessTree SIGKILL identity check (injected dependencie
     const calls: Array<[number, NodeJS.Signals | 0]> = [];
     const waits: number[] = [];
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7", {
+    await captureThenTerminatePaneTree(IDENTITY, "%7", {
       readProcessRecords: async () => new Map(),
       processIdentity: (pid) => (pid === FAKE_PANE_PID ? "root-incarnation" : null),
       killProcess: (pid, signal) => {
@@ -349,7 +361,7 @@ describe("killWorkerPaneProcessTree SIGKILL identity check (injected dependencie
     const calls: Array<[number, NodeJS.Signals | 0]> = [];
     const waits: number[] = [];
 
-    await killWorkerPaneProcessTree(IDENTITY, "%7", {
+    await captureThenTerminatePaneTree(IDENTITY, "%7", {
       readProcessRecords: async () => new Map([[CHILD, { ppid: FAKE_PANE_PID }]]),
       processIdentity: (pid) => (pid === FAKE_PANE_PID ? "root-incarnation" : null),
       killProcess: (pid, signal) => {
@@ -478,7 +490,7 @@ describe("pane process tree captured first and terminated later (injected depend
       // the whole flow as a kill of the pane runs it: nothing is signalled and nothing is waited for
       reads = 0;
       mockPanePid(FAKE_PANE_PID);
-      await killWorkerPaneProcessTree(IDENTITY, "%7", { readProcessRecords, processIdentity, killProcess, sleep });
+      await captureThenTerminatePaneTree(IDENTITY, "%7", { readProcessRecords, processIdentity, killProcess, sleep });
       expect(killProcess).not.toHaveBeenCalled();
       expect(sleep).not.toHaveBeenCalled();
     });
@@ -502,7 +514,7 @@ describe("pane process tree captured first and terminated later (injected depend
       ]);
       let reads = 0;
       const calls: Array<[number, NodeJS.Signals | 0]> = [];
-      await killWorkerPaneProcessTree(IDENTITY, "%7", {
+      await captureThenTerminatePaneTree(IDENTITY, "%7", {
         readProcessRecords: async () => (++reads === 1 ? first : second),
         processIdentity: (pid) => `identity-${pid}`,
         killProcess: (pid, signal) => {
@@ -575,7 +587,7 @@ describe("pane process tree captured first and terminated later (injected depend
         if (signal === 0) throw Object.assign(new Error("gone"), { code: "ESRCH" });
       });
 
-      await killWorkerPaneProcessTree(IDENTITY, "%7", {
+      await captureThenTerminatePaneTree(IDENTITY, "%7", {
         readProcessRecords,
         processIdentity: (pid) => `start-${pid}`,
         killProcess,
@@ -661,7 +673,7 @@ describe("pane process tree captured first and terminated later (injected depend
       const killProcess = vi.fn();
       const sleep = vi.fn(async () => undefined);
       mockPanePid(FAKE_PANE_PID);
-      await killWorkerPaneProcessTree(IDENTITY, "%7", { readProcessRecords: records, processIdentity, killProcess, sleep });
+      await captureThenTerminatePaneTree(IDENTITY, "%7", { readProcessRecords: records, processIdentity, killProcess, sleep });
       expect(killProcess).not.toHaveBeenCalled();
       expect(sleep).not.toHaveBeenCalled();
     });
@@ -781,7 +793,7 @@ describe("pane process tree captured first and terminated later (injected depend
     // The pane's root goes away first, as the provider does in the shutdown loop: its children are reparented.
     pane.kill("SIGKILL");
     await new Promise<void>((resolve) => pane.once("exit", () => resolve()));
-    await killWorkerPaneProcessTree(IDENTITY, "%7");
+    await captureThenTerminatePaneTree(IDENTITY, "%7");
     expect((await taggedSleeps("240")).length).toBe(1);
     expect((await taggedSleeps("241")).length).toBe(1);
 
