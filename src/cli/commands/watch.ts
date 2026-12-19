@@ -3,7 +3,6 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
-import { getCurrentTmuxPaneId } from '../../notifications/tmux.js';
 
 interface WatchCommentsOptions {
   sink: string;
@@ -27,7 +26,7 @@ export function watchCommand(): Command {
       'Send AI!, AI? and AI comments from repo files to a session (requires OMC_WATCH=1). Only comments on lines that differ from HEAD are sent; --include-committed also sends comments that git pull, checkout or merge brought in.',
     )
     .option('--sink <sink>', 'delivery sink: tmux or channel (channel requires OMC_CHANNEL=1)', 'tmux')
-    .option('--pane <id>', 'tmux pane id, for example %3 (default: the current pane); a pane that runs a shell is refused')
+    .option('--pane <id>', 'tmux pane id, for example %3; required with the tmux sink (own pane refused); a shell pane is refused')
     .option('--include-committed', 'also send comments on lines a commit holds (pulled, checked out or merged in)')
     .option('--print-mcp-config', 'print the .mcp.json entry for the omc-channel server (requires OMC_CHANNEL=1)')
     .action((options: WatchCommentsOptions) => runWatchComments(options));
@@ -70,9 +69,16 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
     deliver = (delivery) => deliverToChannelInbox(omcRoot, delivery);
     target = 'the omc-channel server';
   } else {
-    const paneId = options.pane ?? getCurrentTmuxPaneId();
+    // Without --pane there is no default target: the pane the watcher runs in (TMUX_PANE) is refused, so nothing is typed into it.
+    const ownPane = process.env.TMUX_PANE?.trim();
+    if (options.pane === undefined && ownPane) {
+      console.error(`omc watch comments: pane ${ownPane} is the watcher's own pane; nothing was sent. Pass --pane %<id> of the pane that runs the agent.`);
+      process.exitCode = 1;
+      return;
+    }
+    const paneId = options.pane;
     if (!paneId || !/^%\d+$/.test(paneId)) {
-      console.error('No tmux pane to send to. Run inside tmux or pass --pane %<id>.');
+      console.error('No tmux pane to send to. Pass --pane %<id> of the pane that runs the agent.');
       process.exitCode = 1;
       return;
     }

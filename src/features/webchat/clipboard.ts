@@ -12,8 +12,8 @@ interface ClipboardTool {
   args: string[];
 }
 
-// Windows: clip.exe takes the text in the console code page, so it is not used; PowerShell gets UTF-8 on its console streams, as the text may hold
-// non-ASCII letters.
+// Windows: clip.exe takes the text in the console code page, so it is not used. PowerShell reads stdin and writes stdout as raw UTF-8 bytes: its `$input`
+// reads the text in the console code page, which turns non-ASCII letters into other characters.
 export const COPY_TOOLS: ClipboardTool[] = [
   { command: 'pbcopy', args: [] },
   { command: 'wl-copy', args: [] },
@@ -21,7 +21,11 @@ export const COPY_TOOLS: ClipboardTool[] = [
   { command: 'xsel', args: ['--clipboard', '--input'] },
   {
     command: 'powershell',
-    args: ['-NoProfile', '-Command', '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Set-Clipboard'],
+    args: [
+      '-NoProfile',
+      '-Command',
+      '$r = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); Set-Clipboard -Value $r.ReadToEnd()',
+    ],
   },
 ];
 
@@ -32,7 +36,11 @@ export const PASTE_TOOLS: ClipboardTool[] = [
   { command: 'xsel', args: ['--clipboard', '--output'] },
   {
     command: 'powershell',
-    args: ['-NoProfile', '-Command', '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw'],
+    args: [
+      '-NoProfile',
+      '-Command',
+      '$b = [System.Text.Encoding]::UTF8.GetBytes([string](Get-Clipboard -Raw)); $o = [Console]::OpenStandardOutput(); $o.Write($b, 0, $b.Length); $o.Flush()',
+    ],
   },
 ];
 

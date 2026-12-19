@@ -9,17 +9,18 @@ describe('clipboard tools', () => {
     expect(COPY_TOOLS.map((tool) => tool.command)).not.toContain('clip.exe');
   });
 
-  it('sets UTF-8 as the console encoding of both PowerShell commands', () => {
+  it('reads the copied text and writes the pasted text as UTF-8 bytes, not through the console code page', () => {
     const copy = COPY_TOOLS.find((tool) => tool.command === 'powershell');
     const paste = PASTE_TOOLS.find((tool) => tool.command === 'powershell');
 
-    expect(copy?.args.join(' ')).toContain('[Console]::InputEncoding = [System.Text.Encoding]::UTF8');
-    expect(paste?.args.join(' ')).toContain('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8');
+    expect(copy?.args.join(' ')).toContain('new System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)');
+    expect(paste?.args.join(' ')).toContain('[System.Text.Encoding]::UTF8.GetBytes(');
+    expect(paste?.args.join(' ')).toContain('[Console]::OpenStandardOutput()');
   });
 });
 
-// Runs on the Windows runner only: the copy and the read go through PowerShell with UTF-8 console streams (clip.exe is not used), and the
-// text must come back with its non-ASCII letters unchanged.
+// Runs on the Windows runner only: the copy and the read go through PowerShell as UTF-8 byte streams (clip.exe is not used), and the text
+// must come back with its non-ASCII letters unchanged.
 describe.skipIf(process.platform !== 'win32')('clipboard on Windows', () => {
   it('copies non-ASCII text through PowerShell and reads it back unchanged', () => {
     const text = 'zażółć gęślą jaźń ✓';
