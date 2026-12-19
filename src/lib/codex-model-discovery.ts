@@ -1,0 +1,225 @@
+/**
+ * Lists the models that the local `codex app-server` advertises, and whether the codex account is signed in.
+ *
+ * Protocol: stdio, one JSON object per line. Requests carry an `id`; the answer repeats it. The client sends
+ * `initialize`, then the `initialized` notification, then `account/read` and `model/list` (paged by `nextCursor`).
+ * Protocol shape ported from openclaw (MIT): extensions/codex/src/app-server/models.ts and
+ * docs/plugins/codex-harness-reference/model-discovery.md.
+ *
+ * A list shows the models the runtime advertises, not the models this account may use, so every result carries
+ * `entitlement: 'unverified'`. The process is always stopped before the result is returned.
+ */
+
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import type { Readable, Writable } from 'node:stream';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../config/models.js';
+import { getRuntimePackageVersion } from './version.js';
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const STOP_GRACE_MS = 1_000;
+const AUTH_ERROR = /auth|login|log in|sign in|unauthori[sz]ed/i;
+
+export type CodexDiscoveryReason = 'not_installed' | 'unauthorized' | 'timeout' | 'error';
+
+export interface CodexModelEntry {
+  /** The model slug that `model/list` reports (`model`, or `id` when `model` is empty). */
+  id: string;
+  /** Set only on the offline default, when codex could not be asked. It is not a model codex reported. */
+  hint?: true;
+}
+
+export interface CodexModelDiscovery {
+  models: CodexModelEntry[];
+  /** A list does not prove that the account may use a model. Always `unverified`. */
+  entitlement: 'unverified';
+  /** Why no list was obtained. Absent when `models` comes from the app-server. */
+  reason?: CodexDiscoveryReason;
+  message?: string;
+}
+
+export interface CodexDiscoveryOptions {
+  /** Program started with the `app-server` argument. Default: `codex` from PATH. */
+  binary?: string;
+  /** Overrides OMC_CODEX_DISCOVERY_TIMEOUT_MS. */
+  timeoutMs?: number;
+}
+
+type AppServer = ChildProcessByStdio<Writable, Readable, null>;
+
+interface Waiter {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+}
+
+class RpcError extends Error {}
+
+class TimeoutError extends Error {}
+
+/** The time limit for one discovery, from OMC_CODEX_DISCOVERY_TIMEOUT_MS (milliseconds, positive integer). */
+export function codexDiscoveryTimeoutMs(): number {
+  const raw = process.env.OMC_CODEX_DISCOVERY_TIMEOUT_MS?.trim() ?? '';
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
+}
+
+/** Asks the codex app-server for its models and the account state. Resolves on every outcome; never rejects. */
+export async function discoverCodexModels(options: CodexDiscoveryOptions = {}): Promise<CodexModelDiscovery> {
+  const timeoutMs = options.timeoutMs ?? codexDiscoveryTimeoutMs();
+  const child: AppServer = spawn(options.binary ?? 'codex', ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const client = new AppServerClient(child);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await spawned(child);
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new TimeoutError()), timeoutMs);
+    });
+    return await Promise.race([listModels(client), limit]);
+  } catch (error) {
+    return failed(error, timeoutMs);
+  } finally {
+    clearTimeout(timer);
+    await stop(child);
+  }
+}
+
+/** True when the list names `model`. Null when no list was obtained (the result has a reason). */
+export function codexModelListed(discovery: CodexModelDiscovery, model: string): boolean | null {
+  if (discovery.reason !== undefined) return null;
+  return discovery.models.some((entry) => entry.id === model);
+}
+
+function spawned(child: AppServer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.once('spawn', () => resolve());
+    child.once('error', (error) => reject(error));
+  });
+}
+
+async function listModels(client: AppServerClient): Promise<CodexModelDiscovery> {
+  await client.request('initialize', {
+    clientInfo: { name: 'oh-my-claudecode', title: 'oh-my-claudecode', version: getRuntimePackageVersion() },
+  });
+  client.notify('initialized', {});
+
+  const account = (await client.request('account/read', {})) as { account?: unknown } | null | undefined;
+  if (!account || account.account == null) {
+    return { models: [], entitlement: 'unverified', reason: 'unauthorized', message: 'codex reports no signed-in account' };
+  }
+
+  const models: CodexModelEntry[] = [];
+  let cursor: string | null = null;
+  do {
+    const page = readModelPage(await client.request('model/list', { cursor }));
+    models.push(...page.models);
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+  return { models, entitlement: 'unverified' };
+}
+
+function readModelPage(value: unknown): { models: CodexModelEntry[]; nextCursor: string | null } {
+  const page = value as { data?: unknown; nextCursor?: unknown } | null;
+  if (!page || !Array.isArray(page.data)) throw new RpcError('model/list response has no data array');
+  const models = page.data.map((entry): CodexModelEntry => {
+    const item = entry as { model?: unknown; id?: unknown } | null;
+    const slug = typeof item?.model === 'string' && item.model.trim() !== '' ? item.model : item?.id;
+    if (typeof slug !== 'string' || slug.trim() === '') throw new RpcError('model/list entry has no model id');
+    return { id: slug };
+  });
+  const nextCursor = typeof page.nextCursor === 'string' && page.nextCursor !== '' ? page.nextCursor : null;
+  return { models, nextCursor };
+}
+
+function failed(error: unknown, timeoutMs: number): CodexModelDiscovery {
+  const entitlement = 'unverified';
+  if (error instanceof TimeoutError) {
+    return { models: [], entitlement, reason: 'timeout', message: `codex app-server did not answer within ${timeoutMs} ms` };
+  }
+  if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+    return {
+      models: [{ id: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel, hint: true }],
+      entitlement,
+      reason: 'not_installed',
+      message: 'codex CLI not found on PATH',
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof RpcError && AUTH_ERROR.test(message)) {
+    return { models: [], entitlement, reason: 'unauthorized', message };
+  }
+  return { models: [], entitlement, reason: 'error', message };
+}
+
+/** Ends the app-server: stdin closed, SIGTERM, SIGKILL after a grace period. Resolves once the process has exited. */
+function stop(child: AppServer): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const force = setTimeout(() => child.kill('SIGKILL'), STOP_GRACE_MS);
+    child.once('exit', () => {
+      clearTimeout(force);
+      resolve();
+    });
+    child.stdin.end();
+    child.kill('SIGTERM');
+  });
+}
+
+class AppServerClient {
+  private readonly child: AppServer;
+  private nextId = 1;
+  private readonly pending = new Map<number, Waiter>();
+  private failure: Error | undefined;
+
+  constructor(child: AppServer) {
+    this.child = child;
+    createInterface({ input: child.stdout }).on('line', (line) => this.receive(line));
+    child.on('error', (error) => this.fail(error));
+    child.on('exit', (code, signal) => this.fail(new Error(`codex app-server exited (${signal ?? code})`)));
+    child.stdin.on('error', (error) => this.fail(error));
+  }
+
+  request(method: string, params: unknown): Promise<unknown> {
+    if (this.failure) return Promise.reject(this.failure);
+    const id = this.nextId;
+    this.nextId += 1;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.write({ id, method, params });
+    });
+  }
+
+  notify(method: string, params: unknown): void {
+    this.write({ method, params });
+  }
+
+  private write(message: object): void {
+    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  private receive(line: string): void {
+    let message: unknown;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (typeof message !== 'object' || message === null || 'method' in message) return;
+    const { id, result, error } = message as { id?: unknown; result?: unknown; error?: { message?: unknown } };
+    if (typeof id !== 'number') return;
+    const waiter = this.pending.get(id);
+    if (!waiter) return;
+    this.pending.delete(id);
+    if (error) {
+      waiter.reject(new RpcError(typeof error.message === 'string' ? error.message : 'codex app-server error'));
+    } else {
+      waiter.resolve(result);
+    }
+  }
+
+  private fail(error: Error): void {
+    if (this.failure) return;
+    this.failure = error;
+    for (const waiter of this.pending.values()) waiter.reject(error);
+    this.pending.clear();
+  }
+}
