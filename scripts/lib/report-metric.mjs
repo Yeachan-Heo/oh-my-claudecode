@@ -2,9 +2,10 @@
 /**
  * Chart of a subagent's progress (the report_metric tool). Holds the shape check shared by the tool and the PostToolUse
  * hook, the cleaning of the text that is saved, the writer of the file of an agent and the reader the HUD uses.
- * File: <omcRoot>/state/sessions/<session>/metrics/<agent_id|main>.json, written by one hook call at a time.
+ * File: <omcRoot>/state/sessions/<session>/metrics/<agent_id|main>.json, written under an exclusive lock (withAgentLock), so
+ * parallel report_metric calls keep each other's charts.
  */
-import { mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -72,6 +73,38 @@ export function metricKey(agentId) {
 
 export const metricsDir = (omcRoot, sessionId) => join(omcRoot, 'state', 'sessions', sessionId, 'metrics');
 
+// The read-merge-write of one agent's file runs under <file>.lock, created exclusively. A lock older than LOCK_STALE_MS belongs
+// to a writer that stopped, and is removed. A lock still held after LOCK_WAIT_MS refuses the write: nothing is stored.
+const LOCK_STALE_MS = 5_000;
+const LOCK_WAIT_MS = 2_000;
+const LOCK_RETRY_MS = 10;
+
+async function withAgentLock(path, work) {
+  const lock = `${path}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      closeSync(openSync(lock, 'wx'));
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
+      } catch {
+        // the holder released the lock, or another writer removed it first
+      }
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    }
+  }
+  try {
+    work();
+    return true;
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
 // The charts an agent's file holds, in call order. A missing, oversized or damaged file holds none: the next call starts it again.
 function readStoredCharts(path) {
   try {
@@ -108,9 +141,10 @@ export async function recordReportMetric(data, now = Date.now()) {
     const dir = metricsDir(omcRoot, sessionId);
     mkdirSync(dir, { recursive: true });
     const path = join(dir, `${key}.json`);
-    const record = { version: REPORT_METRIC_RECORD_VERSION, agent: key, updated_at: now, charts: mergeCharts(readStoredCharts(path), saved) };
-    atomicWriteFileSync(path, JSON.stringify(record, null, 1));
-    return true;
+    return await withAgentLock(path, () => {
+      const record = { version: REPORT_METRIC_RECORD_VERSION, agent: key, updated_at: now, charts: mergeCharts(readStoredCharts(path), saved) };
+      atomicWriteFileSync(path, JSON.stringify(record, null, 1));
+    });
   } catch {
     return false;
   }

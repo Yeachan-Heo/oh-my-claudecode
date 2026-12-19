@@ -160,6 +160,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_PRESERVE_MAX_BYTES`   | `104857600`          | Total size in bytes of the file copies in one snapshot (default 100 MB). A file over the limit leaves the snapshot incomplete. Invalid values use the default. |
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
 | `OMC_STALE_RUN_HOURS`      | `2`                  | Stale-run watchdog threshold in hours. A SessionStart hook reports unattended-mode state files left `active: true` with no mtime progress for this long (the signature of a crashed run). Advisory only — the watchdog never mutates state or resumes runs.                |
+| `OMC_PRECOMPACT_MODES` | _(unset)_ | Set to `1` to add the ralplan phase and the active ultragoal story, its plan artifact and its stop-block count to the PreCompact checkpoint and the restore block after compaction. The ultragoal entry is also limited to the session that runs the ultragoal. Unset or any other value: the checkpoint and its restore block are unchanged. |
 | `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
 | `OMC_HOST_LOAD_THRESHOLD` | _(dynamic)_ | CPU load threshold (1-minute average). Gate blocks operations when load exceeds this. Default: 80% of available cores. Zero is valid; empty, malformed, negative, or non-finite values use the default. |
 | `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. Gate blocks operations when free memory falls below this. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
@@ -1648,7 +1649,7 @@ Inspired by [oh-my-opencode](https://github.com/code-yeongyu/oh-my-opencode) by 
 
 Rows with the same signature (kind, script name and the top three stack frames, without absolute paths) are one group. The journal rotates at 2 MiB and keeps two older files.
 
-- `omc crash list [--json]` lists the groups with their counts and whether an issue exists.
+- `omc crash list [--json]` lists the groups with their counts and whether an issue exists. The text form prints each signature in full (64 hex characters); `show` and `report` take that full value, not a prefix.
 - `omc crash show <signature>` prints the rows of one group.
 - `omc crash report <signature>` prints the sanitized report and its sha256. `omc crash report <signature> --confirm <first 12 characters of the sha256>` creates one GitHub issue with `gh`, after checking for an existing issue with the same signature. Without `gh` or a login it prints the text for manual pasting and exits with code 2.
 - At session start, one line for the user appears at most once a day while a signature has no issue.

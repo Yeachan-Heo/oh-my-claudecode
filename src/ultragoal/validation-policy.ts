@@ -31,7 +31,10 @@ const LANES_BY_LEVEL: Record<ValidationLevel, readonly ValidationLane[]> = {
 const HIGH_RISK_PATH = /(^|\/)(auth|authn|authz|oauth|login|sso|migrations?|migrate|delete|destroy|purge|wipe|api|public-api|hooks)(\/|[-_.]|$)/i;
 const HOOK_SCRIPT_PATH = /^scripts\/[^/]+\.(mjs|cjs|js)$/;
 const PUBLIC_ENTRY_PATH = /^(src\/)?index\.(ts|js|mjs|cjs)$/;
+// Documentation: docs/ and markdown files. The prompt files of this plugin (skills, agents, commands) are markdown too, but
+// they are executable instructions, so they are not documentation.
 const DOC_PATH = /^docs\/|\.md$/i;
+const PROMPT_PATH = /^(skills|agents|commands)\//;
 
 // The empty tree: the base of a branch with no default branch to compare with (every file of HEAD counts as changed).
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -42,7 +45,7 @@ function isHighRiskPath(path: string): boolean {
 }
 
 function isDocPath(path: string): boolean {
-  return DOC_PATH.test(path);
+  return !PROMPT_PATH.test(path) && DOC_PATH.test(path);
 }
 
 /**
@@ -56,10 +59,11 @@ export function selectValidationLanes(
   if (declaredRisk !== undefined && !LEVELS.includes(declaredRisk)) {
     throw new Error(`Unknown declared risk "${String(declaredRisk)}"; use low, medium or high.`);
   }
-  const paths = [...new Set(changedPaths)];
+  // Documentation is judged as documentation before the high-risk patterns: docs/HOOKS.md or docs/api/x.md stay low.
+  const codePaths = [...new Set(changedPaths)].filter((path) => !isDocPath(path));
   let level: ValidationLevel = 'low';
-  if (paths.some(isHighRiskPath)) level = 'high';
-  else if (paths.some((path) => !isDocPath(path))) level = 'medium';
+  if (codePaths.some(isHighRiskPath)) level = 'high';
+  else if (codePaths.length > 0) level = 'medium';
   if (declaredRisk !== undefined && LEVELS.indexOf(declaredRisk) > LEVELS.indexOf(level)) level = declaredRisk;
   return { level, lanes: [...LANES_BY_LEVEL[level]] };
 }

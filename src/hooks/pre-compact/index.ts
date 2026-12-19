@@ -32,7 +32,6 @@ import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
 import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
-import { readUltragoalPlan, resolveActivePlanId } from '../../ultragoal/artifacts.js';
 
 // ============================================================================
 // Types
@@ -265,6 +264,9 @@ async function activeUltragoalMode(
   if (!sessionId) return undefined;
   const state = readModeState<{ active?: boolean; stopProgress?: { blocks?: unknown } }>("ultragoal", directory, sessionId);
   if (!state?.active) return undefined;
+  // Loaded here, not at the top of the module: the ultragoal module imports the subagent tracker, and this runs only with
+  // OMC_PRECOMPACT_MODES=1.
+  const { readUltragoalPlan, resolveActivePlanId } = await import("../../ultragoal/artifacts.js");
   let plan: Awaited<ReturnType<typeof readUltragoalPlan>>;
   try {
     plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));

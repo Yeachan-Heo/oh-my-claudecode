@@ -80,7 +80,8 @@ export function crashListCommand(options: { json?: boolean }): void {
   }
   for (const group of groups) {
     const state = group.reported ? `reported ${group.issue_url}` : 'not reported';
-    console.log(`${group.signature.slice(0, 12)}  x${group.count}  ${group.kind}  ${group.hook}  last ${group.last}  ${state}`);
+    // The full signature, not a prefix: show and report take only the full value.
+    console.log(`${group.signature}  x${group.count}  ${group.kind}  ${group.hook}  last ${group.last}  ${state}`);
   }
 }
 

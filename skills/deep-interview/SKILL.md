@@ -114,7 +114,9 @@ When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversat
 - Approval: show the spec path and a short summary, then ask with AskUserQuestion (`Approve spec` / `Revise spec`). Silence or a plain-text "ok" is not approval.
 - Only after Approve: `state_write(mode="spec-approval", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>"})`. Pass only the path: the tool computes the hash of the file itself and refuses a relative path or a file it cannot read. The approval has its own state, so the Phase 5 release write below does not erase it.
 - Any later edit to the spec makes the hook refuse autopilot, ralph, team and ultragoal with "spec changed after approval". Approve the changed spec again to proceed, or clear the approval with `state_clear(mode="spec-approval", session_id=<current_session_id>)`.
+- The hook checks only `Skill()` calls the model makes; a keyword trigger or a command the user types does not pass through it.
 - The gate guards against accidental edits to an approved spec. It does not stop the model from re-approving an edited spec, so an approval is only as strong as the Approve answer.
+- No ambiguity score is measured in this mode, so the Phase 5 question reads `Your spec is ready.` without the `(ambiguity: {score}%)` clause, and option 5 reads `Continue interviewing to improve clarity` without the `(current: {score}%)` clause.
 - Then continue with Phase 5 as usual.
 
 ## Phase 1: Initialize

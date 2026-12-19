@@ -64,7 +64,6 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
-import { readVisibleMetricCharts } from "./metric-charts.js";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -536,7 +535,10 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       : null;
     // report_metric charts of this session, read only when the element is on (the hook writes them while OMC_REPORT_METRIC=1).
     // An agent's charts leave the HUD 10 minutes after the tracker records its completion.
-    const metricCharts = config.elements.metrics && currentSessionId ? readVisibleMetricCharts(cwd, currentSessionId) : null;
+    // Loaded only when the element is on: the metric charts module imports the subagent tracker, which the HUD does not otherwise need.
+    const metricCharts = config.elements.metrics && currentSessionId
+      ? (await import("./metric-charts.js")).readVisibleMetricCharts(cwd, currentSessionId)
+      : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
