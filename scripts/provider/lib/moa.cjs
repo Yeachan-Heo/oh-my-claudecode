@@ -259,6 +259,28 @@ function presetModels(profile) {
   }));
 }
 
+// Runs one reference call under its own deadline of `ms`, the per-request timeout a worker call has. `call(signal)` makes
+// the call and resolves with its outcome; `signal` is aborted when the deadline passes or the client `parent` aborts. When
+// the deadline passes first, the outcome is the timeout reason, the same reason a worker attempt gives. The timer is cleared
+// once the call settles.
+function boundReferenceCall(ms, model, parent, call) {
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  if (parent.aborted) abort.abort();
+  parent.addEventListener('abort', stop, { once: true });
+  let timer = null;
+  const expired = new Promise((done) => {
+    timer = setTimeout(() => {
+      done({ model, text: null, reason: 'timeout' });
+      abort.abort(); // after done, so the timeout outcome wins over the aborted outcome the call settles with
+    }, ms);
+  });
+  return Promise.race([call(abort.signal), expired]).finally(() => {
+    clearTimeout(timer);
+    parent.removeEventListener('abort', stop);
+  });
+}
+
 module.exports = {
   normalizeMoa,
   describePresets,
@@ -271,4 +293,5 @@ module.exports = {
   adviceBlock,
   AdviceCache,
   presetModels,
+  boundReferenceCall,
 };

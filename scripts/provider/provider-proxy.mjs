@@ -999,9 +999,15 @@ function startServer(opts, auth, clientToken, onReady) {
     return pick.ok ? pool.key(pick.account) : null;
   }
 
-  // One reference call with no retry. Returns the answer text, or null with the reason; a failed reference is left out.
+  // One reference call with no retry, under its own deadline (responseHeaderTimeoutMs, counted from the start of the call:
+  // connect, upload, answer and body). Returns the answer text, or null with the reason; a failed reference is left out.
   async function askReference(req, body, slot, target, signal) {
     if (target.key === null) return { model: slot.model, text: null, reason: 'no account key' };
+    return moa.boundReferenceCall(opts.responseHeaderTimeoutMs, slot.model, signal, (deadline) => answerOnce(req, body, slot, target, deadline));
+  }
+
+  // One attempt at a reference call. The reason of a failed attempt is the attempt's failure: 'timeout', 'transport' or 'aborted'.
+  async function answerOnce(req, body, slot, target, signal) {
     const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}/v1/messages`, method: 'POST' };
     const payload = Buffer.from(JSON.stringify(body));
     const headers = buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST');
