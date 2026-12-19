@@ -33,6 +33,7 @@
     "./skills/bro/",
     "./skills/cancel/",
     "./skills/co-change/",
+    "./skills/compress-file/",
     "./skills/computer-use/",
     "./skills/configure-notifications/",
     "./skills/correct/",
