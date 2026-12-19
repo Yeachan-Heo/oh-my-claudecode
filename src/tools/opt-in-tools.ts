@@ -9,6 +9,8 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { editTools } from './edit-tools.js';
 import { debugTools } from './debug/tool.js';
+import { artifactTools } from './artifact-tools.js';
+import { artifactProviders } from './artifact/providers.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -28,6 +30,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.EDIT]: 'edit: edit_file edits project files by hashline tags or find blocks.',
   [TOOL_CATEGORIES.DEBUG]: 'debug: debug drives one DAP debugger session (launch, breakpoints, stepping, inspection).',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 
 /**
@@ -44,6 +47,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(debugTools as unknown as ToolDef[], TOOL_CATEGORIES.DEBUG)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
   ];
 }
 

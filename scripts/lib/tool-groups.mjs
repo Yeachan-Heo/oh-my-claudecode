@@ -35,6 +35,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'edit': 'edit',
   'debug': 'debug',
+  'artifact': 'artifact',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -52,6 +53,7 @@ const OPT_IN_GROUPS = [
   'image',
   'edit',
   'debug',
+  'artifact',
 ];
 
 function parseGroupList(value) {
