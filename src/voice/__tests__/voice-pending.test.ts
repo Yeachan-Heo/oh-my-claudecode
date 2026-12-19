@@ -64,12 +64,12 @@ describe("voice-pending note in the prompt hook", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function runHook(voiceOn: boolean): string {
+  function runHook(voiceOn: boolean, prompt = "please check the build"): string {
     const env: NodeJS.ProcessEnv = { ...process.env, OMC_HOME: join(dir, "omc-home") };
     if (voiceOn) env.OMC_VOICE = "1";
     else delete env.OMC_VOICE;
     const result = spawnSync(process.execPath, [KEYWORD_DETECTOR], {
-      input: JSON.stringify({ prompt: "please check the build", session_id: "voice-test", cwd: dir }),
+      input: JSON.stringify({ prompt, session_id: "voice-test", cwd: dir }),
       env,
       cwd: dir,
       encoding: "utf8",
@@ -109,7 +109,8 @@ describe("voice-pending note in the prompt hook", () => {
   });
 
   it("removes only a spoken-text file of the state directory that the record names", () => {
-    const outside = join(dir, "notes.txt");
+    // The name matches the spoken-text pattern, so only the directory check keeps this file.
+    const outside = join(dir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
     writeFileSync(outside, "keep me");
     writeFileSync(join(stateDir, "voice-speaker.pid"), `999999\n0\n${outside}\n`);
     writePending(Date.now() - 5_000);
@@ -153,6 +154,42 @@ describe("voice-pending note in the prompt hook", () => {
 
     expect(stdout).not.toContain("Spoken request:");
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("leaves a live speech running when the marker is older than 60 seconds", async () => {
+    speaker = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    speaker.unref();
+    const pid = speaker.pid as number;
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "the whole reply");
+    writeFileSync(join(stateDir, "voice-speaker.pid"), `${pid}\n${getProcessStartIdentitySync(pid)}\n${text}\n`);
+    writePending(Date.now() - 120_000);
+
+    runHook(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(isAlive(pid)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("adds no note for a marker dated in the future, and removes it", () => {
+    const marker = writePending(Date.now() + 120_000);
+
+    const stdout = runHook(true);
+
+    expect(stdout).not.toContain("Spoken request:");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("keeps the keyword handling of the prompt when the speaker record cannot be read", () => {
+    // A directory where the record should be: reading it throws, which must not change keyword detection.
+    mkdirSync(join(stateDir, "voice-speaker.pid"));
+    writePending(Date.now() - 5_000);
+
+    const stdout = runHook(true, "ralph fix the build");
+
+    expect(stdout.toLowerCase()).toContain("ralph");
+    expect(stdout).not.toContain('"suppressOutput":true');
   });
 
   it("does nothing with OMC_VOICE unset", () => {
