@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "fs";
+import { copyFileSync, cpSync, existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { execSync } from "child_process";
@@ -2155,9 +2155,7 @@ describe("Stop Hook Blocking Contract", () => {
       mkdirSync(libDir, { recursive: true });
       scriptPath = join(installRoot, "persistent-mode.mjs");
       copyFileSync(join(process.cwd(), "templates", "hooks", "persistent-mode.mjs"), scriptPath);
-      for (const file of readdirSync(join(process.cwd(), "scripts", "lib"))) {
-        copyFileSync(join(process.cwd(), "scripts", "lib", file), join(libDir, file));
-      }
+      cpSync(join(process.cwd(), "scripts", "lib"), libDir, { recursive: true });
       provisionStandaloneStateLockBridge(process.cwd(), join(libDir, "state-lock.mjs"));
     });
 
