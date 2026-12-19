@@ -33,6 +33,7 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   IMAGE: 'image',
   PATH: 'path',
+  GEOIP: 'geoip',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
