@@ -23,9 +23,6 @@ export interface WikiRelationType {
 
 export interface WikiRelationSchema {
   relations: WikiRelationType[];
-  competencyQuestions: string[];
-  /** Recurring relations proposed for later promotion; never valid relation names */
-  candidates: string[];
 }
 
 /** Relation names are uppercase words. RELATED_TO is too vague to be a relation name. */
@@ -51,29 +48,17 @@ export function parseRelationSchema(text: string): WikiRelationSchema | null {
   const section = lines.slice(start + 1, end);
 
   const relations: WikiRelationType[] = [];
-  const competencyQuestions: string[] = [];
-  const candidates: string[] = [];
-  let list: string[] | null = null;
-
   for (const raw of section) {
     const line = raw.trim();
-    if (line.startsWith('|')) {
-      list = null;
-      const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
-      if (cells.length < 3 || cells[0] === 'Relation' || cells.every(cell => /^:?-+:?$/.test(cell))) continue;
-      const [rel, from, to, notes = ''] = cells;
-      if (!RELATION_NAME.test(rel) || REJECTED_RELATION_NAMES.has(rel)) continue;
-      relations.push({ rel, from, to, notes });
-    } else if (/^Competency questions:$/i.test(line)) {
-      list = competencyQuestions;
-    } else if (/^Candidate relations:$/i.test(line)) {
-      list = candidates;
-    } else if (line.startsWith('- ') && list) {
-      list.push(line.slice(2).trim());
-    }
+    if (!line.startsWith('|')) continue;
+    const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
+    if (cells.length < 3 || cells[0] === 'Relation' || cells.every(cell => /^:?-+:?$/.test(cell))) continue;
+    const [rel, from, to, notes = ''] = cells;
+    if (!RELATION_NAME.test(rel) || REJECTED_RELATION_NAMES.has(rel)) continue;
+    relations.push({ rel, from, to, notes });
   }
 
-  return { relations, competencyQuestions, candidates };
+  return { relations };
 }
 
 /** Read the relation schema of a wiki root. Null when there is no SCHEMA.md or no Relations section. */

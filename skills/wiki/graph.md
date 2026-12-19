@@ -22,28 +22,24 @@ Before proposing graph mode, check that a graph beats the plain wiki. It pays of
 
 ## 2. Relations schema
 
-Start from 5-10 **competency questions**: the questions the graph must answer. Then propose this section for `SCHEMA.md`:
+Start from 5-10 **competency questions**: the questions the graph must answer. Keep them in your notes; no tool reads them. Then propose this section for `SCHEMA.md`:
 
 ```markdown
 ## Relations
-Competency questions:
-- Which engineers contributed to services that had incidents last quarter?
 
 | Relation | From (tag) | To (tag) | Notes |
 |---|---|---|---|
 | CONTRIBUTED_TO | person | service | |
 | AFFECTED | incident | service | attrs: severity |
-
-Candidate relations:
-- MENTORS
 ```
 
 Rules:
+- Before you create `SCHEMA.md`, check `wiki_list` for a page saved as `schema.md` (a page titled "Schema" saved before this version keeps that name). On macOS and Windows that name is the same file as `SCHEMA.md`, so creating `SCHEMA.md` overwrites the page, and the page then disappears from `wiki_list`. If such a page exists, ask the user to rename it first, and create `SCHEMA.md` only after the user has.
 - Precise verb names (`ACQUIRED`, `CITES`, `DEPENDS_ON`), never `RELATED_TO`. Names are uppercase; the tool drops other rows.
 - Every relation has a domain and a range: tags that the pages carry.
 - Start minimal (10-30 relations). Walk each competency question through the table. A question you cannot path through means a missing relation.
 - If one relation keeps needing a qualifier (`role: author | editor`), split it in two.
-- Recurring relations that do not fit go under `Candidate relations:` for the user to promote later, never forced into a wrong type.
+- Recurring relations that do not fit stay out of the table: name them to the user and let the user promote them, never force them into a wrong type.
 
 ## 3. Typed relations on pages
 
@@ -66,7 +62,7 @@ After the first graph-mode ingest, and for each new source type, call `wiki_rela
 
 Duplicates are the main reason graphs give confidently wrong answers. Run this as an explicit operation, not on every ingest.
 
-1. `wiki_merge` lists pairs that share a tag and a name key (same name, an alias equal to a name, or a short alias that is a subsequence of a name), with shared neighbours as evidence. Each pair has evidence and a confidence.
+1. `wiki_merge` lists pairs that share a tag and a name key (same name, an alias equal to a name, or a short alias that is a subsequence of a name), with shared neighbours as evidence. Each pair has evidence and a confidence. Aliases are page frontmatter, and no tool writes them: `wiki_ingest` and `wiki_add` take no `aliases` argument. To give a page an alias, add a line such as `aliases: ["SEU", "Southeast University"]` to its frontmatter by hand, only on pages the user named, and tell the user.
 2. Show the user the pairs with their evidence. Never merge a pair the user did not approve.
 3. Merging is not available in this build: tell the user the pair is approved and merge it by hand, then log the merge in `log.md`.
 
