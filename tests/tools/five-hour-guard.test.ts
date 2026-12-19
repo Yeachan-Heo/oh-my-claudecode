@@ -2954,8 +2954,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     mkdirSync(dir);
     const audit = join(dir, 'audit.py');
     writeFileSync(audit, '', 'utf8');   // an empty script of another hook, which the log file is
-    // the gettext quote is in the nested command: its scan raises before the words of the outer command are read
-    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && python audit.py; bash -c 'echo $"x"'` }] }] } }), 'utf8');
+    // the gettext quote is in the nested command: its scan raises before the words of the outer command are read. The interpreter is named by its
+    // path, so that no bare program word is left for the PATH of the guard to decide: the word after it is a name in the directory of the cd
+    const python = PYBIN.replace(/\\/g, '/');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && ${python} audit.py; bash -c 'echo $"x"'` }] }] } }), 'utf8');
     writeConfig(f, { log_file: audit });
     const r = runSync(GUARD, guardArgs(f, ['--once']));
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
