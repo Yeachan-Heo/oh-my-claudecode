@@ -29,6 +29,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1208,14 +1209,22 @@ function listReplyOutput(text) {
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
- * Composes what the hook returns beside its analysis, with OMC_REDACT_TOOL_OUTPUT=1: the message, masked with the profile of
- * the result, and the replacement of the tool result, present only when masking changed something. Each part is skipped on its
- * own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
- * `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its result and gets a notice instead.
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
+ * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
+ * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
+ * tool result is present only when masking changed something. Each part is skipped on its own failure, with a notice and a log
+ * row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
+ * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
+ * once the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') return composed;
+  const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
+  if (contentRules?.text) contentRules.commit();
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
+    composed.message = text;
+    return composed;
+  }
 
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
@@ -1237,7 +1246,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   try {
-    composed.message = maskHighConfidenceSecrets(message);
+    composed.message = maskHighConfidenceSecrets(text);
   } catch {
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
@@ -1392,6 +1401,22 @@ async function main() {
       }
     }
 
+    // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): matched on the original result here, and their text joins the
+    // message inside composeToolOutput, before the masking.
+    // A failure of the content rules never skips the rest of this hook (the message, the redaction).
+    let contentRules = null;
+    if (contentRulesEnabled()) {
+      try {
+        const contentSession = await openContentRules({
+          directory,
+          sessionId,
+          agentId: data.agent_id || data.agentId || '',
+          stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+        });
+        if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
+      } catch { /* the content rules are skipped for this call */ }
+    }
+
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const composed = composeToolOutput(
       data,
@@ -1405,6 +1430,7 @@ async function main() {
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
       ),
+      { contentRules },
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
