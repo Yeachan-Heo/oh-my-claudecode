@@ -40,6 +40,7 @@ def connect(*args, **kwargs):
 const BROKEN_DUCKDB = 'raise ImportError("no module named duckdb")\n';
 
 const hasPython3 = spawnSync('python3', ['--version']).status === 0;
+const hasDuckdb = hasPython3 && spawnSync('python3', ['-c', 'import duckdb']).status === 0;
 const itPython = it.skipIf(!hasPython3);
 
 let root = '';
@@ -114,11 +115,13 @@ describe('data-analysis quick_query.py', () => {
     expect(result.queries[1]).toBe('DESCRIBE t');
   });
 
-  itPython('chooses the Parquet and JSON readers by extension', () => {
+  itPython('chooses the Parquet, JSON, and NDJSON readers by extension', () => {
     const parquet = runQuery([dataFile('p.parquet')]);
     expect(parquet.queries[0]).toContain(`read_parquet('${join(dataDir, 'p.parquet')}')`);
-    const json = runQuery([dataFile('j.json')]);
-    expect(json.queries[0]).toContain(`read_json_auto('${join(dataDir, 'j.json')}')`);
+    for (const name of ['j.json', 'e.jsonl', 'f.ndjson']) {
+      const result = runQuery([dataFile(name)]);
+      expect(result.queries[0]).toContain(`read_json_auto('${join(dataDir, name)}')`);
+    }
   });
 
   itPython('doubles apostrophes in the file path', () => {
@@ -162,12 +165,52 @@ describe('data-analysis quick_query.py', () => {
   });
 });
 
+describe('data-analysis quick_query.py with the real duckdb', () => {
+  const itDuckdb = it.skipIf(!hasDuckdb);
+
+  itDuckdb('groups a CSV and prints the table and the rows= line', () => {
+    const file = join(dataDir, 'sales.csv');
+    writeFileSync(file, 'region,amount\neast,10\nwest,5\neast,7\n');
+    const result = spawnSync(
+      'python3',
+      [SCRIPT, file, 'SELECT region, sum(amount) AS total FROM t GROUP BY region ORDER BY region'],
+      { encoding: 'utf8' },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/^region \| total\s*$/m);
+    expect(result.stdout).toMatch(/^east\s+\| 17\s*$/m);
+    expect(result.stdout).toMatch(/^west\s+\| 5\s*$/m);
+    expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
+  });
+
+  itDuckdb('describes a CSV with --describe and reads NDJSON through the real reader', () => {
+    const csv = join(dataDir, 'types.csv');
+    writeFileSync(csv, 'region,amount\neast,10\n');
+    const described = spawnSync('python3', [SCRIPT, csv, '--describe'], { encoding: 'utf8' });
+    expect(described.status, described.stderr).toBe(0);
+    expect(described.stdout).toMatch(/^amount\s+\| BIGINT\s+\|/m);
+
+    const ndjson = join(dataDir, 'events.ndjson');
+    writeFileSync(ndjson, '{"n":1}\n{"n":2}\n');
+    const result = spawnSync('python3', [SCRIPT, ndjson, 'SELECT sum(n) AS total FROM t'], { encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/^3\s*$/m);
+    expect(lastLine(result.stdout)).toMatch(/^rows=1 elapsed_ms=\d+$/);
+  });
+});
+
 describe('data-analysis skill text', () => {
   it('routes work through Bash and the quick_query script, and names Parquet', () => {
     const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
     for (const term of ['python_repl', 'Bash', 'quick_query.py', 'Parquet']) {
       expect(skill).toContain(term);
     }
+  });
+
+  it('runs the script through the host-substituted, quoted skill directory', () => {
+    const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    expect(skill).toContain('python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py"');
+    expect(skill).not.toContain('{skill_dir}');
   });
 
   it('keeps the Polars reference on the 1.x group_by API', () => {
