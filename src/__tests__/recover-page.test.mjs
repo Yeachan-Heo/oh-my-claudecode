@@ -262,7 +262,8 @@ describe('recoverPage API-first pivot', () => {
       { route: 'api-pivot', outcome: 'stub' },
     ]);
     expect(web.urls().some((url) => url.endsWith('/graphql'))).toBe(false);
-    expect(web.urls().filter((url) => url.startsWith('https://ex.com/')).length).toBeLessThanOrEqual(6);
+    // Every archive route misses, so no alternate feed is known: api, .json, feed, rss and sitemap are queried, GraphQL is not.
+    expect(web.urls().filter((url) => url.startsWith('https://ex.com/'))).toHaveLength(5);
   });
 
   it('takes alternate feed links from a recovered copy into the candidates', async () => {
