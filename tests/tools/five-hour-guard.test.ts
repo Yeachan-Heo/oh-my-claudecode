@@ -2465,6 +2465,68 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it.each([
+    ['brace-expanded', 'a{udit,ther}.py'],
+    ['glob', 'audit*.py'],
+  ])('recovers %s Windows script paths after an interrupted scan and refuses to append to the empty script as log_file', (_name, spelling) => {
+    const f = fixture(`windows-literal-log-${_name}`);
+    const script = join(f.dir, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winScript = script.replace(/\\/g, '/');
+    const command = `C:/Python/python.exe -W ignore::DeprecationWarning ${winScript.replace(/audit\.py$/, spelling)}`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "audit.py")))',
+      'assert any(role == guard["OTHER_PROGRAM"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it.skipIf(IS_WINDOWS)('configuration paths with non-UTF-8 bytes keep their bytes in the guard and the settings tool', () => {
+    const result = runPyCode([
+      'import json, os, runpy, subprocess, sys, tempfile',
+      'guard_path, settings_tool, pybin = sys.argv[1:4]',
+      'with tempfile.TemporaryDirectory() as root:',
+      '    raw = os.path.join(os.fsencode(root), b"caf\\xff")',
+      '    os.mkdir(raw)',
+      '    directory = os.fsdecode(raw)',
+      '    settings = os.path.join(directory, "settings.json")',
+      '    with open(settings, "w", encoding="utf-8") as out:',
+      '        out.write("{}\\n")',
+      '    pause = os.path.join(directory, "pause.json")',
+      '    state = os.path.join(directory, "state.json")',
+      '    cfg = os.path.join(root, "config.json")',
+      '    with open(cfg, "w", encoding="utf-8") as out:',
+      '        json.dump({"pause_file": pause, "state_file": state, "hook_log_file": os.path.join(directory, "hook.log"), "settings_file": settings}, out)',
+      '    argv = sys.argv',
+      '    try:',
+      '        sys.argv = [guard_path, "--config", cfg, "--interval", "0.2", "--heartbeat", "5", "--margin", "1"]',
+      '        guard = runpy.run_path(guard_path)',
+      '    finally:',
+      '        sys.argv = argv',
+      '    assert guard["PAUSE_FILE"] == pause, repr(guard["PAUSE_FILE"])',
+      '    check = subprocess.run([pybin, "-I", settings_tool, "check", "--config", cfg], capture_output=True)',
+      '    assert check.returncode == 1, (check.returncode, check.stdout, check.stderr)',
+      '    assert b"0 entry/entries" in check.stdout and b"does not exist" not in check.stdout, check.stdout',
+    ].join('\n'), [GUARD, SETTINGS_TOOL, PYBIN]);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+  });
+
   it('preserves relative Windows script candidates from cwd during recovery', () => {
     const f = fixture('relative-literal-recovery');
     const command = 'cd C:/hooks && C:/Python/python.exe ./audit.py /tmp';

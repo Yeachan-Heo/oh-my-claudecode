@@ -54,8 +54,9 @@ def fail(msg):
 
 def fs_text(value):
     """A string read from JSON as the file system of this platform spells it (what argv gives too): a path with non-ASCII letters is opened
-    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems)."""
-    return os.fsdecode(value.encode('utf-8', 'surrogatepass')) if isinstance(value, str) else value
+    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems). A
+    surrogate-escaped byte (os.fsdecode of a non-UTF-8 name) keeps that byte."""
+    return os.fsdecode(value.encode('utf-8', 'surrogateescape')) if isinstance(value, str) else value
 
 
 CFG = {}

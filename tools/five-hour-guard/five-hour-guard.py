@@ -138,8 +138,9 @@ def load_json(f):
 
 def fs_text(value):
     """A string read from JSON as the file system of this platform spells it (what argv gives too): a path with non-ASCII letters is opened
-    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems)."""
-    return os.fsdecode(value.encode('utf-8', 'surrogatepass')) if isinstance(value, str) else value
+    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems). A
+    surrogate-escaped byte (os.fsdecode of a non-UTF-8 name) keeps that byte."""
+    return os.fsdecode(value.encode('utf-8', 'surrogateescape')) if isinstance(value, str) else value
 
 
 def load_config(path):
@@ -1785,11 +1786,26 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
             expanded.append(variant)
             brace_budget -= 1
     words = dict.fromkeys(expanded)
+
+    def glob_paths(path):
+        """The path and, when it is a shell pattern, the existing files that glob.iglob expands it to, bounded as word_files bounds one."""
+        yield path
+        if not any(c in path for c in '*?['):
+            return
+        try:
+            yield from itertools.islice(glob.iglob(path), MAX_COMMAND_PROGRAMS + 1)
+        except (OSError, ValueError):
+            pass
+
     for word in words:
         for path in dict.fromkeys((msys_drive(word), word)):
-            if os.path.isabs(path) and path not in recovered:
-                recovered.add(path)
-                yield OTHER_PROGRAM, path
+            if not os.path.isabs(path):
+                continue
+            for candidate in glob_paths(path):
+                if candidate in recovered:
+                    continue
+                recovered.add(candidate)
+                yield OTHER_PROGRAM, candidate
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
                     return
     cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
@@ -1801,13 +1817,14 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
                 continue
             for directory in cwd_dirs:
                 joined = os.path.join(directory, path)
-                for candidate in dict.fromkeys((os.path.normpath(joined), joined)):
-                    if candidate in recovered:
-                        continue
-                    recovered.add(candidate)
-                    yield OTHER_PROGRAM, candidate
-                    if len(recovered) >= MAX_COMMAND_PROGRAMS:
-                        return
+                for base in dict.fromkeys((os.path.normpath(joined), joined)):
+                    for candidate in glob_paths(base):
+                        if candidate in recovered:
+                            continue
+                        recovered.add(candidate)
+                        yield OTHER_PROGRAM, candidate
+                        if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                            return
     directories = dict.fromkeys(search)
     path_values = env.get('PATH', [])
     for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
@@ -1833,12 +1850,13 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
         if word and not os.path.dirname(word) and not is_operator(word):
             for directory in directories:
                 path = os.path.join(directory, word)
-                if path in recovered:
-                    continue
-                recovered.add(path)
-                yield OTHER_PROGRAM, path
-                if len(recovered) >= MAX_COMMAND_PROGRAMS:
-                    return
+                for candidate in glob_paths(path):
+                    if candidate in recovered:
+                        continue
+                    recovered.add(candidate)
+                    yield OTHER_PROGRAM, candidate
+                    if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                        return
 
 
 def registered_runtime_files():
