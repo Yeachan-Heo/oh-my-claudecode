@@ -23,6 +23,7 @@ import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getE
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
+import { configureExtManager, isExtManagerEnabled } from './ext-manager.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
@@ -47,12 +48,14 @@ const sshGroupEnabled = isToolGroupEnabled(
   process.env.OMC_DISABLE_TOOLS,
 );
 
-// The custom group can change the tool list while the server runs, so it announces list changes.
+// The custom group and the extension manager change the tool list while the server runs, so they announce list changes.
 const customToolsEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.CUSTOM,
   process.env.OMC_ENABLE_TOOLS,
   process.env.OMC_DISABLE_TOOLS,
 );
+const extManagerEnabled = isExtManagerEnabled(process.env);
+const announcesListChanges = customToolsEnabled || extManagerEnabled;
 
 // Create the MCP server
 const server = new Server(
@@ -62,7 +65,7 @@ const server = new Server(
   },
   {
     capabilities: {
-      tools: sshGroupEnabled || customToolsEnabled ? { listChanged: true } : {},
+      tools: sshGroupEnabled || announcesListChanges ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
@@ -74,6 +77,14 @@ let serverTools: ToolDef[] = allTools;
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
 const getStandaloneTools = () => getEnabledTools(undefined, serverTools);
+
+// Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
+const notifyToolListChanged = (): void => {
+  serverTools = buildAllTools();
+  server.sendToolListChanged().catch((error: unknown) => {
+    console.error(`OMC tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
+  });
+};
 
 // Handle tool calls
 const setStandaloneCallToolRequestHandler =
@@ -166,18 +177,19 @@ async function main() {
       cwd: process.cwd(),
       reserved: builtinToolNames(),
       log: (line) => console.error(`OMC custom tools: ${line}`),
-      onChange: () => {
-        serverTools = buildAllTools();
-        server.sendToolListChanged().catch((error: unknown) => {
-          console.error(`OMC custom tools: list change not sent: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      },
+      onChange: notifyToolListChanged,
     });
     // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
     // handshake or the built-in tools. The load ends with the same notification as a reload.
     server.oninitialized = () => {
       void loadCustomToolsAtStart();
     };
+  }
+  if (extManagerEnabled) {
+    configureExtManager({
+      onChange: notifyToolListChanged,
+      log: (line) => console.error(`OMC extension manager: ${line}`),
+    });
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);

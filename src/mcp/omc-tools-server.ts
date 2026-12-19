@@ -30,10 +30,12 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group is left
-// out: only the standalone server loads custom tools, so here custom_tools_reload could never load anything.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group and the extension
+// manager are left out: only the standalone server loads custom tools and runs the extension manager, which announces the list changes it makes.
 const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM),
+  ...(registryTools as unknown as ToolDef[]).filter(
+    (tool) => tool.category !== TOOL_CATEGORIES.CUSTOM && tool.category !== TOOL_CATEGORIES.EXT,
+  ),
   ...interopTools,
 ];
 
