@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "os";
 import { join } from "path";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../tts.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking, synthesizeToFile } from "../tts.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
@@ -46,6 +46,40 @@ function isAlive(pid: number): boolean {
     return false;
   }
 }
+
+describe("synthesizeToFile", () => {
+  let dir: string;
+  let savedPath: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-synth-"));
+    savedPath = process.env.PATH;
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("writes the WAV that the configured engine produces", async () => {
+    fakeEngine(dir, "fake-wav", 'printf "RIFF\\000\\000\\000\\000WAVEfmt \\020\\000\\000\\000" > "$2"; head -c 30 /dev/zero >> "$2"');
+    const wav = join(dir, "a.wav");
+
+    await synthesizeToFile("hi", wav, { env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-wav {text_path} {audio_path}" } });
+
+    expect(existsSync(wav)).toBe(true);
+    expect(readFileSync(wav).subarray(0, 4).toString("latin1")).toBe("RIFF");
+  });
+
+  it("rejects when the engine exits non-zero", async () => {
+    fakeEngine(dir, "fail-wav", "exit 3");
+
+    await expect(
+      synthesizeToFile("hi", join(dir, "b.wav"), { env: { ...process.env, OMC_VOICE_TTS_CMD: "fail-wav {text_path} {audio_path}" } }),
+    ).rejects.toThrow(/exit code 3/);
+  });
+});
 
 describe("speak", () => {
   let dir: string;
