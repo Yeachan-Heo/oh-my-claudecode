@@ -101,7 +101,8 @@ export function parseCodexRollout(text: string): ParsedImport {
           builder.quarantineRecord(recordNumber, line, 'missing_fields');
           break;
         }
-        if (typeof payload.id === 'string') sourceSessionId = builder.redact(payload.id);
+        // Kept as written, like the Claude session id: see claude.ts.
+        if (typeof payload.id === 'string') sourceSessionId = payload.id;
         if (typeof payload.cwd === 'string') cwd = builder.redact(payload.cwd);
         if (typeof payload.title === 'string' && payload.title.trim()) title = builder.redact(payload.title).trim();
         builder.mapped++;
@@ -158,6 +159,10 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'web_search_call':
             builder.addEvidence('[web search]');
             break;
+          case 'ghost_snapshot':
+          case 'compaction':
+            // Workspace snapshots and compaction state are provider bookkeeping, not conversation.
+            break;
           default:
             builder.mapped--;
             builder.quarantineRecord(recordNumber, line, 'unknown_record');
@@ -196,6 +201,12 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'patch_apply_end':
           case 'mcp_tool_call_begin':
           case 'mcp_tool_call_end':
+          case 'web_search_end':
+          case 'view_image_tool_call':
+          case 'turn_diff':
+          case 'plan_update':
+          case 'background_event':
+          case 'stream_error':
             builder.mapped++;
             break;
           default:
@@ -205,6 +216,7 @@ export function parseCodexRollout(text: string): ParsedImport {
       }
       case 'turn_context':
       case 'world_state':
+      case 'compacted':
         builder.mapped++;
         break;
       default:

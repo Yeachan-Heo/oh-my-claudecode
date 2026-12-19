@@ -14,12 +14,17 @@ function runHook(project: string, home: string, stateDir: string, source: string
   const stdout = execFileSync(process.execPath, [HOOK], {
     input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'import-pointer', cwd: project }),
     encoding: 'utf-8',
+    // Only the names the hook needs: a variable of the shell that runs the tests (OMC_TEAM_WORKER, the config dir, an
+    // entrypoint) must not change what this test sees.
     env: {
-      ...process.env,
+      PATH: process.env.PATH ?? '',
       HOME: home,
       USERPROFILE: home,
+      XDG_STATE_HOME: join(home, '.local', 'state'),
+      CLAUDE_CONFIG_DIR: join(home, '.claude'),
       OMC_NOTIFY: '0',
       OMC_STATE_DIR: stateDir,
+      NODE_ENV: 'test',
       ...extraEnv,
     },
     timeout: 15000,
