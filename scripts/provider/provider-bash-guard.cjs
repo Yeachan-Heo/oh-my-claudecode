@@ -37,7 +37,7 @@
 // and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
 const { basename, dirname, isAbsolute, join, resolve } = require('node:path');
 const { homedir } = require('node:os');
-const { realpathSync } = require('node:fs');
+const { lstatSync, readlinkSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
 
@@ -534,16 +534,31 @@ const blockedCommand = (command, config) => reason(command, config) !== null;
 // (<config dir>/plugins, includes the OMC plugin directory) and the OMC jev state. A process stopped by the guard could switch the supervision off
 // with a write; reading these files is not blocked (except the credential files above). Expands ~, $HOME and ${HOME}; `home` can be given (tests).
 const WRITE_COMMANDS = new Set(['tee', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touch', 'truncate', 'install', 'dd', 'rsync', 'ln', 'chmod', 'chown', 'chattr', 'patch', 'shred', 'unlink']);
-// The real location of a path: every existing component is resolved through its symlinks, a missing one stays as written, `..` is applied to the real location.
-// A new file under a link to a protected directory is thus judged where it lands (the lexical path of a file that does not exist yet passed before).
+// The real location of a path: every existing component is resolved through its symlinks, `..` is applied to the real location, and a missing component stays as written.
+// A link is followed also when its target does not exist yet (a dangling link): a new file through it is judged where it lands. Only ENOENT and ENOTDIR from lstat
+// mean a missing component; another error, or more than MAX_LINK_HOPS links, throws (the callers deny). The path is not normalized with join or resolve first:
+// that would collapse `..` before the link is followed.
+const MAX_LINK_HOPS = 40;
 function canonicalPath(path) {
-  const absolute = isAbsolute(path) ? path : resolve(path);
+  const pending = (isAbsolute(path) ? path : `${process.cwd()}/${path}`).split('/').filter(Boolean);
   let current = '/';
-  for (const part of absolute.split('/')) {
-    if (!part || part === '.') continue;
+  let hops = 0;
+  while (pending.length) {
+    const part = pending.shift();
+    if (part === '.') continue;
     if (part === '..') { current = dirname(current); continue; }
     const next = join(current, part);
-    try { current = realpathSync(next); } catch { current = next; }
+    let stat;
+    try { stat = lstatSync(next); } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      current = next; // a missing component: kept as written
+      continue;
+    }
+    if (!stat.isSymbolicLink()) { current = next; continue; }
+    if (++hops > MAX_LINK_HOPS) throw new Error(`too many symbolic links in ${path}`);
+    const link = readlinkSync(next);
+    if (isAbsolute(link)) current = '/'; // a relative target is resolved from the directory of the link, which is `current`
+    pending.unshift(...link.split('/').filter(Boolean));
   }
   return current;
 }
@@ -638,7 +653,7 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const raw = typeof t.file_path === 'string' && t.file_path ? t.file_path : typeof t.notebook_path === 'string' && t.notebook_path ? t.notebook_path : typeof t.path === 'string' && t.path ? t.path : '';
   if (!raw) return null;
   const root = taskDirectory(env);
-  const absolute = isAbsolute(raw) ? raw : root ? join(root, raw) : null;
+  const absolute = isAbsolute(raw) ? raw : root ? `${root}/${raw}` : null; // not join: it would collapse `..` before a link in the path is followed
   if (!absolute) return null;
   const path = canonicalPath(absolute);
   if (config.fileCredentials.some((re) => re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
