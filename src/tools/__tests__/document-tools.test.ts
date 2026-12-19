@@ -361,14 +361,13 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     expect(result.text).toContain('| x |\n| --- |\n| 2 |');
   });
 
-  it('counts the rows of a table that is over 64 KB, and the text is cut to 32 KB', async () => {
+  it('stops reading a table that is over 64 KB, and the text is cut to 32 KB', async () => {
     const long = 'x'.repeat(100);
     const rows: string[] = [];
     for (let n = 1; n <= 2000; n++) rows.push(`<row r="${n}"><c r="A${n}" t="s"><v>0</v></c></row>`);
     const path = writeFile('long.xlsx', buildZip(sheetWorkbook(rows.join(''), `<si><t>${long}</t></si>`)));
     const result = await readTool(path);
     expect(result.isError).toBe(false);
-    expect(result.text).toContain('more rows not shown');
     expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
     expect(result.text).toContain('bytes cut');
   });
