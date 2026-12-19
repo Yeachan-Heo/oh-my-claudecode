@@ -69,6 +69,7 @@ import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus } from './commands/tool-policy.js';
+import { disciplineCommand } from './commands/discipline.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1533,6 +1534,34 @@ toolPolicyCmd
   .description('Summarise the hit log: the decisions per policy')
   .action(async () => {
     process.exitCode = await toolPolicyReview({ cwd: process.cwd() });
+  });
+
+/**
+ * `omc discipline` - switch the discipline gates (OMC_DISCIPLINE or ~/.omc/discipline.json).
+ */
+const disciplineCmd = program
+  .command('discipline')
+  .description('Discipline mode: plan, verify, review and root-cause gates, with a Stop gate on unverified edits');
+
+disciplineCmd
+  .command('on')
+  .description('Turn discipline mode on for this user (writes ~/.omc/discipline.json)')
+  .action(() => {
+    process.exitCode = disciplineCommand('on');
+  });
+
+disciplineCmd
+  .command('off')
+  .description('Turn discipline mode off for this user')
+  .action(() => {
+    process.exitCode = disciplineCommand('off');
+  });
+
+disciplineCmd
+  .command('status')
+  .description('Show whether discipline mode is on')
+  .action(() => {
+    process.exitCode = disciplineCommand('status');
   });
 
 /**

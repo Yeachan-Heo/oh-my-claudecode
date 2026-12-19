@@ -1,0 +1,117 @@
+/* global process */
+// Discipline mode (OMC_DISCIPLINE=1, or ~/.omc/discipline.json written by `omc discipline on`). Off by default.
+// The PostToolUse hook counts edits and passing checks per session in state/sessions/<id>/discipline.json. The Stop gate
+// blocks a completion claim while the last edit has no passing check after it, at most MAX_BLOCKS_PER_EDIT times per edit.
+// Ported from claude-octopus (MIT), .cursor-plugin/commands/octo-discipline.md: the gate list and the switch idea.
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { claimsCompletion } from './completion-claim.mjs';
+import { tokenizeBash, wordValue } from './shell-parse.mjs';
+
+export const DISCIPLINE_STATE_NAME = 'discipline';
+export const DISCIPLINE_STATE_FILE = 'discipline.json';
+const DISCIPLINE_CONFIG_FILE = 'discipline.json';
+const MAX_BLOCKS_PER_EDIT = 3;
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy', 'pytest', 'phpunit', 'rspec']);
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+
+export const DISCIPLINE_DIRECTIVE = [
+  '<discipline>',
+  'Discipline mode is on. Apply these gates without being asked:',
+  '1. Plan before code: for a non-trivial change, state the approach first (skills: plan, deep-interview).',
+  '2. Verify before done: before you say "done", "fixed" or "passing", run the check and read its output (skill: verify).',
+  '3. Review after a non-trivial change: check it against the spec and for quality, through a subagent (skill: review).',
+  '4. Response to review: verify each review comment against the code before applying it.',
+  '5. Investigation: for a bug, an error or a failing test, find the root cause before proposing a fix (skill: trace).',
+  '6. Knowledge work: for research, writing or design, lock the goal and the audience first (skill: remember keeps the decisions).',
+  '7. Decisions: compare options with criteria and scores, not prose.',
+  'Off: `omc discipline off` or OMC_DISCIPLINE=0.',
+  '</discipline>',
+].join('\n');
+
+const STOP_REASON = '[OMC DISCIPLINE] Files were edited after the last passing check. Run the test, lint or typecheck command '
+  + 'and read its output before you say the work is done.';
+
+function readJson(file) {
+  try {
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+/** True when discipline mode is on: OMC_DISCIPLINE=1 or 0 decides; otherwise the config file's `enabled` does. */
+export function disciplineOn(env = process.env, home = homedir()) {
+  const value = String(env?.OMC_DISCIPLINE ?? '').trim();
+  if (value === '1') return true;
+  if (value === '0') return false;
+  return existsSync(join(home, '.omc', DISCIPLINE_CONFIG_FILE)) && readJson(join(home, '.omc', DISCIPLINE_CONFIG_FILE)).enabled === true;
+}
+
+/** Writes the switch file `{enabled, since}` atomically. Returns its path. */
+export function writeDisciplineConfig(enabled, home = homedir(), now = new Date()) {
+  const file = join(home, '.omc', DISCIPLINE_CONFIG_FILE);
+  mkdirSync(dirname(file), { recursive: true });
+  atomicWriteFileSync(file, `${JSON.stringify({ enabled, since: now.toISOString() }, null, 2)}\n`);
+  return file;
+}
+
+/** True for a single verification command: a test, lint or typecheck runner, with no shell operator (its exit code is the check's). */
+export function isVerifyCommand(command) {
+  if (typeof command !== 'string' || command.trim() === '') return false;
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0 || tokens.some((token) => token.type === 'op')) return false;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  const [first, second, third] = words;
+  if (first === undefined) return false;
+  if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
+  if (VERIFY_TOOLS.has(first)) return true;
+  if (PACKAGE_MANAGERS.has(first) && second === 'test') return true;
+  if ((first === 'go' || first === 'cargo' || first === 'make') && second === 'test') return true;
+  return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
+}
+
+function readState(path) {
+  return existsSync(path) ? readJson(path) : {};
+}
+
+/** Applies `change(state)` to the state file under its lock and writes the result atomically. */
+function update(path, change) {
+  mkdirSync(dirname(path), { recursive: true });
+  withStateFileLockSync(path, () => {
+    const state = readState(path);
+    atomicWriteFileSync(path, `${JSON.stringify(change(state), null, 2)}\n`);
+  });
+}
+
+/** Counts one successful edit (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
+export function recordDisciplineEvent(path, { toolName, command, failed = false }) {
+  if (failed) return;
+  if (!EDIT_TOOLS.has(toolName) && !(toolName === 'Bash' && isVerifyCommand(command))) return;
+  const field = EDIT_TOOLS.has(toolName) ? 'lastEditSeq' : 'lastVerifySeq';
+  update(path, (state) => {
+    const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;
+    return { ...state, seq, [field]: seq };
+  });
+}
+
+/**
+ * The Stop gate: a block when the last edit has no passing check after it and the message claims completion. After
+ * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say.
+ */
+export function disciplineStopBlock(path, message) {
+  const state = readState(path);
+  const edit = state.lastEditSeq;
+  if (!Number.isInteger(edit)) return null;
+  if (Number.isInteger(state.lastVerifySeq) && state.lastVerifySeq > edit) return null;
+  if (!claimsCompletion(message)) return null;
+  const blocks = state.blockedSeq === edit && Number.isInteger(state.blocks) ? state.blocks : 0;
+  if (blocks >= MAX_BLOCKS_PER_EDIT) return null;
+  update(path, (current) => ({ ...current, blockedSeq: edit, blocks: blocks + 1 }));
+  return { decision: 'block', reason: STOP_REASON };
+}
