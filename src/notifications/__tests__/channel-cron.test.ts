@@ -123,6 +123,8 @@ describe("/schedule", () => {
 describe("scheduled sends", () => {
   beforeEach(async () => {
     await handleChatMessage(message("u-admin", "Admin", "/schedule 0 9 * * * daily summary"), options);
+    // The scheduling reply is not a send: the sends of the tests start from here.
+    sent = [];
     clock.now = new Date(2026, 11, 19, 9, 30);
   });
 

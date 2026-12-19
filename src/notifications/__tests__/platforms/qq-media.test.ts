@@ -30,7 +30,7 @@ function fakeQq(media: Uint8Array): { fetchImpl: typeof fetch; calls: Call[] } {
     if (url === ENV.OMC_QQBOT_TOKEN_URL) {
       return jsonResponse({ access_token: "token-1", expires_in: 7200 });
     }
-    if (url === "https://media.test/file") return new Response(media, { status: 200 });
+    if (url === "https://media.test/file") return new Response(new Uint8Array(media), { status: 200 });
     if (url.endsWith("/files")) return jsonResponse({ file_info: "file-info-1" });
     if (url.endsWith("/messages")) return jsonResponse({ id: "message-1" });
     return new Response("not found", { status: 404 });
