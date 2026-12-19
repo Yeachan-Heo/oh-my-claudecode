@@ -40,6 +40,7 @@ import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBa
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
+import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3757,6 +3758,27 @@ async function main() {
           const agentSessionDir = sessionDirFor(await resolveOmcStateRoot(directory), data.session_id || data.sessionId || '');
           if (agentSessionDir && agentModel) rememberAgentCallModel(agentSessionDir, toolInput.subagent_type, agentModel);
         } catch { /* best-effort */ }
+      }
+    }
+
+    // Opt-in question contract (OMC_ASK_CONTRACT=1, lib/ask-contract.mjs). It runs before the notification below, so a refused
+    // question leaves no notice behind. The deep-interview round rules apply only to a fresh active state of this session.
+    if (toolName === 'AskUserQuestion' && isAskContractOn()) {
+      const askViolation = validateAsk(data.toolInput || data.tool_input || {}, readDeepInterviewState(stateDir, sessionId, STATE_STALE_MS));
+      if (askViolation) {
+        const askReason = denialReasonWithCounter('ask-contract', `[ASK CONTRACT] ${askViolation.code}: ${askViolation.hint}`, data, stateDir);
+        // A null reason is a release by the denial counter: the question goes on to the user.
+        if (askReason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: askReason,
+            },
+          }, data);
+          return;
+        }
       }
     }
 
