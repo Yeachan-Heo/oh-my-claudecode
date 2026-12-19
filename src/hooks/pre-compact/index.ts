@@ -276,7 +276,6 @@ async function activeUltragoalMode(
   if (!plan.activeGoalId) return undefined;
   const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
   // goals.json is project data: control characters become spaces, so the restore line stays one line.
-  // eslint-disable-next-line no-control-regex -- the control characters are what this removes
   const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
   return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(plan.goalsPath) };
 }

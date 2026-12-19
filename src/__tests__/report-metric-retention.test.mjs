@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   metricsDir,
@@ -172,7 +173,7 @@ describe('report_metric writer lock', () => {
     const held = { title: 'held', rows: [{ label: 'a', value: 1 }] };
     writeFileSync(lock, '');
     const pending = recordReportMetric({ tool_name: TOOL, tool_input: held, session_id: sessionId, cwd, agent_id: 'a1' }, NOW);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50);
     expect(existsSync(file)).toBe(false);
     rmSync(lock);
     expect(await pending).toBe(true);
