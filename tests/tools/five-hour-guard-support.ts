@@ -5,8 +5,17 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join as nodeJoin } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// POSIX file modes, signals and links have no counterpart on Windows: the tests of those are skipped there (tools/five-hour-guard/README.md, Requirements and platforms)
+export const IS_WINDOWS = process.platform === 'win32';
+/** join with forward slashes on Windows: the paths go into shell commands (Git Bash reads a backslash as an escape) and into Python
+ * source (which takes forward slashes on Windows too). On the other systems it is the node join: a backslash is a character of a file name there. */
+export const join = (...parts: string[]): string => (IS_WINDOWS ? nodeJoin(...parts).replace(/\\/g, '/') : nodeJoin(...parts));
+/** The path as the guard itself writes it on this system (os.path.join in the script: backslashes on Windows). A hook entry that `add` writes
+ * carries that form, so a fixture that builds one must give the same form, or the two spellings of the one hook file are taken for two files. */
+export const native = (path: string): string => (process.platform === 'win32' ? path.replace(/\//g, '\\') : path);
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const TOOLS = process.env.FIVE_HOUR_GUARD_TOOLS_DIR || join(REPO, 'tools', 'five-hour-guard');
@@ -41,7 +50,8 @@ export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 export const now = () => Date.now() / 1000;
 
 /** Poll until `fn` returns something truthy. The budget is generous: a busy machine slows the scripts, and the tests check behaviour, not speed. */
-export async function waitFor<T>(fn: () => T, ms = 20000, what = 'condition'): Promise<NonNullable<T>> {
+export const WAIT_MS = IS_WINDOWS ? 60000 : 20000;   // a Windows runner starts the scripts more slowly (the guard, the hook, python -I)
+export async function waitFor<T>(fn: () => T, ms = WAIT_MS, what = 'condition'): Promise<NonNullable<T>> {
   const end = Date.now() + ms;
   for (;;) {
     const v = fn();
@@ -106,8 +116,17 @@ export function runCommand(command: string, sid: string): Proc {
   return track(spawn('sh', ['-c', command], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] }), hookInput(sid));
 }
 
+/** On Windows Python writes each line of its output with CR LF; the tests read the output with LF, as on the other systems. */
+const withLf = (r: SpawnSyncReturns<string>): SpawnSyncReturns<string> => {
+  if (IS_WINDOWS) {
+    if (typeof r.stdout === 'string') r.stdout = r.stdout.replace(/\r\n/g, '\n');
+    if (typeof r.stderr === 'string') r.stderr = r.stderr.replace(/\r\n/g, '\n');
+  }
+  return r;
+};
+
 export function runSync(script: string, args: string[], opts: Omit<SpawnSyncOptions, 'encoding'> = {}): SpawnSyncReturns<string> {
-  return spawnSync(PYBIN, ['-I', script, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts });
+  return withLf(spawnSync(PYBIN, ['-I', script, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts }));
 }
 
 /** A Python snippet in the background (`python3 -I -c`), for tests that have to reach inside a script: a wrapped function, a clock that steps. */
@@ -116,7 +135,7 @@ export function spawnPyCode(code: string, args: string[], { env = ENV, input = '
 }
 
 export function runPyCode(code: string, args: string[], opts: Omit<SpawnSyncOptions, 'encoding'> = {}): SpawnSyncReturns<string> {
-  return spawnSync(PYBIN, ['-I', '-c', code, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts });
+  return withLf(spawnSync(PYBIN, ['-I', '-c', code, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts }));
 }
 
 export interface Fixture {
@@ -242,8 +261,19 @@ export async function hookPasses(f: Fixture, sid: string, opts?: { env?: NodeJS.
 /** shlex.quote of Python: what the entry command writes around a path. */
 export const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
 
+/** A directory as an entry of a PATH in command text: Git Bash splits such a PATH at ':', so on Windows a drive letter is written as /c/ there
+ * (the tool reads that form back as the drive). On the other systems it is the path itself. */
+export const pathEntry = (dir: string): string => (IS_WINDOWS ? dir.replace(/^([A-Za-z]):/, (_m, d: string) => `/${d.toLowerCase()}`) : dir);
+
+/** The stdout of sh for a command text: the oracle of the shell's word rules. On Windows the text goes to sh on stdin, because the command line
+ * that spawn builds for `sh -c` folds the backslashes in front of a blank. */
+export const shStdout = (command: string): string =>
+  (IS_WINDOWS ? spawnSync('sh', [], { input: command, encoding: 'utf8' }) : spawnSync('sh', ['-c', command], { encoding: 'utf8' })).stdout;
+
 /** The hook entry command as `add` writes it, built here from the inputs (not by the code under test). */
 export function generatedCommand(pause: string, hook: string, python: string, hookLog?: string): string {
   const q = shellQuote;
-  return `[ -f ${q(pause)} ] && [ -f ${q(hook)} ] && [ -r ${q(hook)} ] && [ -x ${q(python)} ] || exit 0; exec ${q(python)} -I ${q(hook)} --pause-file ${q(pause)}` + (hookLog ? ` --log ${q(hookLog)}` : '') + ' # five-hour-guard-entry';
+  // the hook and the interpreter are written as `add` writes them: the guard's own paths (the bundled hook, sys.executable), in the native form
+  const h = native(hook), p = native(python);
+  return `[ -f ${q(pause)} ] && [ -f ${q(h)} ] && [ -r ${q(h)} ] && [ -x ${q(p)} ] || exit 0; exec ${q(p)} -I ${q(h)} --pause-file ${q(pause)}` + (hookLog ? ` --log ${q(hookLog)}` : '') + ' # five-hour-guard-entry';
 }
