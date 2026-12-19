@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (90 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (91 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 92 entries: 90 canonical skills (agent-topology and standup added) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(92);
+      // 93 entries: 91 canonical skills (agent-topology, standup and video-pipeline added) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(93);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -212,6 +212,7 @@ describe('Builtin Skills', () => {
         'typescript-best-practices',
         'ultragoal',
         'verify',
+        'video-pipeline',
         'visual-verdict',
         'what-did-i-get-done',
         'why',
@@ -993,7 +994,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(90);
+      expect(names).toHaveLength(91);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1034,8 +1035,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology and standup added as real skill directories
-      expect(names).toHaveLength(92);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, standup and video-pipeline added as real skill directories
+      expect(names).toHaveLength(93);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
