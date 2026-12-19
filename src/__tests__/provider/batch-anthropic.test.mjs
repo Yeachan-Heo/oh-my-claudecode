@@ -296,6 +296,88 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     expect(postsOf(state).length).toBe(before + 1);
   });
 
+  it('a 5xx answer to create with an empty, fully paged list is rejected at collect, and retry then resubmits the items', async () => {
+    state.create = 'fail';
+    const name = writePlan('plan-gateway.json', plan([{ id: 'g', source: 'a.md', target: 'gateway/g.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const before = postsOf(state).length;
+    const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    state.create = 'accept';
+    expect(real.status).toBe(1);
+    const task = taskOf(real.stderr);
+    expect(task).toMatch(/^[0-9a-f]{16}$/);
+
+    state.listed = [];
+    const collected = await run(['collect', task], { cwd: project, env });
+    expect(collected.status).toBe(0);
+    expect(collected.stdout).toContain('rejected');
+    expect(postsOf(state).length).toBe(before + 1);
+
+    const resubmitted = await run(['retry', task], { cwd: project, env });
+    expect(resubmitted.status).toBe(0);
+    expect(postsOf(state).length).toBe(before + 2);
+  });
+
+  it('a 5xx answer to create with a batch of another size in the window holds the items: that batch may be ours', async () => {
+    state.create = 'fail';
+    const name = writePlan('plan-gateway-held.json', plan([{ id: 'h', source: 'b.md', target: 'gateway/h.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    state.create = 'accept';
+    expect(real.status).toBe(1);
+    const task = taskOf(real.stderr);
+
+    state.listed = [{ id: 'msgbatch_70', created_at: isoNow(), processing_status: 'in_progress', request_counts: counts(2, 0, 0) }];
+    const out = await run(['collect', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(out.stdout).toContain('held');
+    expect(out.stdout).not.toContain('rejected');
+  });
+
+  it('a held submission names collect --batch; collect --batch adopts a batch created in the window and collects it, and refuses one outside it', async () => {
+    state.create = 'drop';
+    const name = writePlan('plan-named.json', plan([{ id: 'n', source: 'c.md', target: 'named/n.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const before = postsOf(state).length;
+    const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    state.create = 'accept';
+    expect(real.status).toBe(1);
+    const task = taskOf(real.stderr);
+    expect(task).toMatch(/^[0-9a-f]{16}$/);
+
+    // Two batches of one request each in the window: the reconciliation cannot pick one, so the attempt is held.
+    const now = isoNow();
+    const ones = counts(1, 0, 0);
+    state.batches.msgbatch_80 = { created_at: now, processing_status: 'in_progress', request_counts: ones, lines: [] };
+    state.batches.msgbatch_81 = { created_at: now, processing_status: 'in_progress', request_counts: ones, lines: [] };
+    state.listed = [
+      { id: 'msgbatch_80', created_at: now, processing_status: 'in_progress', request_counts: ones },
+      { id: 'msgbatch_81', created_at: now, processing_status: 'in_progress', request_counts: ones },
+    ];
+    const held = await run(['collect', task], { cwd: project, env });
+    expect(held.status).toBe(0);
+    expect(held.stdout).toContain(`collect ${task} --batch <remote-id>`);
+
+    // A batch created an hour ago is not ours, whatever the user names: refused, and nothing is recorded.
+    state.batches.msgbatch_82 = { created_at: new Date(Date.now() - 3600000).toISOString(), processing_status: 'ended', request_counts: counts(0, 1, 0), lines: [answer('n__1', 'OUTSIDE')] };
+    const refused = await run(['collect', task, '--batch', 'msgbatch_82'], { cwd: project, env });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('not created in the window');
+    expect(existsSync(join(project, 'named/n.md'))).toBe(false);
+
+    // The batch the user names from the console, inside the window: it becomes the submission and its answers are written.
+    Object.assign(state.batches.msgbatch_81, { processing_status: 'ended', request_counts: counts(0, 1, 0), lines: [answer('n__1', 'NAMED-OUT')] });
+    const named = await run(['collect', task, '--batch', 'msgbatch_81'], { cwd: project, env });
+    expect(named.status).toBe(0);
+    expect(named.stdout).toContain('delivered');
+    expect(readFileSync(join(project, 'named/n.md'), 'utf8')).toBe('NAMED-OUT');
+    expect(postsOf(state).length).toBe(before + 1);
+
+    // Once the attempt is no longer held, --batch has nothing to name.
+    const again = await run(['collect', task, '--batch', 'msgbatch_80'], { cwd: project, env });
+    expect(again.status).toBe(2);
+  });
+
   it('the switch is off by default: without OMC_BATCH=1 the engine refuses before reading anything', async () => {
     const off = { ...env };
     delete off.OMC_BATCH;
