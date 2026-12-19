@@ -158,10 +158,15 @@ describe('accountPoolView and renderAccountPool', () => {
     writePid(`${process.pid}\n`);
     writeState({ sessions: { s2: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
     writeJournal([]);
-    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'unused here' });
+    // The command the hook writes: the profile variable, the node binary, the launcher path, the resume arguments (no secret).
+    const command = "OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on b --session s2";
+    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command });
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
-    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b' });
-    expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue: provider-accounts-launch --resume-on b --session s2');
+    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command });
+    // The line shows the command the notice carries, which runs as written (not a bare launcher name).
+    expect(renderAccountPool(view)).toBe(`pool: a · auto · limit on a, continue: ${command}`);
+    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'node\u0007 --resume-on b' });
+    expect(accountPoolView(accounts, 's2', T0 + 60_000, {}).notice).toEqual({ session: 's2', account: 'a', next: 'b', command: null });
   });
 
   it('says that no account is free when the notice names no next account', () => {

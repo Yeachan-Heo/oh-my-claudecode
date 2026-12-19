@@ -26,7 +26,8 @@ const LEAD_GATEWAY = {
 
 // Fake `claude`. It records each run (argv, token, worker id, state directory) in <home>/runs/<n>.json. The first FAKE_FAIL_RUNS runs
 // report FAKE_ERROR through the real hook. A failing run then stays alive (FAKE_ALIVE=1, until killed; it ends by itself after 15 s so
-// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed.
+// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. A run that receives SIGTERM leaves the marker
+// <home>/sigterm-<n> before it exits (the wrapper stops a limited run this way).
 const FAKE_CLAUDE = [
   `#!${process.execPath}`,
   "const fs = require('node:fs');",
@@ -34,6 +35,7 @@ const FAKE_CLAUDE = [
   'const home = process.env.HOME;',
   "fs.mkdirSync(home + '/runs', { recursive: true });",
   "const n = fs.readdirSync(home + '/runs').length + 1;",
+  "process.on('SIGTERM', () => { fs.writeFileSync(home + '/sigterm-' + n, ''); process.exit(1); });",
   'const argv = process.argv.slice(2);',
   "const at = (name) => { const k = argv.indexOf(name); return k < 0 ? null : argv[k + 1]; };",
   "const sessionId = at('--session-id') || at('--resume');",
@@ -122,6 +124,21 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(left).toBeGreaterThan(4 * 60_000);
     expect(left).toBeLessThanOrEqual(5 * 60_000);
     expect(r.stderr).toContain('resumed');
+    // The live child of the limited run was stopped by the wrapper (the marker is written by its SIGTERM handler).
+    expect(existsSync(join(f.home, 'sigterm-1'))).toBe(true);
+  }, 60_000);
+
+  it('a limit with no free account to resume on leaves the live child running: no SIGTERM for it, no resume, the child ends by itself', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    // a is benched by the first limit, b by the second: no account is free for the third run, so the second child is not stopped.
+    const r = f.run({ FAKE_FAIL_RUNS: '2', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
+    expect(existsSync(join(f.home, 'sigterm-1'))).toBe(true);
+    expect(existsSync(join(f.home, 'sigterm-2'))).toBe(false);
+    const rows = f.rowsOf('workers.jsonl');
+    expect(rows.some((row) => row.result === 'aborted-no-account' && row.error === 'rate_limit')).toBe(true);
+    expect(rows.some((row) => row.result === 'resumed_on' && row.resume === 2)).toBe(false);
   }, 60_000);
 
   it('a child that exits by itself after a failure row is resumed the same way', () => {
@@ -164,6 +181,32 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     const rows = f.rowsOf('workers.jsonl');
     expect(rows.some((row) => row.result === 'pool_exhausted' && row.error === 'rate_limit')).toBe(true);
     expect(rows.some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+
+  it('process transport with an account-session lead (gateway keys in the environment): refused with exit 2, no claude runs', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state });
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+    expect(r.stderr).toMatch(/gateway/);
+  }, 60_000);
+
+  it('process transport: an ANTHROPIC_API_KEY in the env block of the worker settings wins over the account token, so the start is refused', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'FAKE-SETTINGS-KEY' } }));
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport: an apiKeyHelper in the project settings of the worker directory is refused, as in the user settings', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
+    writeFileSync(join(f.dir, 'work', '.claude', 'settings.local.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }));
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
   }, 60_000);
 
   it('a child that ends without a failure row is not resumed', () => {

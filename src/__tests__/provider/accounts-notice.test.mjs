@@ -343,6 +343,53 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
     });
 
+    it('prints the command while another process holds the pool lock: the notice is not written under the lock', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      // A live owner (this test process, a fresh time) holds the pool lock for the whole run: the notice must not wait for it.
+      writeFileSync(join(p.accounts, '.lock'), json({ pid: process.pid, ts: Date.now(), token: 'held-by-test' }));
+      const r = p.run(rateLimit('s1'), p.hookEnv);
+      expect(r.status).toBe(0);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      expect(notice.command).toContain('--resume-on spare --session s1');
+      expect(JSON.parse(r.out).terminalSequence).toContain(`\x1b]2;${notice.command}\x07`);
+    }, 60_000);
+
+    it('a rate limit of a Claude pool worker (OMC_ACCOUNTS_WORKER_ID set) writes no notice and benches nothing; its failure row carries the worker id', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), { ...p.hookEnv, OMC_ACCOUNTS_WORKER_ID: 'worker-1' });
+      expect(r.status).toBe(0);
+      expect(existsSync(join(p.accounts, 'notices'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8'))).toMatchObject({ session_id: 's1', worker_id: 'worker-1' });
+      expect(ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.every((account) => account.benched.length === 0)).toBe(true);
+    });
+
+    it('a notice write sweeps the notices of other sessions that are older than an hour, and keeps the fresh ones', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const dir = join(p.accounts, 'notices');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const old = join(dir, 'gone-session.json');
+      writeFileSync(old, '{}\n', { mode: 0o600 });
+      const twoHours = new Date(Date.now() - 2 * 3600_000);
+      utimesSync(old, twoHours, twoHours);
+      writeFileSync(join(dir, 'other-session.json'), '{}\n', { mode: 0o600 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      expect(existsSync(old)).toBe(false);
+      expect(existsSync(join(dir, 'other-session.json'))).toBe(true);
+      expect(existsSync(join(dir, 's1.json'))).toBe(true);
+    });
+
+    it('a rate limit benches the account that hit it, so the next choice does not offer it', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
+      expect(main.benched).toEqual([expect.objectContaining({ model: null, reason: 'rate_limit' })]);
+      expect(ACCOUNTS.next(p.loaded, p.env, { session: 's2' })).toMatchObject({ ok: true, account: 'spare' });
+    });
+
     it('writes no notice for an error other than rate_limit', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
