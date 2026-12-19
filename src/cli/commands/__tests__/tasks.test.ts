@@ -2,7 +2,7 @@
  * `omc tasks` (src/cli/commands/tasks.ts) over the list storage the hooks write (scripts/lib/jev-task-list.mjs). Every case uses
  * a temporary log directory and Claude Code configuration directory.
  */
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -85,22 +85,23 @@ describe('tasksCommand', () => {
     expect(lists[1].items).toHaveLength(2);
   });
 
-  it('without a session, lists the newest session that has a list', async () => {
-    const older = session();
-    const newer = session();
-    saveList(older, [{ content: 'Old', status: 'pending' }]);
-    const past = new Date('2020-01-01T00:00:00Z');
-    utimesSync(join(LOGS, 'lists', older, 'main.json'), past, past);
-    saveList(newer, [{ content: 'New', status: 'pending' }]);
+  it('without --session, reads the session of CLAUDE_CODE_SESSION_ID and refuses when the variable is not set', async () => {
+    const mine = session();
+    const other = session();
+    saveList(other, [{ content: 'Other', status: 'pending' }]);
+    saveList(mine, [{ content: 'Mine', status: 'pending' }]);
 
-    const lists = JSON.parse((await run({ json: true })).stdout);
+    const refused = await run({ json: true });
+    expect(refused.code).toBe(1);
+    expect(refused.stdout).toContain('--session');
 
-    expect(lists.map((list: { session_id: string }) => list.session_id)).toEqual([newer]);
-    expect(lists[0].items).toEqual([{ content: 'New', status: 'in_progress' }]); // the first pending task starts when none is in progress
+    const lists = JSON.parse((await run({ json: true, processEnv: { ...env(), CLAUDE_CODE_SESSION_ID: mine } })).stdout);
+
+    expect(lists.map((list: { session_id: string }) => list.session_id)).toEqual([mine]);
+    expect(lists[0].items).toEqual([{ content: 'Mine', status: 'in_progress' }]); // the first pending task starts when none is in progress
   });
 
   it('prints an empty JSON array and exits 0 when there is no list', async () => {
-    expect(await run({ json: true })).toEqual({ code: 0, stdout: '[]' });
     expect(await run({ session: session(), json: true })).toEqual({ code: 0, stdout: '[]' });
   });
 
@@ -206,10 +207,10 @@ describe('tasksCommand edits of the main list (user edits)', () => {
     expect(mainOf(sid)?.items.at(-1)).toEqual({ content: 'Write docs', status: 'pending' });
   });
 
-  it('edits the newest session with a list when no session is given', async () => {
+  it('edits the session of CLAUDE_CODE_SESSION_ID when no --session is given', async () => {
     const sid = session();
     seedMain(sid);
-    expect((await edit(['drop', '3'])).code).toBe(0);
+    expect((await edit(['drop', '3'], { processEnv: { ...env(), CLAUDE_CODE_SESSION_ID: sid } })).code).toBe(0);
     expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'pending', 'abandoned']);
   });
 

@@ -1401,6 +1401,7 @@ async function main() {
       }
     }
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
+    if (listOutput) Object.assign(hookOutput, listOutput);
     if (Object.keys(hookOutput).length > 0) {
       response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
     }

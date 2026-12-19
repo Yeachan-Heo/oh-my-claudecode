@@ -255,3 +255,15 @@ describe('listSessionKeys and newestListSession', () => {
     expect(await newestListSession({ OMC_TASK_LIST_LOG_DIR: join(LOGS, 'empty') })).toBeNull();
   });
 });
+
+describe('listSessionKeys', () => {
+  it('lists the keys of the lists of a session, and no key for a session without a list or an unsafe id', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Main', status: 'pending' }]);
+    saveList(sid, [{ content: 'Worker', status: 'pending' }], 'worker-1');
+
+    expect((await listSessionKeys(sid, writerEnv())).sort()).toEqual(['main', 'worker-1']);
+    expect(await listSessionKeys('no-such-session', writerEnv())).toEqual([]);
+    expect(await listSessionKeys('../escape', writerEnv())).toEqual([]);
+  });
+});
