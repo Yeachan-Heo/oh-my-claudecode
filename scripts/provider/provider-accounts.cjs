@@ -205,7 +205,7 @@ function addAccountKeys(profile, env, file) {
   if (!client) throw new Error('the account gateway is not running; start it first');
   const accountsDir = statePath(profile, env, 'accounts');
   return withAccountsLock(accountsDir, () => {
-    const full = settingsLib.addAccountsSession(readCopy(file), { profile, baseUrl: client.baseUrl, port: client.port, token: client.token, accountsDir, guardPath: GUARD_PATH });
+    const full = settingsLib.addAccountsSession(readCopy(file), { profile, baseUrl: client.baseUrl, port: client.port, token: client.token, accountsDir, proxyDir: proxyDir(profile, env), guardPath: GUARD_PATH });
     writeCopy(file, full);
     return true;
   });

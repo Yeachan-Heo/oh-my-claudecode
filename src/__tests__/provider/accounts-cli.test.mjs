@@ -279,7 +279,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
   describe('enable and disable of the settings copy of a running session', () => {
     const TOKEN = 'abcdef0123456789';
     const PORT = 41777;
-    const ACCOUNT_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
+    const ACCOUNT_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_GUARD'];
 
     // The settings copy the launcher writes for a session: a model and a key of the user, no account keys.
     function settingsCopy(c) {
@@ -385,7 +385,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       expect(readFileSync(file, 'utf8')).toBe(before);
     });
 
-    it('opening result: enable adds the seven account keys to the copy under the accounts lock, keeps the user keys and never prints the token', async () => {
+    it('opening result: enable adds the six account keys to the copy under the accounts lock, keeps the user keys and never prints the token', async () => {
       const c = setup();
       const file = settingsCopy(c);
       const gw = await gateway(c);
@@ -402,7 +402,6 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
             OMC_ACCOUNT_POOL: 'anthropic',
             OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
             OMC_ACCOUNTS_STATE_DIR: join(c.dir, 'state', 'accounts'),
-            OMC_ACCOUNTS_PROFILE: 'acme',
             OMC_ACCOUNTS_GUARD: expect.any(String),
           },
           hooks: { PreToolUse: [expect.objectContaining({ hooks: [expect.objectContaining({ type: 'command' })] })] },
@@ -413,7 +412,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       }
     });
 
-    it('opening result: disable removes exactly the seven keys; a second disable changes nothing', async () => {
+    it('opening result: disable removes exactly the six keys; a second disable changes nothing', async () => {
       const c = setup();
       const file = settingsCopy(c);
       const gw = await gateway(c);
@@ -453,10 +452,10 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       }
     });
 
-    it('the account keys are the seven keys the launcher writes into a session settings copy', () => {
+    it('the account keys are the six keys the launcher writes into a session settings copy', () => {
       const c = setup();
       const { profile } = loadProfile(c.env);
-      const written = settingsLib.addAccountsSession({}, { profile, baseUrl: `http://127.0.0.1:${PORT}`, port: PORT, token: TOKEN, accountsDir: join(c.dir, 'state', 'accounts'), guardPath: join(LIB, '..', 'provider-bash-guard.cjs') });
+      const written = settingsLib.addAccountsSession({}, { profile, baseUrl: `http://127.0.0.1:${PORT}`, port: PORT, token: TOKEN, accountsDir: join(c.dir, 'state', 'accounts'), proxyDir: join(c.dir, 'state', 'proxy'), guardPath: join(LIB, '..', 'provider-bash-guard.cjs') });
       expect(Object.keys(written.env).sort()).toEqual([...ACCOUNT_KEYS].sort());
     });
   });

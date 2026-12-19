@@ -24,7 +24,7 @@ const { chmodSync, readFileSync, writeFileSync } = require('node:fs');
 const { spawn } = require('node:child_process');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { basename, dirname, join } = require('node:path');
-const { ProfileError, hasSubscriptionAccount, loadProfile } = require('./lib/profile.cjs');
+const { ProfileError, loadProfile, subscriptionNeedsGateway } = require('./lib/profile.cjs');
 const { executorEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -48,8 +48,8 @@ try {
   throw e;
 }
 const profile = loaded.profile;
-// A subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
-if (!endpoint.viaProxy && hasSubscriptionAccount(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
+// With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
+if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);
