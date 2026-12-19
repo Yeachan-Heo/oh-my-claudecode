@@ -315,6 +315,23 @@ describe('wiki_ingest relations are validated on write (sub-step c)', () => {
     ]);
   });
 
+  it('accepts a target named by its filename, as wiki_query prints it', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'billing.md', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([]);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'session-1', evidence: EVIDENCE },
+    ]);
+  });
+
+  it('rejects a target filename whose page does not exist', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'ghost.md', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'ghost.md', reason: 'target page not found' },
+    ]);
+  });
+
   it('rejects a target whose tags lack the To tag, and still saves the page', () => {
     const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Cache', evidence: EVIDENCE }]);
 
@@ -813,6 +830,15 @@ describe('wiki_relation_audit (sub-step f)', () => {
     expect(sampleIds(second)).toEqual(sampleIds(first));
   });
 
+  it('counts 90% exactly as on target, with no warning', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+
+    const text = runWikiRelationAudit(tempDir, { verdicts: verdictsWith(ids, 45) });
+
+    expect(text).toContain('45/50 correct (90%)');
+    expect(text).not.toContain('below target');
+  });
+
   it('records a passing audit (92%) in log.md without a warning', () => {
     const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
 
@@ -839,6 +865,38 @@ describe('wiki_relation_audit (sub-step f)', () => {
     verdicts[0] = { id: 'not-a-sample', correct: true };
 
     expect(() => runWikiRelationAudit(tempDir, { verdicts })).toThrow(/not in the sample/);
+  });
+
+  it('refuses verdicts that leave a sampled relation out, and logs nothing', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+    // Only the correct ones are judged: 5 verdicts for a 50-relation sample must not be logged as a precision.
+    const verdicts = verdictsWith(ids, 50).slice(0, 49);
+
+    expect(() => runWikiRelationAudit(tempDir, { verdicts })).toThrow(/must cover every sampled relation/);
+    expect(readLog(tempDir)).toBeNull();
+  });
+
+  it('refuses a second verdict for the same relation', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+    const verdicts = verdictsWith(ids, 50);
+    verdicts[1] = { ...verdicts[0] };
+
+    expect(() => runWikiRelationAudit(tempDir, { verdicts })).toThrow(/duplicate verdict/);
+  });
+
+  it('refuses the audit when graph mode is off', () => {
+    delete process.env.OMC_WIKI_GRAPH;
+
+    expect(() => runWikiRelationAudit(tempDir, {})).toThrow(/graph mode off/);
+    expect(() => runWikiRelationAudit(tempDir, { verdicts: [] })).toThrow(/graph mode off/);
+  });
+
+  it('audits nothing when the wiki has no relations, and logs no precision', async () => {
+    await fsp.rm(path.join(tempDir, '.omc', 'wiki', 'alice.md'));
+
+    expect(runWikiRelationAudit(tempDir, {})).toBe('No relations to audit.');
+    expect(runWikiRelationAudit(tempDir, { verdicts: [] })).toBe('No relations to audit.');
+    expect(readLog(tempDir)).toBeNull();
   });
 });
 
