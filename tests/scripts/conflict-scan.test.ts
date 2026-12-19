@@ -47,14 +47,62 @@ describe('scanConflictLines', () => {
     expect(scanConflictLines(['=======', 'theirs', '>>>>>>> feature'], 1)).toEqual([]);
   });
 
-  it('matches markers at column 0 with the exact prefix and a space or the end of the line', () => {
-    const lines = ['<<<<<<<HEAD', '  <<<<<<< HEAD', '<<<<<<< HEAD', 'ours', '=======x', '=======', 'theirs', '>>>>>>>x', '>>>>>>> feature'];
-    const blocks = scanConflictLines(lines, 1);
+  it('does not open a block on an opener with no space after the prefix, or one that is indented', () => {
+    // Each negative is a complete block shape, so only the marker check decides whether it counts.
+    expect(scanConflictLines(['<<<<<<<HEAD', 'x', '=======', 'y', '>>>>>>> f'], 1)).toEqual([]);
+    expect(scanConflictLines(['  <<<<<<< HEAD', 'x', '=======', 'y', '>>>>>>> f'], 1)).toEqual([]);
+  });
+
+  it('keeps content lines that look like markers inside the block', () => {
+    const lines = ['<<<<<<< HEAD', 'ours', '=======x', '=======', 'theirs', '>>>>>>>x', '>>>>>>> feature'];
+    const [block] = scanConflictLines(lines, 1);
+    expect(block.endLine).toBe(7);
+    expect(block.oursLines).toEqual(['ours', '=======x']);
+    expect(block.theirsLines).toEqual(['theirs', '>>>>>>>x']);
+  });
+
+  it('restarts the block at a second opener and drops the fragment before it', () => {
+    const blocks = scanConflictLines(['<<<<<<< A', 'x', '<<<<<<< B', 'y', '=======', 'z', '>>>>>>> C'], 1);
     expect(blocks).toHaveLength(1);
-    expect(blocks[0].startLine).toBe(3);
-    expect(blocks[0].endLine).toBe(9);
-    expect(blocks[0].oursLines).toEqual(['ours', '=======x']);
-    expect(blocks[0].theirsLines).toEqual(['theirs', '>>>>>>>x']);
+    expect(blocks[0]).toMatchObject({ startLine: 3, oursLabel: 'B', oursLines: ['y'], theirsLines: ['z'] });
+  });
+
+  it('drops a fragment closed before its separator and keeps the full block after it', () => {
+    const lines = ['<<<<<<< A', 'x', '>>>>>>> B', '<<<<<<< C', 'y', '=======', 'z', '>>>>>>> D'];
+    expect(scanConflictLines(lines, 1)).toEqual([
+      expect.objectContaining({ startLine: 4, endLine: 8, oursLines: ['y'], theirsLines: ['z'] }),
+    ]);
+  });
+
+  it('rejects a block whose base marker comes after the separator', () => {
+    expect(scanConflictLines(['<<<<<<< A', 'o', '=======', 't', '|||||||', 'b', '>>>>>>> B'], 1)).toEqual([]);
+  });
+
+  it('rejects a block with a second base marker', () => {
+    expect(scanConflictLines(['<<<<<<< A', 'o', '|||||||', 'b', '|||||||', 'c', '=======', 't', '>>>>>>> B'], 1)).toEqual([]);
+  });
+
+  it('rejects a block with a second separator', () => {
+    expect(scanConflictLines(['<<<<<<< A', 'o', '=======', 't', '=======', 'u', '>>>>>>> B'], 1)).toEqual([]);
+  });
+
+  it('rejects a block closed in the base section', () => {
+    expect(scanConflictLines(['<<<<<<< A', 'o', '|||||||', 'b', '>>>>>>> B'], 1)).toEqual([]);
+  });
+
+  it('leaves the labels out of markers written without one', () => {
+    const [block] = scanConflictLines(['<<<<<<<', 'o', '|||||||', 'b', '=======', 't', '>>>>>>>'], 1);
+    expect(block).toMatchObject({ startLine: 1, baseLine: 3, separatorLine: 5, endLine: 7 });
+    expect(block.oursLabel).toBeUndefined();
+    expect(block.baseLabel).toBeUndefined();
+    expect(block.theirsLabel).toBeUndefined();
+  });
+
+  it('returns no blocks for empty input and keeps a block with empty sides', () => {
+    expect(scanConflictLines([], 1)).toEqual([]);
+    expect(scanConflictLines(['<<<<<<< A', '=======', '>>>>>>> B'], 1)).toEqual([
+      expect.objectContaining({ oursLines: [], theirsLines: [] }),
+    ]);
   });
 
   it('returns two blocks in file order', () => {

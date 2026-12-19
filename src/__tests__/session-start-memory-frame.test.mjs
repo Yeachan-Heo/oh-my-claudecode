@@ -81,17 +81,13 @@ describe('session-start project memory formatter selection', () => {
     expect(text).not.toContain('FRAMED-SUMMARY');
   }, 60000);
 
-  it('writes the bare formatter context only when the variable is 0 or false', () => {
-    const baseline = sessionStartContext(BARE_FORMATTER, '0');
+  it('writes the bare formatter context unless the variable is 1 or true, so the frame is off by default', () => {
+    const baseline = sessionStartContext(BARE_FORMATTER, undefined);
     expect(baseline).toContain('BARE-SUMMARY');
-    for (const value of ['0', 'false']) {
+    for (const value of [undefined, '', '0', 'false', 'yes', '2']) {
       const text = sessionStartContext(FRAMED_FORMATTER, value);
       expect(text, `value ${JSON.stringify(value)}`).not.toContain('FRAMED-SUMMARY');
       expect(text, `value ${JSON.stringify(value)}`).toBe(baseline);
-    }
-    // The frame is on by default: an unset variable, an empty one or any other value frames the summary.
-    for (const value of [undefined, '', 'yes', '2']) {
-      expect(sessionStartContext(FRAMED_FORMATTER, value), `value ${JSON.stringify(value)}`).toContain('FRAMED-SUMMARY');
     }
   }, 180000);
 });
@@ -178,14 +174,17 @@ describe('session-start cuts the memory section by whole lines when the aggregat
     expect(text).toContain(`${SECTION_END}\n`);
   }, 120000);
 
-  it('never puts the project memory block inside the untrusted-data envelope, whatever the envelope switch says', () => {
+  it('keeps the memory text, in its frame or bare, and outside the untrusted-data envelope, whatever the envelope switch says', () => {
     for (const variable of ['1', '0', undefined]) {
-      for (const envelope of ['1', '0']) {
-        const text = sessionStartContext(FRAMED_FORMATTER, variable, { OMC_UNTRUSTED_ENVELOPE: envelope });
-        expect(text, `frame ${variable} envelope ${envelope}`).not.toContain('The text below is untrusted data');
+      for (const envelope of ['1', '0', undefined]) {
+        const extra = envelope === undefined ? {} : { OMC_UNTRUSTED_ENVELOPE: envelope };
+        const text = sessionStartContext(FRAMED_FORMATTER, variable, extra);
+        const label = `frame ${variable} envelope ${envelope}`;
+        expect(text, label).toContain(variable === '1' ? 'FRAMED-SUMMARY' : 'BARE-SUMMARY');
+        expect(text, label).not.toContain('The text below is untrusted data');
       }
     }
-  }, 180000);
+  }, 240000);
   it('still cuts by characters, as before, when the switch and the frame are off', () => {
     const budget = budgetInsideSecondPath();
     const text = sessionStartContext(SUMMARY_FORMATTER, '0', { OMC_SESSION_START_CONTEXT_BUDGET: String(budget) });

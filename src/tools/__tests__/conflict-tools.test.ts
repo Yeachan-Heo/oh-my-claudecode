@@ -3,7 +3,7 @@
  * resolution of one block that refuses when the block changed since it was listed.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { conflictListTool, conflictResolveTool } from '../conflict-tools.js';
@@ -202,12 +202,51 @@ describe('conflict_resolve', () => {
     expect(readFileSync(target, 'utf8').split('\n')[1]).toBe('ours a');
   });
 
-  it('refuses a path outside the project and writes nothing', async () => {
+  it('refuses a path outside the project before it writes, with the real hash of the block', async () => {
+    // The hash is the real one, so only the project-root check can refuse the write.
     const path = join(outside, 'elsewhere.txt');
     writeFileSync(path, TWO_BLOCKS);
-    const result = await conflictResolveTool.handler({ path, block: 1, hash: '00000000', take: 'ours' });
+    const result = await conflictResolveTool.handler({ path, block: 1, hash: await hashOf(path, 1), take: 'ours' });
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project root');
     expect(readFileSync(path, 'utf8')).toBe(TWO_BLOCKS);
+  });
+
+  it('refuses a symbolic link inside the project whose target is outside it', async () => {
+    const target = join(outside, 'via-link.txt');
+    writeFileSync(target, TWO_BLOCKS);
+    const link = join(sandbox.root, 'outside-link.txt');
+    symlinkSync(target, link);
+    const result = await conflictResolveTool.handler({ path: link, block: 1, hash: await hashOf(link, 1), take: 'ours' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project root');
+    expect(readFileSync(target, 'utf8')).toBe(TWO_BLOCKS);
+  });
+
+  it('refuses a file that is not valid UTF-8 and leaves its bytes unchanged', async () => {
+    // 0xB1 is 'ą' in ISO-8859-2; it is not a UTF-8 sequence, so writing the text back would change the byte.
+    const path = join(sandbox.root, 'latin2.c');
+    const bytes = Buffer.concat([Buffer.from(`${TWO_BLOCKS}\n`, 'utf8'), Buffer.from([0xb1, 0x0a])]);
+    writeFileSync(path, bytes);
+    const result = await conflictResolveTool.handler({ path, block: 1, hash: await hashOf(path, 1), take: 'ours' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not valid UTF-8');
+    expect(readFileSync(path).equals(bytes)).toBe(true);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a read-only file and leaves no temporary file behind', async () => {
+    const path = projectFile('read-only.txt', TWO_BLOCKS);
+    const hash = await hashOf(path, 1);
+    chmodSync(path, 0o444);
+    try {
+      const result = await conflictResolveTool.handler({ path, block: 1, hash, take: 'ours' });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('read-only');
+      expect(readFileSync(path, 'utf8')).toBe(TWO_BLOCKS);
+      expect(readdirSync(sandbox.root).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      chmodSync(path, 0o644);
+    }
   });
 
   it('is marked destructive', () => {

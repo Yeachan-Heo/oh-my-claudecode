@@ -109,22 +109,52 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(existsSync(join(box.home, '.omc'))).toBe(false);
   });
 
-  it('reads only sessions idle 12 hours to 30 days, skips the excluded one and extraction prompts', () => {
+  it('reads only sessions idle 12 hours to 30 days, never the excluded one, and skips extraction prompts', () => {
     const box = sandbox();
     writeSession(box, box.project, 'current', { idleMs: 0 });
     writeSession(box, box.project, 'young', { idleMs: 2 * HOUR });
+    // Idle long enough to be read, but it is the session that starts the rebuild: it must stay out.
+    writeSession(box, box.project, 'live', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'ancient', { idleMs: 31 * 24 * HOUR });
     writeSession(box, box.project, 'extract', { idleMs: 20 * HOUR, firstUser: '[OMC AUTO MEMORY EXTRACTION]\nSummarize.' });
-    const first = rebuild(box, box.project, ['--exclude-session', 'current']);
+    const first = rebuild(box, box.project, ['--exclude-session', 'live']);
     expect(first.status).toBe(0);
     expect(calls(box)).toHaveLength(0);
     expect(existsSync(join(storeOf(box, box.project), 'raw'))).toBe(false);
 
     writeSession(box, box.project, 'young', { idleMs: 15 * HOUR });
-    const second = rebuild(box, box.project, ['--exclude-session', 'current']);
+    const second = rebuild(box, box.project, ['--exclude-session', 'live']);
     expect(second.status).toBe(0);
     expect(readdirSync(join(storeOf(box, box.project), 'raw'))).toEqual(['young.md']);
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   }, 120000);
+
+  it('retries the summary on a later rebuild when the summary call failed, and reports the failure', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const first = rebuild(box, box.project, [], { FAKE_SUMMARY: '' });
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout.trim()).summaryFailed).toBe(true);
+    expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(false);
+
+    // No new session: the summary is still missing, so the second rebuild asks for it again.
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'summary')).toHaveLength(2);
+    expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(true);
+  }, 120000);
+
+  it.skipIf(process.getuid?.() === 0)('records a transcript that cannot be read as failed, so the same file time is not read again', () => {
+    const box = sandbox();
+    const file = writeSession(box, box.project, 'locked', { idleMs: 20 * HOUR });
+    chmodSync(file, 0o000);
+    try {
+      expect(rebuild(box, box.project).status).toBe(0);
+      const jobs = JSON.parse(readFileSync(join(storeOf(box, box.project), 'jobs.json'), 'utf8'));
+      expect(jobs.locked.state).toBe('failed');
+    } finally {
+      chmodSync(file, 0o644);
+    }
+  });
 
   it('does not start while another process holds the lease', () => {
     const box = sandbox();

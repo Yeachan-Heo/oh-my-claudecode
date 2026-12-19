@@ -108,11 +108,11 @@ function envelopeResult(root, variables) {
 }
 
 describe('context-text-loader.mjs loadEnvelope', () => {
-  it('loads the module by default and for every value except 0 and false, with any case and spaces', () => {
+  it('is off by default: loads the module only for 1 and true, with any case and spaces', () => {
     withPluginCopy(true, (root) => {
-      expect(envelopeResult(root, {})).toBe('function');
-      for (const value of ['1', 'true', ' TRUE ', 'yes', '']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBe('function');
-      for (const value of ['0', 'false', ' FALSE ']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBeNull();
+      expect(envelopeResult(root, {})).toBeNull();
+      for (const value of ['1', 'true', ' TRUE ']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBe('function');
+      for (const value of ['0', 'false', ' FALSE ', 'yes', '', '2']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBeNull();
     });
   });
 

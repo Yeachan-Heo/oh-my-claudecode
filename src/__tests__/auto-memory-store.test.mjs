@@ -1,7 +1,7 @@
 // Store of the autonomous project memory (scripts/lib/auto-memory-store.mjs): the directory rule and the lease that keeps one
 // rebuild at a time. The lease test starts two real processes at the same moment.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,6 +70,30 @@ describe('auto memory store: lease', () => {
     expect(results.filter((r) => r === 'busy')).toHaveLength(1);
   }, 60000);
 
+  it('keeps a renewed lease busy after its first term has passed, and lets only its owner renew it', async () => {
+    const { acquireLease, renewLease } = await import(STORE_URL);
+    const dir = join(root, 'lease-renew');
+    const start = Date.now();
+    expect(acquireLease(dir, 'owner', start)).toBe(true);
+    expect(renewLease(dir, 'owner', start + 9 * 60 * 1000)).toBe(true);
+    expect(renewLease(dir, 'other', start + 9 * 60 * 1000)).toBe(false);
+    // Eleven minutes after the first take: the first term is over, the renewed one is not.
+    expect(acquireLease(dir, 'other', start + 11 * 60 * 1000)).toBe(false);
+  });
+
+  it('takes over an unreadable lease file and a lock left by a process that died', async () => {
+    const { acquireLease } = await import(STORE_URL);
+    const dir = join(root, 'lease-unreadable');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'lease.json'), 'not json');
+    expect(acquireLease(dir, 'owner')).toBe(true);
+    const stale = join(root, 'lease-stale-lock');
+    mkdirSync(join(stale, 'lease.lock'), { recursive: true });
+    const old = new Date(Date.now() - 60 * 1000);
+    utimesSync(join(stale, 'lease.lock'), old, old);
+    expect(acquireLease(stale, 'owner')).toBe(true);
+  });
+
   it('gives the lease a term of 10 minutes, takes over a lease past its term, and releases only for its owner', async () => {
     const { acquireLease, releaseLease } = await import(STORE_URL);
     const dir = join(root, 'lease-expired');
@@ -86,5 +110,19 @@ describe('auto memory store: lease', () => {
     expect(existsSync(join(dir, 'lease.json'))).toBe(true);
     releaseLease(dir, 'new');
     expect(existsSync(join(dir, 'lease.json'))).toBe(false);
+  });
+});
+
+describe('auto memory store: one store per project', () => {
+  it('gives two sibling repositories under one workspace marker their own stores', async () => {
+    const { autoMemoryDir } = await import(STORE_URL);
+    const workspace = join(root, 'workspace');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    mkdirSync(join(repoA, '.git'), { recursive: true });
+    mkdirSync(join(repoB, '.git'), { recursive: true });
+    const omc = join(workspace, '.omc');
+    expect(autoMemoryDir(omc, repoA)).not.toBe(autoMemoryDir(omc, repoB));
+    expect(autoMemoryDir(omc, repoA).startsWith(join(omc, 'auto-memory', 'repo-a-'))).toBe(true);
   });
 });

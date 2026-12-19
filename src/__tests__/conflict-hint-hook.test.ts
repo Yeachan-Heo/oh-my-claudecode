@@ -3,7 +3,7 @@
  * gets one line with its block count and line ranges, placed before the rules and the directory context, and naming the
  * conflict tools when the conflict group is enabled or the fix-merge-conflicts skill when it is not.
  */
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -142,6 +142,88 @@ describe('conflict hint of the Read hook', () => {
       expect(text.startsWith('Merge conflict markers: 1 conflict')).toBe(true);
       expect(text.indexOf('rule text')).toBeGreaterThan(text.indexOf('Merge conflict markers'));
       expect(text.length).toBeLessThanOrEqual(9000);
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  });
+
+  it('takes the hint out of the rules budget: a rule that fits alone is not kept whole next to the hint', () => {
+    const p = project('conflict-hint-exact-', 'a.txt', CONFLICT_FILE);
+    try {
+      mkdirSync(join(p.root, '.claude', 'rules'), { recursive: true });
+      const ruleFile = join(p.root, '.claude', 'rules', 'style.md');
+      const writeRule = (size: number): void => writeFileSync(ruleFile, `---\nalwaysApply: true\n---\n${'b'.repeat(size)}`);
+      const input = (session: string): Record<string, unknown> => ({ ...p.input(), session_id: session });
+      // The framing the hook adds around the rule body, measured with a short rule and no hint.
+      writeRule(1000);
+      const frame = runRead(input('exact-probe'), p.home, {}).length - 1000;
+      // The longest body that fits 9000 characters alone, so the hint is the only thing that can push it out.
+      const size = 9000 - frame - 5;
+      writeRule(size);
+      expect(runRead(input('exact-alone'), p.home, {})).toContain('b'.repeat(size));
+      const withHint = runRead(input('exact-hint'), p.home, { ...SWITCH_ON, ...GROUP_ON });
+      expect(withHint.startsWith('Merge conflict markers: 1 conflict')).toBe(true);
+      expect(withHint).not.toContain('b'.repeat(size));
+      expect(withHint.length).toBeLessThanOrEqual(9000);
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  it('does not read a named pipe, which has size 0 and would block the read', () => {
+    if (process.platform === 'win32') return;
+    const p = project('conflict-hint-fifo-', 'pipe.txt', '');
+    try {
+      rmSync(join(p.root, 'pipe.txt'));
+      execFileSync('mkfifo', [join(p.root, 'pipe.txt')]);
+      expect(runRead(p.input(), p.home, { ...SWITCH_ON, ...GROUP_ON })).not.toContain('Merge conflict markers');
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  it('names the block count when the file has CRLF line ends', () => {
+    const p = project('conflict-hint-crlf-', 'a.txt', CONFLICT_FILE.replace(/\n/g, '\r\n'));
+    try {
+      const text = runRead(p.input(), p.home, { ...SWITCH_ON, ...GROUP_ON });
+      expect(text.startsWith('Merge conflict markers: 1 conflict')).toBe(true);
+      expect(text).toContain('L2-6');
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  });
+
+  it('lists ten ranges and says how many more there are past ten', () => {
+    const block = 'context\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n';
+    const p = project('conflict-hint-many-', 'a.txt', block.repeat(12));
+    try {
+      const text = runRead(p.input(), p.home, { ...SWITCH_ON, ...GROUP_ON });
+      expect(text).toContain('Merge conflict markers: 12 conflicts');
+      expect(text).toContain('and 2 more');
+      expect(text.match(/L\d+-\d+/g)).toHaveLength(10);
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  });
+
+  it('gives no hint for an Edit, a missing file, or when the conflict group is disabled', () => {
+    const p = project('conflict-hint-misc-', 'a.txt', CONFLICT_FILE);
+    try {
+      expect(runRead({ ...p.input(), tool_name: 'Edit' }, p.home, SWITCH_ON)).not.toContain('Merge conflict markers');
+      const missing = { cwd: p.root, session_id: 'conflict-hint-missing', tool_name: 'Read', tool_input: { file_path: join(p.root, 'missing.txt') } };
+      expect(runRead(missing, p.home, { ...SWITCH_ON, ...GROUP_ON })).not.toContain('Merge conflict markers');
+      expect(runRead({ ...p.input(), session_id: 'conflict-hint-disabled' }, p.home, { ...SWITCH_ON, OMC_DISABLE_TOOLS: 'conflict' }))
+        .toContain('fix-merge-conflicts');
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts offset 1 sent as a string', () => {
+    const p = project('conflict-hint-string-offset-', 'a.txt', CONFLICT_FILE);
+    try {
+      const input = { ...p.input(), session_id: 'conflict-hint-string', tool_input: { file_path: join(p.root, 'a.txt'), offset: '1' } };
+      expect(runRead(input, p.home, { ...SWITCH_ON, ...GROUP_ON })).toContain('Merge conflict markers');
     } finally {
       rmSync(p.root, { recursive: true, force: true });
     }

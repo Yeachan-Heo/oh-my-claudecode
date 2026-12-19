@@ -230,6 +230,36 @@ describe('omc session turns', () => {
     expect(parsed.turns.map((turn) => [turn.toolCalls, turn.responseChars])).toEqual([[2, 8], [1, 4]]);
   });
 
+  it('keeps an answer with the same text at another time after a compaction', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('Done.')]),
+      compactRow(SESSION, '2026-03-09T10:00:02.000Z'),
+      prompt(SESSION, '2026-03-09T10:00:03.000Z', 'two'),
+      assistant(SESSION, '2026-03-09T10:00:09.000Z', 'm9', [text('Done.')]),
+    ]);
+    const logger = newLogger();
+    await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] };
+    expect(parsed.turns.map((turn) => turn.responseChars)).toEqual([5, 5]);
+  });
+
+  it('drops a row replayed after a second compaction when it was written in the segment between the boundaries', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('Alpha')]),
+      compactRow(SESSION, '2026-03-09T10:00:02.000Z'),
+      assistant(SESSION, '2026-03-09T10:00:03.000Z', 'm2', [text('Beta')]),
+      compactRow(SESSION, '2026-03-09T10:00:04.000Z'),
+      assistant(SESSION, '2026-03-09T10:00:03.000Z', 'm2-again', [text('Beta')]),
+    ]);
+    const logger = newLogger();
+    await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] };
+    // Alpha (5) and Beta (4) once each: the replay after the second boundary adds nothing.
+    expect(parsed.turns.map((turn) => turn.responseChars)).toEqual([9]);
+  });
+
   it('exits 1 with session not found for an unknown id', async () => {
     const logger = newLogger();
     expect(await sessionTurnsCommand('missing-session', { workingDirectory: repoRoot }, logger)).toBe(1);
@@ -322,6 +352,37 @@ describe('omc session usage', () => {
     expect(logger.error).toHaveBeenCalledWith('session not found: missing-session');
   });
 
+  it('lists each session once: subagent and agent-* transcripts are read with their session, not listed as sessions', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan1.jsonl'), [
+      assistant(SESSION, '2026-03-09T10:00:07.000Z', 's1', [text('sub')], { isSidechain: true, usage: USAGE_A }),
+    ]);
+    writeJsonl(join(projectDir, 'agent-old.jsonl'), [assistant(SESSION, '2026-03-09T10:00:08.000Z', 'o1', [text('old')], { usage: USAGE_A })]);
+    const logger = newLogger();
+
+    expect(await sessionUsageCommand({ workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions.map((session) => session.sessionId)).toEqual([SESSION]);
+    expect(await sessionTimelineCommand('agent-scan1', { workingDirectory: repoRoot }, newLogger())).toBe(1);
+  });
+
+  it('counts only the rows at or after --since', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, since: '2026-03-09T10:00:04.000Z', workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions[0].models['model-a']?.input_tokens ?? 0).toBe(0);
+    expect(parsed.sessions[0].models['model-b'].input_tokens).toBe(4);
+  });
+
+  it('reads every project with --project all', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ project: 'all', workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions.map((session) => session.sessionId)).toContain(SESSION);
+  });
+
   it('rejects an unreadable --since value with exit 1', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
     const logger = newLogger();
@@ -354,6 +415,20 @@ describe('omc session compare', () => {
     };
     expect(parsed.rows.find((row) => row.metric === 'tool:Bash')).toEqual({ metric: 'tool:Bash', a: 1, b: 3, delta: 2 });
     expect(parsed.rows.find((row) => row.metric === 'turns')).toEqual({ metric: 'turns', a: 1, b: 2, delta: 1 });
+  });
+
+  it('measures the duration from parsed timestamps only, so a row with an empty timestamp does not start the span at 1970', async () => {
+    writeJsonl(join(projectDir, 'session-a.jsonl'), [
+      prompt('session-a', '2026-03-09T10:00:00.000Z', 'a one'),
+      assistant('session-a', '2026-03-09T10:01:00.000Z', 'a1', [text('ok')]),
+      { type: 'user', sessionId: 'session-a', cwd: repoRoot, timestamp: '', message: { role: 'user', content: 'odd' } },
+    ]);
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [prompt('session-b', '2026-03-09T10:00:00.000Z', 'b one')]);
+    const logger = newLogger();
+
+    expect(await sessionCompareCommand('session-a', 'session-b', { workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { rows: Array<{ metric: string; a: number }> };
+    expect(parsed.rows.find((row) => row.metric === 'duration_seconds')?.a).toBe(60);
   });
 
   it('exits 1 with session not found when either id is unknown', async () => {
@@ -470,6 +545,14 @@ describe('session history command surface', () => {
     expect(session?.commands.map((command) => command.name()).sort()).toEqual(
       ['compare', 'export', 'friction', 'search', 'timeline', 'turns', 'usage'],
     );
+  });
+
+  it('registers the memory subcommands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../cli/index.js');
+    vi.unstubAllEnvs();
+    const memory = buildProgram().commands.find((command) => command.name() === 'memory');
+    expect(memory?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['rebuild', 'view', 'clear', 'skills']));
   });
 
 });
