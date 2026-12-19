@@ -1,8 +1,8 @@
 /**
  * Reads the entry list of an archive and the bytes of one entry, for archive_read. The header checks follow the
  * gajae-code archive reader (packages/coding-agent/src/tools/archive-reader.ts, MIT). That reader unpacks every
- * entry when the archive is opened. This one does not: a zip is read from its central directory only, and an entry
- * is inflated in the tool worker when it is read.
+ * entry when the archive is opened. This one does not: a zip is read from its central directory only, a tar from its
+ * headers, and an entry is read, or inflated in the tool worker, when it is read.
  */
 import { open, readFile, stat, type FileHandle } from 'fs/promises';
 import { runInWorker } from './run-in-worker.js';
@@ -124,9 +124,9 @@ function archiveFormat(path: string): ArchiveFormat {
 }
 
 /**
- * Opens an archive by its file name. A zip is read from its central directory only, and an entry's bytes are read on
- * demand. A tar is read into memory once, since its headers are spread through the file; a tar.gz is inflated once,
- * in the tool worker, up to MAX_TAR_CONTAINER_BYTES.
+ * Opens an archive by its file name. A zip is read from its central directory only. A tar is read from its headers,
+ * and an entry's bytes are read from the file when the entry is read. A tar.gz is inflated in the tool worker on each
+ * call, up to MAX_TAR_CONTAINER_BYTES, and its entries are read from the inflated buffer.
  */
 export async function openArchive(path: string): Promise<OpenArchive> {
   const format = archiveFormat(path);
@@ -137,27 +137,18 @@ export async function openArchive(path: string): Promise<OpenArchive> {
       `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
     );
   }
-  const entries = new Map<string, ArchiveEntry>();
-  if (format !== 'zip') {
-    const file = await readFile(path);
-    const container = format === 'tar.gz' ? await inflateTarContainer(file) : file;
-    for (const record of parseTar(container)) {
-      entries.set(record.path, {
-        path: record.path,
-        isDirectory: record.isDirectory,
-        size: record.size,
-        read: async () => {
-          if (record.isDirectory) throw new Error(`Archive path is a directory: ${record.path}`);
-          // The limit is checked when the entry is read, as for zip, so the listing and the other entries still work.
-          if (record.size > MAX_ENTRY_BYTES) throw entryLimitError(record.path);
-          return container.subarray(record.dataStart, record.dataStart + record.size);
-        },
-      });
-    }
-    return { format, entries, close: async () => {} };
+  if (format === 'tar.gz') {
+    const container = await inflateTarContainer(await readFile(path));
+    const source: TarSource = { size: container.length, read: async (at, length) => container.subarray(at, at + length) };
+    return { format, entries: await openTarEntries(source), close: async () => {} };
   }
   const handle = await open(path, 'r');
   try {
+    if (format === 'tar') {
+      const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
+      return { format, entries: await openTarEntries(source), close: () => handle.close() };
+    }
+    const entries = new Map<string, ArchiveEntry>();
     const records = await readZipDirectory(handle, info.size);
     for (const record of records) addZipEntry(entries, handle, record);
     return { format, entries, close: () => handle.close() };
@@ -456,6 +447,28 @@ interface PaxOverrides {
   size?: number;
 }
 
+/**
+ * The bytes of a tar container. A plain tar is read from its file, a tar.gz from the buffer it inflates to. `read` is
+ * only called for a range inside `size`.
+ */
+interface TarSource {
+  size: number;
+  read(at: number, length: number): Promise<Buffer>;
+}
+
+function truncatedTar(): Error {
+  return new Error('Truncated tar entry');
+}
+
+/** Reads `length` bytes of a plain tar at `position`; a short read means the file was cut while it was read. */
+async function readTarBytes(handle: FileHandle, position: number, length: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(length);
+  if (length === 0) return buffer;
+  const { bytesRead } = await handle.read(buffer, 0, length, position);
+  if (bytesRead !== length) throw truncatedTar();
+  return buffer;
+}
+
 async function inflateTarContainer(file: Buffer): Promise<Buffer> {
   const result = (await runInWorker(
     'inflate',
@@ -522,19 +535,45 @@ function paxOverrides(records: Map<string, string>): PaxOverrides {
   return overrides;
 }
 
+/** The entries of a tar container. Only headers are read here; an entry's bytes are read by its `read`. */
+async function openTarEntries(source: TarSource): Promise<Map<string, ArchiveEntry>> {
+  const entries = new Map<string, ArchiveEntry>();
+  for (const record of await parseTar(source)) {
+    entries.set(record.path, {
+      path: record.path,
+      isDirectory: record.isDirectory,
+      size: record.size,
+      read: async () => {
+        if (record.isDirectory) throw new Error(`Archive path is a directory: ${record.path}`);
+        // The limit is checked when the entry is read, as for zip, so the listing and the other entries still work.
+        if (record.size > MAX_ENTRY_BYTES) throw entryLimitError(record.path);
+        return source.read(record.dataStart, record.size);
+      },
+    });
+  }
+  return entries;
+}
+
 /**
- * Reads the headers of a tar container. A pax header or a GNU long name sets the name or size of the entry that
- * follows it. Regular files and directories are kept; other types (links, devices) are skipped.
+ * Walks the headers of a tar container. A pax header or a GNU long name sets the name or size of the entry that
+ * follows it; those records are read whole. Regular files and directories are kept, other types (links, devices) are
+ * skipped, and the bodies of kept entries are not read.
  */
-function parseTar(container: Buffer): TarRecord[] {
+async function parseTar(source: TarSource): Promise<TarRecord[]> {
   const byPath = new Map<string, TarRecord>();
   let offset = 0;
   let entryCount = 0;
   let longName: string | undefined;
   let nextPax: PaxOverrides | undefined;
   let globalPax: PaxOverrides = {};
-  while (offset + TAR_BLOCK_BYTES <= container.length) {
-    const header = container.subarray(offset, offset + TAR_BLOCK_BYTES);
+  while (offset < source.size) {
+    if (source.size - offset < TAR_BLOCK_BYTES) {
+      // Zero bytes after the last entry are padding. Any other byte is a header cut short.
+      const tail = await source.read(offset, source.size - offset);
+      if (tail.some((byte) => byte !== 0)) throw truncatedTar();
+      break;
+    }
+    const header = await source.read(offset, TAR_BLOCK_BYTES);
     if (header.every((byte) => byte === 0)) break;
     const headerSize = tarOctal(header, 124, 12);
     if (!Number.isSafeInteger(headerSize) || headerSize < 0) throw new Error('Unsupported tar size encoding');
@@ -551,20 +590,19 @@ function parseTar(container: Buffer): TarRecord[] {
 
     const dataStart = offset + TAR_BLOCK_BYTES;
     const dataEnd = dataStart + size;
-    if (dataEnd > container.length) throw new Error('Truncated tar entry');
-    const data = container.subarray(dataStart, dataEnd);
+    if (dataEnd > source.size) throw truncatedTar();
     offset = dataStart + Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
 
     if (typeFlag === TAR_TYPE_PAX_NEXT) {
-      nextPax = paxOverrides(parsePaxRecords(data));
+      nextPax = paxOverrides(parsePaxRecords(await source.read(dataStart, size)));
       continue;
     }
     if (typeFlag === TAR_TYPE_PAX_GLOBAL) {
-      globalPax = { ...globalPax, ...paxOverrides(parsePaxRecords(data)) };
+      globalPax = { ...globalPax, ...paxOverrides(parsePaxRecords(await source.read(dataStart, size))) };
       continue;
     }
     if (typeFlag === TAR_TYPE_GNU_LONG_NAME) {
-      longName = data.toString('utf8').replace(/\0+$/, '');
+      longName = (await source.read(dataStart, size)).toString('utf8').replace(/\0+$/, '');
       continue;
     }
     longName = undefined;
