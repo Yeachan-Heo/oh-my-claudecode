@@ -163,6 +163,13 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(refused.filter((c) => !denied(bash(c)))).toEqual([]);
   });
 
+  it('a redirection does not hide the printing word: env, set, export and declare that print the environment are refused with a redirect; a command that runs after env with a redirect is ordinary', () => {
+    const refused = ['env > /tmp/e', 'env 2>&1', 'env >>/tmp/e', 'set > /tmp/s', 'set 2>&1', 'export >/tmp/x', 'declare -p > f', 'env 2>/dev/null'];
+    expect(refused.filter((c) => !denied(bash(c)))).toEqual([]);
+    const ordinary = ['env FOO=1 node x.js > out.txt', 'echo hello > /tmp/out.txt', 'export FOO=1 > /tmp/log', 'npm test 2>&1 | tail -n 3'];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
   it('the denial of the credential scope is addressed to the user, not to a lead', () => {
     const r = bash('printenv');
     expect(denied(r)).toBe(true);
