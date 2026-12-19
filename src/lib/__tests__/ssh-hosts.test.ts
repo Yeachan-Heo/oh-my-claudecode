@@ -7,7 +7,9 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { loadSshHosts, validateSshHostEntry } from '../ssh-hosts.js';
+import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
+
+const FIXED_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
 
 let root: string;
 let repo: string;
@@ -124,5 +126,102 @@ describe('loadSshHosts', () => {
     ]);
     expect(loadSshHosts()).toEqual([{ name: 'prod', host: 'first.example.com', scope: 'user' }]);
     expect(warnings).toHaveLength(1);
+  });
+
+  it('ignores a malformed project file with a fixed message and keeps the user hosts', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    mkdirSync(join(repo, '.omc'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'ssh-hosts.json'), '{"secret": not json');
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is not valid JSON']);
+  });
+
+  it('ignores a project file that holds a JSON object instead of an array', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    writeProjectHosts({ name: 'staging', host: 'staging.example.com' });
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toEqual(['ssh host registry (project) is ignored: the file must contain a JSON array']);
+  });
+
+  it('skips an invalid project entry with a warning and keeps the user hosts', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    writeProjectHosts([{ name: 'staging', host: '-oProxyCommand=x' }]);
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (project) entry 1 skipped: host must be');
+  });
+
+  it('skips the project file with a warning when there is no trusted project root', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    vi.spyOn(process, 'cwd').mockImplementation(() => {
+      throw Object.assign(new Error('ENOENT: no such file or directory, uv_cwd'), { code: 'ENOENT' });
+    });
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (project) skipped:');
+  });
+
+  it('does not read a project file from a directory that is not a git repository', () => {
+    const plain = join(root, 'plain');
+    mkdirSync(join(plain, '.omc'), { recursive: true });
+    const hosts = [{ name: 'plain', host: 'plain.example.com' }];
+    writeFileSync(join(plain, '.omc', 'ssh-hosts.json'), JSON.stringify(hosts));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    process.chdir(plain);
+    try {
+      expect(loadSshHosts()).toEqual([]);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('refuses a registry file larger than 64 KiB without reading its content', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    mkdirSync(join(repo, '.omc'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'ssh-hosts.json'), ' '.repeat(64 * 1024 + 1));
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is larger than 65536 bytes']);
+  });
+
+  it('refuses a registry path that is not a regular file', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    mkdirSync(join(repo, '.omc', 'ssh-hosts.json'), { recursive: true });
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is not a regular file']);
+  });
+});
+
+describe('sshTargetArgs', () => {
+  it('puts the fixed connection options first and "--" directly before a bare host', () => {
+    expect(sshTargetArgs({ name: 'prod', host: 'example.com' })).toEqual([...FIXED_OPTIONS, '--', 'example.com']);
+  });
+
+  it('adds -p and -i before "--", and user@host as the target', () => {
+    expect(sshTargetArgs({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222, key: '/keys/id' })).toEqual([
+      ...FIXED_OPTIONS,
+      '-p',
+      '2222',
+      '-i',
+      '/keys/id',
+      '--',
+      'deploy@example.com',
+    ]);
+  });
+
+  it('ends with "--" and the target for every host that validateSshHostEntry accepts', () => {
+    const accepted = [
+      { name: 'a', host: 'example.com' },
+      { name: 'b', host: '10.0.0.1', user: 'root' },
+      { name: 'c', host: '[::1]' },
+    ];
+    for (const raw of accepted) {
+      const check = validateSshHostEntry(raw);
+      expect(check.ok).toBe(true);
+      if (!check.ok) continue;
+      const target = check.entry.user !== undefined ? `${check.entry.user}@${check.entry.host}` : check.entry.host;
+      expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
+    }
   });
 });

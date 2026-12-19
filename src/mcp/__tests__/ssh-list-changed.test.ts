@@ -8,8 +8,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { notifySshHostsChanged, onSshHostsChanged } from '../../lib/ssh-hosts.js';
 import { buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
@@ -187,4 +188,36 @@ describe('standalone server without the ssh group', () => {
     const tools = await client.listTools(2);
     expect(tools.map((tool) => tool.name)).not.toContain('ssh_exec');
   }, 150_000);
+});
+
+describe('onSshHostsChanged', () => {
+  it('calls each subscribed listener on notify, and no listener after its unsubscribe', () => {
+    const kept = vi.fn();
+    const removed = vi.fn();
+    const unsubscribeKept = onSshHostsChanged(kept);
+    const unsubscribeRemoved = onSshHostsChanged(removed);
+    notifySshHostsChanged();
+    expect(kept).toHaveBeenCalledTimes(1);
+    expect(removed).toHaveBeenCalledTimes(1);
+    unsubscribeRemoved();
+    notifySshHostsChanged();
+    expect(kept).toHaveBeenCalledTimes(2);
+    expect(removed).toHaveBeenCalledTimes(1);
+    unsubscribeKept();
+  });
+
+  it('keeps calling the other listeners when one throws, and does not throw to the caller', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const throwing = onSshHostsChanged(() => {
+      throw new Error('boom');
+    });
+    const after = vi.fn();
+    const unsubscribeAfter = onSshHostsChanged(after);
+    expect(() => notifySshHostsChanged()).not.toThrow();
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalledWith('ssh host registry listener failed: boom');
+    throwing();
+    unsubscribeAfter();
+    errors.mockRestore();
+  });
 });

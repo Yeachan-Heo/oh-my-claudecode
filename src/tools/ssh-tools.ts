@@ -67,13 +67,18 @@ function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-/** The command with its working directory, in the shell the host runs (known after the first probe). */
+/**
+ * The command with its working directory, quoted for the shell the host runs (known after the first probe). A Windows
+ * host runs cmd unless its shell is PowerShell or a POSIX shell (Git Bash, MSYS, Cygwin).
+ */
 function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undefined): string {
   if (!cwd) return command;
   const info = readSshHostInfo(entry);
   if (info?.os === 'windows') {
     if (info.shell === 'powershell') return `Set-Location -Path ${quotePowerShell(cwd)}; ${command}`;
-    return `cd /d ${quoteCmd(cwd)} && ${command}`;
+    if (info.shell !== 'bash' && info.shell !== 'zsh' && info.shell !== 'sh') {
+      return `cd /d ${quoteCmd(cwd)} && ${command}`;
+    }
   }
   return `cd -- ${quotePosix(cwd)} && ${command}`;
 }
@@ -83,30 +88,36 @@ interface SshRun {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** The output passed MAX_BUFFER_BYTES and ssh was stopped; stdout and stderr hold the part read so far. */
+  outputCut: boolean;
   failure?: string;
 }
 
 function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       'ssh',
       args,
       { timeout: timeoutMs, maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true },
       (error, stdout, stderr) => {
         if (error === null) {
-          resolve({ exitCode: 0, stdout, stderr, timedOut: false });
+          resolve({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
           return;
         }
         const code = (error as NodeJS.ErrnoException).code;
-        if (typeof code === 'number') {
-          resolve({ exitCode: code, stdout, stderr, timedOut: false });
+        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+          resolve({ stdout, stderr, timedOut: false, outputCut: true });
+        } else if (typeof code === 'number') {
+          resolve({ exitCode: code, stdout, stderr, timedOut: false, outputCut: false });
         } else if (typeof code !== 'string' && error.killed) {
-          resolve({ stdout, stderr, timedOut: true });
+          resolve({ stdout, stderr, timedOut: true, outputCut: false });
         } else {
-          resolve({ stdout, stderr, timedOut: false, failure: error.message });
+          resolve({ stdout, stderr, timedOut: false, outputCut: false, failure: error.message });
         }
       },
     );
+    // The remote command gets end of file on stdin. An open pipe would make a command that reads stdin wait until the timeout.
+    child.stdin?.end();
   });
 }
 
@@ -114,7 +125,7 @@ function connectFailureMessage(name: string, stderr: string): string {
   if (stderr.includes(HOST_KEY_FAILED)) {
     return (
       `Host key verification failed for "${name}". The key is not in known_hosts yet, or it changed. ` +
-      'Connect once by hand to accept the key, or register the host again with `omc ssh add --trust-host`.'
+      'Connect to the host once by hand to accept its key, then retry.'
     );
   }
   const detail = stderr.trim()
@@ -138,21 +149,34 @@ async function sshExecHandler(args: unknown): Promise<ToolResult> {
   if (readSshHostInfo(host) === undefined) {
     const probe = await runSsh([...sshTargetArgs(host), HOST_INFO_PROBE_COMMAND], PROBE_TIMEOUT_MS);
     if (probe.exitCode === SSH_CONNECT_FAILED) return toolError(connectFailureMessage(name, probe.stderr));
-    if (probe.exitCode === 0 && probe.stdout.trim().length > 0) {
-      writeSshHostInfo(host, classifyHostInfo(probe.stdout));
+    const info = probe.exitCode === 0 ? classifyHostInfo(probe.stdout) : undefined;
+    if (info !== undefined) {
+      writeSshHostInfo(host, info);
       notifySshHostsChanged();
     }
   }
 
   const run = await runSsh([...sshTargetArgs(host), remoteCommand(host, command, cwd)], timeout * 1000);
   if (run.failure !== undefined) return toolError(`ssh could not run for "${name}": ${run.failure}`);
-  if (run.timedOut) return toolError(`ssh_exec timed out after ${timeout} s; the ssh process was stopped.`);
+  if (run.timedOut) {
+    const message = `ssh_exec timed out after ${timeout} s; the ssh process was stopped.`;
+    const partial = outputBody(run.stdout, run.stderr);
+    const partialText = partial.length > 0 ? `\n${frameUntrusted(partial, { tool: 'ssh_exec', source: name })}` : '';
+    return toolError(`${message}${partialText}`);
+  }
   if (run.exitCode === SSH_CONNECT_FAILED) return toolError(connectFailureMessage(name, run.stderr));
 
-  const combined = [run.stdout, run.stderr.length > 0 ? `[stderr]\n${run.stderr}` : ''].join('');
-  const body = capToolText(combined, OUTPUT_CAP_BYTES).replace(/\n+$/, '');
-  const text = [body, `exit code: ${run.exitCode}`].filter((part) => part.length > 0).join('\n');
+  const tail = run.outputCut
+    ? `output stopped at ${MAX_BUFFER_BYTES / (1024 * 1024)} MB; ssh was stopped, so there is no exit code`
+    : `exit code: ${run.exitCode}`;
+  const text = [outputBody(run.stdout, run.stderr), tail].filter((part) => part.length > 0).join('\n');
   return { content: [{ type: 'text', text: frameUntrusted(text, { tool: 'ssh_exec', source: name }) }] };
+}
+
+/** The output of a run, with stderr after a marker, cut to OUTPUT_CAP_BYTES and without trailing newlines. */
+function outputBody(stdout: string, stderr: string): string {
+  const combined = [stdout, stderr.length > 0 ? `[stderr]\n${stderr}` : ''].join('');
+  return capToolText(combined, OUTPUT_CAP_BYTES).replace(/\n+$/, '');
 }
 
 function hostPlatform(entry: SshHostEntry): string {
@@ -167,7 +191,7 @@ function hostPlatform(entry: SshHostEntry): string {
 function describeSshExec(): string {
   const hosts = loadSshHosts();
   if (hosts.length === 0) {
-    return `No hosts are registered. Add one with \`omc ssh add\`.\n\n${SSH_EXEC_DESCRIPTION}`;
+    return `No hosts are registered. Add an entry to the ssh host registry (ssh-hosts.json).\n\n${SSH_EXEC_DESCRIPTION}`;
   }
   const lines = hosts
     .slice(0, HOST_LIST_LIMIT)

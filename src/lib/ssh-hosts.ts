@@ -1,15 +1,20 @@
 /**
  * The ssh host registry: the named hosts that the ssh_exec tool may connect to.
  *
- * Two files hold the entries: the user file in the OMC config root and the project file in `.omc`. Every entry is
- * validated on each read, not only when it is added, because a project file can come from another repository. When
- * both files name the same host, the user entry wins and the project entry is skipped.
+ * Two files hold the entries: the user file in the OMC config root and the project file in the project's OMC state root.
+ * Every entry is validated on each read, not only when it is added, because a project file can come from another
+ * repository. A registry file must be a regular file of bounded size. When both files name the same host, the user entry
+ * wins and the project entry is skipped.
  */
 
-import { readFileSync, statSync, watchFile } from 'fs';
+import { closeSync, fstatSync, readFileSync, statSync, watchFile } from 'fs';
 import { isAbsolute, join } from 'path';
+import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
-import { validateWorkingDirectory } from './worktree-paths.js';
+import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+
+// A registry file is small; a larger one is refused before it is read.
+const MAX_REGISTRY_BYTES = 64 * 1024;
 
 export type SshHostScope = 'user' | 'project';
 
@@ -92,9 +97,12 @@ export function userSshHostsPath(): string {
   return join(getGlobalOmcConfigRoot(), 'ssh-hosts.json');
 }
 
-/** The project registry file, under the trusted project root. Throws when there is no trusted project root. */
+/**
+ * The project registry file, in the state root of the trusted project (the same gate as the other OMC state files).
+ * Throws when there is no trusted project root.
+ */
 export function projectSshHostsPath(): string {
-  return join(validateWorkingDirectory(), '.omc', 'ssh-hosts.json');
+  return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
 }
 
 function projectSshHostsPathOrWarn(): string | undefined {
@@ -106,17 +114,38 @@ function projectSshHostsPathOrWarn(): string | undefined {
   }
 }
 
-/** The raw entries of a registry file, or [] when the file does not exist. Throws when the file is not a JSON array. */
+/** The text of a registry file that is a regular file no larger than MAX_REGISTRY_BYTES. Fails as openRegularFile does. */
+function readRegistryText(path: string): string {
+  const fd = openRegularFile(path);
+  try {
+    if (fstatSync(fd).size > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The raw entries of a registry file, or [] when the file does not exist. Throws with a fixed message when the file is
+ * not a regular file, is too large, is not JSON or is not a JSON array. The message never quotes the file content.
+ */
 export function readSshHostFileEntries(path: string): unknown[] {
   let text: string;
   try {
-    text = readFileSync(path, 'utf8');
+    text = readRegistryText(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return [];
+    if (code === 'ENOTREG') throw new Error('the file is not a regular file');
     throw error;
   }
-  const parsed: unknown = JSON.parse(text);
-  if (!Array.isArray(parsed)) throw new Error('the registry file must contain a JSON array');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('the file is not valid JSON');
+  }
+  if (!Array.isArray(parsed)) throw new Error('the file must contain a JSON array');
   return parsed;
 }
 
@@ -166,8 +195,15 @@ export function onSshHostsChanged(listener: () => void): () => void {
   };
 }
 
+/** Calls every listener. A listener that throws is reported and does not stop the others or the caller. */
 export function notifySshHostsChanged(): void {
-  for (const listener of changeListeners) listener();
+  for (const listener of changeListeners) {
+    try {
+      listener();
+    } catch (error) {
+      console.error(`ssh host registry listener failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
 
 /** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */

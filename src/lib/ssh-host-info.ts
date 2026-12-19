@@ -21,15 +21,33 @@ export interface SshHostInfo {
   shell: SshHostShell;
 }
 
-/** POSIX hosts print "$OSTYPE|$SHELL|$BASH_VERSION". A cmd host does not expand them, so the fallback prints "%OS%|%COMSPEC%|". */
-export const HOST_INFO_PROBE_COMMAND = 'echo "$OSTYPE|$SHELL|$BASH_VERSION" 2>/dev/null || echo "%OS%|%COMSPEC%|"';
+/**
+ * Every probe line starts with this marker. A login banner or motd printed before the probe line has no marker, so it is
+ * never taken for the result.
+ */
+export const HOST_INFO_MARKER = 'OMC_HOSTINFO|';
+
+/**
+ * POSIX hosts print "$OSTYPE|$SHELL|$BASH_VERSION" after the marker. A cmd host does not expand them, so the fallback prints
+ * "%OS%|%COMSPEC%|" after the marker.
+ */
+export const HOST_INFO_PROBE_COMMAND =
+  `echo "${HOST_INFO_MARKER}$OSTYPE|$SHELL|$BASH_VERSION" 2>/dev/null || echo "${HOST_INFO_MARKER}%OS%|%COMSPEC%|"`;
 
 const OS_VALUES: readonly string[] = ['windows', 'macos', 'linux', 'unknown'];
 const SHELL_VALUES: readonly string[] = ['bash', 'zsh', 'powershell', 'cmd', 'sh', 'unknown'];
 
-/** Classifies the first line of the probe output. Unexpanded POSIX variables mean a Windows host. */
-export function classifyHostInfo(output: string): SshHostInfo {
-  const line = output.split('\n')[0]?.trim() ?? '';
+/**
+ * Classifies the marked line of the probe output. Returns undefined when no line carries the marker. Unexpanded POSIX
+ * variables mean a Windows host.
+ */
+export function classifyHostInfo(output: string): SshHostInfo | undefined {
+  const marked = output
+    .split('\n')
+    .map((candidate) => candidate.trim())
+    .find((candidate) => candidate.startsWith(HOST_INFO_MARKER));
+  if (marked === undefined) return undefined;
+  const line = marked.slice(HOST_INFO_MARKER.length);
   const [osPart = '', shellPart = ''] = line.split('|');
   const os = osPart.trim().toLowerCase();
   const shell = shellPart.trim().toLowerCase();
