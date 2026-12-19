@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -24,7 +24,7 @@ function serve(state) {
     req.on('data', (d) => { raw += d; });
     req.on('end', () => {
       const path = new URL(req.url, 'http://x').pathname;
-      state.hits.push({ method: req.method, path, body: raw ? JSON.parse(raw) : null });
+      state.hits.push({ method: req.method, path, body: raw ? JSON.parse(raw) : null, headers: req.headers });
       const send = (status, body, type = 'application/json') => {
         res.statusCode = status;
         res.setHeader('content-type', type);
@@ -33,6 +33,7 @@ function serve(state) {
       if (req.method === 'POST' && path === BATCHES) {
         if (state.create === 'drop') { req.socket.destroy(); return; }
         if (state.create === 'reject') { send(400, { type: 'error', error: { type: 'invalid_request_error', message: 'bad request' } }); return; }
+        if (state.create === 'overloaded') { send(529, { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }); return; }
         if (state.create === 'fail') { send(500, { type: 'error', error: { type: 'api_error', message: 'internal' } }); return; }
         const id = `msgbatch_${state.nextId++}`;
         const requests = JSON.parse(raw).requests;
@@ -49,7 +50,7 @@ function serve(state) {
       }
       const one = path.match(/^\/v1\/messages\/batches\/([^/]+)$/);
       if (req.method === 'GET' && one && state.batches[one[1]]) { send(200, batchView(one[1])); return; }
-      const results = path.match(/^\/results\/([^/]+)$/);
+      const results = path.match(/^\/v1\/messages\/batches\/([^/]+)\/results$/);
       if (req.method === 'GET' && results && state.batches[results[1]]) {
         send(200, state.batches[results[1]].lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'application/x-jsonl');
         return;
@@ -65,7 +66,7 @@ function serve(state) {
       processing_status: b.processing_status,
       request_counts: b.request_counts,
       created_at: b.created_at,
-      results_url: ended ? (b.resultsUrl ?? `${state.origin}/results/${id}`) : null,
+      results_url: ended ? (b.resultsUrl ?? `${state.origin}${BATCHES}/${id}/results`) : null,
     };
   };
   return new Promise((done) => server.listen(0, '127.0.0.1', () => {
@@ -86,6 +87,20 @@ function run(args, { cwd, env }) {
 }
 
 const postsOf = (state) => state.hits.filter((h) => h.method === 'POST' && h.path === BATCHES);
+
+// Every task record under a directory, for checks that a secret is never written to disk.
+function recordsOf(root) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name === 'task.json') found.push(path);
+    }
+  };
+  walk(root);
+  return found;
+}
 
 describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message Batches wire', () => {
   let tmp;
@@ -140,6 +155,12 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
       { id: 'a', source: 'a.md', target: 'fresh/a.md' },
       { id: 'b', source: 'b.md', target: 'fresh/b.md' },
       { id: 'c', source: 'c.md', target: 'fresh/c.md' },
+    ]));
+    // A second submission needs its own targets: a task that is still open owns its targets until it is collected or cleaned.
+    ctx.fresh2 = writePlan('plan-fresh2.json', plan([
+      { id: 'a', source: 'a.md', target: 'fresh2/a.md' },
+      { id: 'b', source: 'b.md', target: 'fresh2/b.md' },
+      { id: 'c', source: 'c.md', target: 'fresh2/c.md' },
     ]));
   });
 
@@ -256,9 +277,9 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
 
   it('two candidate batches in the window hold the items; nothing is submitted again', async () => {
     state.create = 'drop';
-    const dry = await run(['run', ctx.fresh, '--dry-run'], { cwd: project, env });
+    const dry = await run(['run', ctx.fresh2, '--dry-run'], { cwd: project, env });
     const before = postsOf(state).length;
-    const real = await run(['run', ctx.fresh, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    const real = await run(['run', ctx.fresh2, '--expect', digestOf(dry.stdout)], { cwd: project, env });
     state.create = 'accept';
     expect(real.status).toBe(1);
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
@@ -549,34 +570,36 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     expect(postsOf(state).length).toBe(before);
   });
 
-  it('collect refuses a results_url on another origin and sends no request to that host', async () => {
+  it('collect reads the results from the endpoint origin, whatever results_url the status names', async () => {
     const other = { create: 'accept', nextId: 1, batches: {}, listed: [], hits: [], origin: null };
     const closeOther = await serve(other);
     try {
       const task = await submitPlan('plan-origin.json', plan([{ id: 'o', source: 'a.md', target: 'out/o.md' }]));
       const id = lastBatch();
       finish(id, [answer('o__1', 'O-OUT')]);
-      state.batches[id].resultsUrl = `${other.origin}/results/${id}`;
+      state.batches[id].resultsUrl = `${other.origin}/elsewhere/${id}`;
       const out = await run(['collect', task], { cwd: project, env });
-      expect(out.status).toBe(1);
-      expect(out.stderr).toContain('results_url is not on the endpoint origin');
+      expect(out.status).toBe(0);
+      expect(out.stdout).toContain('1 delivered');
+      expect(readFileSync(join(project, 'out/o.md'), 'utf8')).toBe('O-OUT');
       expect(other.hits).toHaveLength(0);
-      expect(existsSync(join(project, 'out/o.md'))).toBe(false);
     } finally {
       await closeOther();
     }
   });
 
-  it('a 4xx answer to create is a rejection (nothing created); a 5xx answer leaves the submission unknown; neither is resubmitted', async () => {
+  it('a 4xx or 529 answer to create is a rejection (nothing created); a 5xx answer leaves the submission unknown; none is resubmitted', async () => {
     const cases = [
       ['reject', 'rejected', 'submission rejected'],
+      ['overloaded', 'rejected', 'submission rejected'],
       ['fail', 'submit-unknown', 'submit-unknown'],
     ];
     for (const [mode, lastState, message] of cases) {
       state.create = mode;
-      const dry = await run(['run', ctx.fresh, '--dry-run'], { cwd: project, env });
+      const name = writePlan(`plan-create-${mode}.json`, plan([{ id: 'a', source: 'a.md', target: `create-${mode}/a.md` }]));
+      const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
       const before = postsOf(state).length;
-      const real = await run(['run', ctx.fresh, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+      const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
       state.create = 'accept';
       expect(real.status, mode).toBe(1);
       expect(real.stderr, mode).toContain(message);
@@ -586,5 +609,127 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
       const listed = await run(['list'], { cwd: project, env });
       expect(listed.stdout, mode).toMatch(new RegExp(`${task}\\s+${lastState}\\s`));
     }
+  });
+
+  it('a target that an open task still owns is refused on a second run: nothing is sent twice', async () => {
+    const name = writePlan('plan-idem.json', plan([{ id: 'x', source: 'a.md', target: 'idem/x.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const first = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    expect(first.status).toBe(0);
+    const before = postsOf(state).length;
+    const second = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    expect(second.status).toBe(2);
+    expect(second.stderr).toContain('idem/x.md');
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('clean refuses a collected task whose paid answer is held, and deletes it only with --force', async () => {
+    const task = await submitPlan('plan-clean-held.json', plan([{ id: 'h', source: 'a.md', target: 'conf/clean.md' }]));
+    writeFileSync(join(project, 'conf/clean.md'), 'OTHER\n');
+    finish(lastBatch(), [answer('h__1', 'HELD-OUT')]);
+    await run(['collect', task, '--wait'], { cwd: project, env });
+    const refused = await run(['clean', task], { cwd: project, env });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('hold a paid answer');
+    const kept = await run(['collect', task], { cwd: project, env });
+    expect(kept.status).toBe(0);
+    const removed = await run(['clean', task, '--force'], { cwd: project, env });
+    expect(removed.status).toBe(0);
+  });
+
+  it('result lines the engine ignores are counted, and the first row for an item wins', async () => {
+    const task = await submitPlan('plan-lines.json', plan([
+      { id: 'a', source: 'a.md', target: 'lines/a.md' },
+      { id: 'b', source: 'b.md', target: 'lines/b.md' },
+    ]));
+    finish(lastBatch(), [
+      answer('a__1', 'FIRST'),
+      answer('a__1', 'SECOND'),
+      answer('a__9', 'OTHER-ATTEMPT'),
+      answer('zz__1', 'UNKNOWN'),
+    ]);
+    const out = await run(['collect', task, '--wait'], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(out.stdout).toContain('3 result lines ignored');
+    expect(out.stdout).toContain('a: delivered');
+    expect(out.stdout).toContain('b: failed (no result line)');
+    expect(readFileSync(join(project, 'lines/a.md'), 'utf8')).toBe('FIRST');
+  });
+
+  it('a tool call, an empty answer and a missing result line each fail their item and write no target', async () => {
+    const task = await submitPlan('plan-shapes.json', plan([
+      { id: 't', source: 'a.md', target: 'shape/t.md' },
+      { id: 'e', source: 'b.md', target: 'shape/e.md' },
+      { id: 'm', source: 'c.md', target: 'shape/m.md' },
+    ]));
+    finish(lastBatch(), [
+      { custom_id: 't__1', result: { type: 'succeeded', message: { content: [{ type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} }], stop_reason: 'end_turn' } } },
+      answer('e__1', '   '),
+    ]);
+    const out = await run(['collect', task, '--wait'], { cwd: project, env });
+    expect(out.stdout).toContain('t: failed (tool call instead of text)');
+    expect(out.stdout).toContain('e: failed (empty answer)');
+    expect(out.stdout).toContain('m: failed (no result line)');
+    expect(existsSync(join(project, 'shape/t.md'))).toBe(false);
+    expect(existsSync(join(project, 'shape/e.md'))).toBe(false);
+  });
+
+  it('every request carries the key named by batch.apiKeyEnv and the pinned anthropic-version; the key is never printed or stored', async () => {
+    const dir = join(tmp.dir, 'key-env');
+    mkdirSync(dir, { recursive: true });
+    const { file } = writeProfile(dir, { batch: { baseUrl: state.origin, wireApi: 'anthropic-batches', apiKeyEnv: 'OMC_TEST_BATCH_KEY' } });
+    const keyed = { ...env, OMC_PROVIDER_PROFILES_FILE: file, OMC_TEST_BATCH_KEY: 'sk-ant-api03-custom-key' };
+    const name = writePlan('plan-key.json', plan([{ id: 'k', source: 'a.md', target: 'key/k.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env: keyed });
+    const before = postsOf(state).length;
+    const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env: keyed });
+    expect(real.status).toBe(0);
+    const post = postsOf(state).slice(before)[0];
+    expect(post.headers['x-api-key']).toBe('sk-ant-api03-custom-key');
+    expect(post.headers['anthropic-version']).toBe('2023-06-01');
+    expect(real.stdout + real.stderr).not.toContain('sk-ant-api03-custom-key');
+    for (const record of recordsOf(tmp.dir)) expect(readFileSync(record, 'utf8')).not.toContain('sk-ant-api03-custom-key');
+  });
+
+  it('a missing key is refused before any request, and the message names the variable', async () => {
+    const name = writePlan('plan-nokey.json', plan([{ id: 'n', source: 'a.md', target: 'nokey/n.md' }]));
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const noKey = { ...env };
+    delete noKey.ANTHROPIC_API_KEY;
+    const before = postsOf(state).length;
+    const out = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env: noKey });
+    expect(out.status).toBe(3);
+    expect(out.stderr).toContain('ANTHROPIC_API_KEY is not set');
+    expect(postsOf(state).length).toBe(before);
+  });
+
+  it('collect refuses a task created with another key before any request, and never prints the key', async () => {
+    const other = { ...env, ANTHROPIC_API_KEY: 'sk-ant-api03-other-key' };
+    const before = state.hits.length;
+    const out = await run(['collect', ctx.taskA], { cwd: project, env: other });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain('created with another endpoint, wire or key');
+    expect(state.hits.length).toBe(before);
+    expect(out.stdout + out.stderr).not.toContain('sk-ant-api03-other-key');
+  });
+
+  it('collect refuses a task whose profile now names another batch.baseUrl, and sends nothing', async () => {
+    const dir = join(tmp.dir, 'pin-url');
+    mkdirSync(dir, { recursive: true });
+    const { file } = writeProfile(dir, { batch: { baseUrl: 'http://127.0.0.1:1', wireApi: 'anthropic-batches' } });
+    const before = state.hits.length;
+    const out = await run(['collect', ctx.taskA], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: file } });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain('created with another endpoint, wire or key');
+    expect(state.hits.length).toBe(before);
+  });
+
+  it('a profile without batch.wireApi is a configuration error: no default wire is selected', async () => {
+    const dir = join(tmp.dir, 'wire-none');
+    mkdirSync(dir, { recursive: true });
+    const { file } = writeProfile(dir, { batch: { baseUrl: state.origin } });
+    const out = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: file } });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain('batch.wireApi is not set');
   });
 });

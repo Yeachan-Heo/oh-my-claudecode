@@ -37,6 +37,13 @@ async function serveQueue(answers) {
   const server = createServer((req, res) => {
     hits.push(req.url);
     const next = answers.shift() ?? { status: 500, body: { type: 'error', error: { type: 'api_error', message: 'queue empty' } } };
+    if (next.breakBody) {
+      // Headers and the start of a body, then the connection drops: the body read fails after the answer began.
+      res.writeHead(next.status, { 'content-type': 'application/json', 'content-length': '1000' });
+      res.write('{"id":"msgbatch_');
+      setTimeout(() => req.socket.destroy(), 20);
+      return;
+    }
     res.writeHead(next.status, { 'content-type': 'application/json', ...(next.headers ?? {}) });
     res.end(JSON.stringify(next.body));
   });
@@ -132,5 +139,62 @@ describe('anthropic wire: refusals before any byte is sent, transient reads, and
     expect(hits[1]).toContain('after_id=b_2');
     expect(hits[2]).toContain('after_id=b_4');
     expect(listed.map((batch) => batch.remoteId)).toEqual(['b_1', 'b_2', 'b_3', 'b_4', 'b_5']);
+  });
+});
+
+describe('anthropic wire: definite refusals, retry limits and the list page cap', () => {
+  it('a 529 answer to create is a definite refusal: the overloaded API did not create the batch', async () => {
+    const { origin, hits } = await serveQueue([{ status: 529, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } }]);
+    const outcome = await client.submit({ baseUrl: origin, apiKey: 'k', requests: [] }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.definite).toBe(true);
+    expect(hits).toHaveLength(1);
+  });
+
+  it('a 500 answer to create is one request and an unknown outcome; creates are never retried inside the wire', async () => {
+    const { origin, hits } = await serveQueue([{ status: 500, body: { type: 'error', error: { type: 'api_error', message: 'internal' } } }]);
+    const outcome = await client.submit({ baseUrl: origin, apiKey: 'k', requests: [] }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.definite).toBe(false);
+    expect(hits).toHaveLength(1);
+  });
+
+  it('a 404 answer to a status read is one request: a client error is not retried', async () => {
+    const { origin, hits } = await serveQueue([{ status: 404, body: { type: 'error', error: { type: 'not_found_error', message: 'no batch' } } }]);
+    const outcome = await client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_9' }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(hits).toHaveLength(1);
+  });
+
+  it('a read that keeps answering 529 gives up after the retry limit and throws the transient error', async () => {
+    const overloaded = { status: 529, headers: { 'retry-after': '0' }, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } };
+    const { origin, hits } = await serveQueue([overloaded, overloaded, overloaded, overloaded, overloaded]);
+    const outcome = await client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_9' }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.transient).toBe(true);
+    expect(hits).toHaveLength(4);
+  });
+
+  it('a body that stops partway through a status read is read again inside the wire', async () => {
+    const { origin, hits } = await serveQueue([
+      { status: 200, breakBody: true },
+      { status: 200, body: { id: 'msgbatch_2', processing_status: 'ended', request_counts: {}, results_url: null } },
+    ]);
+    const got = await client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_2' });
+    expect(got.processingStatus).toBe('ended');
+    expect(hits).toHaveLength(2);
+  });
+
+  it('a list that stays inside the window for MAX_PAGES pages throws: a partial list cannot prove a match', async () => {
+    const T = Date.parse('2026-12-19T10:00:00Z');
+    const answers = Array.from({ length: 20 }, (_, i) => ({
+      status: 200,
+      body: { data: [{ id: `b_${i}`, created_at: new Date(T + 1000).toISOString() }], has_more: true },
+    }));
+    const { origin, hits } = await serveQueue(answers);
+    const outcome = await client.list({ baseUrl: origin, apiKey: 'k', notBefore: T }).then(() => null, (error) => error);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.message).toContain('more than 20 pages');
+    expect(hits).toHaveLength(20);
   });
 });
