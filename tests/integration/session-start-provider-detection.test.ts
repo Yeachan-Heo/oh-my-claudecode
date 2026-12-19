@@ -97,6 +97,20 @@ describe("SessionStart hooks: provider detection from the session model", () => 
       else expect(text).not.toContain("[MODEL ROUTING OVERRIDE");
     }, 20000);
 
+    // The loopback account-pool gateway is Anthropic only when every condition holds; each variant below must still announce.
+    it.each([
+      ["a marked account-pool gateway", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "41007", ANTHROPIC_BASE_URL: "http://127.0.0.1:41007" }, false],
+      ["a loopback URL without the marker", { ANTHROPIC_BASE_URL: "http://127.0.0.1:41007" }, true],
+      ["a gateway on another port", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "41007", ANTHROPIC_BASE_URL: "http://127.0.0.1:41008" }, true],
+      ["a gateway on localhost", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "41007", ANTHROPIC_BASE_URL: "http://localhost:41007" }, true],
+      ["a gateway over https", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "41007", ANTHROPIC_BASE_URL: "https://127.0.0.1:41007" }, true],
+      ["a port marker that is not a number", { OMC_ACCOUNT_POOL: "anthropic", OMC_ALLOW_LOOPBACK_PROXY_PORT: "x41007", ANTHROPIC_BASE_URL: "http://127.0.0.1:41007" }, true],
+    ])("%s", (_label, env, announces) => {
+      const text = context(entrypoint, { ANTHROPIC_MODEL: "claude-sonnet-4-6", ...env });
+      if (announces) expect(text).toContain("[MODEL ROUTING OVERRIDE");
+      else expect(text).not.toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
     it("the Bedrock flag announces the override whatever the model is", () => {
       expect(context(entrypoint, { CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_MODEL: "claude-sonnet-4-6" })).toContain("[MODEL ROUTING OVERRIDE");
     }, 20000);
