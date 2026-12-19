@@ -58,14 +58,52 @@ const identity = (pid) => ({ pid, start: startIdentity(pid) });
 // A record {pid, start} names a live process only while the pid is alive and its start identity is not another life.
 const lives = (record) => Boolean(record) && alive(record.pid) && !namesAnotherLife(record, startIdentity(record.pid));
 
-// Ends the process of a record: SIGTERM, up to TERM_WAIT_MS for it to go, then SIGKILL. A record that is not alive in its life is not signalled.
+// The server and the supervisor are started detached, so each leads a process group whose id is its pid. A server whose pid has gone (a
+// wrapper shell that did not exec the model) still names its group while a non-zombie process of the group runs: that is the model.
+// Linux reads /proc for the members; elsewhere the group counts as alive while kill(-pid, 0) succeeds.
+function groupAlive(pid) {
+  let names;
+  try {
+    names = readdirSync('/proc');
+  } catch {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (e) {
+      return Boolean(e && e.code === 'EPERM');
+    }
+  }
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+      // Fields after the command name: state, parent pid, process group.
+      const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (group === String(pid) && state !== 'Z') return true;
+    } catch { /* exited */ }
+  }
+  return false;
+}
+
+// A record names processes of this service: its leader lives in its life, or the group it leads still has members.
+const ours = (record) => Boolean(record) && (alive(record.pid) ? !namesAnotherLife(record, startIdentity(record.pid)) : groupAlive(record.pid));
+
+// Signals the group of a pid (the pid itself when it leads no group, as in a record written before the server was detached).
+function signalTree(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try { process.kill(pid, signal); } catch { /* gone */ }
+  }
+}
+
+// Ends the processes of a record: SIGTERM to its group, up to TERM_WAIT_MS for them to go, then SIGKILL. A record with nothing of this service alive is not signalled.
 function terminate(record) {
-  if (!lives(record)) return;
-  const send = (signal) => { try { process.kill(record.pid, signal); } catch { /* gone */ } };
-  send('SIGTERM');
+  if (!ours(record)) return;
+  signalTree(record.pid, 'SIGTERM');
   const end = Date.now() + TERM_WAIT_MS;
-  while (lives(record) && Date.now() < end) pause(50);
-  if (lives(record)) send('SIGKILL');
+  while (ours(record) && Date.now() < end) pause(50);
+  if (ours(record)) signalTree(record.pid, 'SIGKILL');
 }
 
 function writeAtomic(file, text) {
@@ -244,9 +282,11 @@ function supervise(profile, env) {
   const ts = readJson(pidFileOf(dir))?.ts ?? Date.now();
   const record = { runner: identity(process.pid), server: null, ready: false, ts };
   const save = () => writeAtomic(pidFileOf(dir), JSON.stringify(record));
+  // Detached: the server leads its own process group, so a start script that does not exec the model ends with the model (see groupAlive).
   const server = spawn(service.command, service.args, {
     cwd: service.cwd ?? undefined,
     env: executorEnv(env, { explicit: service.env, profile }),
+    detached: true,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let finished = false;
@@ -274,8 +314,8 @@ function supervise(profile, env) {
     if (stopping || finished) return;
     stopping = true;
     log.line(`stopping the server: ${note}`);
-    server.kill('SIGTERM');
-    killTimer = setTimeout(() => { try { server.kill('SIGKILL'); } catch { /* gone */ } }, TERM_WAIT_MS);
+    if (server.pid) signalTree(server.pid, 'SIGTERM');
+    killTimer = setTimeout(() => { if (server.pid) signalTree(server.pid, 'SIGKILL'); }, TERM_WAIT_MS);
   };
   if (server.pid) record.server = identity(server.pid);
   save();
@@ -337,7 +377,7 @@ async function status(profile, env) {
   return {
     healthy: await probe(profile.localService.healthUrl),
     supervisor: lives(record?.runner) ? 'running' : 'stopped',
-    server: lives(record?.server) ? 'running' : 'stopped',
+    server: ours(record?.server) ? 'running' : 'stopped',
     leases: existsSync(leasesOf(dir)) ? liveLeases(dir) : 0,
   };
 }

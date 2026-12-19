@@ -3,6 +3,8 @@
 // The built-in entries and their detection rules are in formatters.json, ported from opencode (MIT):
 // services/site/src/docs/content/br/formatters.mdx (behaviour and table) and
 // packages/core/src/formatter/builtins.ts (commands and detection). Opt-in: see scripts/post-tool-formatter.mjs.
+// Trust: a built-in whose detection finds a binary in the project (node_modules/.bin, vendor/bin) runs that binary, as the project's
+// own tooling would. Only the user config adds commands (see loadFormatterSetting).
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -30,28 +32,37 @@ function readJsonOrNull(path) {
   }
 }
 
-/**
- * The `formatter` key of the first config file that has one: the project file `config.json` in the state root of the project
- * (resolveOmcStateRoot, so a subdirectory of the project finds it too), then the user file `.omc-config.json` in the Claude
- * config directory. Undefined when neither file sets it.
- */
-export async function loadFormatterSetting(cwd) {
-  const root = await resolveOmcStateRoot(cwd);
-  for (const path of [join(root, 'config.json'), join(getClaudeConfigDir(), '.omc-config.json')]) {
-    const parsed = readJsonOrNull(path);
-    if (isPlainObject(parsed) && Object.hasOwn(parsed, 'formatter')) return parsed.formatter;
-  }
-  return undefined;
+function formatterKeyOf(path) {
+  const parsed = readJsonOrNull(path);
+  return isPlainObject(parsed) && Object.hasOwn(parsed, 'formatter') ? parsed.formatter : undefined;
 }
 
-/**
- * The effective formatter config: `false` (off), `true` (built-ins), or the object of named entries. A `formatter` key
- * chooses the entries only; whether any formatter runs is decided by OMC_FORMATTER=1 alone (scripts/post-tool-formatter.mjs).
- */
-export function formatterConfigFor(setting) {
+// The `formatter` key as a config: `false` (off), `true` (built-ins, also when the key is absent), or the object of named entries.
+function configOf(setting) {
   if (setting === undefined || setting === true) return true;
   if (isPlainObject(setting)) return setting;
   return false;
+}
+
+/**
+ * The effective formatter config: `false` (off), `true` (built-ins) or the object of named entries. The user file
+ * `.omc-config.json` in the Claude config directory is the only source of commands, environments and built-in overrides. The
+ * project file `config.json` in the state root of the project (resolveOmcStateRoot, so a subdirectory finds it too) may only
+ * switch off: `false` switches every formatter off, and `{ <built-in>: { disabled: true } }` switches one built-in off. Any other
+ * project value is ignored, so a cloned repository cannot start a command. Whether a formatter runs at all is decided by
+ * OMC_FORMATTER=1 (scripts/post-tool-formatter.mjs).
+ */
+export async function loadFormatterSetting(cwd) {
+  const root = await resolveOmcStateRoot(cwd);
+  const user = configOf(formatterKeyOf(join(getClaudeConfigDir(), '.omc-config.json')));
+  const project = formatterKeyOf(join(root, 'config.json'));
+  if (project === false || user === false) return false;
+  const disabled = BUILTINS.map((builtin) => builtin.name)
+    .filter((name) => isPlainObject(project) && isPlainObject(project[name]) && project[name].disabled === true);
+  if (disabled.length === 0) return user;
+  const config = user === true ? {} : { ...user };
+  for (const name of disabled) config[name] = { ...(isPlainObject(config[name]) ? config[name] : {}), disabled: true };
+  return config;
 }
 
 function stringList(value) {
