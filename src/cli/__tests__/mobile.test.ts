@@ -92,7 +92,8 @@ describe('omc mobile', () => {
       const code = await runMobileEnable({ scope: 'user' });
 
       expect(code).toBe(0);
-      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ other: { command: 'node', args: ['x.js'] }, mobile: MOBILE_ENTRY });
+      // The registry adds the startup timeout that an npx launcher entry gets.
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ other: { command: 'node', args: ['x.js'] }, mobile: { ...MOBILE_ENTRY, timeout: 15 } });
       expect(claudeCalls()).toEqual([]);
     });
 
@@ -126,7 +127,7 @@ describe('omc mobile', () => {
       const code = await runMobileEnable({ scope: 'user', force: true });
 
       expect(code).toBe(0);
-      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ mobile: MOBILE_ENTRY });
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ mobile: { ...MOBILE_ENTRY, timeout: 15 } });
     });
 
     it('refuses a second user-scope enable without --force and keeps the registry as it was', async () => {
