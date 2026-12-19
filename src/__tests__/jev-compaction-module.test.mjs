@@ -697,15 +697,22 @@ describe('jev-compaction module: active compaction', () => {
     for (const line of ['.aws/credentials', '.config/gh/hosts.yml', '.ssh/deploy_key', 'cat .aws/credentials', 'cat .config/gh/hosts.yml', 'cat .ssh/deploy_key']) {
       expect(omitSecretLines(`ok\n${line}`, [])).toBe('ok\n[line omitted: secret path]');
     }
-    expect(sentInputJson({ file_path: '.config/gh/hosts.yml' }, [])).toBe('{"file_path":"[line omitted: secret path]"}');
+    expect(sentInputJson({ file_path: '.config/gh/hosts.yml' }, [], 1000)).toBe('{"file_path":"[line omitted: secret path]"}');
   });
 
   it('masks a quoted -u or --user value of a Bash command as sent: the value is read before the quotes are escaped', () => {
     for (const command of ['curl -u "alice:shortsecret" https://host', 'curl --user "alice:shortsecret" https://host']) {
-      const sent = maskSecrets(sentInputJson({ command }, []));
+      const sent = maskSecrets(sentInputJson({ command }, [], 1000));
       expect(sent).toContain('alice:***');
       expect(sent).not.toContain('shortsecret');
     }
+  });
+
+  it('cuts a long input string to the characters the caller keeps before it is masked, so a 2 MB command is sent at a bounded size', () => {
+    const sent = sentInputJson({ command: `curl -u "alice:shortsecret" https://host ${'x '.repeat(1_000_000)}` }, [], 21_200);
+    expect(sent.length).toBeLessThan(60_000);
+    expect(sent).toContain('alice:***');
+    expect(sent).not.toContain('shortsecret');
   });
 
   it('recognizes a renamed copy of a secret file (a prefix or a copy suffix), never a public key or a code identifier', async () => {
