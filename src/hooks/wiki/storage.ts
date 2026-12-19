@@ -325,6 +325,7 @@ export function serializePage(page: WikiPage): string {
     ...(fm.lifecycle_reason ? [`lifecycle_reason: "${escapeYamlString(fm.lifecycle_reason)}"`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
+    ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
     ...(fm.extra ?? []),
   ].join('\n');
 
