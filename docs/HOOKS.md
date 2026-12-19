@@ -277,6 +277,37 @@ The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2
 
 Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
 
+### Tool pruning (`scripts/lib/toolprune.mjs`)
+
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+
+A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
+
+- `omc toolprune status` shows the mode and whether the project is quiet (read only).
+- `omc toolprune propose` lists the proposal (needs `propose` or `apply`).
+- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the project (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
+- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in `.omc/state/toolprune.json`. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
+- At `SessionStart`, mode `apply` writes the proposal once the project has been quiet for the window, and adds one line that names the number of tools and the restore command. Mode `propose` and unset write nothing.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `OMC_TOOLPRUNE` | (unset, off) | `propose` lists the unused tools; `apply` also writes them at `SessionStart`. Any other value is off. |
+| `OMC_TOOLPRUNE_SESSIONS` | `5` | Sessions of the project looked back over (positive integer; other values use the default). |
+| `OMC_TOOLPRUNE_MIN_CALLS` | `20` | Calls a session needs to count (positive integer; other values use the default). |
+| `OMC_TOOLPRUNE_QUIET_MINUTES` | `60` | Minutes with no active session of the project before `SessionStart` writes (positive integer; other values use the default). |
+
+The thresholds come from the TokenEconomizer README (MIT). The probe of the token saving (`scripts/probe-toolprune.mjs`) needs a logged-in Claude Code session and is run by the owner before `apply` is recommended.
+
+### Temp file tracking (`OMC_TEMP_CLEANUP`)
+
+Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
+
+- `track` only records.
+- `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
+- `omc tmp status`, `omc tmp dry-run` and `omc tmp clean` show or delete the tracked files on demand; `omc tmp forget <path>` stops tracking a file and keeps it.
+
+With the switch unset, nothing is tracked and the session-end outcome has no `tempCleanup` entry.
+
 ### InstructionsLoaded
 
 Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
@@ -346,7 +377,7 @@ Fires when Claude finishes a response.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
-| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift | 3s |
+| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
@@ -355,6 +386,16 @@ The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWar
 To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
+
+#### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
+
+Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
+
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
 
 ### SessionEnd
 
@@ -781,7 +822,7 @@ Hooks of sessions and `omc team` workers that run on an alternative provider (se
 - **Named residuals** (not refused; the guard does not read the syntax): a program name taken from a variable or a substitution (`$CMD -9 -1`); a program after a wrapper option that takes an argument; a body built by an expansion and run by a nested shell, an interpreter, `xargs` or `find` (`bash -c "$T go"`, `python3 "$f"`, `xargs bash -c`); a pipe into a shell whose text is built from pieces (`printf '%s%s\n' pri ntenv | xargs -I % sh -c %`); an extglob group that spells a stop word (`k@(ill) -9 -1` run under `bash -O extglob -c` or after `shopt -s extglob`, and `/bin/k@(ill) 1`): the guard reads no extglob operator (`@(...)`, `?(...)`, `*(...)`, `+(...)`, `!(...)`) and splits the text on the parentheses before any glob reading, so the word holds no stop word and Bash expands it to `kill`; a glob member outside the group is read by the glob rule and may still be refused.
 - **Error text out of the rescue command**: the guard reads stop and environment words anywhere in a command, quotes included, so the error line of a check run must not stand in the consultation command: a line such as `Cannot set properties of undefined` would make the guard refuse the prescribed command, the consultation would not run, and the gate would keep denying check runs. The rescue hook therefore writes the question of the consultation (the redacted error line included) to `<state dir>/rescue/<signature>.question.txt`, and the prescribed command is `provider-advisor < "<that file>"`: the advisor reads its question from stdin when it gets no argument. The command holds only the advisor name, the flags of the session and the file path; the guard's rules are unchanged. If the file cannot be written, the question goes in the command without the error line (`no error text`), so the consultation still runs.
 - **Variables the hooks read from the session env block**: `OMC_PROVIDER`, `OMC_PROVIDER_GUARD`, `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_TASK_ID`, `OMC_PROVIDER_MAX_TOOL_CALLS`, `OMC_PROVIDER_RESCUE`, `OMC_PROVIDER_RESCUE_THRESHOLD`, `OMC_PROVIDER_RESCUE_ADVISOR_LIMIT`, `OMC_PROVIDER_ADVISOR_COMMAND`, `OMC_PROVIDER_ADVISOR_MODEL`, `OMC_PROVIDER_PROFILES_FILE` (the rescue hook loads the profile to check the advisor model), `OMC_PROVIDER_ADVISOR_JOURNAL` and `OMC_PROVIDER_ADVISOR_INPUT` (the rescue hook builds the consultation command from them), `OMC_PROVIDER_FILE_ROOT` (base for the file tools, otherwise `OMC_TEAM_WORKTREE_PATH`).
-- **Related opt-in variables outside the provider hooks**: `OMC_PROVIDER_MODEL_PREFIXES` (read by `pre-tool-enforcer.mjs`: model ids with a listed prefix and a context suffix such as `[1m]` pass the forceInherit model gate for a non-Claude provider; unset = unchanged) and `OMC_ALLOW_LOOPBACK_PROXY_PORT` (read by `src/config/models.ts`: one explicit loopback port accepted as `ANTHROPIC_BASE_URL`; unset = unchanged). The provider session settings set both; see `docs/PROVIDER-WORKERS.md`.
+- **Related opt-in variables outside the provider hooks**: `OMC_PROVIDER_MODEL_PREFIXES` (read by `pre-tool-enforcer.mjs`: model ids with a listed prefix and a context suffix such as `[1m]` pass the forceInherit model gate for a non-Claude provider; unset = unchanged) and `OMC_ALLOW_LOOPBACK_PROXY_PORT` (read by `src/config/models.ts`: one explicit loopback port accepted as `ANTHROPIC_BASE_URL`; unset = unchanged). The provider session settings set both; see `docs/PROVIDER-WORKERS.md`. `OMC_ACCOUNT_POOL` is set by the account session launcher: with the loopback port it marks the gateway as Anthropic, and without `OMC_PROVIDER` it turns the Bash guard on in its credential-only scope (`OMC_ACCOUNTS_GUARD`).
 - **Advisor command called by the rescue hook**: `provider-advisor.cjs` is a command, not a hook. Its behaviour changes only through opt-in switches that are off by default: `OMC_PROVIDER_ADVISOR_INPUT=1` (shaped input and verdict mode with `OMC_PROVIDER_ADVISOR_PROTOCOL`), `OMC_PROVIDER_ADVISOR_JOURNAL=1` (consultation journal, with the required `--event` parameter) and `OMC_PROVIDER_ADVISOR_LIMIT=1` (consultation limit and top-model queue). Without them a consultation is a plain call that prints the answer of the advisor model; with the journal on, the command printed in the rescue package carries `--event test-failure --failure-no N`, and with the shaped input on its question is written with the `DECISION` field. See `docs/PROVIDER-WORKERS.md`.
 
 ---
@@ -1182,3 +1223,15 @@ Each matching notification then starts one extra node process, so add it only if
 **Legacy state files.** A workflow counts as active when its session-scoped `state/sessions/<session>/<mode>-state.json` is active. A legacy `state/<mode>-state.json` that is not session-scoped counts only if it was written in the last two hours, so a run killed mid-workflow does not keep the pane busy for later sessions.
 
 **`omc adapt` reads the bridge state.** `omc adapt herdr <op>` and `omc adapt openclaw <op>` print read-only evidence about the two targets, with the ops `probe`, `status`, `envelope` and `doctor`; `--json` prints JSON. For herdr they show the gate, the pane environment, the last seq and the authority records (one per pane); `doctor` lists the checks that the bridge needs. The command writes nothing. It is off unless `OMC_ADAPT=1`: without it every op exits with code 2 and a message that names the switch, and nothing is read. Any other target or op also exits with code 2.
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
+
+## Scripted Cron and Plan Switches
+
+Both features are off unless their variable is set; the command is not registered otherwise.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
+| `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
