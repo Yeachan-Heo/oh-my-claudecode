@@ -116,9 +116,13 @@ Fires when the user submits a prompt.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |
-| `skill-injector.mjs` | Injects skill prompts | 30s outer host fuse; 12s trusted Worker limit |
+| `skill-injector.mjs` | Injects skill prompts and, when its switches are set, the top-of-mind block (see below) | 30s outer host fuse; 12s trusted Worker limit |
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
+
+The top-of-mind block is added by `skill-injector.mjs`, first in its output. It adds nothing unless one of its sources is set. `OMC_TOP_OF_MIND_TEXT` and `OMC_TOP_OF_MIND_FILE` (a leading `~/` is expanded) give the text; the text comes first, then the file. `OMC_TOP_OF_MIND_DIRECTIVES=1` adds the `priority: "high"` user directives of the project memory. `OMC_TOP_OF_MIND_MAX_CHARS` (default 4000, at most 9500, smaller values than 54 fall back to the default) limits the whole block, frame included. The host caps each `additionalContext` field at 10 000 characters, and the learned skills of the same prompt share that field, so the block gets at most 9500 minus their length (they are at most 3000 characters). A longer block is cut at a character boundary and ends with `[top-of-mind truncated]`.
+
+Cost: the host keeps each injected block in the conversation, so every turn adds one copy. The size of the cost is the block size times the number of turns until the next compaction; with the default 4000 characters, 100 turns add about 400 000 characters of context. The hook also runs on turns that come from `/loop`, background subagents and messages of another session. It adds no process and no hook entry: the block is built inside `skill-injector.mjs` (`hook-process-budget.test.ts` keeps two node processes per prompt). `DISABLE_OMC=1` turns it off, and so does `OMC_SKIP_HOOKS=skill-injector`; `OMC_SKIP_HOOKS=top-of-mind` turns off the block only.
 
 The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 
@@ -197,6 +201,10 @@ Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` n
 - **Startup.** The latest plan of the project is offered once per session (marker `state/sessions/<session>/plan-reminded`), after the handoff block and before the advisories. The sources, in order: the active `boulder.json` plan, the plan of the last pointer, the newest file in `.omc/plans`, the newest file in a configured plans directory inside the project. The shared directory is read only through a pointer. The block is up to 1800 characters with the plan content (a longer plan keeps its headings and its beginning), or the pointer alone when that does not fit. A plan older than 14 days gives the pointer only. A plan the same session wrote is not offered.
 - **Clear.** Only the pointer (path, title, modification time, up to 300 characters, no content), and only for a plan changed within `OMC_PLAN_REMINDER_CLEAR_HOURS` (default 12).
 - **Refusals.** `compact` and `resume` sources give nothing; the marker is written only once the final context carries the block. The 300 ms source deadline and the start budget apply.
+
+### Project registers start line (`scripts/lib/project-registers.mjs`)
+
+Opt-in with `OMC_PROJECT_REGISTERS=1` (off by default). The SessionStart context gets a `<project-registers>` block with up to two lines: `Designs on branch <branch>: N revisions, latest <file>` (the revisions under `<state root>/designs/` whose frontmatter names the current branch) and `Open issues: N (k critical, m high)` (from `<state root>/ISSUES.md`). A line is left out when its register has no entry. The two lines stay within 440 bytes; when they do not, the designs line is dropped. The block is fitted after the advisories and before the workspace layout block, through the shared start budget (`OMC_SESSION_START_CONTEXT_BUDGET`), so it never pushes out the restore or an advisory that fits. The `design-lineage` and `issues` skills write the registers.
 
 ### PermissionRequest
 

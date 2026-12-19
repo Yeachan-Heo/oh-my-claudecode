@@ -97,7 +97,7 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
     const referenceDoc = readFileSync(join(__dirname, '..', '..', 'docs', 'REFERENCE.md'), 'utf-8');
 
     expect(hooksDoc).toContain('| `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |');
-    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts | 30s outer host fuse; 12s trusted Worker limit |');
+    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts and, when its switches are set, the top-of-mind block (see below) | 30s outer host fuse; 12s trusted Worker limit |');
     expect(hooksDoc).toContain('A command that never reaches `run.cjs` can consume its full 30s outer fuse.');
     expect(referenceDoc).toContain('| **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`');
     expect(referenceDoc).toContain('30s outer fuse per command; 8s, 12s trusted Worker limits');
