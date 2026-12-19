@@ -129,22 +129,30 @@ describe('resolveHeadroomLaunch', () => {
 
   const apiKeyEnv = { OMC_HEADROOM: '1', ANTHROPIC_API_KEY: 'test-key' };
 
-  it('refuses without the OMC_HEADROOM=1 switch', async () => {
-    writeState(process.pid, 18787);
+  /** Starts a running fake proxy and points the pidfile at it, so only the gate under test can refuse. */
+  async function runningProxy(): Promise<void> {
+    const port = await freePort();
+    const proxy = await startFakeProxy(port);
+    proxies.push(proxy);
+    writeState(proxy.pid as number, port);
+  }
+
+  it('refuses without the OMC_HEADROOM=1 switch, even when every other input is valid and the proxy runs', async () => {
+    await runningProxy();
     const result = await resolveHeadroomLaunch({ ANTHROPIC_API_KEY: 'test-key' });
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, message: expect.stringContaining('OMC_HEADROOM=1') });
   });
 
-  it('refuses when ANTHROPIC_BASE_URL is already set', async () => {
-    writeState(process.pid, 18787);
+  it('refuses when ANTHROPIC_BASE_URL is already set, even when the proxy runs', async () => {
+    await runningProxy();
     const result = await resolveHeadroomLaunch({ ...apiKeyEnv, ANTHROPIC_BASE_URL: 'https://x.example' });
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, message: expect.stringContaining('ANTHROPIC_BASE_URL') });
   });
 
-  it('refuses a subscription login: no ANTHROPIC_API_KEY in the environment', async () => {
-    writeState(process.pid, 18787);
+  it('refuses a subscription login: no ANTHROPIC_API_KEY in the environment, even when the proxy runs', async () => {
+    await runningProxy();
     const result = await resolveHeadroomLaunch({ OMC_HEADROOM: '1' });
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, message: expect.stringContaining('ANTHROPIC_API_KEY') });
   });
 
   it('refuses when the proxy is not running (no pidfile, or a dead pid)', async () => {
