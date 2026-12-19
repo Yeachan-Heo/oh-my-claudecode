@@ -237,6 +237,12 @@ describe('git-guardrails hook', () => {
     ['{ ! git push; }', 'git push'],
     ['{ { A=1 git push; }; }', 'git push'],
     ['time { A=1 git reset --hard; }', 'git reset --hard'],
+    // The repetition of skipPrefix: a keyword and an assignment alternate before the command word. Each row needs the second pass.
+    ['{ ! A=1 git push; }', 'git push'],
+    ['! A=1 git push', 'git push'],
+    ['if A=1 git push; then :; fi', 'git push'],
+    // An assignment before `!` is skipped as a prefix too: an over-block, kept as a block (no allow replaces it).
+    ['A=1 ! git push', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
@@ -790,6 +796,7 @@ describe('git-guardrails hook', () => {
     'function f { echo ok; }; f',
     'git status',
     '{ A=1 git status; }',
+    '{ if A=1 git status; then :; fi; }',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
     'echo "git push"',
