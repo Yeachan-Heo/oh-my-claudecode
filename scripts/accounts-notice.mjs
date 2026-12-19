@@ -9,7 +9,7 @@
 // are written or printed: no token, key, key path or label.
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeText, changesOf, cursorAfter, readJournal, unseenChanges } from './lib/accounts-view.mjs';
@@ -18,6 +18,9 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GATEWAY_START_MS = 25_000;
+// After a failed restart the hook does not start the gateway again for this long: each prompt would otherwise wait for GATEWAY_START_MS.
+const GATEWAY_RETRY_MS = 60_000;
+const GATEWAY_RESTART_FAILED = 'gateway-restart-failed';
 const FAILURE_DETAIL_MAX = 500;
 const WORKER_ID_MAX = 200;
 const ERROR_CODE_RE = /^[a-z_]{1,40}$/;
@@ -45,6 +48,10 @@ function writeCursor(dir, file, cursor) {
   writeFileSync(tmp, `${JSON.stringify(cursor)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
 }
+
+const GATEWAY_DOWN_TEXT = 'The account gateway is not running and could not be restarted.';
+// True when the last restart failed less than GATEWAY_RETRY_MS ago (the stamp file is written by the failed start).
+const recentRestartFailure = (stamp, now) => { try { return now - statSync(stamp).mtimeMs < GATEWAY_RETRY_MS; } catch { return false; } };
 
 // Starts the gateway with the profile of the session. provider-proxy.mjs start is idempotent and keeps the fixed port.
 function startGateway(env) {
@@ -116,8 +123,17 @@ function main() {
     const { readClient } = require('./provider/lib/proxy-state.cjs');
     const dir = gatewayDirOf(env, accountsDir);
     if (!readClient(dir)) {
-      const restarted = startGateway(env) && readClient(dir) !== null;
-      lines.push(restarted ? 'The account gateway was restarted.' : 'The account gateway is not running and could not be restarted.');
+      const stamp = join(accountsDir, GATEWAY_RESTART_FAILED);
+      if (recentRestartFailure(stamp, now)) {
+        lines.push(GATEWAY_DOWN_TEXT);
+      } else {
+        const restarted = startGateway(env) && readClient(dir) !== null;
+        try {
+          if (restarted) rmSync(stamp, { force: true });
+          else writeFileSync(stamp, `${new Date(now).toISOString()}\n`, { mode: 0o600 });
+        } catch { /* the next prompt may try again */ }
+        lines.push(restarted ? 'The account gateway was restarted.' : GATEWAY_DOWN_TEXT);
+      }
     }
   }
 
@@ -126,10 +142,12 @@ function main() {
   const cursorFile = join(cursorDir, session);
   const cursor = readCursor(cursorFile);
   for (const change of unseenChanges(changes, cursor)) lines.push(changeText(change));
-  const next = cursorAfter(changes);
-  if (next && (!cursor || cursor.t !== next.t || cursor.n !== next.n)) writeCursor(cursorDir, cursorFile, next);
-
+  // The notice is printed before the cursor is written: a cursor that cannot be written makes the change show again, it does not hide the notice.
   if (lines.length > 0) process.stdout.write(`${JSON.stringify({ continue: true, systemMessage: lines.join('\n') })}\n`);
+  const next = cursorAfter(changes);
+  if (next && (!cursor || cursor.t !== next.t || cursor.n !== next.n)) {
+    try { writeCursor(cursorDir, cursorFile, next); } catch { /* the change may be shown again */ }
+  }
 }
 
 main();

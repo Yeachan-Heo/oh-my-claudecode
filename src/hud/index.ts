@@ -601,7 +601,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
-      accountPool: accountsDir ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
+      // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
+      accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

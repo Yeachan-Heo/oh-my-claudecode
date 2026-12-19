@@ -154,8 +154,10 @@ try {
 if (!source) console.error(`provider-accounts-launch: settings copy of this session: ${copy}`);
 
 const args = [...argv];
+// Without --settings the copy flag goes before a `--` terminator: after it, claude reads --settings as prompt text and the session loses the gateway.
+const terminator = argv.indexOf('--');
 if (at >= 0) args[at + 1] = copy;
-else args.push('--settings', copy);
+else args.splice(terminator < 0 ? args.length : terminator, 0, '--settings', copy);
 
 // The copy of a session without --settings goes when the child ends; a background start keeps it (the session may read it later). A child that never
 // started leaves no session behind, so its copy goes in every case.
