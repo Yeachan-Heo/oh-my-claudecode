@@ -22,7 +22,6 @@ import {
   splitLines,
   type Op,
 } from '../../scripts/lib/edit-apply.mjs';
-import { unseenLines } from '../../scripts/lib/hashline-state.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
@@ -60,7 +59,6 @@ const UTF8_BOM = '\uFEFF';
 interface Plan {
   path: string;
   real: string;
-  eol: string;
   /** The text without a leading BOM; `bom` says whether the file had one, and writePlans puts it back. */
   before: string;
   after: string | null;
@@ -103,11 +101,29 @@ function readTarget(path: string): { real: string; text: string; bom: boolean; s
     throw new EditError('invalid_utf8', `${path} is not UTF-8 text`);
   }
   const bom = decoded.startsWith(UTF8_BOM);
-  return { real, text: bom ? decoded.slice(1) : decoded, bom, snapshot };
+  const text = bom ? decoded.slice(1) : decoded;
+  if (mixedLineEndings(text)) {
+    throw new EditError('parse', `${path} has mixed line endings (CRLF and LF); edit it by another means`);
+  }
+  return { real, text, bom, snapshot };
 }
 
-function eolOf(content: string): string {
-  return content.includes('\r\n') ? '\r\n' : '\n';
+// A file whose line endings are mixed is refused: writing it back would give every line the one ending of the first line.
+function mixedLineEndings(text: string): boolean {
+  const crlf = text.split('\r\n').length - 1;
+  const lf = text.split('\n').length - 1;
+  return crlf > 0 && crlf < lf;
+}
+
+// A line shown in an error is cut to this many characters, so one minified line cannot fill the reply.
+const SHOWN_LINE_MAX = 300;
+const shownLine = (line: string): string => (line.length > SHOWN_LINE_MAX ? `${line.slice(0, SHOWN_LINE_MAX)}…` : line);
+
+// The anchor lines (1-based) longer than 2000 characters: a Read cuts such a line, so the model cannot have seen it whole.
+const LONG_LINE = 2000;
+function unseenLines({ text, lines }: { text: string; lines: number[] }): number[] {
+  const all = splitLines(text).lines;
+  return lines.filter((n) => (all[n - 1] ?? '').length > LONG_LINE);
 }
 
 // The lines around the anchors of the edit, for the model to retry with the current tag and no extra read.
@@ -116,8 +132,8 @@ function staleMessage(path: string, current: string, lines: string[], anchors: S
   for (const anchor of anchors) {
     for (let n = Math.max(1, anchor - 3); n <= Math.min(lines.length, anchor + 3); n++) shown.add(n);
   }
-  const rows = [...shown].sort((x, y) => x - y).map((n) => `${n}:${lines[n - 1]}`);
-  return `${path} changed since it was read. Current tag: [${path}#${current}]\n${rows.join('\n')}`;
+  const rows = [...shown].sort((x, y) => x - y).map((n) => `${n}:${shownLine(lines[n - 1])}`);
+  return capToolText(`${path} changed since it was read. Current tag: [${path}#${current}]\n${rows.join('\n')}`, 4000);
 }
 
 // The lines (1-based) that the operations name: the lines they change, and the lines on either side of an insert.
@@ -137,13 +153,25 @@ function anchorsOf(ops: Op[], count: number): Set<number> {
 }
 
 const HEADING = /^(#{1,6})\s/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
-// A markdown block: the heading on the line, down to the next heading of the same or a higher level.
+// A markdown block: the heading on the line, down to the next heading of the same or a higher level. A line inside a fenced code
+// block is code, not a heading.
 function markdownBlock(lines: string[], line: number): { a: number; b: number } {
   const level = HEADING.exec(lines[line - 1])?.[1].length ?? 0;
   if (level === 0) throw new EditError('ambiguous_boundary', `line ${line} is not a markdown heading`);
   let end = lines.length;
+  let fence: string | null = null;
   for (let i = line; i < lines.length; i++) {
+    const fenceMarker = FENCE.exec(lines[i])?.[1];
+    if (fence === null && fenceMarker !== undefined) {
+      fence = fenceMarker;
+      continue;
+    }
+    if (fence !== null) {
+      if (fenceMarker !== undefined && fenceMarker[0] === fence[0] && fenceMarker.length >= fence.length) fence = null;
+      continue;
+    }
     const next = HEADING.exec(lines[i])?.[1].length ?? 0;
     if (next > 0 && next <= level) {
       end = i;
@@ -201,11 +229,10 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
   const parsed = parseHashline(body);
   const target = readTarget(path);
   const current = snapshotTag(target.text);
-  const { lines, trailingNewline } = splitLines(target.text);
+  const source = splitLines(target.text);
   const plan: Plan = {
     path,
     real: target.real,
-    eol: eolOf(target.text),
     before: target.text,
     after: null,
     bom: target.bom,
@@ -213,15 +240,15 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
     remove: parsed.rem,
     moveTo: null,
   };
-  const anchors = anchorsOf(parsed.ops, lines.length);
-  if (current !== tag) throw new EditError('stale_tag', staleMessage(path, current, lines, anchors));
+  const anchors = anchorsOf(parsed.ops, source.lines.length);
+  if (current !== tag) throw new EditError('stale_tag', staleMessage(path, current, source.lines, anchors));
   const unseen = unseenLines({ text: target.text, lines: [...anchors] });
   if (unseen.length > 0) {
     throw new EditError('unseen_lines', `lines ${unseen.join(', ')} of ${path} are longer than 2000 characters, which a read cuts; edit them by another means`);
   }
   // A pure rename (MV alone) changes no content: the file keeps its text and only moves.
   if (!parsed.rem && (parsed.ops.length > 0 || parsed.mv === null)) {
-    plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), trailingNewline);
+    plan.after = joinLines(applyOps(source.lines, await resolveBlocks(path, target.text, parsed.ops)), source);
   }
   if (parsed.mv !== null) plan.moveTo = destinationOf(parsed.mv);
   return plan;
@@ -230,12 +257,11 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
 function planFind(body: string[]): Plan {
   const parsed = parseFind(body);
   const target = readTarget(parsed.path);
-  const { lines, trailingNewline } = splitLines(target.text);
-  const after = joinLines(applyOps(lines, compileFind(lines, parsed)), trailingNewline);
+  const source = splitLines(target.text);
+  const after = joinLines(applyOps(source.lines, compileFind(source.lines, parsed)), source);
   return {
     path: parsed.path,
     real: target.real,
-    eol: eolOf(target.text),
     before: target.text,
     after,
     bom: target.bom,
@@ -273,6 +299,7 @@ function destinationOf(path: string): string {
 async function prepare(input: string): Promise<Plan[]> {
   const plans: Plan[] = [];
   const seen = new Set<string>();
+  // MV targets are compared case-folded: on a case-insensitive file system C.txt and c.txt are one file.
   const destinations = new Set<string>();
   for (const section of parseInput(input)) {
     const plan = section.format === 'find' ? planFind(section.body) : await planHashline(section.path, section.tag, section.body);
@@ -282,10 +309,11 @@ async function prepare(input: string): Promise<Plan[]> {
   }
   for (const plan of plans) {
     if (plan.moveTo === null) continue;
-    if (destinations.has(plan.moveTo) || seen.has(plan.moveTo)) {
+    const folded = plan.moveTo.toLowerCase();
+    if (destinations.has(folded) || [...seen].some((path) => path.toLowerCase() === folded)) {
       throw new EditError('path', `MV target ${plan.moveTo} is also named by another section`);
     }
-    destinations.add(plan.moveTo);
+    destinations.add(folded);
   }
   return plans;
 }
@@ -316,8 +344,8 @@ function regionOf(before: string, after: string): { before: string; after: strin
   const { head, tail } = changeBounds(a, b);
   const from = Math.max(0, head - 3);
   return {
-    before: a.slice(from, Math.min(a.length, a.length - tail + 3)).join('\n'),
-    after: b.slice(from, Math.min(b.length, b.length - tail + 3)).join('\n'),
+    before: capToolText(a.slice(from, Math.min(a.length, a.length - tail + 3)).map(shownLine).join('\n'), 2000),
+    after: capToolText(b.slice(from, Math.min(b.length, b.length - tail + 3)).map(shownLine).join('\n'), 2000),
   };
 }
 
@@ -370,15 +398,29 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
 
 // Writes each changed file in place of its old one, keeping its mode, owner and BOM. The snapshot taken at the read refuses a file
 // that changed since.
+// A write error names the files that were already written: the validation passed for all of them, so they cannot be rolled back here.
 function writePlans(plans: Plan[]): void {
-  for (const plan of plans) {
-    if (plan.after === null) continue;
-    const body = plan.eol === '\r\n' ? plan.after.replace(/\n/g, '\r\n') : plan.after;
-    atomicReplaceUserFileSync(plan.real, (plan.bom ? UTF8_BOM : '') + body, plan.snapshot);
-  }
-  for (const plan of plans) {
-    if (plan.remove) unlinkSync(plan.real);
-    if (plan.moveTo !== null) renameSync(plan.real, plan.moveTo);
+  const written: string[] = [];
+  const fail = (error: unknown): never => {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(written.length > 0 ? `${message}; written before the failure: ${written.join(', ')}` : message);
+  };
+  try {
+    for (const plan of plans) {
+      if (plan.after === null) continue;
+      atomicReplaceUserFileSync(plan.real, (plan.bom ? UTF8_BOM : '') + plan.after, plan.snapshot);
+      written.push(plan.path);
+    }
+    for (const plan of plans) {
+      if (plan.remove) unlinkSync(plan.real);
+      if (plan.moveTo !== null) {
+        if (occupied(plan.moveTo)) throw new EditError('path', `MV target appeared after the check: ${plan.moveTo}`);
+        renameSync(plan.real, plan.moveTo);
+        written.push(`${plan.path} -> ${plan.moveTo}`);
+      }
+    }
+  } catch (error) {
+    fail(error);
   }
 }
 
