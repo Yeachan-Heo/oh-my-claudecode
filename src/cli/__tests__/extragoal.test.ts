@@ -267,16 +267,41 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
-  it('passes at most 100000 bytes of prompt to the provider for a 300 KB diff', () => {
+  it('refuses a 300 KB diff with exit 14, names the omitted file, and calls no provider', () => {
     withRepo((root, binDir, scratch) => {
       const big = Array.from({ length: 30_000 }, (_, i) => `row ${i} ${'x'.repeat(4)}`).join('\n') + '\n';
       writeRepoFile(root, 'src/big.txt', big);
       git(root, 'add', '-A');
       git(root, 'commit', '-q', '-m', 'big');
-      const bytesFile = join(scratch, 'bytes.txt');
-      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_BYTES: bytesFile });
-      expect(result.status).toBe(0);
-      expect(Number(readFileSync(bytesFile, 'utf8'))).toBeLessThanOrEqual(100_000);
+      const calls = join(scratch, 'calls.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_CALLS: calls });
+      expect(result.status).toBe(14);
+      expect(result.stderr).toContain('src/big.txt');
+      expect(existsSync(calls)).toBe(false);
+      expect(existsSync(join(root, BRANCH_STATE))).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses a branch with one file over the per-file diff budget and approves once OMC_PROVIDER_ADVISOR_CAP_DIFF_FILE raises it', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, 'src/wide.txt', Array.from({ length: 2_000 }, (_, i) => `wide row ${i} ${'y'.repeat(8)}`).join('\n') + '\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'wide');
+      const calls = join(scratch, 'calls.txt');
+      const refused = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_CALLS: calls });
+      expect(refused.status).toBe(14);
+      expect(refused.stderr).toContain('src/wide.txt');
+      expect(existsSync(calls)).toBe(false);
+      const approved = review(root, binDir, [], { FAKE_MODE: 'go', OMC_PROVIDER_ADVISOR_CAP_DIFF_FILE: '100000' });
+      expect(approved.status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS * 2);
+
+  it('approves a branch that deletes a file, the deletion being shown under its name', () => {
+    withRepo((root, binDir) => {
+      git(root, 'rm', '-q', 'README.md');
+      git(root, 'commit', '-q', '-m', 'drop readme');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
     });
   }, REVIEW_TIMEOUT_MS);
 
@@ -306,16 +331,16 @@ describe('omc extragoal review, later rounds and secret waiver', () => {
     });
   }, REVIEW_TIMEOUT_MS * 2);
 
-  it('waives a secret match only on request, records the waiver, and keeps the secret out of the prompt', () => {
+  it('refuses with exit 14 when the waiver leaves the secret-matching file out, names it, and calls no provider', () => {
     withRepo((root, binDir, scratch) => {
       writeRepoFile(root, 'src/key.txt', '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n');
       git(root, 'add', '-A');
       git(root, 'commit', '-q', '-m', 'key');
-      const promptCopy = join(scratch, 'prompt-waived.txt');
-      const result = review(root, binDir, ['--waive-secrets'], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy });
-      expect(result.status).toBe(0);
-      expect(readState(root).waivedSecrets).toBe(1);
-      expect(readFileSync(promptCopy, 'utf8')).not.toContain('BEGIN PRIVATE KEY');
+      const calls = join(scratch, 'calls.txt');
+      const result = review(root, binDir, ['--waive-secrets'], { FAKE_MODE: 'go', FAKE_CALLS: calls });
+      expect(result.status).toBe(14);
+      expect(result.stderr).toContain('src/key.txt');
+      expect(existsSync(calls)).toBe(false);
     });
   }, REVIEW_TIMEOUT_MS);
 });

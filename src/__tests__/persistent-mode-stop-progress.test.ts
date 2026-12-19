@@ -582,11 +582,19 @@ describe("persistent-mode Stop with a blocker classification", () => {
   describe("with a final review round refused at the blocker ceiling", () => {
     const refused = { event: "final_review_failed", goalId: "G001-first", status: "in_progress", capped: true, evidence: "two blockers remain after the fourth review" };
 
-    it("releases Stop without the progress switch when the last review round was refused at the ceiling", async () => {
-      const sid = "capped-review";
+    it("blocks without the progress switch even when the last review round was refused at the ceiling", async () => {
+      const sid = "capped-review-switch-off";
       await writeState(sid);
       await writePlanWithLedger([started, refused]);
       const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+    });
+
+    it("releases Stop with the progress switch when the last review round was refused at the ceiling", async () => {
+      const sid = "capped-review";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused]);
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
       expect(o.decision).toBeUndefined();
       expect(o.continue).toBe(true);
       expect(String(o.systemMessage ?? "")).toMatch(/blocker ceiling/);
@@ -596,7 +604,7 @@ describe("persistent-mode Stop with a blocker classification", () => {
       const sid = "capped-review-failed";
       await writeState(sid);
       await writePlanWithLedger([started, refused, { event: "goal_failed", goalId: "G001-first", status: "failed" }]);
-      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
       expect(o.decision).toBeUndefined();
       expect(o.continue).toBe(true);
     });
@@ -605,7 +613,7 @@ describe("persistent-mode Stop with a blocker classification", () => {
       const sid = "capped-review-resumed";
       await writeState(sid);
       await writePlanWithLedger([started, refused, { event: "goal_started", goalId: "G001-first", status: "in_progress" }]);
-      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
       expect(o.decision).toBe("block");
     });
 

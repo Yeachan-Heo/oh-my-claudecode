@@ -894,15 +894,13 @@ describe('ultragoal artifacts', () => {
       });
     }
 
-    it('defaults to 3 review-blocked goals and refuses the fourth round, naming the variable', async () => {
+    it('has no review blocker ceiling when the variable is unset', async () => {
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
-        for (let round = 0; round < 3; round += 1) await recordRound(cwd);
+        for (let round = 0; round < 5; round += 1) await recordRound(cwd);
 
-        await expect(recordRound(cwd)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS/);
         const plan = await readUltragoalPlan(cwd);
-        expect(plan.goals.filter((goal) => goal.status === 'review_blocked')).toHaveLength(3);
-        expect(plan.goals).toHaveLength(4);
+        expect(plan.goals.filter((goal) => goal.status === 'review_blocked')).toHaveLength(5);
       });
     });
 
@@ -927,26 +925,26 @@ describe('ultragoal artifacts', () => {
       });
     });
 
-    it('keeps the default of 3 for an empty variable without a warning', async () => {
+    it('has no ceiling for an empty variable and warns nothing', async () => {
       process.env[CEILING_ENV] = '';
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
-        for (let round = 0; round < 3; round += 1) await recordRound(cwd);
+        for (let round = 0; round < 5; round += 1) await recordRound(cwd);
 
-        await expect(recordRound(cwd)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS/);
+        expect((await readUltragoalPlan(cwd)).goals.filter((goal) => goal.status === 'review_blocked')).toHaveLength(5);
       });
       expect(warn).not.toHaveBeenCalled();
     });
 
-    it.each(['-1', '-3', '3.5', '0x3', '1e1', 'Infinity', 'abc'])('falls back to the default of 3 when the variable is %j', async (value) => {
+    it.each(['-1', '-3', '3.5', '0x3', '1e1', 'Infinity', 'abc'])('falls back to no ceiling when the variable is %j', async (value) => {
       process.env[CEILING_ENV] = value;
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
-        for (let round = 0; round < 3; round += 1) await recordRound(cwd);
+        for (let round = 0; round < 5; round += 1) await recordRound(cwd);
 
-        await expect(recordRound(cwd)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS/);
+        expect((await readUltragoalPlan(cwd)).goals.filter((goal) => goal.status === 'review_blocked')).toHaveLength(5);
       });
     });
 
@@ -963,6 +961,7 @@ describe('ultragoal artifacts', () => {
     });
 
     it('keeps the refused round in the ledger as a capped final_review_failed row and names the checkpoint that ends the goal', async () => {
+      process.env[CEILING_ENV] = '3';
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
         for (let round = 0; round < 3; round += 1) await recordRound(cwd);

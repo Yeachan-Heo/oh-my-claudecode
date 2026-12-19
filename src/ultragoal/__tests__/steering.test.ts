@@ -87,19 +87,19 @@ describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
     rationale: 'needed for the brief',
   });
 
-  it('defaults to 10 steering-created goals and refuses the eleventh add_subgoal, naming the variable', async () => {
+  it('has no steering ceiling when the variable is unset', async () => {
     await withTempRepo(async (cwd) => {
       await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
-      for (let index = 1; index <= 10; index += 1) {
+      for (let index = 1; index <= 11; index += 1) {
         expect((await addSubgoal(cwd, index)).accepted).toBe(true);
       }
 
-      await expect(addSubgoal(cwd, 11)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
-      expect((await readUltragoalPlan(cwd)).goals).toHaveLength(11);
+      expect((await readUltragoalPlan(cwd)).goals).toHaveLength(12);
     });
   });
 
   it('counts split children and refuses the sixth split of two children, naming the variable', async () => {
+    process.env[CEILING_ENV] = '10';
     await withTempRepo(async (cwd) => {
       const goals = Array.from({ length: 6 }, (_, index) => ({ title: `Goal ${index + 1}`, objective: `Finish goal ${index + 1}.` }));
       await createUltragoalPlan(cwd, { brief: 'brief', goals });
@@ -117,16 +117,14 @@ describe('ultragoal steer ceiling (OMC_ULTRAGOAL_MAX_STEER_GOALS)', () => {
     });
   });
 
-  it('treats a negative ceiling as invalid, warns once and keeps the default of 10', async () => {
+  it('treats a negative ceiling as invalid, warns once and sets no ceiling', async () => {
     process.env[CEILING_ENV] = '-1';
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await withTempRepo(async (cwd) => {
       await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
-      for (let index = 1; index <= 10; index += 1) {
+      for (let index = 1; index <= 11; index += 1) {
         expect((await addSubgoal(cwd, index)).accepted).toBe(true);
       }
-
-      await expect(addSubgoal(cwd, 11)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_STEER_GOALS/);
     });
     expect(warn).toHaveBeenCalled();
     expect(String(warn.mock.calls[0]?.[0])).toContain(CEILING_ENV);
@@ -262,7 +260,7 @@ describe('ultragoal steer: split, reorder, revise and mark-blocked', () => {
     });
   });
 
-  it('mark_blocked_superseded without a replacement keeps the plan open and counts a steering block', async () => {
+  it('mark_blocked_superseded without a replacement blocks the goal, and unblock_goal on the user decision makes it schedulable again', async () => {
     await withTempRepo(async (cwd) => {
       await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
 
@@ -272,11 +270,41 @@ describe('ultragoal steer: split, reorder, revise and mark-blocked', () => {
         evidence: 'no path forward', rationale: 'stop until the user decides',
       });
 
-      const plan = await readUltragoalPlan(cwd);
+      let plan = await readUltragoalPlan(cwd);
       expect(plan.goals[0]?.steeringStatus).toBe('blocked');
       expect(summarizeUltragoalPlan(plan).steeringBlocked).toBe(1);
       expect(isUltragoalDone(plan)).toBe(false);
       expect(plan.resolved).toBe(false);
+      expect((await startNextUltragoal(cwd)).goal).toBeNull();
+
+      const unblocked = await steerUltragoal(cwd, {
+        kind: 'unblock_goal',
+        goalId: 'G001-first',
+        evidence: 'the user supplied the staging credential', rationale: 'the user decided to continue',
+      });
+      expect(unblocked.accepted).toBe(true);
+      plan = await readUltragoalPlan(cwd);
+      expect(plan.goals[0]?.steeringStatus).toBeUndefined();
+      expect(summarizeUltragoalPlan(plan).steeringBlocked).toBe(0);
+      expect((await startNextUltragoal(cwd)).goal?.id).toBe('G001-first');
+      await completeActiveGoal(cwd, 'first milestone done with validation passed', { final: true });
+      expect(isUltragoalDone(await readUltragoalPlan(cwd))).toBe(true);
+    });
+  });
+
+  it('unblock_goal is refused for a goal that steering did not block', async () => {
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: ONE_GOAL });
+
+      const result = await steerUltragoal(cwd, {
+        kind: 'unblock_goal',
+        goalId: 'G001-first',
+        evidence: 'the user supplied the staging credential', rationale: 'the user decided to continue',
+      });
+
+      expect(result.accepted).toBe(false);
+      expect(result.reasons.join(' ')).toMatch(/unblock_goal can only target a goal blocked by steering/);
+      expect((await readUltragoalPlan(cwd)).goals[0]?.steeringStatus).toBeUndefined();
     });
   });
 
