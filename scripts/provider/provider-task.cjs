@@ -954,13 +954,18 @@ function humanOutput(out, z, verdict) {
   return out;
 }
 
+// The report of a result is kept in the task file next to the verdict (result_saved, never inside the verdict): the opportunistic sweep that follows the first
+// result removes the OMC task with its result, and a repeated result prints the report from here. Masked like the other stored text, capped at SAVED_REPORT_CHARS.
+const SAVED_REPORT_CHARS = 262144;
+const savedReport = (text) => (typeof text === 'string' ? mask(text).slice(0, SAVED_REPORT_CHARS) : null);
+
 // Printing of the saved verdict (the saved one wins: a second result call after a parallel one does not evaluate again).
-// result_raw comes from the OMC task, header from the task journal; killed after the verdict wins in the output.
+// result_raw comes from the OMC task while it exists, else from the report kept in the task file; header from the task journal; killed after the verdict wins in the output.
 function printSavedVerdict(z, id, e) {
   if (!z) { console.log(JSON.stringify({ id, team: null, status: STATUSES.UNKNOWN, errors: ['the task file vanished'] })); process.exit(EXIT.OK); }
   const { task } = readOmcTask(z, e);
   const header = taskHeader(id, e);
-  const out = { id, team: z.team, ...z.verdict, result_raw: (task && task.result) ?? null };
+  const out = { id, team: z.team, ...z.verdict, result_raw: (task && task.result) ?? z.result_saved ?? null };
   humanOutput(out, z, z.verdict);
   if (header) out.header = header;
   console.log(JSON.stringify(out));
@@ -1059,7 +1064,7 @@ function resultCommand(rest) {
   const evaluated = { ...out };
   delete evaluated.result_raw;
   // The write only when a parallel result call has not written a verdict earlier; when overtaken, the saved one is printed (not this one).
-  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString() })) : null;
+  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString(), result_saved: savedReport(out.result_raw) })) : null;
   if (written === null && !inProgress) printSavedVerdict(readTask(id, env), id, env);
   if (written !== null) humanOutput(out, written, evaluated); // a kill or reject after the evaluation wins in the output (a fresh object from under the lock), see humanOutput
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
