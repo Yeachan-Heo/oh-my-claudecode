@@ -11,6 +11,7 @@
 import { existsSync, readFileSync } from "fs";
 import { randomBytes } from "crypto";
 import { atomicWriteJsonSync } from "../lib/atomic-write.js";
+import { lockPathFor, withFileLockSync } from "../lib/file-lock.js";
 import { resolveOmcPath } from "../lib/worktree-paths.js";
 import { getEscalationSection } from "./config.js";
 import { notify } from "./index.js";
@@ -99,6 +100,13 @@ export function readEscalations(file: string): EscalationRecord[] {
   return Array.isArray(parsed.escalations) ? (parsed.escalations as EscalationRecord[]) : [];
 }
 
+// The store is read and written under one lock, so an acknowledgement or a raise made by another process is never lost.
+const STORE_LOCK_OPTIONS = { timeoutMs: 5_000 };
+
+function withStoreLock<T>(file: string, change: () => T): T {
+  return withFileLockSync(lockPathFor(file), change, STORE_LOCK_OPTIONS);
+}
+
 function writeEscalations(file: string, escalations: EscalationRecord[]): void {
   atomicWriteJsonSync(file, { escalations });
 }
@@ -122,7 +130,7 @@ export function buildEscalation(input: EscalationInput, now: Date = new Date()):
 }
 
 export function appendEscalation(file: string, record: EscalationRecord): void {
-  writeEscalations(file, [...readEscalations(file), record]);
+  withStoreLock(file, () => writeEscalations(file, [...readEscalations(file), record]));
 }
 
 function updateEscalation(
@@ -130,13 +138,15 @@ function updateEscalation(
   id: string,
   change: (record: EscalationRecord) => EscalationRecord,
 ): EscalationRecord {
-  const escalations = readEscalations(file);
-  const index = escalations.findIndex((record) => record.id === id);
-  if (index < 0) throw new Error(`unknown escalation id: ${id}`);
-  const updated = change(escalations[index]);
-  escalations[index] = updated;
-  writeEscalations(file, escalations);
-  return updated;
+  return withStoreLock(file, () => {
+    const escalations = readEscalations(file);
+    const index = escalations.findIndex((record) => record.id === id);
+    if (index < 0) throw new Error(`unknown escalation id: ${id}`);
+    const updated = change(escalations[index]);
+    escalations[index] = updated;
+    writeEscalations(file, escalations);
+    return updated;
+  });
 }
 
 /** Marks the entry acknowledged. The first acknowledgement time is kept. */
@@ -201,6 +211,16 @@ export interface ReescalationChange {
   record: EscalationRecord;
   from: EscalationSeverity;
   to: EscalationSeverity;
+  /**
+   * Whether the raise reached its level: the level's route has no platform (the inbox view shows the entry) or a platform
+   * accepted the message. A raise that did not reach its level is undone in the store. Null with dryRun.
+   */
+  delivered: boolean | null;
+}
+
+interface PendingRaise {
+  before: EscalationRecord;
+  change: ReescalationChange;
 }
 
 const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
@@ -212,7 +232,9 @@ const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
  * Raises each open, unacknowledged entry that has not been raised for longer than the stale threshold by one level
  * (MEDIUM to HIGH to CRITICAL), while its re-escalation count is below max_reescalations, and routes it at the new level.
  * A raise sets last_escalated_at to now, so the next level comes one threshold later.
- * The state is written before anything is sent, so a send that is cut off is not repeated by the next run.
+ * The raise and its write run under the store lock, so two runs cannot both raise one entry. The state is written before
+ * anything is sent, so a send that is cut off is not repeated by the next run.
+ * A raise that reaches no platform is undone: the severity, count and raise time go back, so a later run tries again.
  * With dryRun, nothing is written or sent: the planned changes are returned.
  */
 export async function reescalateStale(
@@ -221,28 +243,60 @@ export async function reescalateStale(
 ): Promise<ReescalationChange[]> {
   const now = options.now ?? new Date();
   const settings = getEscalationSettings();
-  const escalations = readEscalations(file);
-  const changes: ReescalationChange[] = [];
-  escalations.forEach((record, index) => {
-    const to = NEXT_SEVERITY[record.severity];
-    if (!to || record.acked_at || record.closed_at) return;
-    if (record.reescalation_count >= settings.max_reescalations) return;
-    if (!isStale(record, settings.stale_threshold_minutes, now)) return;
-    const updated: EscalationRecord = {
-      ...record,
-      severity: to,
-      reescalation_count: record.reescalation_count + 1,
-      last_escalated_at: now.toISOString(),
-    };
-    escalations[index] = updated;
-    changes.push({ record: updated, from: record.severity, to });
+  const pending = withStoreLock(file, () => {
+    const escalations = readEscalations(file);
+    const raises: PendingRaise[] = [];
+    escalations.forEach((record, index) => {
+      const to = NEXT_SEVERITY[record.severity];
+      if (!to || record.acked_at || record.closed_at) return;
+      if (record.reescalation_count >= settings.max_reescalations) return;
+      if (!isStale(record, settings.stale_threshold_minutes, now)) return;
+      const updated: EscalationRecord = {
+        ...record,
+        severity: to,
+        reescalation_count: record.reescalation_count + 1,
+        last_escalated_at: now.toISOString(),
+      };
+      escalations[index] = updated;
+      raises.push({
+        before: record,
+        change: { record: updated, from: record.severity, to, delivered: options.dryRun ? null : false },
+      });
+    });
+    if (!options.dryRun && raises.length > 0) writeEscalations(file, escalations);
+    return raises;
   });
-  if (options.dryRun || changes.length === 0) return changes;
-  writeEscalations(file, escalations);
-  for (const change of changes) {
-    await routeEscalation(change.record, settings);
+  if (options.dryRun || pending.length === 0) return pending.map((raise) => raise.change);
+  for (const raise of pending) {
+    raise.change.delivered = await raiseReachedLevel(raise.change.record, settings);
   }
-  return changes;
+  const undone = pending.filter((raise) => raise.change.delivered === false);
+  if (undone.length > 0) undoRaises(file, undone);
+  return pending.map((raise) => raise.change);
+}
+
+/** A raise reached its level when the level's route has no platform (the inbox view shows it) or a platform accepted the message. */
+async function raiseReachedLevel(record: EscalationRecord, settings: EscalationSettings): Promise<boolean> {
+  if (escalationPlatforms(settings.routes[record.severity]).length === 0) return true;
+  const result = await routeEscalation(record, settings);
+  return result?.anySuccess === true;
+}
+
+/** Puts back the severity, count and raise time of raises that reached no platform. Other fields, such as an acknowledgement made meanwhile, stay. */
+function undoRaises(file: string, undone: PendingRaise[]): void {
+  withStoreLock(file, () => {
+    const escalations = readEscalations(file);
+    for (const raise of undone) {
+      const current = escalations.find((record) => record.id === raise.before.id);
+      if (!current || current.last_escalated_at !== raise.change.record.last_escalated_at) continue;
+      Object.assign(current, {
+        severity: raise.before.severity,
+        reescalation_count: raise.before.reescalation_count,
+        last_escalated_at: raise.before.last_escalated_at,
+      });
+    }
+    writeEscalations(file, escalations);
+  });
 }
 
 /**

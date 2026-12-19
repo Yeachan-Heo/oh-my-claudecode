@@ -28,7 +28,7 @@ room. Real git work happens afterwards, through `ultragoal` or `execute`.
 Resolve the script path once and paste the absolute path into every brief:
 
 ```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/standup" "${OMC_PLUGIN_ROOT:-}/skills/standup"; do [ -f "$H/scripts/standup.mjs" ] && break; H=; done
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/standup" "${OMC_PLUGIN_ROOT:-}/skills/standup"; do [ -f "$H/scripts/standup.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
 echo "$H/scripts/standup.mjs"
 ```
 
@@ -95,6 +95,8 @@ Each brief must contain:
 - the absolute script path, so the agent can call `read`, `post`, and `agree`;
 - the reference to the playbook: "Read `<skill-dir>/agent-brief.md` and follow it";
 - one question for this round, and "speak once, then return".
+
+The room needs write access. `post` and `agree` write the room file, so the spawned agent must be allowed to run `node`. The explore subagent's own prompt is read-only, and with the documented opt-in `OMC_ROLE_BASH_GUARD=deny` the default role map gives it the `readonly` profile, which refuses `node`. Under that setting every `post` and `agree` of that agent is refused and the room records nothing from it. After each round, run `read` yourself. For an agent that answered in text without posting, post its answer for it under your own name, quoted and marked as relayed, or re-ask it. Never post as another branch.
 
 **Round 1 (introductions).** Each agent catches up with `read`, gathers its
 state (`git log --oneline origin/main..HEAD`, `git status --short`,

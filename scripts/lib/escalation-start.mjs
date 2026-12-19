@@ -86,6 +86,33 @@ export function escalationBlock(file, inboxSeverities = SEVERITY_ORDER) {
   return wrap(render(count));
 }
 
+// Re-escalation raises an unacknowledged, unclosed MEDIUM or HIGH entry (CRITICAL is the last level), with re-escalations left,
+// that has not been raised for the stale threshold. The same rules as reescalateStale (src/notifications/escalation.ts), so the
+// detached child is started only when it has an entry to raise.
+const RAISABLE_SEVERITIES = ['MEDIUM', 'HIGH'];
+const DEFAULT_STALE_THRESHOLD_MINUTES = 240;
+const DEFAULT_MAX_REESCALATIONS = 2;
+
+function wholeNumberOr(value, min, fallback) {
+  return Number.isSafeInteger(value) && value >= min ? value : fallback;
+}
+
+export function hasStaleEntry(file, config, now = Date.now()) {
+  const section = config?.escalation && typeof config.escalation === 'object' ? config.escalation : {};
+  const thresholdMs = wholeNumberOr(section.stale_threshold_minutes, 1, DEFAULT_STALE_THRESHOLD_MINUTES) * 60_000;
+  const maxRaises = wholeNumberOr(section.max_reescalations, 0, DEFAULT_MAX_REESCALATIONS);
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return false;
+  }
+  const list = Array.isArray(parsed?.escalations) ? parsed.escalations : [];
+  return list.some((entry) => entry && !entry.acked_at && !entry.closed_at && RAISABLE_SEVERITIES.includes(entry.severity)
+    && !(entry.reescalation_count >= maxRaises)
+    && now - Date.parse(entry.last_escalated_at) > thresholdMs);
+}
+
 // Re-escalates the stale entries in a detached child (dist/notifications/index.js); a failure changes nothing here.
 function reescalateInBackground(file) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -101,6 +128,8 @@ function reescalateInBackground(file) {
       windowsHide: true,
       env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
     });
+    // Spawn failures such as EMFILE or EAGAIN arrive as an 'error' event, not as a throw: nothing may escape into the hook.
+    child.on('error', () => {});
     child.unref();
   } catch {
     // Re-escalation is best-effort and must never delay SessionStart.
@@ -111,7 +140,8 @@ function reescalateInBackground(file) {
 export function escalationStartContext({ stateRoot }) {
   const file = escalationStorePathFor(stateRoot);
   if (!existsSync(file)) return null;
-  const block = escalationBlock(file, inboxSeveritiesOf(readConfig()));
-  reescalateInBackground(file);
+  const config = readConfig();
+  const block = escalationBlock(file, inboxSeveritiesOf(config));
+  if (hasStaleEntry(file, config)) reescalateInBackground(file);
   return block;
 }

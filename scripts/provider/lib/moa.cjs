@@ -10,7 +10,7 @@ const { createHash } = require('node:crypto');
 
 const PRESET_NAME = /^[a-z0-9-]+$/;
 const FANOUT_EVERY = /^every_n:[1-9][0-9]*$/;
-const SECTION_KEYS = ['default_preset', 'presets'];
+const SECTION_KEYS = ['presets'];
 const PRESET_KEYS = ['reference_models', 'aggregator', 'fanout', 'reference_temperature', 'aggregator_temperature', 'enabled'];
 const SLOT_KEYS = ['model', 'profile'];
 
@@ -74,7 +74,7 @@ function normalizePreset(name, raw, path, fail) {
 // describe them; this rule validates the whole section. Reference profiles are checked by loadProfile,
 // which knows the profile names.
 function normalizeMoa(value, path, fail) {
-  if (!isPlain(value)) fail(path, 'an object with default_preset and presets');
+  if (!isPlain(value)) fail(path, 'an object with presets');
   unknownKeys(value, SECTION_KEYS, path, fail);
   const rawPresets = value.presets ?? {};
   if (!isPlain(rawPresets)) fail(`${path}.presets`, 'an object of presets');
@@ -82,23 +82,15 @@ function normalizeMoa(value, path, fail) {
   for (const [name, raw] of Object.entries(rawPresets)) {
     presets[name] = normalizePreset(name, raw, `${path}.presets.${name}`, fail);
   }
-  let defaultPreset = null;
-  if (value.default_preset !== undefined && value.default_preset !== null) {
-    if (typeof value.default_preset !== 'string' || !Object.hasOwn(presets, value.default_preset)) {
-      fail(`${path}.default_preset`, 'the name of a preset in presets');
-    }
-    defaultPreset = value.default_preset;
-  }
-  return { default_preset: defaultPreset, presets };
+  return { presets };
 }
 
 // Listing for `omc moa list` and the proxy's model list. Enabled only when OMC_MOA is 1.
 function describePresets(profile, env = process.env) {
-  const moa = profile.moa ?? { default_preset: null, presets: {} };
+  const moa = profile.moa ?? { presets: {} };
   const presets = Object.entries(moa.presets).map(([name, preset]) => ({
     name,
     enabled: preset.enabled,
-    default: moa.default_preset === name,
     references: preset.reference_models.map((slot) => slot.model),
     aggregator: preset.aggregator.model,
     fanout: preset.fanout,

@@ -14,13 +14,16 @@ import {
   ackEscalation,
   buildEscalation,
   closeEscalation,
+  escalationPlatforms,
   escalationStorePath,
+  getEscalationSettings,
   listEscalations,
   reescalateStale,
   routeEscalation,
   type EscalationRecord,
   type EscalationSeverity,
 } from "../../notifications/escalation.js";
+import type { DispatchResult, NotificationPlatform } from "../../notifications/types.js";
 
 interface CreateOptions {
   severity?: string;
@@ -49,6 +52,15 @@ function parseSeverity(raw: string | undefined): EscalationSeverity | null {
   return (ESCALATION_SEVERITIES as readonly string[]).includes(upper) ? (upper as EscalationSeverity) : null;
 }
 
+// What happened to a new entry, in words: a stored entry is not a sent message.
+function deliveryLine(routePlatforms: NotificationPlatform[], result: DispatchResult | null): string {
+  if (routePlatforms.length === 0) return "Not sent: the route has no platform; the entry shows only in the inbox view.";
+  if (result === null) return "Not sent: notifications are off, not configured, or the escalation event is disabled.";
+  if (result.anySuccess) return `Sent to ${result.results.filter((r) => r.success).map((r) => r.platform).join(", ")}.`;
+  const failed = result.results.map((r) => (r.error ? `${r.platform} (${r.error})` : r.platform)).join(", ");
+  return `Not sent${failed ? `: ${failed}` : ""}.`;
+}
+
 function formatLine(record: EscalationRecord): string {
   return `${record.id}  ${record.severity.padEnd(8)}  ${record.created_at}  ${record.message}`;
 }
@@ -64,13 +76,16 @@ async function create(message: string | undefined, options: CreateOptions): Prom
     details: options.details,
     source: options.source,
   });
+  let delivery: string | null = null;
   if (!options.dryRun) {
     appendEscalation(escalationStorePath(), record);
-    await routeEscalation(record);
+    const routePlatforms = escalationPlatforms(getEscalationSettings().routes[record.severity]);
+    delivery = deliveryLine(routePlatforms, await routeEscalation(record));
   }
 
   if (options.json) return printJson(record);
   console.log(`${options.dryRun ? "Would record" : "Recorded"} ${record.id} (${record.severity}): ${record.message}`);
+  if (delivery !== null) console.log(delivery);
 }
 
 export function escalateCommand(): Command {
@@ -133,6 +148,10 @@ Examples:
       if (changes.length === 0) return console.log("No stale escalations.");
       const prefix = options.dryRun ? "Would raise" : "Raised";
       for (const change of changes) {
+        if (change.delivered === false) {
+          console.log(`${change.record.id}: ${change.from} -> ${change.to} raised, not delivered; kept at ${change.from}`);
+          continue;
+        }
         console.log(`${prefix} ${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count})`);
       }
     });

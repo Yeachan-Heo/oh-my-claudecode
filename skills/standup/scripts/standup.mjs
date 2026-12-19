@@ -23,7 +23,7 @@
  * 3 room lock held by another writer past the wait time.
  */
 
-import { mkdir, readFile, writeFile, rmdir, rename, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rmdir, rename, stat, unlink } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -204,6 +204,27 @@ async function withLock(file, fn) {
   }
 }
 
+// Replaces the room in one step: the new text goes to a temp file in the same directory, then rename puts it in place, so a
+// reader sees the old room or the new one, never a truncated file.
+async function replaceRoom(file, text) {
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  await writeFile(tmp, text);
+  try {
+    await rename(tmp, file);
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
+}
+
+// Archive name of a rotated room. The stamp and a random suffix keep it apart from the room and from every earlier archive,
+// whatever the room's extension.
+function archivePath(file) {
+  const stamp = nowIso().replace(/[:T]/g, "-").replace("Z", "");
+  const suffix = `-${stamp}-${randomBytes(3).toString("hex")}`;
+  return file.endsWith(".md") ? `${file.slice(0, -3)}${suffix}.md` : `${file}${suffix}`;
+}
+
 // ------------------------------------------------------------- room document
 // Split a room document into { yaml (raw text), body }.
 function splitDoc(text) {
@@ -291,7 +312,7 @@ async function appendTurn(file, { agent, message, agree }) {
     if (!/^##\s+Chat\s*$/m.test(newBody)) newBody += `\n## Chat\n`;
     newBody = newBody.replace(/\s*$/, "\n") + block;
 
-    await writeFile(file, `---\n${newYaml.replace(/\n?$/, "\n")}---\n${newBody}`);
+    await replaceRoom(file, `---\n${newYaml.replace(/\n?$/, "\n")}---\n${newBody}`);
   });
 }
 
@@ -469,7 +490,7 @@ async function cmdOpen() {
     if (!opts.force) {
       throw new StandupError(`room exists: ${file} (use --force to rotate it aside)`, 2);
     }
-    const archived = file.replace(/\.md$/, `-${nowIso().replace(/[:T]/g, "-").replace("Z", "")}.md`);
+    const archived = archivePath(file);
     await rename(file, archived);
     console.error(`rotated existing room to ${archived}`);
   }
@@ -505,7 +526,7 @@ The room is open. Post under **## Chat** following the protocol above.
 
 ## Chat
 `;
-  await writeFile(file, doc);
+  await replaceRoom(file, doc);
   console.log(`opened ${file} (opened by "${agent}")`);
 }
 
@@ -602,7 +623,7 @@ async function cmdSummation() {
     }
     const newYaml = yaml.replace(/^status:\s*.+$/m, "status: agreed");
     const block = `\n## SUMMATION\n\n_by ${agent} — ${nowIso()}_\n\n${text.trim()}\n`;
-    await writeFile(
+    await replaceRoom(
       file,
       `---\n${newYaml.replace(/\n?$/, "\n")}---\n${body.replace(/\s*$/, "\n")}${block}`,
     );

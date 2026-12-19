@@ -41,20 +41,22 @@ Pick roles from `references/role-archetypes.md`. The session is the director; it
 Run the check before anything starts:
 
 ```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/video-pipeline" "${OMC_PLUGIN_ROOT:-}/skills/video-pipeline"; do [ -f "$H/scripts/check-requirements.mjs" ] && break; H=; done
-node "$H/scripts/check-requirements.mjs" .omc/video/<slug>/brief.md
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/video-pipeline" "${OMC_PLUGIN_ROOT:-}/skills/video-pipeline"; do [ -f "$H/scripts/check-requirements.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
+OMC_TEAM_WORKER_ENV_PASSTHROUGH=NAME1,NAME2 node "$H/scripts/check-requirements.mjs" .omc/video/<slug>/brief.md
 ```
 
-The lookup finds the skill directory in a marketplace install, where the body is a file and `${CLAUDE_SKILL_DIR}` is not substituted.
+The lookup finds the skill directory in a marketplace install, where the body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script, the lookup exits 1 and nothing runs.
 
-Exit code 1 lists the missing names as `missing env: NAME` or `missing bin: NAME`. Ask the user to set the variable or install the binary, then run the check again. Exit code 2 means the brief could not be read or its `requires:` block is malformed. Never write a key value into the brief, a role file, a task, or the chat. Names only.
+The check reads `OMC_TEAM_WORKER_ENV_PASSTHROUGH` from its own environment. Pass the same list, the names of the brief's `requires.env` entries, to the check and to the start in step 5. Names only, never values.
+
+Exit code 1 lists the missing names as `missing env: NAME`, `missing bin: NAME` or `missing passthrough: NAME`. A `missing passthrough` name is set in the director's shell but not on the list, so its worker would not receive it. Add the name to the list, or ask the user to set the variable or install the binary, then run the check again. Exit code 2 means the brief could not be read, or it has no `requires:` block at column 0. Never write a key value into the brief, a role file, a task, or the chat. Names only.
 
 ### 5. Start
 
 Start one team for the current phase. Each worker gets one numbered line of the launch text as its whole task, so every line names the worker's role, the brief, the role file and the output files. Every line is numbered, and `N` is the number of lines. Use `--json` so the reply carries the team name:
 
 ```bash
-omc team 3:claude:executor --json "1. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-01/clip.mp4. Write only to .omc/video/<slug>/.
+OMC_TEAM_WORKER_ENV_PASSTHROUGH=NAME1,NAME2 omc team 3:claude:executor --json "1. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-01/clip.mp4. Write only to .omc/video/<slug>/.
 2. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-02/clip.mp4. Write only to .omc/video/<slug>/.
 3. Writer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/writer.md. Produce .omc/video/<slug>/script.md. Write only to .omc/video/<slug>/."
 ```

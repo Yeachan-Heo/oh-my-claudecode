@@ -2,6 +2,8 @@
 /* global process, console */
 // Checks the `requires:` block of a video brief before a team starts.
 // Reports missing environment variable names and missing binary names.
+// An env name must also be listed in OMC_TEAM_WORKER_ENV_PASSTHROUGH: a worker pane starts with a clean
+// environment and gets only the names on that list, so a variable set in the director shell alone is missing for the worker.
 // It never prints a variable value and never runs a binary.
 //
 // Block format (inside the brief, at column 0, indented entries below it):
@@ -18,6 +20,7 @@ hardenWindowsExeSearch();
 const IS_WINDOWS = process.platform === 'win32';
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BIN_NAME = /^[A-Za-z0-9._+-]+$/;
+const REQUIRES_HEADER = /^requires:\s*(#.*)?$/;
 const PATH_EXTENSIONS = IS_WINDOWS
   ? ['', ...(process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)]
   : [''];
@@ -33,9 +36,9 @@ function parseInlineList(value) {
 
 function parseRequires(text) {
   const lines = text.split(/\r?\n/);
-  const start = lines.findIndex((line) => /^requires:\s*$/.test(line));
+  const start = lines.findIndex((line) => REQUIRES_HEADER.test(line));
+  if (start === -1) throw new Error('no requires: block at column 0');
   const requires = { env: [], bin: [] };
-  if (start === -1) return requires;
 
   let key = null;
   for (let index = start + 1; index < lines.length; index++) {
@@ -63,6 +66,10 @@ function parseRequires(text) {
     if (!BIN_NAME.test(name)) throw new Error(`requires block bin entry ${position + 1} is not a binary name`);
   });
   return requires;
+}
+
+function passthroughNames() {
+  return (process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map((name) => name.trim()).filter((name) => name !== '');
 }
 
 function isExecutableFile(path) {
@@ -100,8 +107,12 @@ function main(argv) {
     return 2;
   }
 
+  const passthrough = passthroughNames();
   const missing = [
     ...requires.env.filter((name) => !process.env[name]).map((name) => `missing env: ${name}`),
+    ...requires.env
+      .filter((name) => process.env[name] && !passthrough.includes(name))
+      .map((name) => `missing passthrough: ${name}`),
     ...requires.bin.filter((name) => !onPath(name)).map((name) => `missing bin: ${name}`),
   ];
   if (missing.length > 0) {

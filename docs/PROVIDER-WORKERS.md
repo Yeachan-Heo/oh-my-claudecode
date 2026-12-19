@@ -512,7 +512,6 @@ The presets are the `moa` object of a profile in the profile file:
 
 ```jsonc
 "moa": {
-  "default_preset": "duo",
   "presets": {
     "duo": {
       "reference_models": [
@@ -530,7 +529,7 @@ The presets are the `moa` object of a profile in the profile file:
 ```
 
 - `presets`: object of presets. A preset name is lower case letters, digits and `-`; the request model id is `claude-moa-<name>`.
-- `default_preset` (optional): the name of a preset in `presets`, or `null`.
+- `default_preset` is not a field of this section: a profile that names it is refused as an unknown field, exit code 2.
 - `reference_models`: non-empty array of `{ model, profile? }`. `profile` names another defined profile; that reference is called with the base URL and key of that profile. The reference profile must exist, or the profile file is refused.
 - `aggregator`: `{ model }`, the model that writes the answer.
 - `fanout`: `user_turn` (default), `per_iteration` or `every_n:N` with `N` a whole number of 1 or more. Any other value is read as `user_turn`.
@@ -546,10 +545,11 @@ The presets are the `moa` object of a profile in the profile file:
 - The advice is kept per session (header `x-claude-code-session-id`), per agent (`x-claude-code-agent-id`), per preset and per turn. Two sessions that open with the same text never share advice. A request without a session header shares nothing with other requests, so with `user_turn` its tool-result requests reach the aggregator without advice.
 - A reference that fails is left out and counted in `moa_degraded`. With every reference failing, the aggregator answers without advice.
 - `GET /v1/models` adds one `claude-moa-<name>` entry per enabled preset to the upstream list.
+- The reference calls run inside the gate slot of the request that asked for them. They take no slot of their own: with `accountPool.enabled` they are not counted against the account's `maxConcurrencyPerAccount`, and with a global `maxConcurrency` a request with N references makes N calls while it holds one slot. A reference answered with 401 or 429 is left out, the pool does not bench the account for it, and no retry is made. The only bound on a reference is `responseHeaderTimeoutMs` (300 s by default); a reference is not streamed, so that bound covers the whole answer, and the aggregator waits for the slowest reference.
 
 ### Account pool
 
-Without the account pool, the references and the aggregator use the one key of the proxy. With `accountPool.enabled`, the references use the account picked for the session, and the aggregator request goes through the pool like any other request: a quota answer from it moves the request to the next account.
+Without the account pool, the references and the aggregator use the one key of the proxy. With `accountPool.enabled`, the references use the account picked for the session, and the aggregator request goes through the pool like any other request: a quota answer from it moves the request to the next account. The references are not pool traffic: they are not counted against the account's concurrency limit, and their 401 and 429 answers do not bench the account (see "What a request does").
 
 ### Billing
 
@@ -557,4 +557,4 @@ Each request to a mixture-of-agents preset is billed by the aggregator provider 
 
 ### Listing
 
-`omc moa list [--json]` prints every preset of the selected profile with its enabled flag, the default preset, the reference models, the aggregator, the fanout and the billing warning. The same data is in the proxy's model list.
+`omc moa list [--json]` prints every preset of the selected profile with its enabled flag, the reference models, the aggregator, the fanout and the billing warning. The same data is in the proxy's model list.

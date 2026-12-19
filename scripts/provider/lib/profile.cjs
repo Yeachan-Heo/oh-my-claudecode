@@ -108,7 +108,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
-  moa: Object.freeze({ default_preset: null, presets: Object.freeze({}) }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);

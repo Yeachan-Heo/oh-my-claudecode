@@ -116,7 +116,7 @@ they describe the study's conditions, not yours.
 penalised was committee deliberation in free text with no independent evidence —
 agents talking to each other about the same information. Providers that bring
 genuinely independent evidence, different models with different training data
-and real web search, are not that committee. `debate` and `council` are
+and real web search, are not that committee, so a panel built from them is
 therefore better positioned than the studied form. The problem those results
 identify is the handoff, not the panel.
 

@@ -19,7 +19,6 @@ A preset is served as model claude-moa-<preset> when the proxy runs with OMC_MOA
 interface MoaPresetListing {
   name: string;
   enabled: boolean;
-  default: boolean;
   references: string[];
   aggregator: string;
   fanout: string;
@@ -66,7 +65,7 @@ function formatListing(listing: MoaListing): string {
   } else {
     lines.push('presets:');
     for (const preset of listing.presets) {
-      const flags = [preset.default ? 'default' : '', preset.enabled ? '' : 'disabled'].filter(Boolean).join(', ');
+      const flags = preset.enabled ? '' : 'disabled';
       lines.push(
         `  claude-moa-${preset.name}${flags ? ` (${flags})` : ''}  references: ${preset.references.join(', ')}  aggregator: ${preset.aggregator}  fanout: ${preset.fanout}`,
       );
